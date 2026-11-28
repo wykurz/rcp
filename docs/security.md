@@ -192,9 +192,10 @@ host-key verification follows `~/.ssh/config`:
   the destination (`--ssh-forward-agent` or `ForwardAgent` enabled in `~/.ssh/config`), `rcp` never
   upgrades `ask` to `accept-new`. It authenticates the destination up front under the user's
   unmodified `StrictHostKeyChecking` policy before any source SSH connection can update
-  `known_hosts` (even across distinct routes sharing an OpenSSH `HostKeyAlias`), and retains that
-  verified master session across destination `~` home expansion (with agent forwarding disabled) and
-  `rcpd` setup so the signing agent is never delegated to an unknown or unverified destination host.
+  `known_hosts` (even across distinct routes sharing an OpenSSH `HostKeyAlias`, or when a source
+  alias permits `accept-new`), and retains that verified master session across destination `~` home
+  expansion (with agent forwarding disabled) and `rcpd` setup so the signing agent is never
+  delegated to an unknown or unverified destination host.
 
 **Residual TOFU limitation**: Under OpenSSH's default `ask` (upgraded to `accept-new`) or an
 explicit `accept-new`, first contact with a host not yet in `known_hosts` trusts the presented SSH

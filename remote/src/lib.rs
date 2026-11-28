@@ -30,9 +30,11 @@
 //!
 //! ## SSH Session Management
 //!
-//! The [`SshSession`] type represents an SSH connection to a remote host and is used to:
-//! - Launch `rcpd` daemons on remote hosts
-//! - Configure connection parameters (user, host, port, keepalive)
+//! An [`SshSession`] names a remote host (user, host, port). A connection to it is an OpenSSH
+//! multiplex master that this process keeps as its own child, and remote commands, the `rcpd` daemon
+//! included, run as channels of it. `ManagedSshSession` is that connection, and its comment says who
+//! owns the process at each moment of its life. [`RemoteCleanup`] ends it, off the async runtime and
+//! within a time limit.
 //!
 //! ## TCP Networking
 //!
@@ -215,6 +217,10 @@ enum CleanupOperation {
 }
 
 /// Mandatory liveness budget supplied by the cleanup scope to cooperative waits.
+///
+/// A job polls until its own deadline or until the deadline of a [`RemoteCleanup::finish`] that
+/// began after the job was queued, whichever comes first. A job queued after that final wait began
+/// keeps its own deadline.
 #[derive(Clone)]
 pub(crate) struct CleanupBudget {
     state: std::sync::Arc<CleanupState>,
@@ -398,6 +404,12 @@ enum SupervisorMessage {
     },
 }
 
+/// Spawn `command` so that, on Linux, the kernel sends the child `SIGTERM` when the thread that
+/// spawned it ends (`PR_SET_PDEATHSIG`).
+///
+/// The signal follows the spawning thread and not the process, which is why the caller is the
+/// supervisor thread of the cleanup scope. A child whose parent process was already gone when it
+/// asked for the signal exits instead of running the command.
 fn spawn_pdeathsig_child(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
@@ -431,6 +443,26 @@ fn spawn_pdeathsig_child(
 }
 
 /// Owns all blocking cleanup work started by one rcp invocation.
+///
+/// Cleaning up a remote resource blocks: ending an SSH connection, for one, means waiting for a
+/// process to exit and then removing its control directory. That must not happen where the resource
+/// is dropped, which may be an async task, a runtime that is shutting down, or a thread that has to
+/// return. The owner therefore signals the process and hands the rest to this scope, which runs it
+/// on threads of its own:
+///
+/// - A supervisor thread, started with the scope, gives each job a worker thread. When no worker can
+///   be started, the supervisor runs the job itself, so the job still does not run where the
+///   resource was dropped. When the supervisor is gone, the submitter tries to start a worker, and
+///   failing that leaks the job: the operating system reclaims what the job owned at process exit.
+/// - A job that waits for a process polls within a budget, so a process that never exits cannot keep
+///   a thread polling for ever.
+/// - Cleanup started from inside a job runs in that job, on its worker and within its budget. Scopes
+///   share no workers, so one invocation never waits for the cleanup of another.
+/// - [`RemoteCleanup::finish`] gives everything still running one common time limit before the
+///   process exits. Work that is still blocked then is abandoned with the process.
+///
+/// The scope is created before any remote resource is accepted ([`RemoteCleanup::new`]). Each clone
+/// is an owner, and [`RemoteCleanup::finish`] waits for the other owners as well.
 pub struct RemoteCleanup {
     state: std::sync::Arc<CleanupState>,
     sender: Option<std::sync::mpsc::Sender<SupervisorMessage>>,
@@ -640,9 +672,8 @@ impl RemoteCleanup {
         }
     }
 
-    /// Spawn a long-lived child on the dedicated `rcp-cleanup-supervisor` OS thread so Linux
-    /// `PR_SET_PDEATHSIG(SIGTERM)` is bound to a thread that stays alive for the entire lifetime
-    /// of every `RemoteCleanup` owner and fires immediately if this process dies abruptly.
+    /// Put a freshly created control directory under a guard before its master is spawned: a setup
+    /// that fails from here on still removes the directory.
     fn supervise_control_directory(
         &self,
         control_directory: std::path::PathBuf,
@@ -659,6 +690,10 @@ impl RemoteCleanup {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
+    /// Spawn a long-lived child on the dedicated `rcp-cleanup-supervisor` OS thread so Linux
+    /// `PR_SET_PDEATHSIG(SIGTERM)` is bound to a thread that stays alive for the entire lifetime
+    /// of every `RemoteCleanup` owner and fires immediately if this process dies abruptly
+    /// ([`spawn_pdeathsig_child`]).
     async fn spawn_supervised_ssh_master(
         &self,
         command: std::process::Command,
@@ -703,6 +738,8 @@ impl RemoteCleanup {
         })
     }
 
+    /// Drop `value`, whose drop may block, on a cleanup worker. Inside a job of this scope the value
+    /// is dropped at once, as in [`Self::defer_bounded`].
     fn defer_drop<T>(&self, value: T, thread_name: &'static str)
     where
         T: Send + 'static,
@@ -716,6 +753,11 @@ impl RemoteCleanup {
         }
     }
 
+    /// Run `operation` with a budget on a cleanup worker, without blocking the caller.
+    ///
+    /// Called from a job of this same scope, it runs at once on that job's worker and within that
+    /// job's budget: nested cleanup stays in its parent. A job of another scope does not count, so
+    /// scopes never run each other's work.
     fn defer_bounded<F>(&self, thread_name: &'static str, operation: F)
     where
         F: FnOnce(CleanupBudget) + Send + 'static,
@@ -836,9 +878,13 @@ impl RemoteCleanup {
     }
 }
 
+/// What becomes of a cleanup job when no worker thread can be started for it.
 #[derive(Clone, Copy)]
 enum WorkerSpawnFallback {
+    /// The supervisor, which asked for the worker, runs the job on its own thread.
     RunInSupervisor,
+    /// The job is leaked, and the operating system reclaims what it owned at process exit. For a
+    /// job that must not run on the thread that submits it.
     Abandon,
 }
 
@@ -1326,7 +1372,25 @@ impl Drop for ManagedSshSessionInner {
     }
 }
 
-/// Cloneable session ownership whose final drop cannot block or depend on Tokio still running.
+/// An SSH connection: a retained OpenSSH multiplex master, `ssh -M -N`, and its private control
+/// directory.
+///
+/// The master runs in the foreground as a child of this process for as long as the connection is
+/// used, and each remote command opens a channel through its control socket. Its owners, in order:
+///
+/// 1. The supervisor thread of the cleanup scope starts it
+///    ([`RemoteCleanup::spawn_supervised_ssh_master`]), so that on Linux the kernel signals it when
+///    this process dies, however it dies. [`ssh_master_args`] has its options, and
+///    [`ssh_control_directory`] says where its socket may be placed.
+/// 2. Until the control socket appears, a [`SupervisedSshMaster`] guard owns the process and the
+///    directory. A setup that is cancelled or runs out of time drops the guard.
+/// 3. The guard then becomes this type, which every user of the connection clones.
+///
+/// Whichever owner is dropped last signals the master before it returns and hands the waiting to
+/// [`RemoteCleanup`], so that drop neither blocks nor depends on Tokio still running. The control
+/// directory is removed only once the master has exited: a master that has not exited within its
+/// [`CleanupBudget`] keeps its directory, because removing it would take the socket from under a
+/// process that may still be alive.
 #[derive(Clone)]
 pub(crate) struct ManagedSshSession(std::sync::Arc<ManagedSshSessionInner>);
 
@@ -1377,6 +1441,8 @@ impl ManagedSshSession {
         self.0.launcher.as_ref().map(std::process::Child::id)
     }
 
+    /// Path of a fresh `ssh -E` log for one command run through this connection. It lies in the
+    /// control directory and is removed with it.
     fn alloc_exec_log_path(&self) -> std::path::PathBuf {
         let id = self
             .0
@@ -1932,6 +1998,9 @@ impl SshSession {
     }
 
     /// Return the host spelling accepted by OpenSSH's direct argv interface.
+    ///
+    /// An IPv6 address that an rcp operand writes in brackets loses them here: OpenSSH takes
+    /// brackets in its host argument for characters of a hostname.
     pub(crate) fn openssh_host(&self) -> &str {
         let Some(host) = self
             .host
@@ -2202,6 +2271,12 @@ fn ssh_master_std_launcher_command(ssh_program: &std::path::Path) -> std::proces
     launcher
 }
 
+/// Arguments of the retained `ssh -M -N` master.
+///
+/// The `-o` options are given on the command line so that they win over the user's and the system's
+/// SSH configuration. `ForkAfterAuthentication=no` and `ControlPersist=no` keep the master in the
+/// foreground as a child of this process, and `ClearAllForwardings=yes` keeps it from colliding
+/// with port forwards that the configuration names for the host.
 fn ssh_master_args(
     session: &SshSession,
     log: &std::path::Path,
@@ -2629,6 +2704,8 @@ fn read_bounded_file_tail_blocking(
     Ok(output)
 }
 
+/// Read the tail of an `ssh -E` log for a diagnostic, on a disposable worker and for at most
+/// `budget`. A log that cannot be read in that time is left out of the diagnostic.
 async fn read_exec_log_bounded(
     cleanup: Option<RemoteCleanup>,
     path: Option<&std::path::Path>,
@@ -3826,6 +3903,11 @@ pub(crate) async fn probe_peer_identity_and_endpoint(
     parse_peer_identity_probe_output(&stdout)
 }
 
+/// Arguments of an `ssh -S` client that starts `rcpd` through the retained master.
+/// [`AgentForwardMode`] says when this takes the place of the native multiplex client.
+///
+/// `-E` sends what the local `ssh` has to say to a private log: the stderr of this client carries
+/// the daemon's `RCP_READY` record and must hold nothing else before it.
 fn ssh_mux_exec_args(
     session: &SshSession,
     control_path: &std::path::Path,
