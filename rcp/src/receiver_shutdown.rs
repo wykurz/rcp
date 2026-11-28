@@ -1,6 +1,10 @@
 //! Shared receiver cancellation and pre-teardown connection-error ownership.
 
 /// One shutdown transition shared by directory claims, control work, and data workers.
+///
+/// Cancelling it ends every wait of the receiver: for the next control message, for a parent
+/// directory, for room for another directory job, and for a data connection, which includes the
+/// wait for a connection permit and a connection that is still being set up.
 #[derive(Clone, Default)]
 pub(crate) struct ReceiverShutdown {
     inner: std::sync::Arc<ShutdownState>,

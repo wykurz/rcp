@@ -1,3 +1,30 @@
+//! The destination side of a remote copy: it receives what the source sends and writes it.
+//!
+//! [`run_destination`] connects to the source, with one control connection and a pool of data
+//! connections, directly or through SSH tunnels. It then runs two things side by side until both
+//! have ended:
+//!
+//! - The control receiver reads the source's messages: directories, symlinks, files that were
+//!   skipped or are unchanged, and the end of discovery. It creates the directories and symlinks,
+//!   answers each directory with `DirectoryReady` or `DirectorySkipped`, hands directory capacity
+//!   back to the source, and in the end sends `DestinationDone`.
+//! - The data workers each hold one connection of the pool and write the files that arrive on it.
+//!
+//! Both report to the directory tracker, which knows which directories still wait for entries and
+//! so when the transfer is complete. One shutdown handle is shared by all of them: the part that
+//! fails cancels it, and every wait in the other parts ends.
+//!
+//! How a transfer ends:
+//!
+//! - Neither of the two is dropped when the other ends, because a file half received would be lost
+//!   and its error replaced by a symptom of the teardown. Whichever ends first cancels the shared
+//!   handle and closes the control send stream, which tells the source to stop, and the other is
+//!   driven to its end.
+//! - The transfer has succeeded only if the tracker saw everything it expected and
+//!   `DestinationDone` was sent. Otherwise a control message that could not be decoded or applied
+//!   is reported first, then an error collected while copying, then the cause of the incomplete
+//!   transfer. An error that only the teardown caused is not reported after a success.
+
 use anyhow::Context;
 use common::safedir::{Dir, RemovalSnapshot};
 use futures::{FutureExt, StreamExt};
@@ -92,13 +119,6 @@ async fn resolve_file_destination<'a>(
     })
 }
 
-/// Pool of outbound TCP connections to source's data port.
-///
-/// Destination opens connections to source's data port to receive file data.
-/// A connection carries MULTIPLE files: each file is length-prefixed by its
-/// `File` header (the `size` field delimits its bytes), and a worker keeps
-/// reading files from the connection until the source closes the stream (EOF).
-/// See `handle_file_stream` and the source-side reuse note in `rcp::source`.
 /// Outcome of [`DataConnectionPool::connect`]. Distinguishing a teardown-induced close (`PoolClosed`)
 /// from a genuine connection failure (`Failed`) AT THE ERROR SOURCE (not by later timing) is what lets
 /// the worker record only genuine failures — a benign late reconnect during teardown is `PoolClosed`
@@ -115,6 +135,13 @@ enum ConnectOutcome {
     Failed(anyhow::Error),
 }
 
+/// Pool of outbound TCP connections to source's data port.
+///
+/// Destination opens connections to source's data port to receive file data.
+/// A connection carries MULTIPLE files: each file is length-prefixed by its
+/// `File` header (the `size` field delimits its bytes), and a worker keeps
+/// reading files from the connection until the source closes the stream (EOF).
+/// See `handle_file_stream` and the source-side reuse note in `rcp::source`.
 struct DataConnectionPool {
     data_addrs: Vec<std::net::SocketAddr>,
     next_addr: std::sync::atomic::AtomicUsize,
@@ -1551,6 +1578,20 @@ fn destination_done_eligible(
         && directory_lifetimes.is_none_or(resources::DirectoryLifetimes::is_empty)
 }
 
+/// The control receiver of the destination.
+///
+/// It handles the source's messages one at a time and is the only sender of `DestinationDone`
+/// ([`directory_tracker::SharedDirectoryTracker::send_destination_done`]). Between messages it
+/// passes directory releases on to the source, in batches of at most
+/// [`DIRECTORY_RELEASE_BATCH_SIZE`]. A release can unblock the source's discovery without another
+/// message from it, so the receiver also waits for releases, and for completion, while it waits
+/// for the next message.
+///
+/// It returns when `DestinationDone` is sent, when the source's stream ends, on an error, or when
+/// the shared shutdown is cancelled. Before it returns it always joins the directory jobs it
+/// started: after `DestinationDone` it lets them finish, in every other case it cancels the shared
+/// shutdown and aborts them first. A panic in the receiver is caught and reported as a control
+/// failure, so the joining happens then as well.
 #[instrument(skip(
     error_collector,
     control_recv_stream,

@@ -7,7 +7,7 @@
 //! - Pending directories waiting for all child entries to be processed
 //! - Failed directories whose descendants should be skipped
 //! - Stored metadata to apply when directories complete
-//! - Overall completion state for sending `DestinationDone`
+//! - Overall completion state for sending `DestinationDone` ([`DonePhase`])
 //!
 //! A Begin reserves its identity before filesystem work. Secured creation publishes its held
 //! descriptor and retains metadata and lockdown ownership without resetting early counts.
@@ -652,14 +652,27 @@ struct DirectoryRegistration {
     reused_lock: Option<common::safedir::ReusedDirLock>,
 }
 
+/// Where the destination is with its final `DestinationDone`.
+///
+/// The message is sent at most once and never retried: a frame that may have been written in part
+/// must not be followed by a second attempt on the same stream.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DonePhase {
+    /// Not sent, and nothing has failed.
     Open,
+    /// The control receiver has claimed the send. It does so only when bookkeeping is complete,
+    /// every directory release is flushed and no teardown has begun.
     Sending,
+    /// The message was written and the control send stream closed, both without error. This is
+    /// recorded while the stream is still held, and later cleanup does not change it.
     Sent,
+    /// The send failed or was cancelled. This is recorded before the stream is released, so that
+    /// cleanup, which would otherwise close the stream, leaves it alone.
     Failed,
 }
 
+/// Guard of an admitted directory until its work has committed. Dropped while armed, which is what
+/// happens when that work fails or is abandoned, it cancels the shared shutdown.
 struct FinalizationClaim {
     shutdown: ReceiverShutdown,
     armed: bool,
@@ -788,6 +801,9 @@ impl DirectoryFinalization {
     }
 }
 
+/// Guard of the one attempt to send `DestinationDone`. Dropped while armed, which is what happens
+/// when the send fails or is cancelled, it cancels the shared shutdown and records
+/// [`DonePhase::Failed`].
 struct DoneSendClaim {
     state: Arc<std::sync::Mutex<DirectoryTracker>>,
     shutdown: ReceiverShutdown,
@@ -949,6 +965,9 @@ impl SharedDirectoryTracker {
     pub(super) fn begin_close(&self) {
         self.shutdown.cancel();
     }
+    /// Begin teardown and close the control send stream, which tells the source to stop. It may be
+    /// called more than once. Teardown is published before the wait for the stream, so every other
+    /// part sees it at once. After a failed `DestinationDone` the stream is left as it is.
     pub(super) async fn close_stream(&self) {
         self.begin_close();
         let send = self.with_state(|state| state.control_send_stream.clone());
@@ -1014,6 +1033,8 @@ impl SharedDirectoryTracker {
         writer.claim.armed = false;
         Ok(true)
     }
+    /// Wait until bookkeeping is complete. The signal stays set once it is given, so the control
+    /// receiver sees it however late it starts to wait.
     pub(super) async fn wait_for_completion(&self) {
         self.completion_ready.cancelled().await;
     }
