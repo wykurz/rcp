@@ -689,12 +689,7 @@ effective values. The ordinary automatic/default intersection remains quiet. Pro
 Tokio-console artifact announcements likewise use the tracing notice target and reach master output
 only after the daemon readiness handshake. Pre-tracing configuration refusals use the same
 `RCP_ERROR` startup record; otherwise captured startup stdout and stderr are attached to handshake
-errors. Wire revision 14 adds SSH data/control transport and direct-TCP fallback
-(`DestinationTransport`, `MasterHello::Source::accept_timeout_sec`,
-`MasterHello::Destination::source_data_addrs`, `SourceMasterHello::tunnel_target_ip`,
-`MasterToRcpd::SshFallbackEndpoints`, `RcpdToMaster::DirectConnectFailed`), building on revision
-13's SSH `stdin`/`stdout` master↔rcpd control/tracing channel and revision 12's daemon runtime
-statistics, and requires matching binaries.
+errors.
 
 ### Network Profiles
 

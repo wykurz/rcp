@@ -404,11 +404,22 @@ pub enum DestinationMessage {
     DestinationDone,
 }
 
+/// The file-work ceiling a daemon is started with, and where it comes from.
+///
+/// A daemon needs the origin as well as the value, because a notice about a reduced limit says what
+/// the user asked for.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RcpdFilesInFlight {
+    /// The user gave no limit. For the source, which selects one from its own host.
     Automatic,
+    /// The user gave no limit and the source selected this one. For the destination, which adopts
+    /// the value and still treats it as automatic.
     ResolvedAutomatic(std::num::NonZeroUsize),
+    /// `--max-files-in-flight` as the user gave it to the master.
     Explicit(common::ConcurrencyLimit),
+    /// The deprecated `--max-open-files` as the user gave it to the master. It reaches the daemon
+    /// in an argument of its own and not under the deprecated name: a notice can then still name
+    /// the option the user wrote, and the deprecation warning is printed once, by the master.
     DeprecatedMaxOpenFiles(common::ConcurrencyLimit),
 }
 

@@ -1069,8 +1069,6 @@ scans W and pending work to Q. The source reports its logical file limit and str
 master starts the destination with matching values. Each endpoint installs a joint leaf/directory
 resource plan, then the source intersects their directory lifetime limits. See
 [resource admission](docs/remote_protocol.md#78-backpressure-and-task-ownership) for the bounds.
-Wire revision 12 requires matching binaries, including the statistics each daemon reports with its
-result.
 
 Explicit limits are validated before remote `~` expansion. For automatic limits, the master
 validates the configured connection upper bound before remote side effects, then the source resolves
