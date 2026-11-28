@@ -1020,79 +1020,38 @@ whose master has gone silent, or that could not deliver its result, closes at on
 
 ### 7.1 Source Discovery and Entry Accounting
 
-Each source directory owns one cursor, enumerated in batches of at most 64 names. Hardened
-classification uses the held parent and one transient handle per observed entry; the handle closes
-before its classification credit is released. A hardened directory's own metadata and ACLs come from
-its opened directory fd. Symlink target and metadata come from one classification handle. The source
-uses each classification snapshot for filtering, dispatch, and manifest comparison. It does not
-retain a tree-wide name map or re-enumerate a directory to find files.
+The source discovers its tree in a single pass. It lists each directory once, classifies each name
+once, and uses that one observation for filtering, for dispatch and for the comparison with the
+destination's manifest. It keeps no map of the tree and never lists a directory again to find files.
+With `-L` the same pass follows symlinks, as that option asks. A dry run makes one pass to report,
+sends no Begin, End or file, and finishes with `DiscoveryComplete(false)`.
 
-The hardened cursor has an independent open file description anchored to the held directory. It
-opens `.` relative to that fd, retrying through `/proc/self/fd/<n>` on `EACCES` so readable
-directories without search permission can still be enumerated. The retry still requires read
-permission and a mounted `/proc`. A type hint alone never authorizes security-sensitive work. Held
-ancestors are not closed and reopened by path. The `-L` adapter uses the same single-cursor
-scheduling and accounting with its intentional symlink-following behavior. Dry-run performs one
-discovery for reporting, sends no Begin, End, or data jobs, and finishes with
-`DiscoveryComplete(false)`.
+**What an observation is good for.** Discovery metadata is a snapshot. It decides what is sent, but
+the size, mode, owner, timestamps and ACLs in a file's header come from the descriptor that the data
+is read from, which is opened later. [tocttou.md](tocttou.md) says what the hardened walk guarantees
+about the entry that is opened then.
 
-Before its first read, the cursor seeks to the start in the same blocking job that reads the batch,
-after any ops-throttle, Begin-credit, control-channel, or blocking-pool waits. This refreshes the
-open-time directory-entry cutoff on Btrfs. Later batches keep their position; discovery never
-rewinds or performs another traversal. A nonseekable cursor (`ESPIPE`) uses its fresh, unread
-description without seeking. Other seek errors follow the cursor-error handling below. The
-fd-relative dry-run walker uses the same cursor; the `-L` dry-run walker uses its path-based
-iterator.
+**What End counts.** A directory's End carries the number of its direct children that were admitted.
+Each of them contributes exactly one terminal outcome: a file or symlink that was sent, an unchanged
+file, a file skipped before its header, a child directory that was finalized, or a child Begin that
+was rejected. Discovery and file work are separate: an End can precede data that is still
+outstanding, and `DiscoveryComplete` follows the end of discovery while file work may remain. The
+destination's completion gate is described in §5.
 
-A cursor that has observed EOF returns an empty batch without consuming an ops token or scheduling
-blocking work. Enumeration is terminal: entries added after that EOF are not sought out, and no
-extra read probes for later listing errors. A full batch alone does not establish EOF. The blocking
-read closes the stream and drops its reference to lifetime credit as soon as it observes EOF, before
-returning a short final batch for processing or inline descendant scans. Other owners, including the
-directory registry and held parent descriptors, retain lifetime credit as described in §7.8. ACL
-reads require an open stream; the production cursor ACL read occurs before enumeration on the `-L`
-path. A read failure, or cancellation after the cursor hands its stream to owned work, leaves a
-failed cursor, which cannot restart or report successful EOF. Cancelling a batch while it waits for
-an ops token leaves the cursor usable. Discovery still sends End after processing all names and
-receiving the empty batch.
+**A directory that cannot be read.** Without `--fail-early` the source still gives the destination
+one terminal outcome for it: `FileSkipped`, or a Begin with an End of zero entries, which the
+destination keeps as an empty directory and answers with one Ready or Skipped like any Begin. A
+listing that fails after Begin ends with the children admitted so far, and siblings and the file
+work already admitted continue. A root that cannot be described ends the transfer.
 
-If a directory is Ready and its manifest proves a file unchanged, discovery sends `FileUnchanged`
-without file-task admission, coalescing already-available outcomes as described in §7.4. Other
-admitted files enter the bounded file queue. Their jobs wait for Ready and the complete manifest,
-then send `FileUnchanged` or acquire a data stream before OpenFile admission, opening the source
-data fd, and sending the file. The data fd is checked with `fstat` and supplies the wire header's
-size, mode, owner, timestamps, and file ACLs. Both read modes derive the header from the opened data
-fd; `-L` still opens by path and follows symlinks. In hardened mode, the by-name open can select a
-compatible replacement within the held parent; discovery metadata is a snapshot, not authority for
-bytes or permissions sent.
-
-An admitted direct child increments its parent's End count in the same submission step. It
-contributes one terminal outcome: successful file or symlink work, an unchanged file, a pre-header
-skip, a finalized child directory, or a rejected child Begin. An armed obligation guard aborts the
-session if a job exits without a terminal outcome. The executor owns the guard outside the job body
-and publishes returned errors or caught panics before dropping it, preserving the original cause.
-Source discovery and file completion are separate: End can precede outstanding data work, and
-DiscoveryComplete follows joined discovery workers while file jobs may remain. The destination's
-completion gate is described in §5.
-
-A committed but unreadable directory can send Begin and End(0) with `keep_if_empty=true` in
-collect-errors mode where that behavior applies, including a classified root whose directory open
-fails and the `-L` unreadable-directory cases. Its available classification metadata has
-`WireAcls::Unknown`. It still consumes exactly one Ready or Skipped response. A root with no
-trustworthy Begin aborts. A failed already-admitted nested directory that has no trustworthy
-description sends `FileSkipped`. A cursor error after Begin seals the children actually admitted in
-collect-errors mode, records the error, and lets siblings and existing file jobs continue;
-fail-early aborts.
-
-Concurrent mutation is observed through one cursor, without a filesystem snapshot. Added names may
-not be seen. On Btrfs, replacing a file by rename after the initial seek can move its directory
-entry beyond the cursor's cutoff, so even a name that existed throughout the copy can be omitted.
-The initial seek narrows the window; it does not eliminate it. A FUSE client seek may also leave a
-server's separately held backing-directory description unchanged, retaining an earlier cutoff.
-Nonseekable streams cannot refresh that cutoff through seeking either. An omitted name is never
-admitted and need not produce an error. A name that disappears or changes type after admission fails
-or skips safely; a compatible regular replacement may be sent with its own data-fd metadata. The
-count describes admitted work, not a stable inventory of the source tree.
+**A tree that changes.** Enumeration is one pass over a live directory, not a snapshot. A name added
+during the copy may not be seen. On Btrfs a file that is replaced by rename during the copy can be
+missed although its name existed throughout: the source refreshes its view of a directory once, just
+before it reads the first names, which narrows that window and does not close it, and on a FUSE
+filesystem or a directory stream that cannot seek there may be no refresh at all. A name that is
+never seen is never admitted and need not produce an error. A name that disappears or changes type
+after it was admitted fails or is skipped safely. The count therefore describes the work that was
+admitted, not an inventory of the source tree.
 
 ### 7.2 Root Item Handling
 
