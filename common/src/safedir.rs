@@ -3457,6 +3457,14 @@ fn futimens_owned_sync(owned: OwnedFd, times: [TimeSpec; 2]) -> std::io::Result<
     Ok(owned)
 }
 
+/// Set ownership and then timestamps, in one blocking job where that is possible.
+///
+/// The two stay separate operations for admission: each takes its own rate token and concurrency
+/// permit and records its own latency sample. What they can share is the hand-off to a blocking
+/// thread. After the chown the job polls the admission of the timestamp call once. If it is granted
+/// at once, the call runs on the same thread. If not, the pending admission goes back to async code
+/// as it is, and the call runs as a job of its own when it is admitted. A caller that is cancelled
+/// in between leaves the timestamp call unstarted.
 async fn fchown_and_futimens_owned(
     owned: OwnedFd,
     side: congestion::Side,
