@@ -11,6 +11,11 @@ pub enum TracingMessage {
     Progress(crate::progress::SerializableProgress),
 }
 
+/// Tracing layer of a daemon: it turns events into [`TracingMessage`]s for the master.
+///
+/// The messages wait in an unbounded queue until the daemon's stdout writer takes them, which is
+/// after the daemon has written its readiness record. A notice raised during startup therefore
+/// reaches the master as a frame of the protocol, never as text ahead of that record.
 #[derive(Debug)]
 pub struct RemoteTracingLayer {
     pub sender: tokio::sync::mpsc::UnboundedSender<TracingMessage>,

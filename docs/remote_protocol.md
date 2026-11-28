@@ -110,31 +110,16 @@ never turns host-key verification off, and when the SSH agent is forwarded to th
 authenticates the destination before it makes any connection to the source;
 [Security](security.md#ssh-host-key-verification) has the policy and the reason for that order.
 
-**Startup stderr ownership and notices:** A successfully started daemon reserves its first stderr
-line for exactly one readiness record. The master bounds both SSH exec-channel creation and that
-read by `--remote-copy-conn-timeout-sec`, and rejects a record larger than 64 KiB. Chrome-trace,
-flamegraph, Tokio-console, legacy-option, and explicit concurrency-clamp announcements are collected
-until tracing is installed and emitted through the default-visible `rcp::notice` target. Remote
-tracing queues daemon notices until the daemon's SSH stdout writer starts right after `RCP_READY`,
-so they reach master output without becoming readiness preamble. An intentional fatal startup
-refusal instead emits one `RCP_ERROR <diagnostic>` record and exits, including configuration
-failures found before tracing is installed. The master treats that typed record as a nested failure
-cause, closes its stdin, and gives a directly owned reaper a bounded grace before returning. The SSH
-child and both output drains remain lexically inside that timeout future, so grace expiry or caller
-cancellation drops them and releases the managed session instead of detaching ownership. If startup
-fails without a typed record, captured stdout and remaining stderr are attached to the handshake
-error. Arbitrary stderr remains an invalid readiness record. After readiness, `stdout` carries the
-framed binary `RcpdToMaster` stream while the stderr collector forwards raw daemon stderr at debug
-verbosity as it arrives and retains only a bounded tail. It is joined on daemon completion, so a
-nonzero exit keeps stderr diagnostics without allowing unbounded output to grow in memory or leaving
-a collector task detached. An explicit `F` reduced by `M`, an automatic `F` reduced by an explicit
-`M`, an explicit `M` reduced by the source's `F`, or an explicit limit reduced by endpoint
-descriptor safety produces a notice naming the requested and effective values. The ordinary
-automatic/default intersection remains quiet. The master retains the source process and starts its
-stdout demux immediately after readiness, before destination configuration or startup. Every later
-startup and protocol exit closes daemon stdin, waits for owned daemon processes, and gives stdout
-demux tasks a bounded drain, so already-queued source notices remain visible alongside a destination
-failure rather than being dropped during unwinding.
+**Startup records and notices:** The first line a daemon writes to stderr is its one startup record:
+`RCP_READY` with its parameters when it can serve, or `RCP_ERROR <diagnostic>` when it refuses to
+start, which it also does for a configuration it finds wrong before its logging is set up. Any other
+first line is an invalid record. The master waits for the record no longer than
+`--remote-copy-conn-timeout-sec`, and when a daemon fails to start it reports the daemon's own
+diagnostic, or else whatever the daemon wrote. After readiness `stdout` carries only the framed
+`RcpdToMaster` stream. What a daemon has to tell the user at startup, such as a limit it had to
+reduce or where a profile is written, travels in that stream as a notice and never ahead of the
+startup record. The master reads each daemon's stream from the moment that daemon is ready, so the
+source's notices are shown even when the destination then fails to start.
 
 ### 1.3 Connection Topology
 
