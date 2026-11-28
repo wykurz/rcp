@@ -1070,45 +1070,25 @@ remaining receiver future. Successful Sent remains sticky through cleanup.
 3. Waits for rcpd SSH processes to exit
 4. Reports combined results to user
 
-After successful wire results, a failed daemon exit or process wait still fails the invocation. This
-includes errors flushing explicitly requested timing artifacts during daemon shutdown. Earlier
-operation or protocol failures remain the primary error; teardown still drains tracing receivers.
+A successful result on the wire is not enough: a daemon that then exits with a failure, for example
+because it could not write a timing artifact that was asked for, or whose exit cannot be collected,
+fails the invocation. An earlier failure of the operation or of the protocol stays the error that is
+reported.
 
-Optional `RcpdToMaster::Tracing` frames are serialized and checked against the framing codec's
-maximum frame length before reaching the shared stdout sink; an oversized or unserializable trace is
-discarded with a best-effort `stderr` note rather than closing the control channel, while real
-transport errors remain fatal. Once `RcpdResult` has been acknowledged by the stdout writer — or on
-a non-timeout pre-result exit such as pre-hello `stdin` EOF where no `RcpdResult` was queued — the
-daemon closes message admission on both channels and drains already-accepted trailing traces and
-startup notices for up to five seconds before closing the SSH stdout descriptor. Live
-tracing/progress producers do not keep this drain open. A frame already being sent completes before
-the writer handles shutdown; it is never cancelled and restarted on the same stream. A transport
-failure ends forwarding, and grace expiry or caller cancellation aborts the owned writer rather than
-detaching it. Forwarding remains best effort: a failed or stalled peer can lose remaining output,
-and these failures do not replace the operation result. On a keepalive timeout or failed
-`RcpdResult` delivery, the daemon stops the stdout writer immediately instead of running the drain
-grace, and the writer skips any queued control frame whose acknowledgement receiver has already been
-dropped; if a write had already begun on another worker, aborting the writer cannot retract bytes
-already accepted by the OS, and the master still requires a successful daemon exit status alongside
-successful wire results. The master keeps its stdout demux tasks alive while waiting for daemon
-exit, then gives them their existing final drain grace.
+Before it exits, a daemon gives the traces and notices it has already accepted a bounded time to
+reach the master, and then closes `stdout`. That forwarding is best effort: a failed or stalled
+master can lose the rest of it, and its loss never replaces the result of the operation. A daemon
+whose master has gone silent, or that could not deliver its result, closes at once.
 
 **rcpd Lifecycle Management:**
 
-- **Unified master stdin watchdog**: Each rcpd reads framed `MasterToRcpd` messages from SSH `stdin`
-  until the copy operation finishes. Before `MasterHello`, during the operation, and while waiting
-  for the final `RcpdResult` to flush, read progress on `stdin` (including advancing chunks of a
-  large `MasterHello` and periodic `MasterToRcpd::Heartbeat` frames) refreshes the
-  `--remote-keepalive-sec` idle read deadline (when nonzero). During startup and operation, an EOF
-  (master exited, killed, or SSH channel closed), an idle timeout (vanished master host even when
-  `sshd` has no `ClientAliveInterval`), or a decode/I/O error cancels the in-flight operation and
-  reports a failure. While delivering `RcpdResult`, delivery remains tied to actual stdout
-  disconnect or the configured liveness policy rather than the five-second trace drain grace (with a
-  brief post-EOF ack grace so normal master teardown closing `stdin` right after decoding
-  `RcpdResult` cannot race with the writer's flush acknowledgement). A stray post-hello
-  `MasterToRcpd::Hello` or unexpected `MasterToRcpd::SshFallbackEndpoints` is logged and ignored,
-  while an expected `SshFallbackEndpoints` is routed to the destination connect routine without
-  interrupting keepalive monitoring, and an undecodable frame is treated as a channel failure.
+- **Master stdin watchdog**: Each rcpd reads the master's framed messages from SSH `stdin` from
+  startup until its result is delivered. Whatever it reads, the periodic `MasterToRcpd::Heartbeat`
+  included, shows that the master is alive. An end of input (the master exited, was killed, or the
+  SSH channel closed), a silence longer than a nonzero `--remote-keepalive-sec` (the master's host
+  vanished, which `sshd` alone may never report), or input that cannot be decoded cancels the
+  operation in progress and is reported as a failure. The result is delivered for as long as the
+  master is alive by that measure: no shorter limit cuts its delivery off.
 - If master dies unexpectedly, rcpd detects it and winds down through the normal return path (so
   strict-mode lockdown guards restore reused-directory ACLs)
 - No orphaned processes remain on remote hosts

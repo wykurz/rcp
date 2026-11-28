@@ -762,7 +762,9 @@ where
         finish_stdout_writer(stdout_writer_task, stdout_cancel).await;
     } else {
         // abort immediately when master was lost or result delivery failed so we never hang
-        // waiting on a dead pipe or flush an unacknowledged frame after returning failure
+        // waiting on a dead pipe or flush an unacknowledged frame after returning failure. The
+        // abort cannot take back bytes that the OS has already accepted, so the master may still
+        // read this result: it counts a result only together with a successful exit status
         drop(stdout_writer_task);
     }
     outcome.result
