@@ -1973,6 +1973,13 @@ impl TcpConfig {
     /// By default a profile's own copy buffer is therefore kept whole, while a copy buffer raised
     /// above the profile's size is not: keeping that much per connection takes an explicit limit.
     /// This does not change the I/O chunk size.
+    ///
+    /// Why the whole buffer: with the earlier default of 2 MiB for both profiles, a datacenter file
+    /// between 2 MiB and 16 MiB cost each daemon an allocation of its chunk. On a 20-CPU WSL2 host,
+    /// over tmpfs and a loopback with 0.35 ms of added round-trip delay, copies of 8 GiB took 12%
+    /// less time for 4 MiB files and 7% less for 16 MiB files with whole buffers kept (11% and 5%
+    /// without encryption). The price is idle memory: up to this limit for every data connection,
+    /// in each daemon.
     pub fn effective_buffer_retention_limit(&self) -> usize {
         self.buffer_retention_limit.unwrap_or_else(|| {
             self.effective_buffer_size()

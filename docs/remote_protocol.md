@@ -1069,110 +1069,16 @@ Data connections are pooled for efficiency:
 - `size` field in headers delimits file boundaries within a connection
 - Avoids connection creation overhead per file
 
-The source sends exactly the header's size from the held data fd. Growth beyond that size is
-ignored; premature EOF fails the transfer and discards the stream. The stream becomes reusable only
-after exactly that size is sent and message completion succeeds. The size is a snapshot of the
-opened file, not a consistent snapshot of its contents.
+A file's bytes are delimited by the size in its header and by nothing else. The source sends exactly
+that many bytes of the file it opened: growth beyond the size is ignored, and a file that ends
+before it fails the transfer (§7.6). A connection is reused for the next file only after one file
+was sent completely. The size is a snapshot of the opened file, not a consistent snapshot of its
+contents.
 
-`--remote-copy-buffer-size` is the maximum transfer buffer and file I/O request size. Its default is
-the network profile's buffer size (§8.2): 16 MiB for datacenter and 2 MiB for internet. The
-configured value must first fit `usize` on the master and each daemon. The master rejects values
-outside its range before connecting; a daemon with a smaller range rejects an oversized
-`--buffer-size` during argument parsing rather than clamping it. For accepted values, both source
-adapters and the destination use the minimum of the configured value, the file's header size, and
-the host's `isize::MAX`, with a one-byte minimum. This representability cap is applied before
-narrowing the header's `u64` size. The source uses that limit for its payload buffer. The
-destination uses it for its copy scratch, which is also the size of its file writes.
-
-Both source adapters keep the opened standard file whose metadata and ACL describe the header. For a
-nonempty file, the async sender takes one initialized buffer after flushing the header: the
-connection's kept buffer when the file's chunk fits the retention limit, a new allocation otherwise.
-Every read of the file reuses it without resizing or reinitializing it. The sender borrows the
-caller's admission guard and passes it explicitly to each blocking read; payload reads need no
-ambient admission scope. An intermediate read returns the file and buffer. The final read or EOF
-closes the file on that worker and returns only the buffer. Empty files close in a blocking job
-without reading. Interrupted reads retry; positive short reads are sent immediately. Reads are
-bounded by the remaining advertised bytes. The async writer borrows that buffer until `write_all`
-completes, before another read can overwrite it. There is no source Tokio file buffer or copy from
-such a buffer into an outer reader, and no read-ahead. A buffer within the retention limit stays
-with the connection for the next file; a larger one is released with its file. Empty payloads take
-and read nothing. After the header is flushed, payload completion (including empty payloads and
-premature EOF) explicitly flushes the transport before the source checks the byte count and returns
-the stream to the pool. Read, write, flush, and length errors leave the stream poisoned and keep no
-buffer.
-
-For files under a directory the receiver created, one worker can both create the file and write its
-contents. The entire nonempty payload must already be in the decoder after its header and fit one
-chunk. The worker writes directly from those buffered bytes to the new file descriptor. The next
-frame stays with the reader. If exclusive creation finds an occupied name, the payload is available
-for the usual skip, overwrite or error handling.
-
-For other files the receiver collects network reads in its copy scratch until a whole chunk, or the
-rest of the file, is there, and writes that chunk with one blocking job, which takes the file and
-the scratch and returns both. A write is a handoff to another thread, so it is issued per chunk and
-not per network read; bytes that arrived with the header come first. The receiver borrows the file's
-admission guard and passes it to each blocking write, as the sender does for reads. There is no
-Tokio file buffer and no second copy of the payload, and every write has returned before the file's
-metadata is applied. An ordinary write error on the final chunk leaves the declared payload fully
-consumed and the next frame intact: the file still fails, but default error collection can continue
-(§7.6). Read errors, truncated payloads, nonfinal write errors, blocking-worker failures, and
-cancelled transfers require discarding the stream. A chunk that never filled is not written; failed
-transfers keep no scratch taken for the copy.
-
-Individual file reads and network operations can be shorter; this setting does not promise TCP
-packet or TLS record sizes. Larger settings allow more working memory per active transfer: one
-buffer of up to the chunk size on each side. The setting is not a process RSS bound or a throughput
-guarantee. Neither the argument checks nor the per-file cap check available memory or bound the
-combined allocation across active transfers. Excessively large settings can exhaust memory and abort
-a daemon; `isize::MAX` prevents unrepresentable byte buffer lengths, not allocation failure.
-
-Both sides lazily keep one initialized buffer per data connection: the source its payload buffer,
-the destination its copy scratch. Each grows only to the chunk a file needs. Empty files need no
-buffer, and a skipped file's payload that is already in the framed reader is drained without
-scratch. The default retention limit is the smaller of `--remote-copy-buffer-size` and the network
-profile's buffer size, so a profile's own copy buffer is kept whole, and a copy buffer raised above
-the profile's size is not kept without an explicit limit. Retention does not change the configured
-I/O maximum.
-
-Use `--remote-copy-buffer-retention-limit=SIZE` to set an independent per-connection limit (for
-example, `2MiB` to hold less idle memory under the datacenter profile); `0` disables retention. The
-shared daemon configuration forwards `--buffer-retention-limit=BYTES` to both roles, and both use
-it: the source for its payload buffers, the destination for its copy scratch. The limit does not
-shrink I/O chunks: on either side a chunk exceeding it uses temporary storage for that file, so a
-file larger than the limit costs each side one allocation of its chunk. Smaller files and 8 KiB
-drains reuse kept storage when their required chunk fits the limit; drains above the limit also use
-temporary storage. A limit above the copy chunk does not eagerly allocate that amount.
-
-Reuse matters more than the size of a buffer suggests. Before the copy binaries adopted mimalloc,
-the statically linked daemons' allocator used fresh memory mappings for these buffers. A run on a
-96-CPU host spent most of its CPU time in mapping, page faults, and unmapping while copying 1 MB
-files, with about one file's worth of page faults per file in each daemon. This is historical
-pre-mimalloc evidence, not a measurement of the current allocator.
-
-The default keeps a profile's whole copy buffer, so that no file costs an allocation of its chunk on
-either side. With the earlier default of 2 MiB for both profiles, a datacenter file between 2 MiB
-and 16 MiB cost each daemon one. On one 20-CPU WSL2 host using tmpfs and a loopback with 0.35 ms of
-added round-trip delay, remote copies of 8 GiB took 12% less time for 4 MiB files and 7% less for 16
-MiB files with whole buffers kept (11% and 5% without encryption). The price is idle memory, counted
-below. This is evidence for the default policy, not a throughput guarantee or an optimum for
-physical high-bandwidth networks; the override allows tuning for those workloads and for hosts where
-idle memory matters more.
-
-Kept buffers have no spare capacity (the destination's is a boxed slice, the source's a vector
-allocated at its exact length), so in each daemon they are bounded by the limit times the effective
-connection count, `min(max-files-in-flight, max-connections)`. At 32 connections the default ceiling
-is 512 MiB per daemon for the datacenter profile and 64 MiB for the internet profile; at the default
-100-connection ceiling it is 1600 MiB and 200 MiB. An explicit 2 MiB limit gives the datacenter
-profile the internet profile's ceilings. Automatic file concurrency uses the source CPU count (at
-least four). Descriptor admission can further limit active file operations but does not reduce the
-connection pool: all connections may eventually keep buffers. Retention grows only as connections
-encounter payloads that need a buffer, and trades idle memory for fewer allocations and repeated
-initializations. In a file transfer a smaller kept buffer is released before a larger one replaces
-it. These storage bounds exclude allocator overhead, framing, transport, active temporary buffers,
-and transient overlap when a drain grows the scratch; they are not process RSS bounds. Dropping a
-transfer future releases its temporary storage, or the buffer it had taken from its connection; kept
-storage otherwise lives until the connection drops. Cancelled transfers require discarding the
-stream; ordinary final-chunk write errors follow the recovery rule in §7.6.
+Each side reads and writes a file in chunks of at most `--remote-copy-buffer-size` and keeps one
+buffer per connection between files, up to `--remote-copy-buffer-retention-limit`. Both bound memory
+per connection and not per process. The [README](../README.md#remote-copy-buffer-size) has the
+defaults and what they cost in memory.
 
 **Connection lifecycle:**
 

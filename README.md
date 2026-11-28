@@ -1035,11 +1035,16 @@ connection closes. A kept buffer can be larger than a later file's request. Use
 `--remote-copy-buffer-retention-limit` with a smaller size to reduce idle memory (`2MiB` restores
 the limit of earlier releases), with a larger one to keep a copy buffer raised above the profile's
 size, or with `0` to disable reuse. Chunks above the limit still use the configured I/O size with
-temporary storage for each file. At 100 connections the default ceiling of kept buffers in each
-daemon is 1600 MiB for the datacenter profile and 200 MiB for the internet profile, reached only
-once every connection has carried a file that large; see
-[connection reuse](docs/remote_protocol.md#75-data-connection-pooling) for the full memory
-accounting.
+temporary storage for each file.
+
+The buffers a daemon keeps are bounded by the limit times its number of data connections,
+`min(--max-files-in-flight, --max-connections)`. With the default limits that is 512 MiB for the
+datacenter profile and 64 MiB for the internet profile at 32 connections, and 1600 MiB and 200 MiB
+at 100. The bound is reached only once every connection has carried a file that large, and limits on
+open files do not lower it. It counts kept buffers only: buffers in use for larger files, framing
+and the allocator come on top, so it is not a bound on the daemon's memory.
+[Connection reuse](docs/remote_protocol.md#75-data-connection-pooling) describes the connections
+themselves.
 
 ### Network Profile
 

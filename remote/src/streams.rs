@@ -1,3 +1,21 @@
+//! Framed streams between the two daemons, and the transfer of file payloads over them.
+//!
+//! A [`SendStream`] and a [`RecvStream`] carry length-delimited messages. A file travels as one
+//! such message, its header, followed by exactly as many raw bytes as the header's size says. A
+//! connection therefore carries many files one after another, and it stays usable only while both
+//! sides agree where the next header begins.
+//!
+//! Each stream keeps one initialized buffer between files: the sender the buffer it reads a file
+//! into ([`SendStream::send_message_with_file`]), the receiver the scratch in which it collects a
+//! chunk before writing it ([`RecvStream::copy_exact_to_blocking_writer`]). A buffer is as large as
+//! the chunk of the file that needed it ([`file_buffer_size`]) and is kept only up to the stream's
+//! retention limit. A larger chunk gets storage of its own for that file. Keeping the buffer saves
+//! an allocation and its initialization per file. Under the allocator that static builds had before
+//! mimalloc, that was most of a daemon's CPU time for files of 1 MB.
+//!
+//! File I/O runs as blocking jobs that take the file and the buffer and hand both back, so there is
+//! one copy of the payload on each side and no buffering in between.
+
 use anyhow::Context as _;
 use bytes::Buf;
 use futures::SinkExt;
