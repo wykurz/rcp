@@ -3196,6 +3196,10 @@ impl std::fmt::Display for RcpdStartupRefusal {
 
 impl std::error::Error for RcpdStartupRefusal {}
 
+/// Parse a daemon's startup record.
+///
+/// An `RCP_ERROR` record becomes an error with the daemon's own diagnostic as a cause of its own,
+/// below "rcpd refused startup". Every other line has to be a readiness record.
 fn parse_rcpd_startup_record(line: &str) -> anyhow::Result<RcpdReadiness> {
     let refusal_token = RCPD_STARTUP_ERROR_PREFIX.trim_end();
     let diagnostic = if line == refusal_token {
@@ -4090,6 +4094,12 @@ fn attach_startup_diagnostic(error: anyhow::Error, diagnostic: Option<String>) -
     }
 }
 
+/// Reap a daemon that failed to start and collect what it still has to say.
+///
+/// The child, the rest of its stdout and stderr, and the wait for its exit, which closes its stdin,
+/// are all owned by one future that gets [`FAILED_RCPD_REAP_GRACE`]. When the grace runs out or the
+/// caller is cancelled, that future is dropped: the child and its pipes go with it and the SSH
+/// session is released. No task is left behind that still owns them.
 async fn reap_failed_rcpd(
     mut child: RcpdChild,
     host: &str,
