@@ -847,16 +847,10 @@ rather than waiting for missing acknowledgments.
 
 ## 5. Directory Completion and Validation
 
-The destination keeps one typed record per accepted directory. A pending record advances through
-Preparing, Secured, and Announced; Secured and Announced own the held fd, metadata, creation
-outcome, and rollback guard together. Discovering or Sealed child counts remain independent of that
-phase. Finalization moves the complete resource bundle into its job and leaves a Finalizing identity
-in the tracker. Each pending parent retains the names of its finalized direct-child directories to
-reject duplicate Begins; those names are released when that parent finalizes. Exact rejected Begins
-remain until discovery validation, and minimal failed-subtree prefixes classify late outcomes. Valid
-`DiscoveryComplete` releases all structural history, retaining only failed prefixes needed by
-outstanding data work. Finished tracker records retain no fds or metadata; other descriptor owners
-keep their lifetime admission until they close.
+The destination tracks every accepted directory from its Begin until it is finalized. For a rejected
+Begin it keeps only what it needs to answer the messages that still arrive for that subtree. A
+finalized directory holds no descriptor or metadata any more; its lifetime admission is returned
+separately, when the last owner of one of its descriptors closes (§7.8).
 
 | Event                          | Effect                                                                                                                        |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -1103,26 +1097,19 @@ be classified, a failed root symlink target read, or a root-file pre-header fail
 
 ### 7.3 Rejected Directories
 
-A rejected Begin completes one entry in its accepted parent immediately. The destination records
-both the exact rejected Begin and failed ancestor prefixes. Already submitted descendant Begins
-receive their own Skipped responses, but neither their End nor other subtree outcomes complete the
-rejected ancestor again. The source stops new subtree work, drains started classifications before
-releasing their credits, emits End for each begun directory, and continues independent siblings. A
-fatal abort closes readiness and admission gates so no worker waits for absent replies.
+A rejected Begin completes one entry in its accepted parent immediately. Begins of its descendants
+that were already sent each receive their own Skipped, but neither their End nor any other outcome
+of the subtree completes the rejected ancestor again. The source starts no new work below a rejected
+directory, still sends End for every directory it had begun, and continues with independent
+siblings.
 
 ### 7.4 Control Message Flushing
 
-The serialized control sender flushes structural messages promptly. Each directory can retain up to
-64 already-available immediate `FileUnchanged` outcomes and their obligation guards. It flushes
-before waiting for more classification results, file admission, structural sends, inline descent, or
-batch and directory completion; it never waits to fill a group. Frames remain individual, with the
-framed writer's existing backpressure bound, and guards complete only after the whole flush
-succeeds. Pending-manifest file jobs send individual outcomes. A Q-bounded Begin credit (§7.8) is
-acquired before registry insertion and sending; it returns on the matching Ready or Skipped. The
-separate directory lifetime credit remains held through DirectoryReleased and local descriptor
-closure. The destination keeps manifest chunks and Ready contiguous under one send-stream lock hold.
-That publication releases the send lock before recording Ready in the tracker. These boundaries let
-the control receiver keep making progress while file jobs wait for Ready or admission.
+Structural messages are flushed promptly. Where the source holds back `FileUnchanged` outcomes of
+one directory to send them together, it sends them before it waits for anything else and never waits
+to fill a group, and they remain individual frames. The destination sends a directory's manifest
+chunks and its Ready contiguously. The credits that bound unanswered Begins and directory lifetimes
+are those of §7.8.
 
 ### 7.5 Data Connection Pooling
 
@@ -1266,37 +1253,22 @@ receiving more files:
 | **DataConsumed** | Ordinary final-chunk write error after consuming all payload, or metadata failure | Next frame intact; collect the file error and continue |
 | **Corrupted**    | Incomplete payload, read error, nonfinal write error, or blocking-worker failure  | Discard the stream and abort the session               |
 
-**Regular-file finalization.** Each payload write returns before the receiver transfers the same
-standard-file owner to the metadata applier. No Tokio file conversion or additional payload flush is
-needed. An ordinary final-chunk write failure is `DataConsumed`: the receiver has consumed every
-declared payload byte, but the file still fails. Its descriptor and scratch are dropped, no metadata
-is applied, and no copied-file or copied-byte counts are added; any partial destination remains in
-its private creation mode. Default error collection records the original I/O error, settles the
-file's completion obligation, and reads the next frame without draining. A metadata failure is also
-`DataConsumed`, but retains the copied counts already added after successful payload writes.
-Incomplete payloads, read errors, nonfinal write failures, and blocking-worker failures remain
-`Corrupted`. Successful payload completion means the kernel accepted the writes; it does not imply
-an `fsync` or durable storage.
+**After the payload.** A file whose last write fails has still consumed its whole payload
+(`DataConsumed`): the file fails, gets no metadata and is not counted as copied, and what was
+written of it stays in its private creation mode. A metadata failure is `DataConsumed` as well, but
+the bytes were copied and stay counted. A completed payload means that the kernel accepted the
+writes. It does not mean that they are durable: there is no `fsync`.
 
-Ownership and timestamp preservation may share one blocking worker submission when ACL preservation
-is off and timestamp admission is immediately available. Each operation still acquires its own rate
-token and concurrency permit and records its own congestion sample. A pending admission returns to
-async code with the same file owner and the exact pending future, preserving any paid token and
-queue position. Cancellation prevents an unclaimed timestamp operation. Final permission widening
-remains a separate operation after the earlier metadata work succeeds.
+Recoverable file errors are collected while other files continue, unless `--fail-early` is set. With
+`--fail-early` the destination returns the first file failure at once, without reading the rest of
+that file's payload, so a slow or stalled sender cannot delay the failure. A corrupted stream, which
+includes a drain that fails, ends the session. In both cases no further directory is finalized and
+`DestinationDone` is not sent. A failed copy can therefore leave directories in their temporary
+restricted mode; the guards of reused directories still restore their protected state, and the
+original error is the one reported.
 
-Recoverable file errors are collected while other files continue unless `--fail-early` is set.
-Fail-early latches teardown and returns the original file failure without draining unread payload or
-advancing file-completion bookkeeping; a slow or stalled sender cannot delay this failure by
-withholding the rejected file's bytes. A failed collect-errors drain corrupts the stream and aborts
-the session. Corruption latches teardown before file-completion bookkeeping. Both paths prevent new
-pending-directory finalization or Done. A failed copy can therefore leave directories in their
-temporary restricted mode; held reused-directory rollback guards still restore their protected
-state. Cleanup preserves the original error.
-
-Directory metadata errors are handled analogously in `DirectoryFinalization::execute`: the error is
-logged, pushed to the `ErrorCollector`, and processing continues (unless `--fail-early`). The
-directory is still marked complete and parent notifications still propagate.
+Directory metadata errors are handled in the same way: the error is recorded and processing
+continues (unless `--fail-early`), and the directory still counts as complete for its parent.
 
 ### 7.7 Summary Statistics Authority
 
