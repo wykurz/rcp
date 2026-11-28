@@ -995,50 +995,23 @@ Shutdown is initiated by the protocol message and completed through stream closu
 <details>
 <summary>Text transcript</summary>
 
-After valid discovery, root-item, pending-directory completion, and flushed lifetime releases, the
-destination control receiver sends `DestinationDone` and closes its control send stream.
-`DestinationDone` triggers source shutdown; the source drains its admitted file tasks and preserves
-any genuine error they return. It stops and joins the control receiver, then scheduler teardown
-cancels the data pool and drops the control send stream. A fatal failure publishes the original
-cause, closes admission, and cancels the data pool before joining blocked senders.
+When discovery is complete, the root item is done, no directory is pending and every directory
+release has been flushed, the destination sends `DestinationDone` and closes its control send
+stream. `DestinationDone` triggers source shutdown: the source lets the file tasks it has admitted
+finish, keeping any error they return, and then closes its data streams and its control send stream.
 
-EOF ends each current data-stream handler. Its worker exits when shared receiver cancellation or a
-failed reconnect stops `DataConnectionPool::connect`. Data-stream EOF and source control EOF have no
-guaranteed ordering at the destination.
-
-Data workers and directory jobs publish logical completion to the control receiver. The receiver
-services descriptor-release notifications while retaining the same pending framed read. After each
-successfully handled source frame, it sends up to 64 queued release frames with one final flush so
-ready control traffic cannot starve lifetime credits. A batch never waits for more releases;
-lifetime bookkeeping commits only after the flush succeeds. After that flush it returns to the
-receive-first selection before considering Done, preserving buffered framing/protocol error
-priority. It flushes all releases, sends Done, and exits without requiring source control EOF. There
-is no application-level `SourceDone` message or universal bidirectional EOF handshake.
+The end of the data streams and the end of the source's control stream reach the destination in no
+guaranteed order, and the destination does not wait to read the latter. There is no
+application-level `SourceDone` message and no bidirectional EOF handshake.
 
 </details>
 
-The Done lifecycle distinguishes Open, Sending, Sent, and Failed. Only the control receiver claims
-Sending, after logical completion and all lifetime releases, with no teardown latched. A sticky
-completion notification wakes it when a worker finishes the final item. Sent commits while the
-writer is held, only after both the Done frame and control-stream close succeed. A send/close error
-returns its original cause once; failure or cancellation latches Failed before unlocking the writer.
-Cleanup never retries a potentially partial Done frame.
-
-Before returning, the control receiver always joins its owned directory jobs: it drains them after
-successful Done, or latches teardown and aborts and joins them on EOF, error, or caught panic. The
-daemon task scope owns cancellation of the receiver and its children. Final success requires both
-logical completion and Sent, which remain sticky through post-success cleanup. A genuine control
-framing or protocol failure takes precedence over previously collected recoverable errors;
-teardown-induced closure does not replace a known cause.
-
-One `ReceiverShutdown` handle serves the pool, tracker, and admission/finalization/Done claims.
-Dropping an armed claim cancels that handle, waking control, parent, capacity, and connection waits,
-including connection-permit acquisition and TLS setup. Cancellation and first-connect-error
-insertion share one mutex, so an error observed after cancellation cannot replace the initiating
-cause. A failing directory job publishes its error in the same poll before its next await;
-unconditional joining retains that cause even when shared cancellation concurrently aborts the job.
-Stream cleanup publishes cancellation before waiting for the writer and runs concurrently with the
-remaining receiver future. Successful Sent remains sticky through cleanup.
+The destination sends `DestinationDone` at most once and never retries it: a `DestinationDone` that
+could not be written and its stream closed fails the transfer. For the destination the transfer has
+succeeded only when everything it expected has arrived and `DestinationDone` has been sent, and what
+happens to the streams afterwards does not undo that. A control message that could not be decoded or
+applied is reported ahead of errors collected earlier, and a stream that closed only because of the
+teardown never replaces a known cause.
 
 ### 6.2 Connection Types and Ownership
 

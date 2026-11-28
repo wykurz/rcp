@@ -1187,6 +1187,14 @@ impl Drop for Shutdown {
     }
 }
 
+/// Run the source side of a transfer: discovery, the file tasks it admits, and the reader of the
+/// destination's control messages.
+///
+/// It ends normally when the destination has sent `DestinationDone`, discovery has finished and
+/// every admitted file task has returned. An error from any part, a file task included, is
+/// published through [`Fatal`]: the first one is kept, admission closes and the rest is cancelled.
+/// Either way the reader, discovery and the file tasks are joined before this returns. On return
+/// the data pool is cancelled too, and the control send stream goes with the last reference to it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     settings: common::copy::Settings,
