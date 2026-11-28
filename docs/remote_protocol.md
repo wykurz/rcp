@@ -55,32 +55,16 @@ Version-matched rcpd binaries (see binary discovery in [remote_copy.md](remote_c
 the spawn argument.
 
 **Source-owned file-work ceiling:** Let `F` be the logical file ceiling, `M` the configured
-`--max-connections`, and `E = min(F, M)`. When `--max-files-in-flight` is omitted, the source `rcpd`
-selects `F = max(std::thread::available_parallelism(), 4)` on the source host; the source readiness
-record makes that decision authoritative for the destination. An explicit `F` remains
-master-authoritative and becomes `--max-files-in-flight=N|unlimited` on both roles. Finite and
-unlimited legacy input use a hidden typed forwarding argument, never the deprecated spelling; this
-preserves `--max-open-files` provenance for clamp notices without repeating its deprecation warning.
-Explicit or legacy unlimited yields `E = M`. The automatic destination uses a hidden
-resolved-automatic argument that preserves automatic provenance while carrying source `F`.
+`--max-connections`, and `E = min(F, M)`; an unlimited `F` gives `E = M`. When
+`--max-files-in-flight` is omitted, the source `rcpd` selects `F` as the larger of its host's
+available CPU parallelism and 4, and the source readiness record makes that decision authoritative
+for the destination. An explicit `F` remains master-authoritative and is given to both roles.
 
-The resolved `E` and pending capacity `P = E × pending-writes-multiplier` use checked arithmetic,
-must be nonzero, and must not exceed `tokio::sync::Semaphore::MAX_PERMITS`. Explicit capacity can be
-validated before remote-home expansion or SSH. For automatic capacity, the master validates the
-configured connection upper bound before remote side effects; the source resolves and validates the
-actual CPU-selected capacity before it announces readiness and before destination spawn. Wire
-revision 15 replaces bare optional TLS fingerprints in `MasterHello` with `PeerAuth` (`Tls`,
-`SshSharedSecret`, `AutoTlsOrSshSecret`, `None`) so SSH-tunneled streams authenticate via 1-RTT
-loopback-only mutual HMAC-SHA256 instead of double-encrypting inside SSH, building on revision 14's
-SSH data/control transport and `auto` fallback negotiation (`DestinationTransport`, `SshTarget`,
-`PeerIdentity`, `MasterToRcpd::SshFallbackEndpoints`, `RcpdToMaster::DirectConnectFailed`,
-`SourceMessage::DryRunReady`, `SourceMasterHello` (`tunnel_target_ip`, `peer_identity`,
-`ssh_node_endpoint`), `RcpdResult::Failure::peer_connected`,
-`MasterHello::Source::accept_timeout_sec`, `MasterHello::Destination::source_data_addrs`, and
-destination `--ssh-tunnels` descriptor accounting), revision 13's SSH `stdin`/`stdout` master↔rcpd
-transport (`RCP_READY`, `MasterToRcpd`, `RcpdToMaster`), revision 12's process statistics counters,
-and revision 11's receiver copy-buffer retention configuration. It requires exact-version rcp/rcpd
-binaries.
+`E` and the pending capacity `P = E × pending-writes-multiplier` are validated before they are
+relied on. An explicit capacity is validated before the master contacts a remote host. For an
+automatic one the master validates the connection ceiling before any remote side effect, and the
+source validates the capacity it selected before it announces readiness, which is before the
+destination is spawned.
 
 Each daemon attempts to raise its soft descriptor limit to the inherited hard limit before runtime
 and admission setup (§7.8). For normal copies, it installs one joint leaf/directory resource plan

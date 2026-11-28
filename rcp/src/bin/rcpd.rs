@@ -113,6 +113,8 @@ struct Args {
     #[command(flatten)]
     common: common::cli::CommonArgs,
 
+    // set by the master for the destination: the file ceiling that the source selected, which stays
+    // automatic in origin (`RcpdFilesInFlight::ResolvedAutomatic`)
     #[arg(
         long,
         hide = true,
@@ -125,6 +127,8 @@ struct Args {
     )]
     resolved_automatic_files_in_flight: Option<std::num::NonZeroUsize>,
 
+    // set by the master in place of the deprecated `--max-open-files`, with 0 for unlimited
+    // (`RcpdFilesInFlight::DeprecatedMaxOpenFiles`)
     #[arg(
         long,
         hide = true,
