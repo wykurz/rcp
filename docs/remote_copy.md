@@ -229,45 +229,6 @@ its timeout; cancellation is returned rather than treated as a rejected candidat
 is requested, the prestarted invocation cleanup supervisor owns process reaping; it does not depend
 on a Tokio task surviving runtime shutdown.
 
-The SSH multiplex master runs as a retained foreground `ssh -M -N` process. Command-line
-`ForkAfterAuthentication=no` and `ControlPersist=no` overrides prevent user or system SSH
-configuration from backgrounding it. Cancelling setup or reaching the configured remote setup
-deadline terminates that actual process. The configured SSH executable is resolved inside a
-known-local shell child. Brackets that delimit an IPv6 address in an rcp operand (for example,
-`user@[2001:db8::1]:/src`) are removed from the host argument passed to that direct OpenSSH argv;
-OpenSSH otherwise treats them as literal hostname characters. Once the master is ready, rcp opens
-exec channels through OpenSSH's native multiplex protocol over the retained control socket; it does
-not synchronously find and spawn a new local `ssh` process for each remote command. One disposable
-filesystem worker polls for control-socket readiness throughout setup. A preparation guard owns the
-foreground child and private control directory together until success transfers both to one
-cloneable managed owner through daemon startup and execution. The cleanup supervisor is created
-before any remote resource is accepted. Either exit signals the master and queues process reaping;
-the control directory is removed only after that child is confirmed exited. Every process poll that
-reaps an SSH master or an interrupted local candidate receives a mandatory cleanup budget. That
-budget combines its per-job deadline with the invocation's shared final deadline, so a child that
-never becomes reapable cannot leave a cleanup thread polling forever. If an SSH master has not
-exited when the budget expires, its private control directory is deliberately preserved rather than
-removed from under a possibly-live process.
-
-The master carries the actual local operand roots through both remote-HOME lookup and endpoint
-preparation. Control-directory candidates are canonicalized and rejected only when they lie inside
-one of those copied trees, including through a `TMPDIR` or other path alias. Remote-to-remote copies
-have no local exclusions, so launching them with `/` as the working directory still permits normal
-runtime and temporary locations. The filesystem root itself cannot be an exclusion because every
-absolute Unix-socket path lies beneath it.
-
-The supervisor normally dispatches blocking cleanup to a worker. Worker-creation failure runs the
-job on the supervisor, not on the original resource-owning submitter. If the supervisor channel has
-already failed, submission tries an isolated worker and, if no worker can be created, leaks the job
-so the OS reclaims its owned resources at process exit. Nested cleanup deliberately stays in its
-parent cleanup worker, independent invocations cannot drain each other's workers, and the CLI uses
-one bounded budget to wait for the last resource owner, supervisor, and all work it queued. Daemon
-waits run concurrently across endpoints while stdout demux/tracing receivers remain live; any
-receiver tasks left afterward share one final drain deadline, so endpoint count does not multiply
-the teardown grace. At debug verbosity, raw daemon stderr is forwarded as it arrives while a bounded
-tail is retained for nonzero-exit diagnostics (daemon stdout carries the framed binary protocol
-after `RCP_READY`).
-
 Cancellation during staging closes stdin and gives the local SSH-channel task a bounded grace to
 drain the transaction pipes and wait for the child. If it remains blocked, the task is aborted and
 joined before preparation returns. Disconnecting SSH does not guarantee that the remote shell has
@@ -414,6 +375,21 @@ Please try again or check network connectivity.
 5. **Data transfer**
    - Files sent over pooled data connections
    - Completion acknowledged via control channel
+
+### SSH Connections
+
+rcp reaches a remote host through `ssh -M -N` processes that it starts itself and keeps as its own
+children while it uses them. Every remote command, the daemon included, runs through such a
+connection.
+
+- **Your SSH configuration.** `ControlPersist`, `ForkAfterAuthentication` and the port forwards
+  configured for the host do not apply to these connections: a connection stays in the foreground
+  and ends with rcp. If rcp is killed, on Linux the kernel ends its `ssh` processes.
+- **IPv6 hosts.** Write the address in brackets, as in `user@[2001:db8::1]:/src`.
+- **The control socket.** It lies in a private directory, `.ssh-connectionXXXXXX`, under the first
+  usable of `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/tmp`, `$XDG_STATE_HOME` and `$HOME`, and never inside a
+  local directory tree that the command copies from or to. rcp removes the directory once `ssh` has
+  exited. If `ssh` has not exited a few seconds after rcp ended it, the directory is left in place.
 
 ### Failure Scenarios
 
@@ -607,7 +583,9 @@ Key behavior:
 2. **Check routing**: `ping`, `traceroute` between hosts
 3. **Check rcpd binary**: Exists and is executable on remote hosts
 4. **Check NAT**: Ensure proper port forwarding if applicable
-5. **Use verbose logging**: Run with `-vv` for detailed connection info
+5. **Use verbose logging**: Run with `-vv` for detailed connection info. At that level the raw
+   stderr of each daemon is shown as it arrives; without it, the end of that output is still part of
+   the error when a daemon fails.
 
 ## Static Binary Distribution
 

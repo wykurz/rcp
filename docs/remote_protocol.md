@@ -115,62 +115,16 @@ distinct hosts, the first preparation failure cancels the preparation of the oth
 stays the error that is reported. [Remote copy operations](remote_copy.md#deployment-workflow)
 describes discovery and deployment for operators.
 
-The SSH multiplex master runs as a retained foreground `ssh -M -N` process spawned on the dedicated
-`rcp-cleanup-supervisor` OS thread; on Linux, `PR_SET_PDEATHSIG(SIGTERM)` (with a post-fork
-`getppid()` check) binds every `ssh -M -N` child to the owning process so an abrupt exit (`SIGKILL`
-or OOM killer) terminates destination-owned and master-owned tunnel processes and their listeners
-promptly. Explicit `ForkAfterAuthentication=no`, `ControlPersist=no`, and `ClearAllForwardings=yes`
-command-line overrides prevent user or system SSH configuration from backgrounding it or colliding
-with user-configured port forwards, and `ServerAliveInterval` / `ServerAliveCountMax` (or
-`ServerAliveInterval=0` when `--remote-keepalive-sec=0`) enforce the configured keepalive budget on
-the SSH transport. `rcp` never passes `StrictHostKeyChecking=no`: for non-agent-forwarded SSH
-sessions (including extra parallel tunnels and 3-host destination → source tunnels), it inspects
-`ssh -G` and upgrades OpenSSH's interactive `ask` default to TOFU
-`-o StrictHostKeyChecking=accept-new` (so first contact works under `BatchMode=yes` while changed
-host keys fail closed), omitting `-o StrictHostKeyChecking=...` whenever `~/.ssh/config` sets an
-explicit policy (`yes`, `accept-new`, `no`) or `ssh -G` cannot be resolved. For 3-host SSH copies
-where agent forwarding is active or configured (`--ssh-forward-agent` or `ForwardAgent` in
-`~/.ssh/config`), the master never upgrades `ask` to `accept-new` and authenticates the
-destination's foreground `ssh -M -N` session up front under the user's unmodified
-`StrictHostKeyChecking` policy **before** any source SSH connection can update `known_hosts`
-(including across distinct routes that share an OpenSSH `HostKeyAlias` or when a source alias
-permits `accept-new`), retaining that single verified master across optional destination `~` HOME
-expansion (over the native mux with agent forwarding off) and destination `rcpd` setup. The
-destination daemon is then spawned through
-`ssh -E <private_exec_log> -S <control_path> -T -o ForkAfterAuthentication=no` so OpenSSH propagates
-`SSH_AUTH_SOCK` into the multiplexed session without polluting `RCP_READY` on stderr with local
-OpenSSH diagnostics (the private log tail is read with a bounded wait on a disposable filesystem
-worker on startup or nonzero-exit failures, while supervised control-directory cleanup owns its
-removal after the master exits); `--ssh-forward-agent` passes `-o ForwardAgent=yes` only on the
-destination endpoint. Cancelling setup aborts that owner and its single-owner preparation guard
-terminates and reaps the connecting process before removing the control directory. The configured
-SSH executable is resolved inside a known-local shell child. Brackets that delimit IPv6 in an rcp
-operand are removed from the direct OpenSSH host argument; leaving them in argv makes OpenSSH
-resolve the brackets as literal hostname characters. After setup, commands open channels with the
-native OpenSSH multiplex protocol over the retained control socket rather than synchronously
-spawning another local `ssh`, so their configured deadline also covers exec-channel creation. A
-preparation guard owns the foreground child and private control directory together until success
-transfers both to a cloneable managed session through prepared and running daemon states. Whichever
-owner exits signals the master before returning. The cleanup supervisor is created before any remote
-resource is accepted. Process reaping is queued there, so it cannot block or depend on a Tokio
-runtime that may already be shutting down. The supervisor normally dispatches blocking cleanup to a
-worker; worker-creation failure runs the job on the supervisor rather than the original
-resource-owning submitter. A failed supervisor channel tries an isolated worker and, if no worker
-can be created, leaks the job so the OS reclaims its owned resources at process exit. Every reaper
-for an SSH master or an interrupted local candidate must receive the cleanup scope's typed budget;
-its effective deadline is the earlier of its per-job deadline and the invocation's shared final
-deadline. The common poll helper therefore cannot spin forever on a child that never becomes
-reapable. The control directory is removed only after the retained master is confirmed exited;
-expiry preserves it rather than deleting the socket from under a possibly-live master. The master
-threads actual local operand roots through remote-HOME lookup and endpoint preparation; canonical
-control-directory candidates inside those trees are rejected, while remote-to-remote copies do not
-infer an exclusion from the working directory. The filesystem root cannot exclude candidates because
-every absolute socket path lies beneath it. Nested cleanup runs inside its parent cleanup worker,
-and separate invocations cannot drain one another's workers. Before process exit, the CLI gives the
-scope one bounded budget to wait for its last resource owner, supervisor, and every cleanup job;
-work still blocked after that grace is abandoned with the process. Daemon waits run concurrently
-across endpoints while tracing receivers stay live, then any remaining receiver tasks share one
-final drain deadline.
+**SSH connections:** For each endpoint the master holds one SSH connection from the endpoint's
+preparation until its daemon has exited: discovery, deployment and the daemon are channels of it.
+The tunnels of §1.3 are further connections of the same kind. No SSH connection outlives the process
+that opened it: it runs as a foreground child of that process whatever the user's SSH configuration
+says about backgrounding or persisting connections, and on Linux the kernel ends it when its owner
+dies, so a killed `rcp` or `rcpd` leaves neither a connection nor the listener of a tunnel behind.
+Ending a connection is bounded too: the exit of its owner waits for it only a limited time. `rcp`
+never turns host-key verification off, and when the SSH agent is forwarded to the destination it
+authenticates the destination before it makes any connection to the source;
+[Security](security.md#ssh-host-key-verification) has the policy and the reason for that order.
 
 **Startup stderr ownership and notices:** A successfully started daemon reserves its first stderr
 line for exactly one readiness record. The master bounds both SSH exec-channel creation and that
