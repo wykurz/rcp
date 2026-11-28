@@ -1,4 +1,61 @@
 //! Single-pass source discovery and directory readiness accounting.
+//!
+//! The source walks its tree once. For every directory it reads the names in batches through one
+//! cursor, classifies each name once, and decides from that one observation whether the entry is
+//! filtered out, sent, or compared with what the destination already has. Nothing is listed twice
+//! and no map of the tree is kept.
+//!
+//! # A directory
+//!
+//! [`directory_body`] takes a directory through these steps:
+//!
+//! 1. It is admitted against the directory budget ([`resources::DirectoryBudget`]) and opened by
+//!    name through its held parent. Its own metadata and ACLs are read from the opened descriptor.
+//! 2. `DirectoryBegin` is sent once the [`Registry`] has recorded the directory. The destination
+//!    answers every Begin with `DirectoryReady` or `DirectorySkipped`, and a [`Readiness`] carries
+//!    that answer, with the manifest of what the destination already has, to whoever waits for it.
+//! 3. Names are read 64 at a time and classified concurrently ([`classify`]). Hardened
+//!    classification opens one handle per name through the held parent and closes it before its
+//!    turn ends. With `-L` the path is followed instead ([`Parent`]).
+//! 4. Each entry that is neither filtered out nor an unsupported type is counted and gets an
+//!    [`Obligation`]. A file is queued as a [`FileJob`], or answered at once with `FileUnchanged`
+//!    when the manifest is already there and shows it unchanged. A symlink is sent. A subdirectory
+//!    is scanned by a task of its own while scan credit lasts, and otherwise inline, before its
+//!    parent goes on.
+//! 5. After the last batch `DirectoryEnd` carries the count.
+//!
+//! # What is counted
+//!
+//! The count in `DirectoryEnd` is the number of direct children that were admitted, and each of
+//! them ends in exactly one outcome that the destination sees: a file or symlink that was sent, a
+//! file reported unchanged or skipped, a child directory that was finalized or rejected. The
+//! [`Obligation`] of a child is disarmed only when that outcome is on its way. One that is dropped
+//! while armed ends the whole transfer, because the destination would otherwise wait for an entry
+//! that never comes.
+//!
+//! # When something fails
+//!
+//! With `--fail-early` the first error ends the transfer. Otherwise the error is recorded, and the
+//! destination is told in a form that keeps the count right:
+//!
+//! - An entry that cannot be classified is left out and not counted.
+//! - A child directory that cannot be opened or described, or that lies deeper in a reserved
+//!   subtree than the negotiated directory capacity allows, becomes a `FileSkipped`
+//!   ([`DiscoveryContext::failed_child`]).
+//! - A directory that is described but cannot be listed, and a root that cannot be opened, becomes
+//!   a Begin with an End of zero entries, which the destination keeps as an empty directory
+//!   ([`DiscoveryContext::tombstone`]).
+//! - A listing that fails after Begin ends the directory with the entries admitted so far.
+//! - A root that cannot be described ends the transfer.
+//!
+//! An error that cannot be handled like this goes to [`Fatal`]: the first one is kept, every
+//! admission gate closes and the tasks are cancelled. Workers run under [`supervise`], which also
+//! turns a panic into such an error.
+//!
+//! # The scheduler
+//!
+//! [`run`] owns the discovery task ([`discover`]), the file tasks ([`file_job`]) and the reader of
+//! the destination's messages, and feeds those messages to the [`Registry`].
 
 mod resources;
 
@@ -12,15 +69,22 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// What the destination already has in one directory, by name.
 type Manifest = Arc<HashMap<PathBuf, ExistingEntry>>;
 
+/// The destination's answer to one `DirectoryBegin`.
 #[derive(Clone)]
 enum ReadyState {
+    /// No answer yet.
     Pending,
+    /// `DirectoryReady`, with the manifest that came before it.
     Ready(Manifest),
+    /// `DirectorySkipped`: the destination takes neither this directory nor anything below it.
     Rejected,
 }
 
+/// One directory's [`ReadyState`], which the scan of that directory and the file jobs under it
+/// wait on.
 struct Readiness(tokio::sync::watch::Sender<ReadyState>);
 
 impl Readiness {
@@ -48,6 +112,8 @@ impl Readiness {
     }
 }
 
+/// A Begin that has no answer yet. It holds one Begin credit until the answer comes and collects
+/// the manifest chunks that precede `DirectoryReady`.
 struct Pending {
     src: PathBuf,
     readiness: Arc<Readiness>,
@@ -55,6 +121,8 @@ struct Pending {
     _credit: tokio::sync::OwnedSemaphorePermit,
 }
 
+/// A directory from its Begin until both its answer and its `DirectoryReleased` have arrived. It
+/// holds the directory's lifetime credit until the release.
 struct Lifetime {
     src: PathBuf,
     credit: Option<Arc<resources::DirectoryCredit>>,
@@ -67,6 +135,11 @@ struct RegistryState {
     lifetimes: HashMap<PathBuf, Lifetime>,
 }
 
+/// The source's record of every directory it has begun and of what the destination has said
+/// about it.
+///
+/// The destination's messages are checked against that record: an answer or a release for a
+/// directory that was not begun, or a second one, is a protocol error.
 struct Registry {
     state: std::sync::Mutex<RegistryState>,
     credit: Arc<tokio::sync::Semaphore>,
@@ -186,6 +259,10 @@ impl Registry {
     }
 }
 
+/// The first error that ends the transfer, and what has to stop when there is one.
+///
+/// Publishing keeps the first error, closes every admission gate so that no worker waits for
+/// capacity that will not come, and then cancels the tasks and the data pool.
 pub(super) struct Fatal {
     error: std::sync::Mutex<Option<anyhow::Error>>,
     cancel: tokio_util::sync::CancellationToken,
@@ -219,6 +296,10 @@ impl Fatal {
     }
 }
 
+/// Guard of one admitted child until its terminal outcome is on its way to the destination.
+///
+/// Dropped while armed, it publishes a fatal error: the parent's End has counted this child, and
+/// the destination would wait for it.
 struct Obligation {
     fatal: Arc<Fatal>,
     path: PathBuf,
@@ -249,8 +330,15 @@ impl Drop for Obligation {
     }
 }
 
+/// How many `FileUnchanged` outcomes one directory holds back to send them together.
 const UNCHANGED_GROUP_LIMIT: usize = 64;
 
+/// The `FileUnchanged` outcomes of one directory that are ready and not yet sent, with their
+/// obligations.
+///
+/// The group is flushed when it is full and before the scan waits for anything, so it never waits
+/// to fill. The messages stay separate frames, and the obligations are disarmed only after the
+/// whole flush has succeeded.
 #[derive(Default)]
 struct UnchangedGroup {
     outcomes: Vec<(SourceMessage, Obligation)>,
@@ -290,6 +378,7 @@ impl UnchangedGroup {
     }
 }
 
+/// Run a worker's future and publish its error, or its panic, to [`Fatal`] before returning.
 pub(super) async fn supervise<T>(
     fatal: &Fatal,
     future: impl std::future::Future<Output = anyhow::Result<T>>,
@@ -310,6 +399,10 @@ pub(super) async fn supervise<T>(
     Err(anyhow::anyhow!("source worker failed"))
 }
 
+/// Run the work that produces a child's terminal outcome.
+///
+/// The obligation is owned out here and disarmed only on success, so an error or a panic of the
+/// work is published before the guard can report the child as lost.
 async fn obligated(
     guard: Obligation,
     future: impl std::future::Future<Output = anyhow::Result<()>>,
@@ -322,12 +415,19 @@ async fn obligated(
     result
 }
 
+/// How the entries of a directory are reached.
 #[derive(Clone)]
 enum Parent {
+    /// Through the held descriptor of the directory, by name and without following symlinks.
     Hardened(Arc<Dir>),
+    /// By path, following symlinks: the `-L` mode.
     Path,
 }
 
+/// What one classification saw of an entry.
+///
+/// It is a snapshot. It decides filtering, dispatch and the comparison with the manifest, and
+/// nothing that is later read from the entry.
 struct Observation {
     pair: SrcDst,
     name: std::ffi::OsString,
@@ -338,6 +438,11 @@ struct Observation {
     included: bool,
 }
 
+/// Classify one name: its kind, size and metadata, whether the filter includes it, and the target
+/// of an included symlink.
+///
+/// In hardened mode all of it comes from one handle that is opened through the held parent and
+/// closed before this returns.
 async fn classify(
     context: &DiscoveryContext,
     parent: &Parent,
@@ -413,6 +518,8 @@ async fn classify(
     .await
 }
 
+/// A file admitted for sending. It keeps its parent directory held, and its permit of the file
+/// queue and its obligation, until it has ended.
 struct FileJob {
     observation: Observation,
     parent: Parent,
@@ -460,6 +567,7 @@ impl DiscoveryContext {
             .send_control_message(&message)
             .await
     }
+    /// Fail under `--fail-early`. Otherwise log and collect the error and go on.
     fn recover(&self, error: anyhow::Error) -> anyhow::Result<()> {
         if self.settings.fail_early {
             return Err(error);
@@ -468,6 +576,8 @@ impl DiscoveryContext {
         self.errors.push(error);
         Ok(())
     }
+    /// Like [`Self::recover`], for an error that the destination has to hear of: the error is
+    /// collected only after `terminal`, the message that reports it, has been sent.
     async fn recover_after(
         &self,
         error: anyhow::Error,
@@ -536,6 +646,9 @@ impl DiscoveryContext {
         .await?;
         Ok(readiness)
     }
+    /// Report a directory that cannot be listed as an empty one that the destination keeps: a
+    /// Begin with `keep_if_empty` and an End of zero entries. The metadata is what is known of the
+    /// directory; when that is only its classification, its ACLs are unknown.
     async fn tombstone(
         &self,
         pair: &SrcDst,
@@ -554,6 +667,8 @@ impl DiscoveryContext {
         })
         .await
     }
+    /// Record a child's error and tell the destination that the child will not come, which is the
+    /// child's terminal outcome.
     async fn failed_child(&self, pair: &SrcDst, error: anyhow::Error) -> anyhow::Result<()> {
         self.recover_after(
             error,
@@ -602,6 +717,11 @@ impl DiscoveryContext {
         })
         .await
     }
+    /// Admit a file.
+    ///
+    /// One that the manifest already shows unchanged is answered at once and takes no file
+    /// capacity. Any other waits for a permit and is queued, so discovery never waits here for a
+    /// directory to become ready.
     async fn submit_file(
         &self,
         observation: Observation,
@@ -639,6 +759,9 @@ impl DiscoveryContext {
     }
 }
 
+/// Send one queued file: wait for its directory's answer, report the file unchanged if the manifest
+/// says so, and otherwise send it over a data stream. A file of a rejected directory ends without
+/// a message.
 async fn file_job(
     context: Arc<DiscoveryContext>,
     pool: Arc<super::AcceptingSendStreamPool>,
@@ -701,6 +824,10 @@ async fn file_job(
     .await
 }
 
+/// Scan one directory under [`supervise`].
+///
+/// The task sets and the unchanged group are owned out here, so that an error or a panic of the
+/// body is published before they are dropped.
 #[async_recursion::async_recursion]
 async fn directory(
     context: Arc<DiscoveryContext>,
@@ -729,6 +856,7 @@ async fn directory(
     .await
 }
 
+/// The scan of one directory, step by step as the module comment describes it.
 #[allow(clippy::too_many_arguments)]
 async fn directory_body(
     context: Arc<DiscoveryContext>,
@@ -1101,6 +1229,8 @@ async fn directory_body(
     Ok(())
 }
 
+/// Discover the tree from its root: classify the root, scan it if it is a directory or send it if
+/// it is a file or a symlink, and then send `DiscoveryComplete`.
 async fn discover(context: Arc<DiscoveryContext>, root: SrcDst) -> anyhow::Result<bool> {
     let scope = common::timing_scope!("source.discovery");
     let branch = context.branches.clone().acquire_owned().await?;
@@ -1175,6 +1305,8 @@ async fn discover(context: Arc<DiscoveryContext>, root: SrcDst) -> anyhow::Resul
     Ok(has_root_item)
 }
 
+/// Closes the admission gates and cancels the tasks and the data pool when [`run`] returns,
+/// however it returns.
 struct Shutdown(Arc<Fatal>);
 
 impl Drop for Shutdown {

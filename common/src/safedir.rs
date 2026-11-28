@@ -741,6 +741,8 @@ impl DirectoryCursor {
             }
             CursorState::Open { .. } => {}
         }
+        // the stream is taken out of the cursor only after this wait: a caller that is cancelled
+        // while it waits for its token leaves the cursor usable
         throttle::get_ops_token().await;
         let CursorState::Open {
             mut iterator,
