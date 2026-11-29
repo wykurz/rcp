@@ -13907,3 +13907,144 @@ fn test_remote_host_key_tofu_and_changed_key_rejection() {
     drop(sshd_src);
     drop(sshd_dst);
 }
+
+#[test]
+fn test_remote_filesystem_multi_batch_cursor_and_dereference() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_tree = src_dir.path().join("many_entries");
+    let link_target_dir = src_dir.path().join("external_dir");
+    std::fs::create_dir_all(&src_tree).unwrap();
+    std::fs::create_dir_all(&link_target_dir).unwrap();
+    create_test_file(
+        &link_target_dir.join("inside.txt"),
+        "deref-dir-payload",
+        0o644,
+    );
+    let entry_count = 300usize;
+    for i in 0..entry_count {
+        let name = format!("item-{i:04}.txt");
+        let mode = if i == 0 { 0o2755 } else { 0o644 };
+        create_test_file(&src_tree.join(name), &format!("body-{i}"), mode);
+    }
+    std::os::unix::fs::symlink("item-0001.txt", src_tree.join("link-file.txt")).unwrap();
+    std::os::unix::fs::symlink(&link_target_dir, src_tree.join("link-dir")).unwrap();
+    let src_spec = format!("localhost:{}", src_tree.to_str().unwrap());
+    // 1. ordinary remote copy with --preserve-settings=all spanning multiple cursor batches
+    let dst_plain = dst_dir.path().join("plain");
+    let dst_plain_spec = format!("localhost:{}", dst_plain.to_str().unwrap());
+    let out = run_rcp_with_args(&["--preserve-settings=all", &src_spec, &dst_plain_spec]);
+    assert!(
+        out.status.success(),
+        "remote multi-batch copy failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for i in [0usize, 1, 149, 299] {
+        assert_eq!(
+            get_file_content(&dst_plain.join(format!("item-{i:04}.txt"))),
+            format!("body-{i}")
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(&dst_plain).unwrap().count(),
+        entry_count + 2
+    );
+    assert_eq!(
+        std::fs::metadata(dst_plain.join("item-0000.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o2755
+    );
+    assert!(
+        std::fs::symlink_metadata(dst_plain.join("link-file.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::symlink_metadata(dst_plain.join("link-dir"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // 2. dereference (-L) remote copy across the same multi-batch directory
+    let dst_deref = dst_dir.path().join("deref");
+    let dst_deref_spec = format!("localhost:{}", dst_deref.to_str().unwrap());
+    let out = run_rcp_with_args(&["-L", &src_spec, &dst_deref_spec]);
+    assert!(
+        out.status.success(),
+        "remote -L multi-batch copy failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_dir(&dst_deref).unwrap().count(),
+        entry_count + 2
+    );
+    assert!(
+        std::fs::symlink_metadata(dst_deref.join("link-file.txt"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(get_file_content(&dst_deref.join("link-file.txt")), "body-1");
+    assert_eq!(
+        get_file_content(&dst_deref.join("link-dir").join("inside.txt")),
+        "deref-dir-payload"
+    );
+    // 3. remote dry-run across the multi-batch directory
+    let dst_dry = dst_dir.path().join("dry");
+    let dst_dry_spec = format!("localhost:{}", dst_dry.to_str().unwrap());
+    let out = run_rcp_with_args(&["--dry-run=brief", &src_spec, &dst_dry_spec]);
+    assert!(
+        out.status.success(),
+        "remote dry-run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dst_dry.exists());
+    // 4. remote --overwrite updating a modified entry while preserving unchanged entries
+    create_test_file(
+        &src_tree.join("item-0001.txt"),
+        "updated-remote-body",
+        0o644,
+    );
+    let out = run_rcp_with_args(&[
+        "--overwrite",
+        "--preserve-settings=all",
+        &src_spec,
+        &dst_plain_spec,
+    ]);
+    assert!(
+        out.status.success(),
+        "remote --overwrite failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        get_file_content(&dst_plain.join("item-0001.txt")),
+        "updated-remote-body"
+    );
+    assert_eq!(get_file_content(&dst_plain.join("item-0000.txt")), "body-0");
+    assert_eq!(
+        std::fs::metadata(dst_plain.join("item-0000.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o2755
+    );
+    assert!(
+        std::fs::symlink_metadata(dst_plain.join("link-file.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_dir(&dst_plain).unwrap().count(),
+        entry_count + 2
+    );
+}

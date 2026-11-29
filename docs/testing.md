@@ -213,25 +213,35 @@ Local file operation tests in each tool's `tests/` directory:
 - **rlink**: Hard-linking operations
 - **rcmp**: File comparison
 
-**Btrfs coverage** runs the entire common library suite and the remote discovery regression for
-rename replacement before the first cursor read. GitHub's musl debug job runs it after its ordinary
-tests, reusing compiled artifacts. To reproduce it locally:
+**Multi-filesystem POSIX coverage** runs capability-matched suites
+(`rcp/tests/filesystem_semantics.rs`, directory/cursor regressions, tool CLI tests, and multi-batch
+remote copy tests) across disposable mounted POSIX filesystems: `btrfs` (including a second
+subvolume), `xfs` (with reflinks), `ext4-noacl`, `tmpfs`, `overlayfs` (with a pre-populated lower
+layer), `fuse` (a zero-dependency `/dev/fuse` passthrough server in
+`common/examples/rcp_test_fuse.rs` enforcing `FOPEN_NONSEEKABLE`, `DT_UNKNOWN`, `EOPNOTSUPP` on
+`SEEK_DATA`, and no xattrs), `nfs3`, and `nfs42`. GitHub's musl debug job runs all eight profiles
+after its ordinary tests, reusing compiled artifacts. To run one or all profiles locally:
 
 ```bash
-just test-btrfs
+just test-fs btrfs      # same as `just test-btrfs`
+just test-fs fuse       # runs unprivileged via fusermount3
+just test-fs-all        # all eight profiles
 ```
 
-This requires Linux with Btrfs and loop-device support, `btrfs-progs`, `util-linux`, and
-passwordless sudo. Run it as an ordinary user so permission tests remain meaningful. The helper
-creates an 8 GiB sparse image, mounts it below a short private `/tmp` path, verifies the filesystem
-type, and sets `TMPDIR` for the test command. Only mount, ownership setup, and unmount use sudo. It
-unmounts before removing its fixture on success or failure; if unmount fails, it reports the
-retained path and fails rather than deleting mounted contents. Setup failures never fall back to the
-host filesystem.
+Run as an ordinary non-root user so permission tests remain meaningful. The `fuse` profile uses
+`fusermount3` unprivileged (or `RCP_TEST_FUSE_SUDO=1` with sudo); the kernel profiles require
+passwordless sudo and their matching userspace tools (`btrfs-progs`, `xfsprogs`, `e2fsprogs`,
+`nfs-kernel-server`, `util-linux`). `scripts/with-fs.sh` mounts below a short private `/tmp` path,
+verifies the filesystem type and mount options, and exports `TMPDIR` and `RCP_TEST_FS_PROFILE` (plus
+profile-specific paths such as `RCP_TEST_FS_SUBVOL_B`, `RCP_TEST_FS_LOWER_FIXTURE`, and
+`RCP_TEST_FS_EXPORT_DIR`). It unmounts (and removes temporary NFS exports / overlayfs workdirs)
+before deleting its fixture on success or failure; if unmount fails, it reports the retained path
+and fails rather than deleting mounted contents. Setup failures never fall back to the host
+filesystem.
 
 Depot keeps its ordinary filesystem coverage: its current runner kernel mounts Btrfs with `noacl`
-and rejects enabling ACLs, so it cannot run this complete suite. The Btrfs step requires ACL support
-and does not skip those tests.
+and rejects enabling ACLs, so it cannot run the full privileged filesystem matrix. Each profile
+verifies its declared capabilities and fails closed rather than silently skipping unsupported tests.
 
 **Directory listing tests** should also run with `TMPDIR` on Btrfs when changing held-directory
 enumeration. Btrfs records a directory-entry cutoff when a descriptor is opened, and duplicating the
@@ -269,20 +279,10 @@ Repeated listings of nonseekable FUSE directories need a fresh description when 
 `ESPIPE`; an independent cursor already has an unread description and continues without seeking. The
 shared reopen helper first opens `.` relative to the held fd. On `EACCES`, it retries through
 `/proc/self/fd/<n>`, so a readable directory without search permission (including mode `0444`) can
-still be listed. The fallback requires `/proc` and read permission on the directory. An unavailable
-proc path preserves the original permission error; resource and I/O errors remain visible. Default
-remote source cursors use the same helper on every filesystem; `-L` cursors open the source path
-directly and then retain that descriptor. Permission tests cover both shared-helper entry points,
-cursor offset independence, and a renamed directory whose parent is no longer searchable. Injected
-proc-open failures check error reporting without mount privileges. The committed tests also inject
-the seek result through a closure on an ordinary filesystem, exercising fallback control flow
-without validating actual kernel/FUSE behavior. No real FUSE fixture is committed. When changing it,
-manually verify repeated full and capped listings with a FUSE server that sets `FOPEN_NONSEEKABLE`
-or `FOPEN_STREAM`; a seekable FUSE mount does not exercise it. Also run `rcp --force-remote` copies
-(ordinary and `-L`) and an ordinary remote dry run from that mount to a destination outside the
-source tree. Use several hundred entries in one directory to verify continuation across cursor
-batches, checking that every name is visited once without `ESPIPE` failures. Expect an extra
-open/close per local fallback listing.
+still be listed. `just test-fs fuse` exercises this against the real kernel FUSE VFS using
+`common/examples/rcp_test_fuse.rs` (`FOPEN_NONSEEKABLE`, `DT_UNKNOWN`, `EOPNOTSUPP` on `SEEK_DATA`,
+and no xattrs), covering repeated full and capped listings, `0444` reopen, multi-batch cursors, and
+`rcp --force-remote` (ordinary, `-L`, `--overwrite`, and `--dry-run`) over 300+ entries.
 
 **Directory-record memory safety** has focused `raw_directory_entry_` tests in
 `common/src/safedir.rs`. They call `directory_entry_from_raw` on records constructed in memory,
@@ -621,9 +621,10 @@ silently skipping validation.
 
 Full validation adds Rust formatting, Clippy and rustdoc, x86_64-musl debug/release tests and
 doctests, sudo-gated tests, regular multi-host Docker tests, and MSRV, glibc release, and Nix
-checks. The debug job also reruns the common library and remote discovery regression on Btrfs.
-Pinned source calls skip workflow lint and the Git build-metadata regression because older sources
-may predate those helpers; Nix cache preparation is skipped, not Nix validation. See the
+checks. The debug job also runs the multi-filesystem POSIX matrix (`btrfs`, `xfs`, `ext4-noacl`,
+`tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`). Pinned source calls skip workflow lint, the Git
+build-metadata regression, and the multi-filesystem helper/matrix steps because older sources may
+predate those helpers; Nix cache preparation is skipped, not Nix validation. See the
 [workflow README](../.github/workflows/README.md#rustyml) for exact eligibility and workflow
 details.
 
@@ -659,8 +660,10 @@ target checks when Nix is available. Use focused checks during development and r
 before opening or updating a PR, even when GitHub will select lightweight validation. These commands
 are close proxies for the full hosted matrix; a few CI steps live outside them:
 
-- **Btrfs directory tests.** The debug job runs `just test-btrfs` on a disposable loop-mounted
-  filesystem. This privileged setup is opt-in locally and is not part of `just depot-ci`.
+- **Multi-filesystem POSIX matrix.** The debug job runs `just test-fs <profile>` across `btrfs`,
+  `xfs`, `ext4-noacl`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42` mounts. All eight profiles
+  are opt-in locally (`just test-fs <profile>` or `just test-fs-all`, with `fuse` runnable
+  unprivileged via `fusermount3`) and live outside `just ci` and `just depot-ci`.
 
 - **Sudo-gated and isolated mount tests.** CI runs `test(~sudo)` in a separate step in both debug
   and release. The debug step also selects ignored `binary(=directory_overlap)` fixtures and sets

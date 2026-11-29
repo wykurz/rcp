@@ -410,6 +410,27 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("Install actionlint", names)
         self.assertNotIn("Check GitHub workflows", names)
 
+    def test_pinned_validation_does_not_require_multi_fs_helpers(self):
+        pinned_lint = {s.get("name") for s in self.steps(
+            "full", event="workflow_dispatch", ref="older-release-commit")}
+        self.assertNotIn("Test filesystem mount helper", pinned_lint)
+        current_lint = {s.get("name") for s in self.steps("full")}
+        self.assertIn("Test filesystem mount helper", current_lint)
+        pinned_values = self.values(event="workflow_dispatch", ref="older-release-commit")
+        pinned_debug = [
+            s.get("name", "") for s in self.flow["jobs"]["test-musl-debug"]["steps"]
+            if REFS.Condition(s.get("if", "true"), pinned_values, []).result()
+        ]
+        self.assertFalse(any("Test filesystem semantics" in name for name in pinned_debug))
+        current_values = self.values()
+        current_debug = [
+            s.get("name", "") for s in self.flow["jobs"]["test-musl-debug"]["steps"]
+            if REFS.Condition(s.get("if", "true"), current_values, []).result()
+        ]
+        self.assertEqual(
+            sum("Test filesystem semantics" in name for name in current_debug), 8
+        )
+
     def test_build_metadata_only_runs_with_full_current_sources(self):
         for mode, ref, expected in (("full", "", True), ("docs", "", False),
                                     ("version", "", False),
