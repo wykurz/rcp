@@ -135,6 +135,8 @@ mkdir "$mount_dir"
 cmd_pid=""
 fuse_pid=""
 nfs_export=""
+nfs_localio_path=""
+nfs_localio_prev=""
 overlay_mounted=0
 
 unmount_fixture() {
@@ -174,16 +176,22 @@ stop_fuse_daemon() {
     fuse_pid=""
 }
 
-cleanup() {
-    local status=$? mount_status=0
-    trap - EXIT INT TERM
+restore_nfs_localio() {
+    if [[ -n "$nfs_localio_path" && -n "$nfs_localio_prev" ]]; then
+        sudo -n sh -c 'printf "%s" "$2" > "$1"' _ "$nfs_localio_path" "$nfs_localio_prev" 2>/dev/null || true
+        nfs_localio_path=""
+        nfs_localio_prev=""
+    fi
+}
+
+cleanup_fixture() {
+    local mount_status=0 cleanup_rc=0
     mountpoint -q "$mount_dir" || mount_status=$?
     case "$mount_status" in
         0)
             if ! unmount_fixture; then
                 echo "with-fs: cannot unmount; preserved fixture at $fixture" >&2
-                [[ "$status" -ne 0 ]] || status=1
-                exit "$status"
+                return 1
             fi
             ;;
         32)
@@ -199,8 +207,7 @@ cleanup() {
                 if mountinfo_has_option "$mount_dir" "" ""; then
                     if ! unmount_fixture; then
                         echo "with-fs: cannot unmount; preserved fixture at $fixture" >&2
-                        [[ "$status" -ne 0 ]] || status=1
-                        exit "$status"
+                        return 1
                     fi
                 fi
             fi
@@ -210,33 +217,29 @@ cleanup() {
             if [[ "$profile" == "fuse" ]] && mountinfo_has_option "$mount_dir" "" ""; then
                 if ! unmount_fixture; then
                     echo "with-fs: cannot unmount disconnected FUSE mount; preserved fixture at $fixture" >&2
-                    [[ "$status" -ne 0 ]] || status=1
-                    exit "$status"
+                    return 1
                 fi
             else
                 echo "with-fs: cannot verify mount state; preserved fixture at $fixture" >&2
-                [[ "$status" -ne 0 ]] || status=1
-                exit "$status"
+                return 1
             fi
             ;;
         *)
             echo "with-fs: cannot verify mount state; preserved fixture at $fixture" >&2
-            [[ "$status" -ne 0 ]] || status=1
-            exit "$status"
+            return 1
             ;;
     esac
     stop_fuse_daemon
     if [[ -n "$nfs_export" ]]; then
         if ! sudo -n exportfs -u "$nfs_export"; then
             echo "with-fs: failed to remove NFS export $nfs_export; preserved fixture at $fixture" >&2
-            [[ "$status" -ne 0 ]] || status=1
-            exit "$status"
+            return 1
         fi
     fi
     if [[ "$overlay_mounted" -eq 1 && -d "$fixture/work" ]]; then
         # the kernel creates overlayfs work/work owned by root mode 0000 during mount
         if ! sudo -n rm -rf -- "$fixture/work"; then
-            [[ "$status" -ne 0 ]] || status=1
+            cleanup_rc=1
         fi
     fi
     case "$profile" in
@@ -249,12 +252,22 @@ cleanup() {
         if [[ "$overlay_mounted" -eq 1 && -d "$fixture/upper" ]]; then
             sudo -n rm -rf -- "$fixture/upper" || true
             if ! rm -rf -- "$fixture"; then
-                [[ "$status" -ne 0 ]] || status=1
+                cleanup_rc=1
             fi
         else
-            [[ "$status" -ne 0 ]] || status=1
+            cleanup_rc=1
         fi
     fi
+    return "$cleanup_rc"
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    if ! cleanup_fixture; then
+        [[ "$status" -ne 0 ]] || status=1
+    fi
+    restore_nfs_localio
     exit "$status"
 }
 
@@ -418,7 +431,18 @@ case "$profile" in
         fi
         localio_path="${RCP_TEST_NFS_LOCALIO:-/sys/module/nfs/parameters/localio_enabled}"
         if sudo -n test -e "$localio_path"; then
-            sudo -n sh -c 'printf N > "$1"' _ "$localio_path" 2>/dev/null || true
+            localio_prev="$(sudo -n sh -c 'cat "$1" 2>/dev/null || true' _ "$localio_path")"
+            case "$localio_prev" in
+                N | n | 0 | "") ;;
+                *)
+                    nfs_localio_path="$localio_path"
+                    nfs_localio_prev="$localio_prev"
+                    if ! sudo -n sh -c 'printf N > "$1"' _ "$localio_path" 2>/dev/null; then
+                        nfs_localio_path=""
+                        nfs_localio_prev=""
+                    fi
+                    ;;
+            esac
         fi
         grace_path="${RCP_TEST_NFSD_GRACE:-/proc/fs/nfsd/v4_end_grace}"
         if sudo -n test -e "$grace_path"; then
