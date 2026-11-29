@@ -246,8 +246,9 @@ class WithFsWrapperTests(unittest.TestCase):
     def test_all_profiles_run_and_clean_up(self):
         cases = [
             ("btrfs", "btrfs", "RCP_TEST_FS_SUBVOL_B"),
+            ("btrfs-noacl", "btrfs", None),
             ("xfs", "xfs", None),
-            ("ext4-noacl", "ext2/ext3", None),
+            ("ext4", "ext2/ext3", None),
             ("tmpfs", "tmpfs", None),
             ("overlayfs", "overlayfs", "RCP_TEST_FS_LOWER_FIXTURE"),
             ("fuse", "fuse", None),
@@ -404,10 +405,18 @@ class WithFsWrapperTests(unittest.TestCase):
         self.assertFalse((self.state / "mounted").exists())
 
         result = self.run_wrapper(
-            "ext4-noacl", "pass", FS_TEST_STAT_TYPE="ext2/ext3", FS_TEST_MOUNTINFO_OPTS="rw,relatime"
+            "btrfs-noacl", "pass", FS_TEST_STAT_TYPE="btrfs", FS_TEST_MOUNTINFO_OPTS="rw,relatime"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("noacl", result.stderr)
+        self.assertFalse((self.state / "invoked").exists())
+        self.assertFalse((self.state / "mounted").exists())
+
+        result = self.run_wrapper(
+            "ext4", "pass", FS_TEST_STAT_TYPE="ext2/ext3", FS_TEST_MOUNTINFO_FS="ext2"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ext4", result.stderr)
         self.assertFalse((self.state / "invoked").exists())
         self.assertFalse((self.state / "mounted").exists())
 

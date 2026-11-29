@@ -343,6 +343,14 @@ jobs:
         set -o pipefail
         just test-fs btrfs 2>&1 | tee -a test_output_musl_debug.log
 
+    - name: Test filesystem semantics on Btrfs noacl (musl debug)
+      if: inputs.ref == ''
+      env:
+        PKG_CONFIG_ALLOW_CROSS: "1"
+      run: |
+        set -o pipefail
+        just test-fs btrfs-noacl 2>&1 | tee -a test_output_musl_debug.log
+
     - name: Test filesystem semantics on XFS (musl debug)
       if: inputs.ref == ''
       env:
@@ -351,13 +359,13 @@ jobs:
         set -o pipefail
         just test-fs xfs 2>&1 | tee -a test_output_musl_debug.log
 
-    - name: Test filesystem semantics on ext4 noacl (musl debug)
+    - name: Test filesystem semantics on ext4 (musl debug)
       if: inputs.ref == ''
       env:
         PKG_CONFIG_ALLOW_CROSS: "1"
       run: |
         set -o pipefail
-        just test-fs ext4-noacl 2>&1 | tee -a test_output_musl_debug.log
+        just test-fs ext4 2>&1 | tee -a test_output_musl_debug.log
 
     - name: Test filesystem semantics on tmpfs (musl debug)
       if: inputs.ref == ''

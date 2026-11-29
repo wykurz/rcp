@@ -88,8 +88,8 @@ that target another feature branch:
 - **documentation**: Builds documentation with strict warnings
 - **test**: Runs the full test suite using cargo-nextest
 - **POSIX filesystem matrix**: The debug job reruns capability-matched suites across disposable
-  Btrfs (with subvolumes), XFS, ext4 (`noacl`), `tmpfs`, `overlayfs`, nonseekable FUSE, NFSv3, and
-  NFSv4.2 mounts, with tests running as the ordinary runner user
+  Btrfs (with subvolumes), Btrfs (`noacl`), XFS, ext4, `tmpfs`, `overlayfs`, nonseekable FUSE,
+  NFSv3, and NFSv4.2 mounts, with tests running as the ordinary runner user
 
 Documentation-only pull requests and verified workspace-version bumps use lightweight validation.
 This includes both PRs opened by `just release`; eligibility depends on the complete Git diff, not

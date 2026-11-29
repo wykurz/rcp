@@ -1692,13 +1692,13 @@ fn mount_fuse_privileged(mount: &Path, uid: u32, gid: u32) -> Result<OwnedFd, St
         }
         if libc::setgid(gid) != 0 {
             return Err(format!(
-                "setgid({gid}) failed: {}",
+                "setgid failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
         if libc::setuid(uid) != 0 {
             return Err(format!(
-                "setuid({uid}) failed: {}",
+                "setuid failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
