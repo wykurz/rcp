@@ -132,7 +132,7 @@
           echo "msrv-check: using $pinned"
 
           export CARGO="${msrvToolchain}/bin/cargo"
-          exec ${pkgs.bash}/bin/bash ${./scripts/cargo-host.sh} check --workspace --locked --all-targets --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl "$@"
+          exec ${pkgs.bash}/bin/bash ${./scripts/cargo-host.sh} check --workspace --locked --all-targets --all-features --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl "$@"
         '';
 
         # Keep one obvious place to add shared package and development-shell inputs.
@@ -338,9 +338,17 @@
           "--remap-path-prefix=${rustToolchain}=/rustc"
         ];
         nixSandboxCargoFlags = [ "--config" nixSandboxRustflags ];
-        # avoid cross-crate LTO for every test executable while retaining release optimization
-        # and local thin LTO. The install hook saves the production build before checks run.
-        nixSandboxTestFlags = nixSandboxCargoFlags ++ [ "--config" "profile.release.lto=false" ];
+        # avoid cross-crate LTO, heavy -O3 passes, and DWARF emission for every test executable
+        # while keeping fast optimized execution. The install hook saves the production build
+        # (full release + thin LTO) before checks run.
+        nixSandboxTestFlags = nixSandboxCargoFlags ++ [
+          "--config"
+          "profile.release.lto=false"
+          "--config"
+          "profile.release.opt-level=1"
+          "--config"
+          "profile.release.debug=0"
+        ];
 
         # Package builder for RCP tools with custom binary names
         mkRcpPackage = { packageName, binaryName, description }:
@@ -354,6 +362,9 @@
             };
 
             inherit buildInputs nativeBuildInputs disallowedRequisites;
+
+            # Omit heavy/harness-only `extended-tests` suites without changing production binaries.
+            buildNoDefaultFeatures = true;
 
             # Build and test only the specific package
             cargoBuildFlags = [ "-p" packageName ] ++ nixSandboxCargoFlags;
@@ -503,6 +514,9 @@
             };
 
             inherit buildInputs nativeBuildInputs disallowedRequisites;
+
+            # Omit heavy/harness-only `extended-tests` suites without changing production binaries.
+            buildNoDefaultFeatures = true;
 
             cargoBuildFlags = nixSandboxCargoFlags;
             cargoTestFlags = nixSandboxTestFlags;

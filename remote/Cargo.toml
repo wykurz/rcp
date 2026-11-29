@@ -22,6 +22,15 @@ rustdoc-args = ["--cfg", "tokio_unstable"]
 [lib]
 name = "remote"
 
+[features]
+default = ["extended-tests"]
+# Heavy simulation tests omitted by downstream packaging builds via `--no-default-features`.
+extended-tests = []
+
+[[test]]
+name = "turmoil_framing"
+required-features = ["extended-tests"]
+
 [dependencies]
 anyhow = "1.0"
 async-channel = "2.5"
@@ -50,7 +59,7 @@ strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 throttle = { workspace = true }
 tokio = { version = "1.53", features = ["full", "parking_lot", "tracing"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
 

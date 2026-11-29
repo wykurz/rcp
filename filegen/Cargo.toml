@@ -21,6 +21,7 @@ rustdoc-args = ["--cfg", "tokio_unstable"]
 [[bin]]
 name = "filegen"
 path = "src/main.rs"
+test = false
 
 [dev-dependencies]
 assert_cmd = "2"

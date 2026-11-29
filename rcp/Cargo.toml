@@ -25,6 +25,60 @@ path = "src/bin/rcpd.rs"
 [lib]
 name = "rcp_tools_rcp"
 path = "src/lib.rs"
+doctest = false
+
+[features]
+default = ["extended-tests"]
+# Heavy or environment-specific test suites omitted by downstream packaging builds via
+# `--no-default-features` without maintaining name-based skip lists.
+extended-tests = []
+# Docker multi-host and chaos integration tests; opt-in so ordinary `cargo test` and
+# downstream packaging builds do not compile or link these 7 test executables.
+docker-tests = []
+
+[[test]]
+name = "docker_chaos_filesystem"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "docker_chaos_io"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "docker_chaos_network"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "docker_chaos_process"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "docker_chaos_protocol"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "docker_multi_host"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "docker_multi_host_role_ordering"
+required-features = ["docker-tests"]
+
+[[test]]
+name = "filesystem_semantics"
+required-features = ["extended-tests"]
+
+[[test]]
+name = "remote_tests"
+required-features = ["extended-tests"]
+
+[[test]]
+name = "turmoil_protocol"
+required-features = ["extended-tests"]
+
+[[test]]
+name = "turmoil_three_host"
+required-features = ["extended-tests"]
 
 [dev-dependencies]
 assert_cmd = "2"
@@ -59,7 +113,7 @@ serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 throttle = { workspace = true }
 tokio = { version = "1.53", features = ["full", "parking_lot", "tracing"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
 

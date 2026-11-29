@@ -3613,7 +3613,8 @@ mod link_tests {
         tokio::fs::symlink("../1.txt", bar_path.join("2.txt"))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        // keep update newer than setup_test_dir (-10s) and older than subsequent operations (now)
+        testutils::backdate_tree(&foo_path, std::time::Duration::from_secs(5))?;
         Ok(())
     }
 

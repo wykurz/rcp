@@ -21,6 +21,16 @@ rustdoc-args = ["--cfg", "tokio_unstable"]
 [lib]
 name = "common"
 
+[features]
+default = ["extended-tests"]
+# Test-only helper binaries (e.g. FUSE passthrough server) omitted by downstream packaging builds
+# via `--no-default-features`.
+extended-tests = []
+
+[[example]]
+name = "rcp_test_fuse"
+required-features = ["extended-tests"]
+
 [dependencies]
 anyhow = "1.0"
 async-recursion = "1.1"

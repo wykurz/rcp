@@ -960,10 +960,12 @@ mod cmp_tests {
     #[traced_test]
     async fn check_basic_cmp() -> Result<()> {
         let tmp_dir = setup_test_dirs(true).await?;
-        // drop 1 file from src
+        // drop 1 file from src and backdate foo/bar so its mtime differs from bar/bar below
         tokio::fs::remove_file(&tmp_dir.join("foo").join("bar").join("1.txt")).await?;
-        // sleep to ensure mtime is different, this acts as a poor-mans barrier
-        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        let distinct_mtime = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2),
+        );
+        filetime::set_file_mtime(tmp_dir.join("foo").join("bar"), distinct_mtime)?;
         // modify 1 file in dst
         truncate_file(
             tmp_dir

@@ -775,7 +775,7 @@ check_just_recipe fmt 'fmt'
 check_just_recipe clean 'clean'
 check_just_recipe check 'check --workspace'
 if [ "${CARGO_HOST_TEST_SKIP_LINT_RECIPE:-}" != 1 ]; then
-    check_just_recipe _lint-build 'fmt --check' 'clippy --workspace --all-targets -- -D warnings'
+    check_just_recipe _lint-build 'fmt --check' 'clippy --workspace --all-targets --all-features -- -D warnings'
 fi
 check_just_recipe build 'build --workspace'
 check_just_recipe build-release 'build --workspace --release'
