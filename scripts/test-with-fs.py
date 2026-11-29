@@ -296,16 +296,48 @@ class WithFsWrapperTests(unittest.TestCase):
                 self.assertFalse((self.state / "mounted").exists())
                 self.assertFalse((self.state / "exported").exists())
 
-    def test_nfs_starts_server_ends_grace_and_disables_localio_via_sudo(self):
+    def test_nfs_starts_server_ends_grace_and_restores_localio_via_sudo(self):
         self.reset_markers()
         self.threads_file.write_text("0\n")
         self.grace_file.write_text("N\n")
         self.localio_file.write_text("Y\n")
-        result = self.run_wrapper("nfs42", "pass", FS_TEST_STAT_TYPE="nfs")
+        result = self.run_wrapper(
+            "nfs42",
+            "import os; from pathlib import Path; "
+            "print(Path(os.environ['RCP_TEST_NFS_LOCALIO']).read_text().strip())",
+            FS_TEST_STAT_TYPE="nfs",
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.state / "nfs_started").exists())
         self.assertEqual(self.grace_file.read_text(), "Y")
-        self.assertEqual(self.localio_file.read_text(), "N")
+        # localio must be disabled while the NFS test runs and restored on exit
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "N")
+        self.assertEqual(self.localio_file.read_text(), "Y")
+
+        # setup failure after disabling localio must still restore the host value
+        self.reset_markers()
+        self.localio_file.write_text("Y\n")
+        failed = self.run_wrapper(
+            "nfs3", "pass", FS_TEST_STAT_TYPE="nfs", FS_TEST_FAIL="export"
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.localio_file.read_text(), "Y")
+
+        # unmount failure during cleanup must still restore the host value
+        self.reset_markers()
+        self.localio_file.write_text("Y\n")
+        unmount_failed = self.run_wrapper(
+            "nfs3", "pass", FS_TEST_STAT_TYPE="nfs", FS_TEST_FAIL="umount"
+        )
+        self.assertNotEqual(unmount_failed.returncode, 0)
+        self.assertEqual(self.localio_file.read_text(), "Y")
+
+        # pre-disabled localio must remain disabled
+        self.reset_markers()
+        self.localio_file.write_text("N\n")
+        already_off = self.run_wrapper("nfs3", "pass", FS_TEST_STAT_TYPE="nfs")
+        self.assertEqual(already_off.returncode, 0, already_off.stderr)
+        self.assertEqual(self.localio_file.read_text().strip(), "N")
 
     def test_fuse_sudo_mode_runs_and_cleans_up_without_deadlock(self):
         self.reset_markers()
