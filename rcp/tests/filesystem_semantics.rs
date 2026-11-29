@@ -1,10 +1,10 @@
 //! POSIX filesystem-semantics integration tests across real mounted filesystems.
 //!
 //! Runs on the host's default filesystem during ordinary `just test` and under each profile of
-//! `scripts/with-fs.sh` (`btrfs`, `xfs`, `ext4-noacl`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`,
-//! `nfs42`). Tests never silently skip when a filesystem lacks a capability: each [`FsProfile`]
-//! declares its expected kernel contract and positively asserts either preservation or fail-closed
-//! error behavior.
+//! `scripts/with-fs.sh` (`btrfs`, `btrfs-noacl`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`,
+//! `nfs3`, `nfs42`). Tests never silently skip when a filesystem lacks a capability: each
+//! [`FsProfile`] declares its expected kernel contract and positively asserts either preservation
+//! or fail-closed error behavior.
 
 #[path = "support/acl.rs"]
 mod acl;
@@ -64,8 +64,9 @@ const _: () = {
 enum FsProfile {
     Default,
     Btrfs,
+    BtrfsNoAcl,
     Xfs,
-    Ext4NoAcl,
+    Ext4,
     Tmpfs,
     Overlayfs,
     Fuse,
@@ -78,8 +79,9 @@ impl FsProfile {
         match std::env::var("RCP_TEST_FS_PROFILE").ok().as_deref() {
             None | Some("") => Self::Default,
             Some("btrfs") => Self::Btrfs,
+            Some("btrfs-noacl") => Self::BtrfsNoAcl,
             Some("xfs") => Self::Xfs,
-            Some("ext4-noacl") => Self::Ext4NoAcl,
+            Some("ext4") => Self::Ext4,
             Some("tmpfs") => Self::Tmpfs,
             Some("overlayfs") => Self::Overlayfs,
             Some("fuse") => Self::Fuse,
@@ -91,11 +93,17 @@ impl FsProfile {
     fn supports_posix_acl(self) -> bool {
         matches!(
             self,
-            Self::Default | Self::Btrfs | Self::Xfs | Self::Tmpfs | Self::Overlayfs | Self::Nfs3
+            Self::Default
+                | Self::Btrfs
+                | Self::Xfs
+                | Self::Ext4
+                | Self::Tmpfs
+                | Self::Overlayfs
+                | Self::Nfs3
         )
     }
     fn supports_reflink(self) -> bool {
-        matches!(self, Self::Btrfs | Self::Xfs)
+        matches!(self, Self::Btrfs | Self::BtrfsNoAcl | Self::Xfs)
     }
     fn supports_sparse_blocks(self) -> bool {
         // FUSE test profile rejects SEEK_DATA with EOPNOTSUPP; NFSv3 lacks the SEEK RPC (added in

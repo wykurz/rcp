@@ -428,7 +428,7 @@ class WorkflowTests(unittest.TestCase):
             if REFS.Condition(s.get("if", "true"), current_values, []).result()
         ]
         self.assertEqual(
-            sum("Test filesystem semantics" in name for name in current_debug), 8
+            sum("Test filesystem semantics" in name for name in current_debug), 9
         )
 
     def test_build_metadata_only_runs_with_full_current_sources(self):

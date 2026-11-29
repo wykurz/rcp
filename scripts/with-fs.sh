@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 usage: with-fs.sh PROFILE [--] COMMAND [ARG ...]
-profiles: btrfs, xfs, ext4-noacl, tmpfs, overlayfs, fuse, nfs3, nfs42
+profiles: btrfs, btrfs-noacl, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42
 EOF
 }
 
@@ -26,7 +26,7 @@ if [[ "$#" -eq 0 ]]; then
 fi
 
 case "$profile" in
-    btrfs | xfs | ext4-noacl | tmpfs | overlayfs | fuse | nfs3 | nfs42) ;;
+    btrfs | btrfs-noacl | xfs | ext4 | tmpfs | overlayfs | fuse | nfs3 | nfs42) ;;
     *)
         echo "with-fs: unknown profile '$profile'" >&2
         usage
@@ -62,12 +62,17 @@ case "$profile" in
             require_cmd "$tool"
         done
         ;;
+    btrfs-noacl)
+        for tool in mkfs.btrfs sudo truncate; do
+            require_cmd "$tool"
+        done
+        ;;
     xfs)
         for tool in mkfs.xfs sudo truncate; do
             require_cmd "$tool"
         done
         ;;
-    ext4-noacl)
+    ext4)
         for tool in mkfs.ext4 sudo truncate; do
             require_cmd "$tool"
         done
@@ -281,6 +286,20 @@ case "$profile" in
         btrfs subvolume create "$mount_dir/subvol-b" >/dev/null
         extra_env+=("RCP_TEST_FS_SUBVOL_B=$mount_dir/subvol-b")
         ;;
+    btrfs-noacl)
+        truncate -s 2G "$fixture/image"
+        mkfs.btrfs -q "$fixture/image"
+        sudo -n mount -t btrfs -o loop,noacl "$fixture/image" "$mount_dir"
+        if [[ "$(stat -f -c %T "$mount_dir")" != "btrfs" ]]; then
+            echo "with-fs: temporary filesystem is not btrfs" >&2
+            exit 1
+        fi
+        if ! mountinfo_has_option "$mount_dir" "btrfs" "noacl"; then
+            echo "with-fs: btrfs mount does not report noacl option" >&2
+            exit 1
+        fi
+        sudo -n chown "$uid:$gid" "$mount_dir"
+        ;;
     xfs)
         truncate -s 2G "$fixture/image"
         mkfs.xfs -q -m reflink=1 "$fixture/image"
@@ -291,16 +310,16 @@ case "$profile" in
         fi
         sudo -n chown "$uid:$gid" "$mount_dir"
         ;;
-    ext4-noacl)
+    ext4)
         truncate -s 2G "$fixture/image"
         mkfs.ext4 -q "$fixture/image"
-        sudo -n mount -t ext4 -o loop,noacl "$fixture/image" "$mount_dir"
+        sudo -n mount -t ext4 -o loop "$fixture/image" "$mount_dir"
         if [[ "$(stat -f -c %T "$mount_dir")" != "ext2/ext3" ]]; then
             echo "with-fs: temporary filesystem is not ext4" >&2
             exit 1
         fi
-        if ! mountinfo_has_option "$mount_dir" "ext4" "noacl"; then
-            echo "with-fs: ext4 mount does not report noacl option" >&2
+        if ! mountinfo_has_option "$mount_dir" "ext4" ""; then
+            echo "with-fs: temporary filesystem mountinfo is not ext4" >&2
             exit 1
         fi
         sudo -n chown "$uid:$gid" "$mount_dir"
