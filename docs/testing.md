@@ -152,20 +152,36 @@ balance when upgrading the pin.
 
 ### Nix sandbox test selection
 
-Builds through this repository's flake set `rcp_nix_sandbox`; ordinary Cargo and nextest runs do
-not. Put an individual skip immediately before its existing test attribute, and name the exact
-unavailable prerequisite:
+Nix package builds keep test selection source-owned through two complementary mechanisms rather than
+name-based skip lists in `flake.nix` or downstream package recipes:
 
-```rust
-#[cfg_attr(
-    rcp_nix_sandbox,
-    ignore = "Nix sandbox cannot write POSIX ACL xattrs"
-)]
-#[test]
-```
+1. **Unavailable sandbox prerequisites (`rcp_nix_sandbox`)**: Builds through this repository's flake
+   set `rcp_nix_sandbox`; ordinary Cargo and nextest runs do not. Put an individual skip immediately
+   before its existing test attribute, and name the exact unavailable prerequisite:
 
-Use a whole-target gate only when every test in that target has the same prerequisite. The flake
-sets this cfg and `--test-threads=1`; it does not select tests by name.
+   ```rust
+   #[cfg_attr(
+       rcp_nix_sandbox,
+       ignore = "Nix sandbox cannot write POSIX ACL xattrs"
+   )]
+   #[test]
+   ```
+
+   Use a whole-target `#![cfg(not(rcp_nix_sandbox))]` gate only when every test in that target
+   shares the same unavailable prerequisite.
+
+2. **Packaging build budget (Cargo `required-features`)**: Separate from sandbox capability skips,
+   heavy or harness-only upstream suites are gated in `Cargo.toml` so Nix and downstream packaging
+   builds can omit compiling and linking them without changing production binaries:
+   - Default `extended-tests` feature: gates deterministic network simulations (`turmoil_framing`,
+     `turmoil_protocol`, `turmoil_three_host`), multi-filesystem harnesses (`filesystem_semantics`,
+     `rcp_test_fuse`), and whole-target sandbox-excluded suites (`remote_tests`,
+     `rlink/tests/acls`). Ordinary `cargo test`, `just test`, `just test-release`, and upstream CI
+     run all of these by default; Nix package builds set `buildNoDefaultFeatures = true` to omit
+     them while still running core unit, library, and CLI tests.
+   - Opt-in `docker-tests` feature: gates the seven `docker_*` integration binaries so ordinary
+     `cargo test`, `just test`, and downstream builds never compile or link them (enabled by
+     `just docker-*`, `just lint`, and `just msrv`).
 
 The flake passes the same matching `target.'cfg(all())'.rustflags` Cargo configuration to its build
 and check phases. Cargo joins that entry with exact-target flags supplied by the Rust package hooks,
@@ -179,18 +195,12 @@ library source locations without retaining the compiler as a runtime dependency.
 reject that dependency. The native ABI smoke test exercises generic standard library code through
 the same flags and dependency guard while retaining its required musl runtime libraries.
 
-Nix checks use the release profile with check-command-only `profile.release.lto=false`,
-`profile.release.opt-level=1`, and `profile.release.debug=0` overrides, plus
-`buildNoDefaultFeatures = true` to omit heavy/harness-only suites gated behind the default
-`extended-tests` Cargo feature (`turmoil_*`, `filesystem_semantics`, `remote_tests`,
-`rlink/tests/acls`, and `rcp_test_fuse`) without maintaining name-based skip lists. Docker
-integration tests are additionally gated behind the opt-in `docker-tests` feature so ordinary
-`cargo test`, `just test`, and downstream builds never compile or link those seven binaries (they
-are enabled by `just docker-*`, `just lint`, and `just msrv`). The package build still uses the
-unchanged release profile and produces identical production binaries; the Nix install hook saves its
-artifacts before checks run, so installed binaries retain full `-O3`, debuginfo, and cross-crate
-thin LTO. Ordinary `just test-release` CI continues to exercise that full LTO configuration. Test
-selection and serial execution for the remaining suites are unchanged.
+Nix checks run serially (`--test-threads=1`) under the release profile with check-command-only
+`profile.release.lto=false`, `profile.release.opt-level=1`, and `profile.release.debug=0` overrides.
+The package build still uses the unchanged release profile and produces identical production
+binaries; the Nix install hook saves its artifacts before checks run, so installed binaries retain
+full `-O3`, debuginfo, and cross-crate thin LTO. Ordinary `just test-release` CI continues to
+exercise that full LTO configuration along with the `extended-tests` suites.
 
 This is a contract of the repository flake, not a claim that every downstream package recipe has
 adopted it. Downstream packagers opt in by carrying the same cfg and build/check configuration.
