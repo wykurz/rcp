@@ -75,6 +75,7 @@ API documentation for the command-line tools is available on docs.rs:
 - [Release source identity](docs/release-identity.md) - Pinned release sources, reruns and
   protection boundaries
 - [Benchmarking](docs/benchmarking.md) - Copy performance measurements, CI and historical trends
+- [Scoped Timings](docs/scoped_timings.md) - What each timing scope of `--timings` measures
 - [Reports](https://www.wykurz.org/rcp/reports/) ([repository index](docs/reports/README.md)) -
   Performance results and supporting measurement evidence
 - [TOCTTOU Vulnerabilities](docs/tocttou.md) - TOCTTOU threat model and fd-based hardening
@@ -1226,8 +1227,7 @@ Cancellation while waiting for a worker interrupts `wait_worker` and produces no
 Once work starts, `execute` follows the worker through completion even if its async waiter is
 cancelled. Cancelling an async metadata future interrupts its execution scope. A returned error
 finishes the execution scope; unwinding interrupts it. These scopes measure elapsed time, not
-individual syscall latency. See
-[remote timings](docs/remote_protocol.md#15-scoped-performance-timings) for source traversal and
+individual syscall latency. See [scoped timings](docs/scoped_timings.md) for source traversal and
 receiver scope boundaries.
 
 Detailed collection adds work at worker startup inside the congestion probe interval. Execution
