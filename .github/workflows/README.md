@@ -87,8 +87,9 @@ that target another feature branch:
   required lint job
 - **documentation**: Builds documentation with strict warnings
 - **test**: Runs the full test suite using cargo-nextest
-- **Btrfs**: The debug job reruns the common library and the remote discovery listing regression on
-  a temporary Btrfs filesystem, with tests running as the ordinary runner user
+- **POSIX filesystem matrix**: The debug job reruns capability-matched suites across disposable
+  Btrfs (with subvolumes), XFS, ext4 (`noacl`), `tmpfs`, `overlayfs`, nonseekable FUSE, NFSv3, and
+  NFSv4.2 mounts, with tests running as the ordinary runner user
 
 Documentation-only pull requests and verified workspace-version bumps use lightweight validation.
 This includes both PRs opened by `just release`; eligibility depends on the complete Git diff, not
@@ -107,8 +108,8 @@ the branch name, author or label. There are no labels or per-release exemptions 
 
 Markdown formatting, report rendering/link/hash checks, release source identity regressions, package
 metadata checks and lightweight policy/helper tests still run in the required
-`validate / lint-and-docs` job. Rust compilation, Clippy, rustdoc, MSRV, debug/release/Btrfs tests,
-Docker tests and Nix validation are skipped for these PRs. The reporting checks install only their
+`validate / lint-and-docs` job. Rust compilation, Clippy, rustdoc, MSRV, debug/release/filesystem
+tests, Docker tests and Nix validation are skipped for these PRs. The reporting checks install only
 reporting dependencies; the AWS SDK and offline AWS tests remain part of full validation.
 
 The workflow still starts and retains all existing required check names: a conditional job skip

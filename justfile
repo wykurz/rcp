@@ -44,8 +44,8 @@ lint: workflow-lint-test lint-workflows _lint-build _lint-targets
     just report-check
     @echo "🔍 Testing the Depot CI helper..."
     ./scripts/test-depot-ci.sh
-    @echo "🔍 Testing the Btrfs mount helper..."
-    python3 scripts/test-with-btrfs.py
+    @echo "🔍 Testing the filesystem mount helper..."
+    python3 scripts/test-with-fs.py
     @echo "🔍 Testing the Docker helper..."
     ./scripts/test-docker-helpers.sh
     @echo "🔍 Testing the error logging linter..."
@@ -109,10 +109,17 @@ fmt:
 test *ARGS:
     ./scripts/cargo-host.sh nextest run "$@"
 
-# Run directory-sensitive suites on a temporary Btrfs filesystem (passwordless sudo required)
+# Run filesystem-semantics and targeted suites on a disposable mounted POSIX filesystem
+test-fs PROFILE *ARGS:
+    ./scripts/run-fs-tests.sh "$@"
+
+# Run the full multi-filesystem POSIX matrix (btrfs, xfs, ext4-noacl, tmpfs, overlayfs, fuse, nfs3, nfs42)
+test-fs-all *ARGS:
+    ./scripts/run-fs-tests.sh --all "$@"
+
+# Run directory-sensitive and filesystem suites on a temporary Btrfs filesystem (passwordless sudo required)
 test-btrfs *ARGS:
-    ./scripts/with-btrfs.sh ./scripts/cargo-host.sh nextest run -p rcp-tools-common -p rcp-tools-rcp --lib --no-tests=fail -E 'package(=rcp-tools-common)' "$@"
-    ./scripts/with-btrfs.sh ./scripts/cargo-host.sh nextest run -p rcp-tools-common -p rcp-tools-rcp --lib --no-tests=fail -E 'package(=rcp-tools-rcp) & test(discovery_sees_file_replaced_after_cursor_open)' "$@"
+    ./scripts/run-fs-tests.sh btrfs "$@"
 
 # exercise release-tag identity and workflow propagation without publishing anything
 release-ref-test:
