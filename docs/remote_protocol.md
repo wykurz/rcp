@@ -176,74 +176,49 @@ connections; Master ↔ rcpd control and tracing remain protected by SSH.
 
 **SSH Data Transport (`--remote-transport=ssh|auto`):**
 
-Direct TCP (`--remote-transport=tcp`) remains the default. When `--remote-transport=ssh` or `auto`
-is selected, data never relays through the master host in 3-host topologies:
+Direct TCP (`--remote-transport=tcp`) remains the default. With `ssh`, and with `auto` after its
+fallback, the source ↔ destination connections run through SSH port forwards. They never relay
+through the master host in a 3-host copy. Who opens the forwards depends on the topology:
 
-- **Same-host (`host:/a host:/b`, shared session or verified co-located peers)**: Direct loopback
-  (`127.0.0.1`, or `::1` under `AddressFamily inet6` in `ssh` mode), no SSH data tunnels, and no
-  slow-path warning. Identical `(user, host, port)` reuses one SSH master session, establishing
-  co-location directly. When two independently opened remote sessions resolve via `ssh -G` to the
-  same effective `(hostname, port)` and proxy route, master probes both sessions and verifies
-  `PeerIdentity::matches` before taking the same-host shortcut (and disables destination agent
-  forwarding once confirmed); mismatched or unverified peers stay 3-host so load-balanced aliases
-  that land on different backend nodes never take the same-host shortcut.
-- **Download (`remote:/src /local/dst`)**: Master probes `source sshd`'s live `SSH_CONNECTION`
-  endpoint and binds `source rcpd` to the forwarding server's actual loopback family (falling back
-  to client SSH config only if the probe is unavailable), independently of the local client's
-  `AddressFamily`. It then opens `1..=K` parallel `-L` local port forwards over OpenSSH mux v4
-  (`MUX_C_OPEN_FWD`) on the client's configured loopback family (`127.0.0.1` or `::1`, with fallback
-  under `AddressFamily any`) to the source host's `tunnel_target_ip`, reusing the prepared source
-  SSH session as tunnel #1 and spawning up to `K - 1` independent `ssh -M -N` sessions (attempting
-  node pinning via `ssh_node_endpoint` and verifying `PeerIdentity` before advertising each extra
-  port, degrading gracefully down to `1`).
-- **Upload (`/local/src remote:/dst`)**: Local `source rcpd` binds the client's loopback family
-  (since the local `ssh` client dials it), while master probes `destination sshd`'s live
-  `SSH_CONNECTION` endpoint and opens `1..=K` parallel `-R` remote port forwards (`<loopback>:0`,
-  receiving `MUX_S_REMOTE_PORT`, cancelled via `MUX_C_CLOSE_FWD` with original listen port `0`),
-  preferring the forwarding server's ingress loopback family and trying the alternate literal
-  loopback once if the server rejects it (for example under `PermitListen 127.0.0.1:*` on an IPv6
-  session), reusing the prepared destination SSH session as tunnel #1 and verifying `PeerIdentity`
-  on extra tunnels `2..=K`.
-- **3-Host (`host1:/src host2:/dst`, distinct or unverified remote peers)**: Master resolves
-  `host1`'s effective `(user, hostname, port)` locally with `ssh -G` and passes it (together with
-  `dest_root`, `source_peer`, and `source_node_endpoint`) in `DestinationTransport::DirectSsh` or
-  `DestinationTransport::AutoDirectSsh`, and passes `--ssh-tunnels=<K>` to destination `rcpd` so
-  `RemoteResources` reserves and caps local SSH tunnel handles within `RLIMIT_NOFILE`. The
-  destination daemon on `host2` opens `1..=K_admitted` parallel `-L` tunnels directly to `host1`
-  (trying `source_node_endpoint` first when reachable, requiring positive `PeerIdentity`
-  verification on tunnel #1 — failing closed with an actionable routing error on mismatch or probe
-  failure, while allowing SSH port translation when Linux `boot_id`, `net_ns`, and `hostname` all
-  match — and verifying extra tunnels `2..=K_admitted` before advertising their ports).
-- **Automatic fallback (`--remote-transport=auto`)**: Destination first probes direct TCP to
-  `source_control_addr` using `--remote-direct-probe-timeout-sec` (capped at
-  `--remote-copy-conn-timeout-sec`). If TCP connect succeeds, that socket becomes the control
-  connection with zero extra round trips and the transfer commits to direct TCP (it does not fall
-  back to SSH later if a firewall permits the control port while blocking `source_data_addrs`; such
-  asymmetric firewalls require `--remote-transport=ssh` or `--port-ranges` covering both listeners).
-  If the control probe fails before connecting, destination either requests master-managed tunnels
-  (`DirectConnectFailed` → `SshFallbackEndpoints`) for download and upload, or opens direct
-  `host2 → host1` tunnels for 3-host copies.
-- **Dry-run (`--dry-run`)**: Only forwards the control port over tunnel #1 (`K = 1`); no data
-  forwards or extra SSH connections are opened. Source sends `SourceMessage::DryRunReady`
-  immediately after accepting the control stream and before starting traversal so plaintext
-  (`--no-encryption`) destinations distinguish an active preview (`peer_connected = true`) from an
-  SSH forward denied before reaching source (`peer_connected = false`).
-- **Notice and stream security**: Any non-same-host transfer over SSH emits a default-visible
-  `rcp::notice` warning reporting the active tunnel count (and direct-TCP error reason on `auto`
-  fallback). When `--ssh-tunnels` is omitted, `K` defaults to `min(E, 16)` (matching the CPU-derived
-  remote copy concurrency up to 16); an explicit `--ssh-tunnels=N` overrides that default cap (still
-  bounded by `E`). Instead of double-encrypting with TLS inside SSH, SSH-tunneled streams (both
-  explicit `--remote-transport=ssh` and `--remote-transport=auto` after SSH fallback) authenticate
-  each control and data connection with a 1-RTT loopback-only mutual HMAC-SHA256 challenge-response
-  keyed by a fresh per-session 256-bit `SshAuthSecret` distributed in `MasterHello::peer_auth`,
-  followed by raw protocol frames encrypted on the wire by SSH. In `auto` mode, `source` requires a
-  loopback peer IP (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/104`) to accept SSH HMAC
-  auth so network peers can never downgrade off direct-TCP mTLS 1.3, and locks the control stream's
-  resolved mode for the entire data pool (when `--remote-transport=auto` is combined with an
-  explicit non-loopback `--bind-ip`, both direct TCP and SSH fallback stay on mTLS 1.3 because
-  forwards dial that non-loopback address). Explicit `--remote-transport=ssh` skips daemon TLS
-  certificate generation entirely. `--no-encryption` still disables both encryption and peer
-  authentication (`PeerAuth::None`).
+- **Same host** (`host:/a host:/b`): nobody. The daemons connect over loopback. Two operands that
+  name the host differently take this path only after the master has verified that both sessions
+  reach the same machine (`PeerIdentity`); otherwise the copy is treated as 3-host.
+- **Download** (`remote:/src /local/dst`): the master opens local (`-L`) forwards over SSH to the
+  source host.
+- **Upload** (`/local/src remote:/dst`): the master opens remote (`-R`) forwards over SSH to the
+  destination host.
+- **3-host** (`host1:/src host2:/dst`): the destination daemon opens local forwards directly to the
+  source host. The master resolves the source's SSH target and passes it in
+  `DestinationTransport::DirectSsh` or `DestinationTransport::AutoDirectSsh`.
+
+Between one and K forwards carry the traffic (`--ssh-tunnels`, by default `min(E, 16)`): the first
+carries the control connection, and the data connections are striped across all of them. A forward
+that is opened over an SSH connection of its own is used only after the machine at its far end has
+been verified to be the one that runs the daemon, so a load-balanced host name cannot lead a
+connection to another machine. In a 3-host copy that holds for the first forward too: a mismatch
+there, or a check that cannot be made, fails the copy with a routing error. An extra forward that
+cannot be verified is left out.
+
+**Automatic fallback (`--remote-transport=auto`).** The destination first tries direct TCP to
+`source_control_addr`, for at most `--remote-direct-probe-timeout-sec`. If the connection succeeds
+it becomes the control connection and the transfer stays on direct TCP, also when the data port then
+proves unreachable. If it fails, the destination of a download or an upload reports
+`DirectConnectFailed`, and the master opens the forwards and answers with `SshFallbackEndpoints`;
+the destination of a 3-host copy opens its own forwards to the source host.
+
+**Dry run.** Only the control port is forwarded. The source sends `SourceMessage::DryRunReady` as
+soon as it has accepted the control stream, so that a destination without encryption can tell an
+active preview from a forward that was refused before it reached the source.
+
+**Stream security.** Connections through SSH forwards are not encrypted a second time. Each is
+authenticated by a mutual HMAC-SHA256 challenge, keyed by a per-session secret that the master
+distributes in `MasterHello::peer_auth` (§1.4). Two cases differ. With `--no-encryption` these
+connections have neither encryption nor authentication of their own (`PeerAuth::None`). With `auto`
+and an explicit `--bind-ip` that is not a loopback address, the forwards dial that address, so the
+source does not see a loopback peer, and the connections stay on mutual TLS whether they are direct
+or forwarded. In `auto` mode the source accepts the HMAC authentication only from a loopback peer,
+so a network peer can never move a connection off mutual TLS, and the mode of the control stream
+holds for every data connection of the session.
 
 **Connection Establishment Order:**
 
