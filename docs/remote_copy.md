@@ -201,9 +201,8 @@ The `--auto-deploy-rcpd` flag enables automatic transfer and installation of rcp
 1. **Find local rcpd binary**:
    - Check same directory as rcp with a bounded `--protocol-version` probe
    - Use the local shell's POSIX `command -v rcpd` for the PATH candidate
-   - Fall back to later candidates when an earlier candidate is missing, unusable, or incompatible;
-     a timed-out probe has its pipes closed, receives a kill request, and is queued to the
-     invocation cleanup supervisor for reaping while discovery continues
+   - Fall back to later candidates when an earlier candidate is missing, unusable, incompatible, or
+     does not answer within two seconds
 
 2. **Transfer binary to a temp file**:
    - Read local rcpd binary
@@ -217,24 +216,14 @@ The `--auto-deploy-rcpd` flag enables automatic transfer and installation of rcp
    - Re-run a bounded `--protocol-version` probe on the published remote path before spawning it
    - Clean up old versions (keeps last 3)
 
-For distinct hosts, the first preparation failure cancels its peer while preserving the first real
-error. Every read-only remote bootstrap command — HOME lookup, executable checks, PATH discovery,
-and version probes — uses the configured remote bootstrap deadline and aborts its local SSH channel
-on expiry. The timeout is applied independently to each stage. Remote cache cleanup uses the same
-bounded helper. Binary deployment uses it for command setup, readiness, and each payload-write idle
-period, but not as a wall-clock limit on transmitting the binary; post-EOF verification gets at
-least 60 seconds. Local version probes use their separate fixed two-second deadline. Peer
-cancellation interrupts either candidate probe and uses the same pipe-close, kill, and reap path as
-its timeout; cancellation is returned rather than treated as a rejected candidate. Once termination
-is requested, the prestarted invocation cleanup supervisor owns process reaping; it does not depend
-on a Tokio task surviving runtime shutdown.
+Each step has its own time limit; [Timeout Configuration](#timeout-configuration) lists them and
+says which flag sets each. For the transfer itself the limit bounds a write that makes no progress,
+not the whole transfer, so a large binary over a slow link is not a failure. When the two hosts of a
+copy are prepared at the same time and one fails, rcp stops preparing the other and reports the
+first error.
 
-Cancellation during staging closes stdin and gives the local SSH-channel task a bounded grace to
-drain the transaction pipes and wait for the child. If it remains blocked, the task is aborted and
-joined before preparation returns. Disconnecting SSH does not guarantee that the remote shell has
-exited, so that shell installs its `EXIT` cleanup trap before creating the temp file. The writer
-itself removes the path after cancellation, transfer failure, checksum mismatch, or handled
-termination. A unique dotfile surviving an unhandled remote termination is inert and never reused.
+If the connection is lost in the middle, the remote shell removes its temp file. A remote shell that
+is killed outright can leave a hidden temp file behind; it is never reused.
 
 ### Transfer Mechanism
 
@@ -262,8 +251,7 @@ mv -fT ~/.cache/rcp/bin/.rcpd-{version}.tmp.{unique} ~/.cache/rcp/bin/rcpd-{vers
 ```
 
 The master waits for `RCP_DEPLOY_READY` before writing the payload. The marker is emitted only after
-the cleanup traps are installed, the cache directory exists, and the private staging file is open;
-startup stdout preamble and stderr are bounded and retained for diagnostics.
+the cleanup traps are installed, the cache directory exists, and the private staging file is open.
 
 Automatic deployment targets Linux and relies on the GNU/BusyBox forms of `base64 -d`, `sha256sum`,
 and `mv -T`. The `-T` publication guard makes an existing directory at the final cache path fail
@@ -278,10 +266,8 @@ closed instead of receiving the staged file as a child.
 
 ### Atomicity and Safety
 
-**Unique temporary files**: Each deployment writes to `.rcpd-{version}.tmp.{pid}-{random}`. The
-unique part is generated locally and **must not** be a shell expansion such as `$$`: every path sent
-to the remote shell is single-quoted, so `$$` would be taken literally and every deployment would
-collide on one file.
+**Unique temporary files**: Each deployment writes to `.rcpd-{version}.tmp.{pid}-{random}`, a name
+that no other deployment shares.
 
 **Verify before publish**: the checksum is taken on the temp file, so a corrupt or truncated
 transfer is never reachable under the name other processes execute.
@@ -350,21 +336,18 @@ Please try again or check network connectivity.
 1. **Master prepares rcpd via SSH**
    - Source and destination preparation may run concurrently on distinct hosts
    - Equal SSH endpoint settings share one preparation, discovery, and optional deployment
-   - On a distinct-host failure, the first endpoint error cancels its peer; bounded foreground grace
-     prevents a blocked peer from hiding that error, while remote bootstrap tasks close their local
-     SSH channels before returning
+   - On a distinct-host failure, the first endpoint error stops the preparation of the other host
+     and is the error reported
 
 2. **Master starts source rcpd over SSH**
-   - The configured remote bootstrap timeout bounds both SSH exec-channel creation and the first
-     readiness record
-   - Source emits `RCP_READY <fingerprint|-> <F> <E>` as its first stderr record and switches
-     `stdin`/`stdout` to binary framed protocol I/O
-   - Master immediately starts the source stdout demux and stdin heartbeat tasks
+   - `--remote-copy-conn-timeout-sec` bounds the start of the daemon and the wait for its readiness
+     record
+   - Source emits `RCP_READY <fingerprint|-> <F> <E>` as its first stderr record; from then on its
+     `stdin` and `stdout` carry the protocol
 
 3. **Master starts destination rcpd over SSH**
    - Automatic policy uses the source-selected `F`; explicit policy retains master authority
-   - Destination readiness must report the same `F`, `E`, and encryption mode, after which the
-     master starts the destination stdout demux and stdin heartbeat tasks
+   - Destination readiness must report the same `F`, `E`, and encryption mode
 
 4. **Source waits for Destination**
    - Source starts TCP listeners (control + data ports)
@@ -397,10 +380,9 @@ connection.
 
 **Scenario**: SSH fails (host unreachable, auth failure)
 
-**Handling**: SSH library returns the endpoint error. For a distinct-host copy the master cancels
-peer preparation, gives its currently owned work a bounded grace, and then displays the original
-error. A cancelled SSH connect terminates the retained foreground multiplex master, and successful
-session teardown uses the same off-runtime ownership path.
+**Handling**: rcp reports the error of the host that failed. In a copy between two hosts it stops
+preparing the other host and reports the first error. An `ssh` process that was still connecting is
+ended.
 
 #### rcpd Binary Not Found
 
@@ -446,26 +428,26 @@ failed to connect to <addr>
 
 ### Timeout Configuration
 
-| Timeout                      | Default                             | Configuration                             |
-| ---------------------------- | ----------------------------------- | ----------------------------------------- |
-| SSH session setup            | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Remote binary discovery      | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Tilde HOME lookup            | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Remote version probe         | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Local deployment read        | 60s with `--auto-deploy-rcpd`       | `--remote-copy-conn-timeout-sec`          |
-| Deployment setup/readiness   | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Deployment write idle        | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Deployment verification      | At least 60s                        | `--remote-copy-conn-timeout-sec`          |
-| Old-version cleanup          | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| rcpd SSH exec/readiness      | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Direct-TCP `auto` probe      | 3s (capped at conn timeout)         | `--remote-direct-probe-timeout-sec`       |
-| Destination → Source         | 15s (60s with `--auto-deploy-rcpd`) | `--remote-copy-conn-timeout-sec`          |
-| Source accept (`ssh`/`auto`) | Widened by probe/tunnel budget      | `MasterHello::Source::accept_timeout_sec` |
-| Dead-peer detection          | 120s (0 disables)                   | `--remote-keepalive-sec`                  |
+| Timeout                      | Default                                      | Configuration                       |
+| ---------------------------- | -------------------------------------------- | ----------------------------------- |
+| SSH session setup            | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Remote binary discovery      | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Tilde HOME lookup            | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Remote version probe         | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Local rcpd version probe     | 2s                                           | Fixed                               |
+| Local deployment read        | 60s with `--auto-deploy-rcpd`                | `--remote-copy-conn-timeout-sec`    |
+| Deployment setup/readiness   | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Deployment write idle        | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Deployment verification      | At least 60s                                 | `--remote-copy-conn-timeout-sec`    |
+| Old-version cleanup          | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| rcpd SSH exec/readiness      | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Direct-TCP `auto` probe      | 3s (capped at conn timeout)                  | `--remote-direct-probe-timeout-sec` |
+| Destination → Source         | 15s (60s with `--auto-deploy-rcpd`)          | `--remote-copy-conn-timeout-sec`    |
+| Source accept (`ssh`/`auto`) | 2 × conn timeout, plus the probe with `auto` | Derived from the two above          |
+| Dead-peer detection          | 120s (0 disables)                            | `--remote-keepalive-sec`            |
 
-Old-version cleanup is idempotent, best-effort cache hygiene. When its deadline expires, the master
-closes its local SSH channel instead of delaying bootstrap indefinitely; an already-started remote
-cleanup command may finish independently.
+Old-version cleanup is best-effort cache hygiene. When its deadline expires rcp goes on without
+waiting for it; a cleanup command that has already started on the remote host may still finish.
 
 Dead-peer detection covers Master↔rcpd SSH sessions (via OpenSSH `ServerAlive` probes and periodic
 `stdin` heartbeats), idle Source↔Destination TCP connections everywhere, and unacknowledged data on
@@ -527,18 +509,15 @@ Key behavior:
   copy as a 3-host transfer while keeping each daemon's credentials.
 - **Zero master relay in 3-host copies** (`host1:/src host2:/dst`): `rcp` resolves `host1`'s
   effective SSH target locally via `ssh -G` and has destination `rcpd` on `host2` open `-L` tunnels
-  directly to `host1`, attempting to pin directly to the specific node running `source rcpd`
-  (`SSH_CONNECTION`) and requiring positive peer verification before advertising tunnel ports. On
-  load-balanced SSH hostnames where the destination cannot reach or verify the specific source node
-  directly, `rcp` fails closed with an explicit routing error instead of silently connecting to the
-  wrong backend. If `host2` cannot authenticate to `host1`, configure keys between them, pass
-  `--ssh-forward-agent` (or enable `ForwardAgent` for `host2` in `~/.ssh/config`), open
-  `--port-ranges` for direct TCP, or run `rcp` from `host1` or `host2`. When agent forwarding is
-  enabled or configured for the destination, `rcp` never upgrades `ask` to `accept-new` and
-  authenticates the destination first under the user's unmodified `StrictHostKeyChecking` policy —
-  before any source SSH connection can update `known_hosts` (even across routes sharing a
-  `HostKeyAlias`) — and retains that verified master session for destination `~` home expansion
-  (with agent forwarding disabled) and `rcpd` setup.
+  directly to `host1`. It tries the specific node that runs the source daemon first and verifies the
+  machine it reaches before any tunnel is used. On load-balanced SSH hostnames where the destination
+  cannot reach or verify the specific source node directly, `rcp` fails closed with an explicit
+  routing error instead of silently connecting to the wrong backend. If `host2` cannot authenticate
+  to `host1`, configure keys between them, pass `--ssh-forward-agent` (or enable `ForwardAgent` for
+  `host2` in `~/.ssh/config`), open `--port-ranges` for direct TCP, or run `rcp` from `host1` or
+  `host2`. With agent forwarding the destination is authenticated first and under your unmodified
+  `StrictHostKeyChecking` policy; see
+  [SSH host-key verification](security.md#ssh-host-key-verification).
 - **SSH host-key verification**: `rcp` never passes `StrictHostKeyChecking=no`. Explicit
   `StrictHostKeyChecking` settings in `~/.ssh/config` (`yes`, `accept-new`, `no`) are honored
   untouched. When `~/.ssh/config` leaves OpenSSH's default `ask` (which cannot prompt under
@@ -670,12 +649,11 @@ The source selects automatic `F` as `max(std::thread::available_parallelism(), 4
 destination adopts its reported `F/E`; explicit `F` remains master-authoritative. Configured pending
 capacity P is `E × --pending-writes-multiplier`. Negotiated directory headroom can reduce source
 scans W and pending work to Q; see
-[resource admission](remote_protocol.md#78-backpressure-and-task-ownership). Values for `E` or that
-product above Tokio's semaphore maximum are rejected rather than reaching semaphore construction.
+[resource admission](remote_protocol.md#78-backpressure-and-task-ownership). Values of `E` or of
+that product that are too large to be used are rejected.
 
-Explicit limits can be checked before remote `~` expansion. For automatic limits, the master
-validates the configured connection upper bound before remote side effects; the source resolves and
-validates the actual capacity before its readiness record and before destination spawn. Each
+A limit that cannot be honoured is refused before the copy starts: an explicit one before rcp
+contacts a remote host, an automatic one by the source before the destination is started. Each
 endpoint attempts to raise its soft descriptor limit to the inherited hard limit before runtime and
 admission setup, leaving the hard limit unchanged. A failed raise warns with its operating-system
 cause and admission uses the original soft limit. The remote hard limit comes from the affected
@@ -685,11 +663,9 @@ becomes the endpoint's sole admission ceiling and produces a default-visible not
 unlimited admission fails instead. An effective zero soft limit fails closed for every policy. A
 file limit reduced by the connection ceiling, an explicitly requested connection ceiling reduced by
 `F`, or an explicit descriptor clamp produces a default-visible notice naming requested and
-effective values. The ordinary automatic/default intersection remains quiet. Profiling and
-Tokio-console artifact announcements likewise use the tracing notice target and reach master output
-only after the daemon readiness handshake. Pre-tracing configuration refusals use the same
-`RCP_ERROR` startup record; otherwise captured startup stdout and stderr are attached to handshake
-errors.
+effective values. The ordinary automatic/default intersection remains quiet. Announcements of
+profiling and Tokio-console output are notices as well and appear once the daemon is ready. A daemon
+that refuses to start says why, and what it printed is part of the error.
 
 ### Network Profiles
 
@@ -719,7 +695,7 @@ leaves a data connection with less than the profile's size logs a warning (visib
 
 ### Shell Injection Prevention
 
-- All paths passed to shell commands are escaped using `shell_escape()`
+- All paths passed to remote shell commands are shell-escaped
 - Version checking uses direct binary execution (no shell)
 - Hostnames are shell-escaped in suggested commands
 
