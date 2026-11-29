@@ -4,7 +4,9 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -734,11 +736,16 @@ class StorageImageTests(unittest.TestCase):
                 mock.patch.object(storage_check.subprocess, "run", side_effect=probe if isinstance(
                     probe, Exception) else None, return_value=mock.Mock(returncode=probe)) as run, \
                 mock.patch.object(storage_check, "teardown", return_value=list(left)) as teardown:
+            mask = os.umask(0)
+            os.umask(mask)
             try:
                 storage_check.main()
                 failure = None
             except SystemExit as error:
                 failure = str(error)
+            finally:
+                # the check takes the mask of a worker's supervisor for its own process
+                os.umask(mask)
             return failure, printed.getvalue(), dict(nfs=prepare_nfs, memory=prepare_memory, run=run,
                                                      teardown=teardown, chown=chown, data=storage_check.DATA)
 
@@ -755,6 +762,25 @@ class StorageImageTests(unittest.TestCase):
         self.assertEqual(calls["memory"].call_args.args[2:], (123, 456, worker.execute))
         self.assertEqual(calls["run"].call_args.args[0], storage_check.command(data))
         self.assertEqual(calls["teardown"].call_count, 1)
+
+    def test_the_account_can_reach_its_roots_when_the_build_has_a_private_umask(self):
+        modes = {}
+
+        def nfs(data, state, budget, execute):
+            modes.update({path.name: stat.S_IMODE(path.stat().st_mode)
+                          for path in (data, data / "source", data / "destination")})
+            return dict(version="4.2", round_trip_seconds=0.00512)
+
+        # an image build runs its guest script, and with it this check, under umask 077 (ami-guest.sh)
+        before = os.umask(0o077)
+        try:
+            failure, _, _ = self.run_check(nfs=nfs)
+        finally:
+            os.umask(before)
+        self.assertIsNone(failure)
+        # as a worker's supervisor makes them under the mask of its unit: the benchmark account passes
+        # the data directory on its way to every root
+        self.assertEqual(modes, dict(data=0o755, source=0o755, destination=0o755))
 
     def test_a_failure_fails_the_build_and_everything_is_still_taken_down(self):
         refused = subprocess.CalledProcessError(1, ["modprobe", "--all", "sch_netem"])

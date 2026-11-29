@@ -1,9 +1,10 @@
 """Image-build check: the image can serve benchmark cells on NFS mounts and on roots in memory.
 
 Run as root by install-worker.sh once the harness is installed, never on a worker. It prepares
-both kinds of storage as a worker's supervisor does (other_storage.py), on two directories that
-stand in for the arrays; writes, links, reads and removes a file through every mount as the
-benchmark account under the sandbox of the measurement unit; and takes everything down again.
+both kinds of storage as a worker's supervisor does (other_storage.py), under the supervisor's
+file mask, on two directories that stand in for the arrays; writes, links, reads and removes a
+file through every mount as the benchmark account under the sandbox of the measurement unit; and
+takes everything down again.
 An image that cannot do this fails its build here, instead of at the first paid run: a kernel
 without the delay or the server, a packaged unit that still starts by itself, a mount the
 sandbox cannot reach.
@@ -22,6 +23,10 @@ from .large_storage import SIDES
 
 UNIT = "rcp-storage-check"
 SECONDS = 180
+# the file mask of a worker's supervisor: systemd gives it to the unit the supervisor runs in. An
+# image build has a private one (ami-guest.sh), and a data directory made under that keeps the
+# benchmark account from every root in it
+SUPERVISOR_UMASK = 0o022
 # on the image's own filesystem, which is exported as an array is on a worker
 DATA = Path("/var/lib/rcp-storage-check")
 STATE = Path("/run/rcp-storage-check")
@@ -87,6 +92,7 @@ def teardown(data, state, budget, execute, *, kernel=other_storage.Kernel()):
 def main():
     if os.geteuid() != 0:
         raise SystemExit("the storage image check requires root")
+    os.umask(SUPERVISOR_UMASK)
     account = pwd.getpwnam("rcp-benchmark")
     budget = Budget(datetime.now(timezone.utc) + timedelta(seconds=2 * SECONDS + 2 * RESERVE))
     problem = nfs = None
