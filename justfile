@@ -17,7 +17,7 @@ _lint-build:
     @echo "🔍 Checking markdown formatting..."
     ./scripts/check-doc-format.sh
     @echo "🔍 Running clippy..."
-    ./scripts/cargo-host.sh clippy --workspace --all-targets -- -D warnings
+    ./scripts/cargo-host.sh clippy --workspace --all-targets --all-features -- -D warnings
 
 # Run non-realizing target checks when Nix is available, while retaining the documented non-Nix
 # lint path.
@@ -352,7 +352,7 @@ docker-logs-once:
 # Run Docker tests (requires containers already running)
 docker-test-only *ARGS:
     @echo "🧪 Running Docker multi-host tests..."
-    ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test 'docker_*' --profile docker --run-ignored only "$@"
+    ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --features docker-tests --test 'docker_*' --profile docker --run-ignored only "$@"
 
 # Run Docker tests with full lifecycle (setup -> test -> cleanup)
 docker-test:
@@ -388,7 +388,7 @@ docker-verify-caps:
 # Run chaos tests only (requires containers already running)
 docker-chaos-test-only: docker-verify-caps
     @echo "🌪️  Running chaos tests..."
-    ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test 'docker_*' --profile docker --run-ignored only -E 'test(~chaos)'
+    ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --features docker-tests --test 'docker_*' --profile docker --run-ignored only -E 'test(~chaos)'
 
 # Run chaos tests with full lifecycle
 docker-chaos-test:

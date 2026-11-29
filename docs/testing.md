@@ -179,12 +179,18 @@ library source locations without retaining the compiler as a runtime dependency.
 reject that dependency. The native ABI smoke test exercises generic standard library code through
 the same flags and dependency guard while retaining its required musl runtime libraries.
 
-Nix checks use the release profile with a check-command-only `profile.release.lto=false` override.
-This avoids repeating cross-crate LTO for every test executable while retaining release
-optimization, debug information, and local thin LTO. The package build still uses the unchanged
-release profile; the Nix install hook saves its artifacts before checks run, so installed binaries
-retain cross-crate thin LTO. Ordinary `just test-release` CI continues to exercise that LTO
-configuration. Test selection and serial execution are unchanged.
+Nix checks use the release profile with check-command-only `profile.release.lto=false`,
+`profile.release.opt-level=1`, and `profile.release.debug=0` overrides, plus
+`buildNoDefaultFeatures = true` to omit heavy/harness-only suites gated behind the default
+`extended-tests` Cargo feature (`turmoil_*`, `filesystem_semantics`, `remote_tests`,
+`rlink/tests/acls`, and `rcp_test_fuse`) without maintaining name-based skip lists. Docker
+integration tests are additionally gated behind the opt-in `docker-tests` feature so ordinary
+`cargo test`, `just test`, and downstream builds never compile or link those seven binaries (they
+are enabled by `just docker-*`, `just lint`, and `just msrv`). The package build still uses the
+unchanged release profile and produces identical production binaries; the Nix install hook saves its
+artifacts before checks run, so installed binaries retain full `-O3`, debuginfo, and cross-crate
+thin LTO. Ordinary `just test-release` CI continues to exercise that full LTO configuration. Test
+selection and serial execution for the remaining suites are unchanged.
 
 This is a contract of the repository flake, not a claim that every downstream package recipe has
 adopted it. Downstream packagers opt in by carrying the same cfg and build/check configuration.

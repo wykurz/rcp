@@ -1065,6 +1065,23 @@ pub(crate) async fn create_temp_dir() -> Result<TestDir> {
 }
 
 #[cfg(test)]
+pub(crate) fn backdate_tree(root: &std::path::Path, age: std::time::Duration) -> Result<()> {
+    let target = filetime::FileTime::from_system_time(std::time::SystemTime::now() - age);
+    fn visit(path: &std::path::Path, target: filetime::FileTime) -> Result<()> {
+        let md = std::fs::symlink_metadata(path)?;
+        if md.file_type().is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                visit(&entry.path(), target)?;
+            }
+        }
+        filetime::set_symlink_file_times(path, target, target)?;
+        Ok(())
+    }
+    visit(root, target)
+}
+
+#[cfg(test)]
 pub(crate) async fn setup_test_dir() -> Result<TestDir> {
     // create a temporary directory
     let tmp_dir = create_temp_dir().await?;
@@ -1095,7 +1112,8 @@ pub(crate) async fn setup_test_dir() -> Result<TestDir> {
     tokio::fs::symlink(bar_path.join("3.txt"), baz_path.join("6.txt"))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    // backdate the fixture tree so subsequent operations get strictly newer mtimes without sleeping
+    backdate_tree(&foo_path, std::time::Duration::from_secs(10))?;
     Ok(tmp_dir)
 }
 

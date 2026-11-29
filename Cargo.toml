@@ -31,8 +31,8 @@ rust-version = "1.91.1"
 # Internal library crates (use local names as keys)
 throttle = { package = "rcp-tools-throttle", version = "0.43.0", path = "throttle" }
 congestion = { package = "rcp-tools-congestion", version = "0.43.0", path = "congestion" }
-common = { package = "rcp-tools-common", version = "0.43.0", path = "common" }
-remote = { package = "rcp-tools-remote", version = "0.43.0", path = "remote" }
+common = { package = "rcp-tools-common", version = "0.43.0", path = "common", default-features = false }
+remote = { package = "rcp-tools-remote", version = "0.43.0", path = "remote", default-features = false }
 
 [workspace.lints.clippy]
 # Deny all warnings to enforce code quality
