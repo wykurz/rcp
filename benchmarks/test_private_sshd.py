@@ -448,6 +448,18 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(endpoint.reap(), 0)
         self.assertIsNone(other.poll())
 
+    def test_reap_ends_a_process_that_was_started_while_it_looked(self):
+        endpoint = self.endpoint()
+        endpoint.start()
+        # a session's shell starts its command just after the processes were listed: the first
+        # listing shows the shell alone, and the command would outlive it and keep the session open
+        listings = iter([[101], [101, 102], [101, 102]])
+        ended = []
+        with mock.patch.object(endpoint, "_marked", side_effect=lambda: next(listings)), \
+                mock.patch.object(private_sshd.os, "kill", side_effect=lambda pid, _signal: ended.append(pid)):
+            self.assertEqual(endpoint.reap(), 2)
+        self.assertEqual(ended, [101, 102])
+
     def test_reap_gives_a_process_that_is_leaving_time_to_leave(self):
         endpoint = self.endpoint()
         endpoint.start()

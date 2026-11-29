@@ -192,6 +192,10 @@ class Endpoint:
         session of its own. Left alone it would keep working during the next copy. After a
         copy that succeeded a daemon may still be on its way out: the daemons get `grace`
         seconds to exit by themselves, and only what is left then is ended.
+
+        A process can start another between the moment it is listed and the moment it is ended,
+        a shell its command for one. The processes are therefore listed again after each round,
+        until a listing shows none that was not ended: a process that was ended starts no other.
         """
         deadline = time.monotonic() + grace
         while True:
@@ -199,17 +203,24 @@ class Endpoint:
             if not running or time.monotonic() >= deadline:
                 break
             time.sleep(.05)
+        ended = set()
         count = 0
-        for pid in running:
-            try:
-                os.kill(pid, signal.SIGKILL)
-                count += 1
-            except InterruptedError:
-                raise
-            except OSError:
-                # it exited in the meantime
-                continue
-        return count
+        while True:
+            # one that was ended may still be listed until the kernel has taken it down
+            remaining = [pid for pid in running if pid not in ended]
+            if not remaining:
+                return count
+            for pid in remaining:
+                ended.add(pid)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    count += 1
+                except InterruptedError:
+                    raise
+                except OSError:
+                    # it exited in the meantime
+                    continue
+            running = self._marked()
 
     def _marked(self):
         """Processes of this account that carry this endpoint's mark."""
