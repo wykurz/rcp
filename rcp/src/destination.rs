@@ -1479,6 +1479,8 @@ async fn prepare_and_announce_directory(
             })?;
         drop(permit);
         if !was_created && (settings.overwrite || settings.ignore_existing) {
+            // one manifest is built at a time. The slot is held until this directory's chunks and
+            // Ready are sent and any finalization that follows from them has run
             let _slot = common::timing_scope!("destination.manifest.wait_build")
                 .measure(build_slot.acquire_owned())
                 .await

@@ -530,38 +530,28 @@ parent. It intersects these capacities with its own endpoint limits before admit
 Dry runs omit this header and perform no directory lifetime admission.
 
 **`DirectoryManifestChunk { dst, entries }`** carries destination entries from a reused directory
-for unchanged-file comparison. Each chunk fits the 8 MiB framed-control limit. Chunks and the
-matching `DirectoryReady` are contiguous under one send-stream lock hold, so Ready means the source
-has the complete manifest. Different directories may announce in any order. Manifest building runs
-outside the control receive loop, with one build slot and the configured
-`--overwrite-manifest-max-entries` cap (default 5,000,000). Within that builder, at most the
-destination leaf capacity A child lookups run concurrently. Each lookup acquires PendingMeta
-admission and classifies through a held child descriptor; only owned metadata enters the manifest.
-Started blocking lookups retain their admission until any abandoned descriptor output closes. Entry
-order can vary, and failed child lookups are omitted so the source transfers those entries. A zero
-cap, failed enumeration, or over-cap directory starts no child lookups. The build permit remains
-held through manifest/Ready publication and resulting inline finalization. Fresh directories,
-inactive comparison modes, and directories above the cap send no chunks. A failed announce task or
-caught unwind panic publishes a fatal error and cancels the receiver promptly; it cannot leave a
-source waiting indefinitely for Ready. Parent and capacity waits observe teardown. On source control
-EOF, outstanding directory jobs are aborted and joined if Done has not completed; EOF never drains
-pending creation into a successful transfer.
+for unchanged-file comparison. Each chunk fits the 8 MiB framed-control limit. The chunks of a
+directory and its `DirectoryReady` are sent contiguously, so Ready means that the source has the
+complete manifest. Different directories may announce in any order. Entry order within a manifest
+can vary, and an entry the destination could not look up is omitted, so the source transfers it.
+Fresh directories, inactive comparison modes, and directories with more entries than
+`--overwrite-manifest-max-entries` (default 5,000,000) send no chunks. A directory job that fails
+ends the transfer: it cannot leave the source waiting for a Ready that never comes.
 
 **`DirectoryReady { src, dst }`** says the directory was created or reused and can receive file
 data. Its manifest chunks have already been flushed. File jobs wait for their own directory's Ready
-before comparison or data open. Directory and symlink discovery can proceed without parent Ready.
-The destination marks Ready flushed before considering that directory complete, even if End and all
-children have already arrived. Ready returns the source's Q-bounded unacknowledged-Begin credit, not
-its directory lifetime credit.
+before comparison or data open; directory and symlink discovery can proceed without it. The
+destination does not consider a directory complete before its Ready is flushed, even if End and all
+children have already arrived. Ready returns the source's credit for an unacknowledged Begin, not
+its directory lifetime credit (§7.8).
 
 **`DirectorySkipped { src, dst }`** rejects a Begin whose creation failed, whose ancestor was
 rejected, or whose existing non-directory is retained by `--ignore-existing`. In a live session the
 destination sends exactly one Ready or Skipped per Begin. On fatal teardown the control connection
-can close instead; source admission and readiness waiters are closed so no task waits for an
-acknowledgment that will never arrive. A rejected Begin settles one entry in its successful parent.
-The destination records exact rejected Begins and failed ancestor prefixes. Each already submitted
-descendant Begin receives its own Skipped, and each rejected Begin still needs one End. Neither
-descendant outcomes nor End settle the ancestor a second time.
+can close instead, and the source stops waiting for acknowledgements. A rejected Begin settles one
+entry in its successful parent. Each already submitted descendant Begin receives its own Skipped,
+and each rejected Begin still needs one End. Neither descendant outcomes nor End settle the ancestor
+a second time.
 
 **`DirectoryReleased { src, dst }`** returns the destination's share of a directory lifetime credit.
 For an accepted directory it follows logical finalization and closure of the last held directory
@@ -575,11 +565,8 @@ retain their leases through closure; source admission gates close instead of wai
 acknowledgements.
 
 **`DestinationDone`** is sent once after valid discovery completion, terminal root processing, and
-completion of every accepted directory, with every admitted Begin's Ready or Skipped flushed. The
-control receiver is its sole sender and first flushes every DirectoryReleased. Directory jobs and
-data workers notify logical completion but never send Done. The acknowledgement gate survives
-compaction of rejected-directory discovery history. Done triggers source shutdown; a fatal error
-cannot be replaced by Done.
+completion of every accepted directory, with every admitted Begin's Ready or Skipped and every
+DirectoryReleased flushed. Done triggers source shutdown; a fatal error cannot be replaced by Done.
 
 **Fatal connection and framing rules.** Before completion, clean data-header EOF and transport peer
 closure are fatal truncation, including TLS closure without `close_notify`; either is benign only
@@ -588,9 +575,7 @@ have been sent and its stream closed successfully. Invalid or oversized header f
 errors, TLS protocol faults, and short file bodies are fatal. The destination reports incomplete
 transfer as failure even if no specific operation error was recorded, preserving a known connection
 failure when available. A fatal data-worker error promptly closes the destination control send side
-so a source waiting on Ready or admission wakes. TLS handshakes and data connection attempts retain
-configured deadlines and teardown cancellation. Errors are published before awaited cleanup; a
-failed stream close cannot mask the original send error.
+so a source waiting on Ready or admission wakes.
 
 ### 2.4 File Transfer Messages (Data Connections)
 
