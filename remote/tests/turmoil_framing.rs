@@ -16,6 +16,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use turmoil::net::{TcpListener, TcpStream};
 
+/// How long the wall clock may run while a simulation steps through its virtual timeouts.
+///
+/// A bound on a hang, never on speed. Stepping through 30 s of virtual time takes about 1 s on a
+/// developer's machine and has taken more than 8 s in a debug build on a loaded CI runner.
+const WALL_CLOCK_LIMIT: Duration = Duration::from_secs(60);
+
 struct TurmoilStream {
     inner: TcpStream,
     peer_ip_override: Option<std::net::IpAddr>,
@@ -421,8 +427,8 @@ fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_ti
     });
     sim.run()?;
     assert!(
-        wall_start.elapsed() < Duration::from_secs(10),
-        "30s of virtual handshake timeouts should complete well under 10s wall time, took {:?}",
+        wall_start.elapsed() < WALL_CLOCK_LIMIT,
+        "30 s of simulated handshake timeouts took {:?} of wall time",
         wall_start.elapsed()
     );
     Ok(())
