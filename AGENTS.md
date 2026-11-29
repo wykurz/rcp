@@ -286,9 +286,12 @@ sees changes: a flag, a default, an output, a step. They do not explain internal
 ### Nix sandbox test selection
 
 Follow the canonical
-[Nix sandbox test selection guidance](docs/testing.md#nix-sandbox-test-selection). Keep sandbox
-selection source-owned through `rcp_nix_sandbox`; do not add name-based skip lists to the flake or
-claim that downstream packaging has adopted this contract without verifying it.
+[Nix sandbox test selection guidance](docs/testing.md#nix-sandbox-test-selection). Keep test
+selection source-owned through `rcp_nix_sandbox` (for tests whose prerequisites are unavailable in
+the Nix sandbox) and Cargo `required-features` (`extended-tests` for heavy or harness-only upstream
+suites omitted by Nix packaging builds via `buildNoDefaultFeatures = true`, and opt-in
+`docker-tests` for Docker-only suites). Do not add name-based skip lists to the flake or claim that
+downstream packaging has adopted this contract without verifying it.
 
 Name tests after observed behavior (e.g., `copies_directory_tree`, `fails_on_permission_denied`).
 Use the `filegen` crate for repeatable fixtures.
