@@ -1389,6 +1389,12 @@ The reference suites need two things of a deployment, together:
 weekly suite by hand. The policy version that schedules the weekly suite, or any after it, can name
 `matrix-reference-1` instead: a scheduled run has its own runtime.
 
+The counts of NFS requests during rlink need a worker image of this revision. On an earlier image
+the runner cannot read them inside the measurement unit: the run page says `unavailable` under *NFS
+client RPCs during rlink*, and every measurement is what it would be with them. The build of an
+image now counts the requests of a link through the NFS destination from the measurement sandbox, as
+the runner does, and fails at `verify-storage-cells` if it cannot.
+
 Commission one run at a time. A run holds the single active owner until its whole horizon has
 passed, not until its work is done: the capacity-search window, plus the runtime, plus fifteen
 minutes, counted from admission; collection follows. With the default twelve-hour capacity window
@@ -1424,7 +1430,8 @@ For the cells on other storage, after the deployment above:
 1. `matrix-commission-local+tools+remote+tools+nfs+tools+memory+tools`: a few minutes of work.
    Expect twenty-four of twenty-four measurements. Under *Other storage of this run* the run page
    shows the NFS version, the round trip the worker measured (5 ms and a little more), the added
-   delay and the limits of the roots in memory.
+   delay and the limits of the roots in memory. Under *NFS client RPCs during rlink* it shows the
+   requests of each run of rlink there, and not `unavailable`.
 2. `matrix-all-nfs+tools` and `matrix-all-memory+tools` by hand, four cells each. They say how long
    a copy and each tool take there, which no worker has measured: the NFS file set is sized from a
    virtual machine and may need another size.

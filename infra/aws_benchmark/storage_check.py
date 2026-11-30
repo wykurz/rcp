@@ -3,11 +3,12 @@
 Run as root by install-worker.sh once the harness is installed, never on a worker. It prepares
 both kinds of storage as a worker's supervisor does (other_storage.py), under the supervisor's
 file mask, on two directories that stand in for the arrays; writes, links, reads and removes a
-file through every mount as the benchmark account under the sandbox of the measurement unit; and
+file through every mount as the benchmark account under the sandbox of the measurement unit,
+counting the requests of the NFS destination meanwhile as the runner counts those of rlink; and
 takes everything down again.
 An image that cannot do this fails its build here, instead of at the first paid run: a kernel
 without the delay or the server, a packaged unit that still starts by itself, a mount the
-sandbox cannot reach.
+sandbox cannot reach, requests the runner cannot count from inside it.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -31,11 +32,17 @@ SUPERVISOR_UMASK = 0o022
 DATA = Path("/var/lib/rcp-storage-check")
 STATE = Path("/run/rcp-storage-check")
 # run in the unit with one MOUNT:DIRECT argument for each root: a file written through the mount
-# is linked and read there, and is found under DIRECT when the tree is kept somewhere else
+# is linked and read there, and is found under DIRECT when the tree is kept somewhere else. With
+# a third part, the runner's reader (benchmarks/nfs_rpc.py) counts the NFS requests of the mount
+# over all of that, and the link must be among them: the unit lists its mounts in its own way,
+# and a listing the reader cannot follow leaves every run without the counts
 PROBE = """
 import os, sys
 for pair in sys.argv[1:]:
-    mount, direct = pair.split(":")
+    mount, direct, *counted = pair.split(":")
+    if counted:
+        from benchmarks import nfs_rpc
+        before = nfs_rpc.snapshot(nfs_rpc.prepare_root(mount))
     path = os.path.join(mount, "probe")
     with open(path, "x") as file:
         file.write("written through the mount")
@@ -47,6 +54,12 @@ for pair in sys.argv[1:]:
     os.unlink(path + ".link")
     os.unlink(path)
     assert os.listdir(mount) == [], (pair, os.listdir(mount))
+    if counted:
+        window = nfs_rpc.difference(before, nfs_rpc.snapshot(mount, resolve_after=True))
+        if window["status"] != "available" or window["operations"].get("LINK", {}).get("completed", 0) < 1:
+            listed = [line.strip() for name in ("mountinfo", "mountstats") for line in open("/proc/self/" + name)
+                      if mount in line.split() and (name == "mountinfo" or line.startswith("device "))]
+            sys.exit(f"the NFS requests of {mount} cannot be counted: {window}; the unit lists it as {listed}")
 """
 
 
@@ -56,8 +69,9 @@ def command(data):
     # the check's own directories stand in for the data mounts of a worker, and the build log,
     # not a discarded stream, must say why a check failed
     properties.update(ReadWritePaths=str(data), StandardOutput="journal+console", StandardError="journal+console")
-    roots = [f"{data / other_storage.NFS_MOUNTS[side]}:{data / side}" for side in SIDES] + \
-            [f"{data / other_storage.MEMORY_MOUNTS[side]}:" for side in SIDES]
+    # the destination on NFS is where the runner counts the requests of rlink
+    roots = [f"{data / other_storage.NFS_MOUNTS[side]}:{data / side}" + (":counted" if side == "destination" else "")
+             for side in SIDES] + [f"{data / other_storage.MEMORY_MOUNTS[side]}:" for side in SIDES]
     return (["/usr/bin/systemd-run", "--unit=" + UNIT, "--wait", "--quiet", "--collect"] +
             ["--property=" + key + "=" + value for key, value in properties.items()] + [*worker.ENVIRONMENT] +
             ["/usr/bin/python3", "-B", "-c", PROBE, *roots])
