@@ -459,7 +459,7 @@ async fn ancestors(
     }
 }
 
-fn mount_id(fd: BorrowedFd<'_>) -> std::io::Result<u64> {
+pub(super) fn mount_id(fd: BorrowedFd<'_>) -> std::io::Result<u64> {
     use rustix::fs::{AtFlags, StatxFlags, statx};
     if let Ok(stat) = statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
         && stat.stx_mask & StatxFlags::MNT_ID.bits() != 0

@@ -174,11 +174,12 @@ name-based skip lists in `flake.nix` or downstream package recipes:
    heavy or harness-only upstream suites are gated in `Cargo.toml` so Nix and downstream packaging
    builds can omit compiling and linking them without changing production binaries:
    - Default `extended-tests` feature: gates deterministic network simulations (`turmoil_framing`,
-     `turmoil_protocol`, `turmoil_three_host`), multi-filesystem harnesses (`filesystem_semantics`,
-     `rcp_test_fuse`), and whole-target sandbox-excluded suites (`remote_tests`,
-     `rlink/tests/acls`). Ordinary `cargo test`, `just test`, `just test-release`, and upstream CI
-     run all of these by default; Nix package builds set `buildNoDefaultFeatures = true` to omit
-     them while still running core unit, library, and CLI tests.
+     `turmoil_protocol`, `turmoil_three_host`), multi-filesystem and mount-backed edge harnesses
+     (`filesystem_semantics`, `mount_edge_conditions`, `rcp_test_fuse`), and whole-target
+     sandbox-excluded suites (`remote_tests`, `rlink/tests/acls`). Ordinary `cargo test`,
+     `just test`, `just test-release`, and upstream CI run all of these by default; Nix package
+     builds set `buildNoDefaultFeatures = true` to omit them while still running core unit, library,
+     and CLI tests.
    - Opt-in `docker-tests` feature: gates the seven `docker_*` integration binaries so ordinary
      `cargo test`, `just test`, and downstream builds never compile or link them (enabled by
      `just docker-*`, `just lint`, and `just msrv`).
@@ -343,12 +344,23 @@ self-bind discovered later during traversal, and retain a valid same-device nonr
 
 ```bash
 just test -p rcp-tools-common -p rcp-tools-rcp --test directory_overlap --run-ignored only
+just test -p rcp-tools-rcp --test mount_edge_conditions --run-ignored only
 ```
 
-The fixtures remain ignored in ordinary local test runs and the Nix sandbox. The musl debug CI step
-for sudo-required tests also selects the ignored `directory_overlap` fixtures with
-`test(~sudo) or binary(=directory_overlap)`. CI sets `RCP_TEST_MOUNT_SUDO=1` to use its passwordless
-sudo for private mount namespaces; local runs default to unprivileged user/mount namespaces.
+The `mount_edge_conditions` target (`rcp/tests/mount_edge_conditions.rs`, gated behind
+`extended-tests`) reuses the same private mount-namespace helper to exercise real `ENOSPC` (block
+and inode exhaustion on sized `tmpfs`), `EROFS` (read-only remounted `tmpfs` across mutating,
+read-only, and `--dry-run` operations, plus local and remote `rcp`), cross-mount `EXDEV` (`rlink`
+fresh/overwrite/update and `rcp` fallback), and unprivileged `EACCES`/`EPERM` (including `sudo_`-
+prefixed sticky-bit and foreign-owner fixtures).
+
+The mount-namespace and `sudo_` fixtures remain ignored in ordinary local test runs and the Nix
+sandbox (the plain `EACCES` test runs in ordinary `just test` and is omitted in Nix via
+`extended-tests`). The musl debug CI step for sudo-required tests also selects the ignored
+`directory_overlap` and `mount_edge_conditions` fixtures with
+`test(~sudo) or binary(=directory_overlap) or binary(=mount_edge_conditions)`. CI sets
+`RCP_TEST_MOUNT_SUDO=1` to use its passwordless sudo for private mount namespaces; local runs
+default to unprivileged user/mount namespaces.
 
 **POSIX ACL tests** (`rcp/tests/cli/acls.rs`, `rlink/tests/acls.rs`, and unit tests in
 `common/src/safedir.rs`) need a temp filesystem that can hold `system.posix_acl_*` extended
@@ -683,12 +695,12 @@ are close proxies for the full hosted matrix; a few CI steps live outside them:
   unprivileged via `fusermount3`) and live outside `just ci` and `just depot-ci`.
 
 - **Sudo-gated and isolated mount tests.** CI runs `test(~sudo)` in a separate step in both debug
-  and release. The debug step also selects ignored `binary(=directory_overlap)` fixtures and sets
-  `RCP_TEST_MOUNT_SUDO=1` for private mount namespaces. To reproduce that combined step with
-  passwordless sudo:
+  and release. The debug step also selects ignored `binary(=directory_overlap)` and
+  `binary(=mount_edge_conditions)` fixtures and sets `RCP_TEST_MOUNT_SUDO=1` for private mount
+  namespaces. To reproduce that combined step with passwordless sudo:
 
   ```bash
-  RCP_TEST_MOUNT_SUDO=1 just test --run-ignored only -E 'test(~sudo) or binary(=directory_overlap)'
+  RCP_TEST_MOUNT_SUDO=1 just test --run-ignored only -E 'test(~sudo) or binary(=directory_overlap) or binary(=mount_edge_conditions)'
   ```
 
 - **glibc release build.** CI also builds the workspace for `x86_64-unknown-linux-gnu`. On supported

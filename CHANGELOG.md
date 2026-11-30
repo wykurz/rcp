@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve an existing destination file or directory tree when `rlink --overwrite` targets a
+  different filesystem, subvolume, or bind mount. Linux `linkat(2)` reports `EEXIST` before `EXDEV`,
+  so `rlink --overwrite` previously unlinked the occupied destination before failing on the
+  impossible cross-mount link; it now checks device and mount identity first and fails with `EXDEV`
+  without removing the existing entry.
+
 ## [0.43.0] - 2026-11-29
 
 ### Added

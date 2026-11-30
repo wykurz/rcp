@@ -55,6 +55,7 @@ pub fn isolated(test_name: &str) -> anyhow::Result<bool> {
 pub struct BindMount(std::ffi::CString);
 
 impl BindMount {
+    #[allow(dead_code)]
     pub fn new(source: &Path, destination: &Path) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
@@ -98,6 +99,63 @@ impl BindMount {
 }
 
 impl Drop for BindMount {
+    fn drop(&mut self) {
+        // SAFETY: the mount path remains a live NUL-terminated string
+        unsafe {
+            libc::umount2(self.0.as_ptr(), libc::MNT_DETACH);
+        }
+    }
+}
+
+/// A namespace-owned `tmpfs` mount that can safely be remounted read-only without affecting any
+/// host superblock (unlike a [`BindMount`] over a host directory).
+#[allow(dead_code)]
+pub struct TmpfsMount(std::ffi::CString);
+
+#[allow(dead_code)]
+impl TmpfsMount {
+    pub fn new(destination: &Path, options: Option<&str>) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+        let options = options.map(std::ffi::CString::new).transpose()?;
+        let data = options
+            .as_ref()
+            .map_or(std::ptr::null(), |opts| opts.as_ptr().cast());
+        // SAFETY: all non-null pointers reference live NUL-terminated C strings
+        let result = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                destination.as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                data,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(destination))
+    }
+
+    pub fn remount_readonly(&self) -> std::io::Result<()> {
+        // SAFETY: self.0 is a live NUL-terminated private tmpfs mount owned by this namespace
+        let result = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                self.0.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TmpfsMount {
     fn drop(&mut self) {
         // SAFETY: the mount path remains a live NUL-terminated string
         unsafe {
