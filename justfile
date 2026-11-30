@@ -148,6 +148,39 @@ doctest-release:
 test-all: test doctest test-release doctest-release
     @echo "✅ All tests passed!"
 
+# Model-check RCP's TLA+ protocol specifications exhaustively with TLC
+tla-models *ARGS:
+    python3 rcp/spec/check.py check-models "$@"
+
+# Test TLA+ trace validator positive and negative regression cases
+tla-unit-test:
+    python3 -m unittest -v rcp/spec/test_check.py
+
+# Run exhaustive model checks and trace-validator unit tests (no Rust build)
+tla-check: tla-models tla-unit-test
+
+# Emit wire traces from Turmoil and teardown tests and validate every trace with TLC
+tla-traces:
+    @set -eu; \
+    trace_dir=$(mktemp -d); \
+    trap 'rm -rf "$trace_dir"' EXIT; \
+    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_three_host; \
+    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_protocol -E 'test(=simulated_tla_transfer_protocol_traces) or test(=simulated_short_data_teardown_closes_control_without_done_and_fails_both_endpoints)'; \
+    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --lib -E 'test(=source::discovery::tests::trace_teardown::remote_teardown_trace) or test(=source::discovery::tests::trace_teardown::remote_teardown_trace_over_turmoil)'; \
+    python3 rcp/spec/check.py validate-traces --min-traces 56 "$trace_dir"
+
+# Run all TLA+ model checks, trace-validator unit tests, and Rust execution trace checks
+tla: tla-check tla-traces
+    @echo "✅ All TLA+ checks passed!"
+
+# Run TLA+ checks in `just ci` when TLC is available, matching `_ci-nix-targets`
+_ci-tla:
+    @set -e; if command -v tlc >/dev/null 2>&1 || [ -n "${RCP_TLC_BIN:-}" ] || [ -n "${RCP_TLC_JAR:-}" ]; then \
+        just tla; \
+    else \
+        echo "⚠️  TLC is unavailable; skipped TLA+ model and trace checks. CI and nix develop run them."; \
+    fi
+
 # Quick compilation check (faster than full build)
 check:
     ./scripts/cargo-host.sh check --workspace
@@ -262,10 +295,10 @@ analysis-test:
 doc:
     RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" ./scripts/cargo-host.sh doc --no-deps --workspace --document-private-items
 
-# Run the standard CI checks locally before pushing (lint, docs, tests + Docker).
+# Run the standard CI checks locally before pushing (lint, TLA+, docs, tests + Docker).
 # The MSRV check is intentionally separate — run `just msrv` (it needs the nix
 # devShell's pinned toolchain); GitHub CI runs it as the dedicated `msrv` job.
-ci: lint _ci-nix-targets doc test-all-with-docker
+ci: lint _ci-nix-targets _ci-tla doc test-all-with-docker
     @echo "✅ All CI checks passed! (run 'just msrv' for the separate MSRV check)"
 
 # Depot CI

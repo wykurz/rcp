@@ -383,6 +383,7 @@
         mkDevShell = platform:
           let
             toolchain = mkRustToolchain platform;
+            tlaplus = pkgs.tlaplus18.override { jre = pkgs.jre_headless; };
           in
           pkgs.mkShell ({
             buildInputs =
@@ -411,6 +412,7 @@
                 pkgs.llvmPackages.bintools
                 pythonForChecks
                 pkgs.time
+                tlaplus
                 pkgs.tokio-console
                 depot
 
@@ -456,6 +458,7 @@
               echo "  just check      - Quick compilation check"
               echo "  just build      - Build all packages"
               echo "  just doc        - Check documentation"
+              echo "  just tla        - Run TLA+ model and trace checks"
               echo ""
               echo "Individual tools: rcp, rrm, rchm, rlink, rcmp, filegen"
               echo "Note: rcpd is included with rcp (rcp-tools-rcp package)"

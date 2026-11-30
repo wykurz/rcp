@@ -33,6 +33,7 @@ jobs:
       with:
         aws-benchmark-tests: "true"
     - uses: ./.depot/actions/setup-actionlint
+    - uses: ./.depot/actions/setup-tlc
     - name: Identify Nix nextest output
       id: nextest
       run: |
@@ -58,6 +59,8 @@ jobs:
         fi
     - name: Run lints
       run: just lint
+    - name: Check TLA+ protocol specifications and trace validator
+      run: just tla-check
     - name: Verify Nix build targets
       run: just nix-targets
     - name: Export Nix nextest closure
@@ -112,6 +115,9 @@ jobs:
       run: just test --no-run
     - name: Run nextest (debug)
       run: just test
+    - uses: ./.depot/actions/setup-tlc
+    - name: Validate TLA+ execution traces (debug)
+      run: just tla-traces
 
   doctest:
     name: Doctests (debug)

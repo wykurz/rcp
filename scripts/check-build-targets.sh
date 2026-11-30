@@ -829,10 +829,13 @@ for job_name in ("test", "test-release"):
     ]
     run_command = recipe
     coverage = "complete suite"
-    if job_name == "test-release":
+    expected_commands = [f"{recipe} --no-run", run_command]
+    if job_name == "test":
+        expected_commands.append("just tla-traces")
+    elif job_name == "test-release":
         run_command += " --partition count:${{ matrix.shard }}/" + str(len(shards))
         coverage = "assigned count shard"
-    expected_commands = [f"{recipe} --no-run", run_command]
+        expected_commands = [f"{recipe} --no-run", run_command]
     if [str(step["run"]).strip() for step in just_steps] != expected_commands:
         reject(f"Depot {job_name} must build then run exactly its {coverage}")
     for step in just_steps:

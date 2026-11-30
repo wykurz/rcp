@@ -755,13 +755,23 @@ Keep the localhost SSH and Docker chaos tests for real Linux kernel TCP behavior
 mux/process mechanics (`ssh -M -N`, `ssh -G`, `known_hosts`, `ForwardAgent`, `PR_SET_PDEATHSIG`,
 auto-deploy staging), and multi-container end-to-end paths.
 
-## Remote Teardown Trace
+## TLA+ Protocol Verification
 
-The teardown trace tests (`remote_teardown_trace` over loopback and
-`remote_teardown_trace_over_turmoil` over Turmoil) run both copy endpoints with a short data body
-while another file is waiting for directory readiness. They check both error causes and that control
-closes without Done. The [trace model](../rcp/spec/remote-teardown/DESIGN.md) shows how to validate
-the events emitted by those Rust tests with TLC. TLC is optional.
+Two formal TLA+ specifications cover `rcp`'s remote protocol:
+
+- `rcp/spec/remote-session/RemoteSession.tla` — 3-host `master` + `source` + `destination`
+  bootstrap, handshake ordering, SSH fallback tunnels, `peer_connected`-gated wait policy, post-copy
+  exit status, and crash/partition watchdogs.
+- `rcp/spec/remote-transfer/RemoteTransfer.tla` — `source` + `destination` split-credit directory
+  lifetime admission, single reserve lane exclusivity, directory completion gate, manifests,
+  rejected subtrees, collect-errors vs `--fail-early`, dry-run preview, and fatal short-data
+  teardown.
+
+`just tla` runs exhaustive TLC model checking (`just tla-models`), positive/negative trace-checker
+unit tests (`just tla-unit-test`), and trace validation (`just tla-traces`) over wire traces emitted
+by `turmoil_three_host`, `turmoil_protocol`, and `source::discovery::tests::trace_teardown`
+(loopback and Turmoil short-data teardown). `nix develop` provides `tlc` on `PATH`; see
+[rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for invariants, design decisions, and non-Nix usage.
 
 ## Chaos Testing
 

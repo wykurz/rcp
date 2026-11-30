@@ -1,0 +1,32 @@
+name: Install TLA+ TLC
+description: Install the pinned headless TLA+ TLC model checker on Linux CI runners
+
+# shared by GitHub and Depot; Depot remaps local .github action paths to .depot
+runs:
+  using: composite
+  steps:
+  - name: Install TLA+ TLC
+    shell: bash
+    run: |
+      set -euo pipefail
+      if [[ "$RUNNER_OS" != Linux ]]; then
+        echo "TLC installation requires a Linux runner" >&2
+        exit 1
+      fi
+      if ! command -v java >/dev/null 2>&1; then
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends openjdk-21-jre-headless
+      fi
+      tlc_dir=$(mktemp -d "$RUNNER_TEMP/tlc.XXXXXX")
+      mkdir -p "$tlc_dir/bin"
+      curl -fsSL --retry 3 -o "$tlc_dir/tla2tools.jar" \
+        https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      echo "397829775c6ecaf86f7ae9e5c9b062fcdea39f1b69fc9f0a9a9f0f617dde499e  $tlc_dir/tla2tools.jar" | sha256sum -c -
+      cat > "$tlc_dir/bin/tlc" <<EOF
+      #!/usr/bin/env bash
+      exec java -XX:+UseParallelGC -cp "$tlc_dir/tla2tools.jar" tlc2.TLC "\$@"
+      EOF
+      chmod +x "$tlc_dir/bin/tlc"
+      help_output=$("$tlc_dir/bin/tlc" -h 2>&1 || true)
+      grep -Fq "TLC - provides model checking" <<<"$help_output"
+      echo "$tlc_dir/bin" >> "$GITHUB_PATH"
