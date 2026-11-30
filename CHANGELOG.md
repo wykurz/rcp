@@ -10,13 +10,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Add SSH data transport and automatic direct-TCP fallback for remote copies:
-  `--remote-transport=<tcp|ssh|auto>` (default `tcp`), `--ssh-tunnels=<N>` (default `4`, stripes
-  data across parallel SSH connections and degrades gracefully down to `1`), `--ssh-forward-agent`
-  (opt-in agent forwarding to the destination host for 3-host SSH copies), and
-  `--remote-direct-probe-timeout-sec=<N>` (default `3`). Downloads tunnel via `-L`, uploads via
-  `-R`, 3-host copies open direct destination→source `-L` tunnels without relaying through the
-  master, and same-host copies stay on direct loopback without slow-path warnings. Advance the
-  remote compatibility revision to 14, requiring matching `rcp`/`rcpd` binaries.
+  `--remote-transport=<tcp|ssh|auto>` (default `tcp`), `--ssh-tunnels=<N>` (by default as many as
+  the copy has data streams, at most `16`; stripes data across parallel SSH connections and degrades
+  gracefully down to `1`), `--ssh-forward-agent` (opt-in agent forwarding to the destination host
+  for 3-host SSH copies), and `--remote-direct-probe-timeout-sec=<N>` (default `3`). Downloads
+  tunnel via `-L`, uploads via `-R`, 3-host copies open direct destination→source `-L` tunnels
+  without relaying through the master, and same-host copies stay on direct loopback without
+  slow-path warnings. A connection through a tunnel is not encrypted a second time: the two daemons
+  authenticate each other with a secret that `rcp` hands to both over SSH, and accept that only from
+  a loopback peer. Advance the remote compatibility revision to 15, requiring matching `rcp`/`rcpd`
+  binaries.
+- Add `--progress-type=json-lines`: `rcp` and `rlink` write their cumulative counts of copied files
+  and created hard links to stderr as JSON Lines (`rcp-progress-v1`), every 10 seconds unless
+  `--progress-delay` says otherwise. A remote copy reports what its destination has done.
 - Report context switches and page faults next to CPU time and peak memory in every tool's
   `--summary`, for the whole process, and for the source and destination `rcpd` of a remote copy.
   `rcmp`'s JSON summary carries the same figures. Advance the remote compatibility revision to 12
@@ -53,6 +59,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   destination of remote ones.
 - Flush `rcmp --log` when a comparison fails so the log includes differences found before the
   failure.
+- Keep the home directory in `~` paths with repeated separators, and a directory named `~` in them.
+  A local `~//file` named `/file`, and a remote `host:~/~/file` lost the directory named `~`. Local
+  and remote operands now read a leading `~` the same way.
 - Avoid rebuilding the shared library and its dependents on every Cargo invocation in a linked Git
   worktree. Resolve version-metadata watch paths through Git, track packed refs, and avoid
   invalidating builds when unrelated branches change while the current branch has a loose ref. Keep
@@ -83,6 +92,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Verify SSH host keys. `rcp` passed `StrictHostKeyChecking=no` on its SSH connections. It now
+  leaves an explicit `StrictHostKeyChecking` of `~/.ssh/config` as it is. Where OpenSSH's default
+  `ask` applies, which cannot prompt here, it uses `accept-new`: a host met for the first time is
+  recorded, and a host whose key has changed is refused. A destination that is given the forwarded
+  SSH agent keeps the configured policy: under the default `ask` its key has to be known already.
+  See [Security](docs/security.md#ssh-host-key-verification).
+- Say how to get a matching `rcpd` in the remote errors that name a missing or mismatched one: they
+  point to the installation guide where they suggested `cargo install` with a version number.
+- Name the input that overlaps a destination, the source or the `--update` directory, in overlap
+  errors.
 - Move `rcp` master↔`rcpd` control and tracing communication onto the existing SSH exec channel's
   `stdin`/`stdout` pipes instead of opening master-facing TCP/TLS listeners on each remote host.
   `--remote-keepalive-sec` now drives OpenSSH `ServerAlive` probing and periodic `stdin` heartbeats
