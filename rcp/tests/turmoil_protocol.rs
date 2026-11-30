@@ -3,6 +3,9 @@
 //! loopback HMAC / `Auto` handshakes, connection pools, `directory_tracker`, and teardown logic
 //! over `turmoil::net` without SSH or Docker.
 
+#[path = "support/tla_trace.rs"]
+mod tla_trace;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt;
@@ -489,6 +492,7 @@ struct EndpointHooks {
     source_peer_connected: Option<Arc<AtomicBool>>,
     on_source_finish: Option<FinishHookFn>,
     on_destination_finish: Option<FinishHookFn>,
+    fd_budget: Option<u64>,
 }
 
 struct SimCopyOutcome {
@@ -535,11 +539,17 @@ fn default_tcp_config(conn_timeout_sec: u64, keepalive_sec: u64) -> remote::TcpC
     }
 }
 
-fn remote_concurrency(
+fn remote_concurrency_with_budget(
     max_connections: usize,
+    fd_budget: Option<u64>,
 ) -> (remote::ResolvedRemoteConcurrency, common::EndpointAdmission) {
     let conns = NonZeroUsize::new(max_connections.max(1)).unwrap();
-    let max_files = NonZeroUsize::new(16).unwrap();
+    let max_files = if fd_budget.is_some() {
+        NonZeroUsize::MIN
+    } else {
+        NonZeroUsize::new(16).unwrap()
+    };
+    let budget = fd_budget.unwrap_or(1024);
     let concurrency = remote::resolve_remote_concurrency(
         common::ConcurrencyLimit::Limited(conns),
         conns,
@@ -548,7 +558,7 @@ fn remote_concurrency(
     .unwrap();
     let admission = common::EndpointAdmission::Remote(
         common::RemoteResources::for_limits(
-            Some(std::num::NonZeroU64::new(1024).unwrap()),
+            Some(std::num::NonZeroU64::new(budget).unwrap()),
             conns,
             conns,
             max_files,
@@ -557,6 +567,12 @@ fn remote_concurrency(
         .unwrap(),
     );
     (concurrency, admission)
+}
+
+fn remote_concurrency(
+    max_connections: usize,
+) -> (remote::ResolvedRemoteConcurrency, common::EndpointAdmission) {
+    remote_concurrency_with_budget(max_connections, None)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -705,8 +721,10 @@ fn run_simulated_pair(
         .source_peer_connected
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let dst_peer_connected = Arc::new(AtomicBool::new(false));
-    let (src_concurrency, src_admission) = remote_concurrency(max_connections);
-    let (dst_concurrency, dst_admission) = remote_concurrency(max_connections);
+    let (src_concurrency, src_admission) =
+        remote_concurrency_with_budget(max_connections, hooks.fd_budget);
+    let (dst_concurrency, dst_admission) =
+        remote_concurrency_with_budget(max_connections, hooks.fd_budget);
     let src_settings = settings.clone();
     let src_tcp = tcp_config.clone();
     let src_path_c = src_path.clone();
@@ -1590,19 +1608,10 @@ impl AsyncRead for ObservingControlRead {
     }
 }
 
-/// Plaintext-only transport stream wrapper that attaches [`ObservingControlRead`] or
-/// [`TruncatingDataRead`] when split.
+/// Plaintext-only transport stream wrapper that attaches [`ObservingControlRead`] when split.
 struct TracingTurmoilStream {
     inner: BoxedTransportStream,
-    mode: TracingStreamMode,
-}
-
-enum TracingStreamMode {
-    ControlSourceObserveEof(Arc<Mutex<Vec<&'static str>>>),
-    DataDestinationTruncate {
-        bytes_before_eof: usize,
-        trace: Arc<Mutex<Vec<&'static str>>>,
-    },
+    trace: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl AsyncRead for TracingTurmoilStream {
@@ -1642,43 +1651,25 @@ impl TransportStream for TracingTurmoilStream {
         let (read, write) = tokio::io::split(self.inner);
         let read = Box::new(read) as BoxedRead;
         let write = Box::new(write) as BoxedWrite;
-        match self.mode {
-            TracingStreamMode::ControlSourceObserveEof(trace) => (
-                Box::new(ObservingControlRead {
-                    inner: read,
-                    recorded_eof: false,
-                    trace,
-                }) as BoxedRead,
-                write,
-            ),
-            TracingStreamMode::DataDestinationTruncate {
-                bytes_before_eof,
-                trace,
-            } => (
-                Box::new(TruncatingDataRead {
-                    inner: read,
-                    remaining_before_eof: bytes_before_eof,
-                    truncated: false,
-                    trace,
-                }) as BoxedRead,
-                write,
-            ),
-        }
+        (
+            Box::new(ObservingControlRead {
+                inner: read,
+                recorded_eof: false,
+                trace: self.trace,
+            }) as BoxedRead,
+            write,
+        )
     }
 }
 
 struct TeardownFaultTransport {
     inner: Arc<TurmoilTransport>,
     trace: Arc<Mutex<Vec<&'static str>>>,
-    truncate_data_bytes: Option<usize>,
-    truncated_first_data: AtomicBool,
-    observe_control_eof: bool,
 }
 
 struct TeardownFaultListener {
     inner: Box<dyn TransportListener>,
     trace: Arc<Mutex<Vec<&'static str>>>,
-    observe_control_eof: bool,
 }
 
 impl TransportListener for TeardownFaultListener {
@@ -1696,17 +1687,13 @@ impl TransportListener for TeardownFaultListener {
     ) -> BoxFuture<'a, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
         Box::pin(async move {
             let (stream, addr) = self.inner.accept_control(config).await?;
-            if self.observe_control_eof {
-                Ok((
-                    BoxedTransportStream::new(TracingTurmoilStream {
-                        inner: stream,
-                        mode: TracingStreamMode::ControlSourceObserveEof(Arc::clone(&self.trace)),
-                    }),
-                    addr,
-                ))
-            } else {
-                Ok((stream, addr))
-            }
+            Ok((
+                BoxedTransportStream::new(TracingTurmoilStream {
+                    inner: stream,
+                    trace: Arc::clone(&self.trace),
+                }),
+                addr,
+            ))
         })
     }
 
@@ -1730,7 +1717,6 @@ impl Transport for TeardownFaultTransport {
             Ok(Box::new(TeardownFaultListener {
                 inner,
                 trace: Arc::clone(&self.trace),
-                observe_control_eof: self.observe_control_eof,
             }) as Box<dyn TransportListener>)
         })
     }
@@ -1767,32 +1753,14 @@ impl Transport for TeardownFaultTransport {
         profile: remote::NetworkProfile,
         keepalive_sec: u64,
     ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
-        Box::pin(async move {
-            let stream = self
-                .inner
-                .connect_data(addr, profile, keepalive_sec)
-                .await?;
-            if let Some(bytes_before_eof) = self.truncate_data_bytes
-                && !self.truncated_first_data.swap(true, Ordering::AcqRel)
-            {
-                Ok(BoxedTransportStream::new(TracingTurmoilStream {
-                    inner: stream,
-                    mode: TracingStreamMode::DataDestinationTruncate {
-                        bytes_before_eof,
-                        trace: Arc::clone(&self.trace),
-                    },
-                }))
-            } else {
-                Ok(stream)
-            }
-        })
+        self.inner.connect_data(addr, profile, keepalive_sec)
     }
 }
 
 /// Validates the 5-event full-pipeline teardown subset (`DataPrefix` -> `ShortData` ->
 /// `{ControlEOF -> SourceError, DestinationError}`), recorded live inside the simulated tasks as
-/// each wire event and endpoint error occurs. The full 6-event `RemoteTeardown.tla` trace
-/// including the `WaitB` gate lives in `rcp/src/source/discovery/tests/trace_teardown.rs`.
+/// each wire event and endpoint error occurs. The full `RemoteTransfer.tla` short-data teardown
+/// trace including the `WaitB` gate lives in `rcp/src/source/discovery/tests/trace_teardown.rs`.
 fn assert_matches_teardown_order(events: &[&'static str]) {
     let mut seen = std::collections::BTreeSet::new();
     for &event in events {
@@ -1840,23 +1808,26 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
     std::fs::write(src.join("a/file.bin"), vec![0xab; 16 * 1024]).unwrap();
     std::fs::write(src.join("b/file.bin"), vec![0xcd; 16 * 1024]).unwrap();
     let trace: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let tla_recorder = tla_trace::TransferTraceRecorder::new(dst.clone(), false, false, false);
     let health = TurmoilLinkHealth::healthy();
     let src_transport: Arc<dyn Transport> = Arc::new(TeardownFaultTransport {
         inner: TurmoilTransport::direct("source", Arc::clone(&health)),
         trace: Arc::clone(&trace),
-        truncate_data_bytes: None,
-        truncated_first_data: AtomicBool::new(false),
-        observe_control_eof: true,
     });
-    let dst_transport: Arc<dyn Transport> = Arc::new(TeardownFaultTransport {
+    let dst_transport: Arc<dyn Transport> = Arc::new(TransferTapTransport {
         inner: TurmoilTransport::direct("destination", health),
-        trace: Arc::clone(&trace),
-        truncate_data_bytes: Some(1024),
-        truncated_first_data: AtomicBool::new(false),
-        observe_control_eof: false,
+        recorder: tla_recorder.clone(),
+        dry_run: false,
+        truncate_first_data: Some(ShortDataTruncation {
+            limit: 1024,
+            events: Arc::clone(&trace),
+            triggered: AtomicBool::new(false),
+        }),
     });
     let trace_for_src = Arc::clone(&trace);
     let trace_for_dst = Arc::clone(&trace);
+    let tla_for_src = tla_recorder.clone();
+    let tla_for_dst = tla_recorder.clone();
     let sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(60))
         .rng_seed(1001)
@@ -1875,17 +1846,21 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
         EndpointHooks {
             source_peer_connected: None,
             on_source_finish: Some(Arc::new(move |res| {
+                tla_for_src.record_source_outcome(res.is_ok());
                 if res.is_err() {
                     trace_for_src.lock().unwrap().push("SourceError");
                 }
             })),
             on_destination_finish: Some(Arc::new(move |res| {
+                tla_for_dst.record_dest_outcome(res.is_ok());
                 if res.is_err() {
                     trace_for_dst.lock().unwrap().push("DestinationError");
                 }
             })),
+            fd_budget: None,
         },
     )?;
+    tla_recorder.write_if_enabled("short_data_teardown");
     let dst_err = outcome
         .destination_result
         .expect_err("truncated data stream must fail destination");
@@ -2199,5 +2174,626 @@ fn simulated_source_host_crash_fails_destination_cleanly() -> turmoil::Result {
         dst_res.is_err(),
         "destination must fail cleanly when source host crashes mid-transfer, got: {dst_res:?}"
     );
+    Ok(())
+}
+
+enum TransferStreamKind {
+    Control {
+        dry_run: bool,
+    },
+    Data {
+        truncate: Option<(usize, Arc<Mutex<Vec<&'static str>>>)>,
+    },
+}
+
+struct TransferTapStream {
+    inner: BoxedTransportStream,
+    recorder: tla_trace::TransferTraceRecorder,
+    kind: TransferStreamKind,
+}
+
+impl AsyncRead for TransferTapStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TransferTapStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl TransportStream for TransferTapStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        // plaintext-only tap (`BoxedTransportStream::peer_addr` is `pub(crate)` in `remote`)
+        Ok(std::net::SocketAddr::from(([127, 0, 0, 1], 1)))
+    }
+
+    fn into_split(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+        let (read_half, write_half) = tokio::io::split(self.inner);
+        match self.kind {
+            TransferStreamKind::Control { dry_run } => {
+                let mut src_decoder = tla_trace::FrameDecoder::default();
+                let read_rec = self.recorder.clone();
+                let eof_rec = self.recorder.clone();
+                let tapped_read = tla_trace::TapStream::new(
+                    read_half,
+                    Some(Box::new(move |bytes: &[u8]| {
+                        src_decoder.push(bytes);
+                        loop {
+                            match src_decoder.next_object::<remote::protocol::SourceMessage>() {
+                                Ok(Some(msg)) => read_rec.record_source_message(&msg),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    panic!("control source wire tap decode failed: {err:#}")
+                                }
+                            }
+                        }
+                    })),
+                    Some(Box::new(move |_is_err: bool| {
+                        eof_rec.record_control_src_eof();
+                    })),
+                    None,
+                    None,
+                    tla_trace::ShutdownTrigger::PollShutdownOnly,
+                );
+                let mut dst_decoder = tla_trace::FrameDecoder::default();
+                let mut limits_seen = dry_run;
+                let write_rec = self.recorder.clone();
+                let close_rec = self.recorder;
+                let tapped_write = tla_trace::TapStream::new(
+                    write_half,
+                    None,
+                    None,
+                    Some(Box::new(move |bytes: &[u8]| {
+                        dst_decoder.push(bytes);
+                        loop {
+                            if !limits_seen {
+                                match dst_decoder.next_object::<remote::protocol::DirectoryLimits>()
+                                {
+                                    Ok(Some(limits)) => {
+                                        limits_seen = true;
+                                        write_rec.record_limits(&limits);
+                                        continue;
+                                    }
+                                    Ok(None) => break,
+                                    Err(err) => {
+                                        panic!("control limits wire tap decode failed: {err:#}")
+                                    }
+                                }
+                            }
+                            match dst_decoder.next_object::<remote::protocol::DestinationMessage>()
+                            {
+                                Ok(Some(msg)) => write_rec.record_destination_message(&msg),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    panic!("control destination wire tap decode failed: {err:#}")
+                                }
+                            }
+                        }
+                    })),
+                    Some(Box::new(move || {
+                        close_rec.record_control_dst_eof();
+                    })),
+                    tla_trace::ShutdownTrigger::PollShutdownOrDrop,
+                );
+                (
+                    Box::new(tapped_read) as BoxedRead,
+                    Box::new(tapped_write) as BoxedWrite,
+                )
+            }
+            TransferStreamKind::Data { truncate } => {
+                let base_read: BoxedRead = match truncate {
+                    Some((remaining_before_eof, trace)) => Box::new(TruncatingDataRead {
+                        inner: Box::new(read_half) as BoxedRead,
+                        remaining_before_eof,
+                        truncated: false,
+                        trace,
+                    }),
+                    None => Box::new(read_half),
+                };
+                let decoder = Arc::new(Mutex::new(tla_trace::DataStreamDecoder::default()));
+                let dec_read = Arc::clone(&decoder);
+                let dec_eof = Arc::clone(&decoder);
+                let read_rec = self.recorder.clone();
+                let eof_rec = self.recorder;
+                let tapped_read = tla_trace::TapStream::new(
+                    base_read,
+                    Some(Box::new(move |bytes: &[u8]| {
+                        let events = dec_read.lock().unwrap().push(bytes);
+                        for ev in events {
+                            read_rec.record_data_event(ev);
+                        }
+                    })),
+                    Some(Box::new(move |_is_err: bool| {
+                        if let Some(ev) = dec_eof.lock().unwrap().on_eof() {
+                            eof_rec.record_data_event(ev);
+                        }
+                    })),
+                    None,
+                    None,
+                    tla_trace::ShutdownTrigger::PollShutdownOnly,
+                );
+                (
+                    Box::new(tapped_read) as BoxedRead,
+                    Box::new(write_half) as BoxedWrite,
+                )
+            }
+        }
+    }
+}
+
+struct ShortDataTruncation {
+    limit: usize,
+    events: Arc<Mutex<Vec<&'static str>>>,
+    triggered: AtomicBool,
+}
+
+struct TransferTapTransport {
+    inner: Arc<dyn Transport>,
+    recorder: tla_trace::TransferTraceRecorder,
+    dry_run: bool,
+    truncate_first_data: Option<ShortDataTruncation>,
+}
+
+impl Transport for TransferTapTransport {
+    fn bind_control<'a>(
+        &'a self,
+        config: &'a remote::TcpConfig,
+        bind_ip: Option<&'a str>,
+    ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
+        self.inner.bind_control(config, bind_ip)
+    }
+
+    fn bind_data<'a>(
+        &'a self,
+        config: &'a remote::TcpConfig,
+        bind_ip: Option<&'a str>,
+    ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
+        self.inner.bind_data(config, bind_ip)
+    }
+
+    fn connect_control<'a>(
+        &'a self,
+        addr: std::net::SocketAddr,
+        config: &'a remote::TcpConfig,
+    ) -> BoxFuture<'a, anyhow::Result<BoxedTransportStream>> {
+        Box::pin(async move {
+            let stream = self.inner.connect_control(addr, config).await?;
+            Ok(BoxedTransportStream::new(TransferTapStream {
+                inner: stream,
+                recorder: self.recorder.clone(),
+                kind: TransferStreamKind::Control {
+                    dry_run: self.dry_run,
+                },
+            }))
+        })
+    }
+
+    fn connect_control_with_timeout<'a>(
+        &'a self,
+        addr: std::net::SocketAddr,
+        config: &'a remote::TcpConfig,
+        timeout: Duration,
+    ) -> BoxFuture<'a, anyhow::Result<BoxedTransportStream>> {
+        Box::pin(async move {
+            let stream = self
+                .inner
+                .connect_control_with_timeout(addr, config, timeout)
+                .await?;
+            Ok(BoxedTransportStream::new(TransferTapStream {
+                inner: stream,
+                recorder: self.recorder.clone(),
+                kind: TransferStreamKind::Control {
+                    dry_run: self.dry_run,
+                },
+            }))
+        })
+    }
+
+    fn connect_data<'a>(
+        &'a self,
+        addr: std::net::SocketAddr,
+        profile: remote::NetworkProfile,
+        keepalive_sec: u64,
+    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
+        Box::pin(async move {
+            let stream = self
+                .inner
+                .connect_data(addr, profile, keepalive_sec)
+                .await?;
+            let truncate = match &self.truncate_first_data {
+                Some(cfg) if !cfg.triggered.swap(true, Ordering::AcqRel) => {
+                    Some((cfg.limit, Arc::clone(&cfg.events)))
+                }
+                _ => None,
+            };
+            Ok(BoxedTransportStream::new(TransferTapStream {
+                inner: stream,
+                recorder: self.recorder.clone(),
+                kind: TransferStreamKind::Data { truncate },
+            }))
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_traced_transfer_case(
+    scenario: &str,
+    src: PathBuf,
+    dst: PathBuf,
+    settings: common::copy::Settings,
+    max_connections: usize,
+    fd_budget: Option<u64>,
+    seed: u64,
+    health: Arc<TurmoilLinkHealth>,
+    src_transport: Arc<dyn Transport>,
+) -> turmoil::Result<(SimCopyOutcome, tla_trace::TransferTraceRecorder)> {
+    let dry_run = settings.dry_run.is_some();
+    let allow_manifests = settings.overwrite || settings.ignore_existing;
+    let recorder = tla_trace::TransferTraceRecorder::new(
+        dst.clone(),
+        dry_run,
+        settings.fail_early,
+        allow_manifests,
+    );
+    let dst_transport: Arc<dyn Transport> = Arc::new(TransferTapTransport {
+        inner: TurmoilTransport::direct("destination", health),
+        recorder: recorder.clone(),
+        dry_run,
+        truncate_first_data: None,
+    });
+    let rec_src = recorder.clone();
+    let rec_dst = recorder.clone();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .min_message_latency(Duration::from_millis(2))
+        .max_message_latency(Duration::from_millis(8))
+        .rng_seed(seed)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst,
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        max_connections,
+        SecurityMode::Plaintext,
+        src_transport,
+        dst_transport,
+        EndpointHooks {
+            source_peer_connected: None,
+            on_source_finish: Some(Arc::new(move |res| {
+                rec_src.record_source_outcome(res.is_ok());
+            })),
+            on_destination_finish: Some(Arc::new(move |res| {
+                rec_dst.record_dest_outcome(res.is_ok());
+            })),
+            fd_budget,
+        },
+    )?;
+    recorder.write_if_enabled(scenario);
+    Ok((outcome, recorder))
+}
+
+#[test]
+fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
+    // 1. full tree with nested dirs, empty dir, zero-byte file, regular files, and symlink
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        populate_sample_tree(&src, 6, 4 * 1024);
+        std::fs::write(src.join("zero.bin"), b"").unwrap();
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "full_tree_happy",
+            src.clone(),
+            dst.clone(),
+            default_copy_settings(),
+            2,
+            None,
+            2001,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_ok(),
+            "{:?}",
+            outcome.destination_result
+        );
+        assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
+        assert!(rec.saw_op("DestSendLimits"));
+        assert!(rec.saw_op("DestSendDone"));
+        assert!(rec.saw_leaf_outcome("symlink_ok"));
+    }
+    // 2. tight FD budget (S=45, F=1, E=1 => N=2, R=2) forcing real DirectoryClass::Reserve
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("d1/d2/d3")).unwrap();
+        std::fs::create_dir_all(src.join("s1")).unwrap();
+        std::fs::create_dir_all(src.join("s2")).unwrap();
+        std::fs::write(src.join("d1/d2/d3/leaf.bin"), b"deep-leaf").unwrap();
+        std::fs::write(src.join("d1/d2/mid.bin"), b"mid-file").unwrap();
+        std::fs::write(src.join("s1/f1.bin"), b"sib-1").unwrap();
+        std::fs::write(src.join("s2/f2.bin"), b"sib-2").unwrap();
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "tight_credit_reserve_lane",
+            src.clone(),
+            dst.clone(),
+            default_copy_settings(),
+            1,
+            Some(45),
+            2002,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_ok(),
+            "{:?}",
+            outcome.destination_result
+        );
+        assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
+        assert_eq!(rec.limits(), (2, 2));
+        assert!(
+            rec.saw_reserve_begin(),
+            "tight credit scenario must genuinely exercise DirectoryClass::Reserve on the wire"
+        );
+    }
+    // 3. overwrite mode emitting DirectoryManifestChunk before DirectoryReady and FileUnchanged
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("dir")).unwrap();
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+        std::fs::write(src.join("dir/same.bin"), b"identical-content").unwrap();
+        std::fs::write(src.join("dir/changed.bin"), b"new-content-longer").unwrap();
+        std::fs::write(src.join("dir/added.bin"), b"brand-new").unwrap();
+        std::fs::write(dst.join("dir/same.bin"), b"identical-content").unwrap();
+        let src_mtime = std::fs::metadata(src.join("dir/same.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dst.join("dir/same.bin"))
+            .unwrap()
+            .set_modified(src_mtime)
+            .unwrap();
+        std::fs::write(dst.join("dir/changed.bin"), b"old").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "overwrite_manifest_unchanged",
+            src.clone(),
+            dst.clone(),
+            settings,
+            2,
+            None,
+            2003,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_ok(),
+            "{:?}",
+            outcome.destination_result
+        );
+        assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
+        assert!(
+            rec.saw_op("DestSendManifestChunk"),
+            "overwrite scenario must emit DirectoryManifestChunk"
+        );
+        assert!(
+            rec.saw_leaf_outcome("unchanged"),
+            "overwrite scenario must emit SourceMessage::FileUnchanged"
+        );
+    }
+    // 4. rejected directory subtree (regular file collides with directory on destination)
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("blocked/nested")).unwrap();
+        std::fs::create_dir_all(src.join("ok_dir")).unwrap();
+        std::fs::write(src.join("blocked/nested/leaf.bin"), b"skipped-leaf").unwrap();
+        std::fs::write(src.join("ok_dir/good.bin"), b"copied-good").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("blocked"), b"existing-file-blocks-dir").unwrap();
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "rejected_subtree_collect_errors",
+            src,
+            dst.clone(),
+            default_copy_settings(),
+            2,
+            None,
+            2004,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_err(),
+            "destination must report collected directory rejection error"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("ok_dir/good.bin")).unwrap(),
+            b"copied-good"
+        );
+        assert!(
+            rec.saw_op("DestSendSkipped"),
+            "rejected directory scenario must emit DirectorySkipped"
+        );
+        assert!(rec.saw_op("DestSendDone"));
+    }
+    // 5. reserve depth exhaustion in collect-errors mode -> FileSkipped + DestinationDone
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("a/b/c/d/too_deep")).unwrap();
+        std::fs::create_dir_all(src.join("ok")).unwrap();
+        std::fs::write(src.join("a/b/c/d/too_deep/leaf.bin"), b"unreachable").unwrap();
+        std::fs::write(src.join("ok/good.bin"), b"copied-ok").unwrap();
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "reserve_depth_collect_errors",
+            src,
+            dst.clone(),
+            default_copy_settings(),
+            1,
+            Some(45),
+            2005,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(
+            outcome.source_result.is_err(),
+            "source must report collected ReservedDepthExhausted error"
+        );
+        assert!(
+            outcome.destination_result.is_ok(),
+            "destination must complete cleanly when source settles with FileSkipped: {:?}",
+            outcome.destination_result
+        );
+        assert_eq!(
+            std::fs::read(dst.join("ok/good.bin")).unwrap(),
+            b"copied-ok"
+        );
+        assert!(rec.saw_reserve_begin());
+        assert!(
+            rec.saw_leaf_outcome("skipped"),
+            "reserve depth exhaustion in collect-errors mode must emit FileSkipped"
+        );
+        assert!(rec.saw_op("DestSendDone"));
+    }
+    // 6. reserve depth exhaustion with --fail-early -> aborts without FileSkipped or Done
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("a/b/c/d/too_deep")).unwrap();
+        std::fs::write(src.join("a/b/c/d/too_deep/leaf.bin"), b"unreachable").unwrap();
+        let mut settings = default_copy_settings();
+        settings.fail_early = true;
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "reserve_depth_fail_early",
+            src,
+            dst,
+            settings,
+            1,
+            Some(45),
+            2006,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_err());
+        assert!(outcome.destination_result.is_err());
+        assert!(
+            !rec.saw_op("DestSendDone"),
+            "fail-early abort must not emit DestinationDone"
+        );
+    }
+    // 7. dry-run preview mode (DryRunReady -> DiscoveryComplete -> DestinationDone)
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        populate_sample_tree(&src, 4, 2 * 1024);
+        let mut settings = default_copy_settings();
+        settings.dry_run = Some(common::config::DryRunMode::Brief);
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "dry_run_preview",
+            src,
+            dst.clone(),
+            settings,
+            2,
+            None,
+            2007,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_ok(),
+            "{:?}",
+            outcome.destination_result
+        );
+        assert!(!dst.exists(), "dry-run must not materialize destination");
+        assert!(rec.saw_op("DestRecvDryRunReady"));
+        assert!(rec.saw_op("DestSendDone"));
+    }
+    // 8. mid-transfer link partition tears down both endpoints without DestinationDone
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        populate_sample_tree(&src, 6, 32 * 1024);
+        let health = TurmoilLinkHealth::healthy();
+        let health_hook = Arc::clone(&health);
+        let data_bytes = Arc::new(AtomicUsize::new(0));
+        let partitioned = Arc::new(AtomicBool::new(false));
+        let on_data_write: ByteHookFn = Arc::new(move |n| {
+            let total = data_bytes.fetch_add(n, Ordering::AcqRel) + n;
+            if total >= 24 * 1024 && !partitioned.swap(true, Ordering::AcqRel) {
+                health_hook.set_impaired(true);
+                turmoil::partition("source", "destination");
+            }
+        });
+        let src_transport: Arc<dyn Transport> = TurmoilTransport::with_hooks(
+            "source",
+            Arc::clone(&health),
+            None,
+            None,
+            None,
+            Some(on_data_write),
+        );
+        let (outcome, rec) = run_traced_transfer_case(
+            "mid_transfer_partition",
+            src,
+            dst,
+            default_copy_settings(),
+            2,
+            None,
+            2008,
+            health,
+            src_transport,
+        )?;
+        assert!(outcome.source_result.is_err());
+        assert!(outcome.destination_result.is_err());
+        assert!(
+            !rec.saw_op("DestSendDone"),
+            "mid-transfer partition must not emit DestinationDone"
+        );
+    }
     Ok(())
 }

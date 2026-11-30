@@ -4,6 +4,9 @@
 //! chaos across `"master"`, `"source"`, and `"destination"` over `turmoil::net` without SSH or
 //! Docker.
 
+#[path = "support/tla_trace.rs"]
+mod tla_trace;
+
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -631,6 +634,121 @@ struct PendingChannels {
     stderr: Option<TcpStream>,
 }
 
+#[derive(Clone, Default)]
+struct SessionTraceCtx {
+    recorder: tla_trace::SessionTraceRecorder,
+    in_on_step: Arc<AtomicBool>,
+    master_crashed: Arc<AtomicBool>,
+    master_done: Arc<AtomicBool>,
+    dest_hello_sent: Arc<AtomicBool>,
+    src_spawned: Arc<AtomicBool>,
+    dst_spawned: Arc<AtomicBool>,
+    src_stdin_closed: Arc<AtomicBool>,
+    dst_stdin_closed: Arc<AtomicBool>,
+    src_link_broken: Arc<AtomicBool>,
+    dst_link_broken: Arc<AtomicBool>,
+}
+
+impl SessionTraceCtx {
+    fn mark_spawned(&self, role: RcpdRole) {
+        match role {
+            RcpdRole::Source => self.src_spawned.store(true, Ordering::Release),
+            RcpdRole::Destination => self.dst_spawned.store(true, Ordering::Release),
+        }
+    }
+
+    fn is_spawned(&self, role: RcpdRole) -> bool {
+        match role {
+            RcpdRole::Source => self.src_spawned.load(Ordering::Acquire),
+            RcpdRole::Destination => self.dst_spawned.load(Ordering::Acquire),
+        }
+    }
+
+    fn record_stdin_closed(&self, role: RcpdRole) {
+        let flag = match role {
+            RcpdRole::Source => &self.src_stdin_closed,
+            RcpdRole::Destination => &self.dst_stdin_closed,
+        };
+        if !flag.swap(true, Ordering::AcqRel) {
+            let op = match role {
+                RcpdRole::Source => "MasterCloseSourceStdin",
+                RcpdRole::Destination => "MasterCloseDestStdin",
+            };
+            self.recorder.record(op);
+        }
+    }
+
+    fn is_stdin_closed(&self, role: RcpdRole) -> bool {
+        match role {
+            RcpdRole::Source => self.src_stdin_closed.load(Ordering::Acquire),
+            RcpdRole::Destination => self.dst_stdin_closed.load(Ordering::Acquire),
+        }
+    }
+
+    fn record_link_break(&self, role: RcpdRole) {
+        if self.master_crashed.load(Ordering::Acquire) || self.master_done.load(Ordering::Acquire) {
+            return;
+        }
+        let (spawned, flag) = match role {
+            RcpdRole::Source => (&self.src_spawned, &self.src_link_broken),
+            RcpdRole::Destination => (&self.dst_spawned, &self.dst_link_broken),
+        };
+        if !spawned.load(Ordering::Acquire) {
+            return;
+        }
+        if !flag.swap(true, Ordering::AcqRel) {
+            let op = match role {
+                RcpdRole::Source => "BreakSourceLink",
+                RcpdRole::Destination => "BreakDestLink",
+            };
+            self.recorder.record(op);
+        }
+    }
+
+    fn record_master_crash(&self) {
+        if !self.master_crashed.swap(true, Ordering::AcqRel) {
+            self.recorder.record("MasterCrash");
+        }
+    }
+}
+
+struct DaemonExitTraceGuard {
+    trace: SessionTraceCtx,
+    role: RcpdRole,
+    recorded: bool,
+}
+
+impl DaemonExitTraceGuard {
+    fn new(trace: SessionTraceCtx, role: RcpdRole) -> Self {
+        Self {
+            trace,
+            role,
+            recorded: false,
+        }
+    }
+
+    fn finish(&mut self, ok: bool) {
+        if !self.recorded {
+            self.recorded = true;
+            // only emit exit if master completed bootstrap readiness for this daemon
+            if !self.trace.is_spawned(self.role) {
+                return;
+            }
+            let op = match self.role {
+                RcpdRole::Source => "SourceExit",
+                RcpdRole::Destination => "DestExit",
+            };
+            self.trace.recorder.record_ok(op, ok);
+        }
+    }
+}
+
+impl Drop for DaemonExitTraceGuard {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
+}
+
 /// Shared coordination between `"master"`'s [`TurmoilBackend`] and a simulated host's SSHD loop.
 #[derive(Clone)]
 struct HostDaemonRegistry {
@@ -639,6 +757,7 @@ struct HostDaemonRegistry {
     active_daemons: Arc<AtomicUsize>,
     exited_notify: Arc<Notify>,
     recorded_outcomes: Arc<Mutex<Vec<(RcpdRole, RcpdResult)>>>,
+    trace: SessionTraceCtx,
 }
 
 impl HostDaemonRegistry {
@@ -647,6 +766,7 @@ impl HostDaemonRegistry {
         active_daemons: Arc<AtomicUsize>,
         exited_notify: Arc<Notify>,
         recorded_outcomes: Arc<Mutex<Vec<(RcpdRole, RcpdResult)>>>,
+        trace: SessionTraceCtx,
     ) -> Self {
         Self {
             specs: Arc::new(Mutex::new(HashMap::new())),
@@ -654,6 +774,7 @@ impl HostDaemonRegistry {
             active_daemons,
             exited_notify,
             recorded_outcomes,
+            trace,
         }
     }
 
@@ -865,6 +986,7 @@ async fn run_simulated_daemon_task(
         return;
     }
     let _ = stderr_stream.shutdown().await;
+    let mut exit_trace_guard = DaemonExitTraceGuard::new(registry.trace.clone(), spec.role);
     let (tracing_tx, tracing_rx) = tokio::sync::mpsc::unbounded_channel();
     for notice in &faults.startup_notices {
         let _ = tracing_tx.send(common::remote_tracing::TracingMessage::Log {
@@ -925,6 +1047,46 @@ async fn run_simulated_daemon_task(
         edges.for_role(spec.role),
         None,
     );
+    let mut daemon_out_decoder = tla_trace::FrameDecoder::default();
+    let daemon_trace = registry.trace.clone();
+    let daemon_role = spec.role;
+    let stdout_writer = tla_trace::TapStream::new(
+        stdout_writer,
+        None,
+        None,
+        Some(Box::new(move |bytes: &[u8]| {
+            daemon_out_decoder.push(bytes);
+            loop {
+                let msg = match daemon_out_decoder.next_object::<remote::protocol::RcpdToMaster>() {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => break,
+                    Err(err) => panic!("daemon stdout wire tap decode failed: {err:#}"),
+                };
+                match msg {
+                    remote::protocol::RcpdToMaster::SourceHello(_) => {
+                        daemon_trace.recorder.record("SourceSendHello");
+                    }
+                    remote::protocol::RcpdToMaster::DirectConnectFailed { .. } => {
+                        daemon_trace.recorder.record("DestDirectConnectFailed");
+                    }
+                    remote::protocol::RcpdToMaster::Result(res) => {
+                        let (ok, peer) = match res {
+                            RcpdResult::Success { .. } => (true, true),
+                            RcpdResult::Failure { peer_connected, .. } => (false, peer_connected),
+                        };
+                        let op = match daemon_role {
+                            RcpdRole::Source => "SourceSendResult",
+                            RcpdRole::Destination => "DestSendResult",
+                        };
+                        daemon_trace.recorder.record_result(op, ok, peer);
+                    }
+                    remote::protocol::RcpdToMaster::Tracing(_) => {}
+                }
+            }
+        })),
+        None,
+        tla_trace::ShutdownTrigger::PollShutdownOnly,
+    );
     let remote_cleanup = if spec.role == RcpdRole::Destination {
         Some(remote::RemoteCleanup::new().expect("RemoteCleanup::new should succeed"))
     } else {
@@ -962,6 +1124,7 @@ async fn run_simulated_daemon_task(
             RcpdResult::Failure { error, .. } => Err(anyhow!("rcpd operation failed: {error}")),
         },
     };
+    exit_trace_guard.finish(exit_result.is_ok());
     registry
         .recorded_outcomes
         .lock()
@@ -1081,10 +1244,25 @@ struct TurmoilTunnelHandle {
     cancel: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _active_guard: ActiveCounterGuard,
+    trace: SessionTraceCtx,
+    closed_recorded: AtomicBool,
+}
+
+impl TurmoilTunnelHandle {
+    fn record_close(&self) {
+        if !self.closed_recorded.swap(true, Ordering::AcqRel) {
+            self.trace.recorder.record("MasterCloseTunnels");
+        }
+    }
 }
 
 impl Drop for TurmoilTunnelHandle {
     fn drop(&mut self) {
+        if !self.trace.master_crashed.load(Ordering::Acquire)
+            && !self.trace.in_on_step.load(Ordering::Acquire)
+        {
+            self.record_close();
+        }
         self.cancel.cancel();
         for task in &self.tasks {
             task.abort();
@@ -1095,6 +1273,7 @@ impl Drop for TurmoilTunnelHandle {
 impl TunnelHandle for TurmoilTunnelHandle {
     fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
+            self.record_close();
             self.cancel.cancel();
             for task in self.tasks.drain(..) {
                 let _ = task.await;
@@ -1145,6 +1324,7 @@ struct TurmoilBackend {
     active_tunnels: Arc<AtomicUsize>,
     tunnels_closed_notify: Arc<Notify>,
     observations: Arc<BackendObservations>,
+    trace: SessionTraceCtx,
 }
 
 impl TurmoilBackend {
@@ -1262,7 +1442,15 @@ impl RemoteBackend for TurmoilBackend {
         let bootstrap_timeout = self.bootstrap_timeout;
         let keepalive_sec = self.keepalive_sec;
         let edges = self.edges.clone();
+        let trace = self.trace.clone();
         Box::pin(async move {
+            let record_bootstrap_fail = |role: RcpdRole, trace: &SessionTraceCtx| {
+                let op = match role {
+                    RcpdRole::Source => "MasterSpawnSourceFail",
+                    RcpdRole::Destination => "MasterSpawnDestFailBeforeReady",
+                };
+                trace.recorder.record(op);
+            };
             let (exit_tx, exit_rx) = oneshot::channel();
             registry.register(
                 spawn_id,
@@ -1300,10 +1488,12 @@ impl RemoteBackend for TurmoilBackend {
                     Ok(Ok(triple)) => triple,
                     Ok(Err(err)) => {
                         let _ = registry.take_spec(spawn_id);
+                        record_bootstrap_fail(role, &trace);
                         return Err(err);
                     }
                     Err(_) => {
                         let _ = registry.take_spec(spawn_id);
+                        record_bootstrap_fail(role, &trace);
                         anyhow::bail!(
                             "timed out after {}s connecting simulated SSH to {target_host}",
                             bootstrap_timeout.as_secs()
@@ -1324,6 +1514,7 @@ impl RemoteBackend for TurmoilBackend {
                     drop(stdin_stream);
                     drop(stdout_stream);
                     let _ = tokio::time::timeout(Duration::from_secs(2), exit_rx).await;
+                    record_bootstrap_fail(role, &trace);
                     return Err(err);
                 }
                 Err(_) => {
@@ -1332,6 +1523,7 @@ impl RemoteBackend for TurmoilBackend {
                     drop(stdin_stream);
                     drop(stdout_stream);
                     let _ = tokio::time::timeout(Duration::from_secs(2), exit_rx).await;
+                    record_bootstrap_fail(role, &trace);
                     anyhow::bail!(
                         "timed out after {}s waiting for {role:?} rcpd readiness on '{target_host}'",
                         bootstrap_timeout.as_secs()
@@ -1339,6 +1531,11 @@ impl RemoteBackend for TurmoilBackend {
                 }
             };
             drop(stderr_reader);
+            trace.mark_spawned(role);
+            trace.recorder.record(match role {
+                RcpdRole::Source => "MasterSpawnSourceOk",
+                RcpdRole::Destination => "MasterSpawnDestOk",
+            });
             // master-side SSH ServerAlive budget matches production (~1 * keepalive_sec)
             let master_alive_timeout =
                 (keepalive_sec > 0).then(|| Duration::from_secs(keepalive_sec));
@@ -1350,6 +1547,48 @@ impl RemoteBackend for TurmoilBackend {
                 edges.for_role(role),
                 None,
             );
+            let mut stdin_decoder = tla_trace::FrameDecoder::default();
+            let stdin_trace = trace.clone();
+            let stdin_close_trace = trace.clone();
+            let stdin = tla_trace::TapStream::new(
+                stdin,
+                None,
+                None,
+                Some(Box::new(move |bytes: &[u8]| {
+                    stdin_decoder.push(bytes);
+                    loop {
+                        let msg =
+                            match stdin_decoder.next_object::<remote::protocol::MasterToRcpd>() {
+                                Ok(Some(msg)) => msg,
+                                Ok(None) => break,
+                                Err(err) => panic!("master stdin wire tap decode failed: {err:#}"),
+                            };
+                        match msg {
+                            remote::protocol::MasterToRcpd::Hello(hello) => match *hello {
+                                remote::protocol::MasterHello::Source { .. } => {
+                                    stdin_trace.recorder.record("MasterSendSourceHello");
+                                }
+                                remote::protocol::MasterHello::Destination { .. } => {
+                                    stdin_trace.dest_hello_sent.store(true, Ordering::Release);
+                                    stdin_trace.recorder.record("MasterSendDestHello");
+                                }
+                            },
+                            remote::protocol::MasterToRcpd::SshFallbackEndpoints { .. } => {
+                                stdin_trace.recorder.record("MasterFallbackTunnelsOpened");
+                            }
+                            remote::protocol::MasterToRcpd::Heartbeat => {}
+                        }
+                    }
+                })),
+                Some(Box::new(move || {
+                    if !stdin_close_trace.master_crashed.load(Ordering::Acquire)
+                        && !stdin_close_trace.in_on_step.load(Ordering::Acquire)
+                    {
+                        stdin_close_trace.record_stdin_closed(role);
+                    }
+                })),
+                tla_trace::ShutdownTrigger::PollShutdownOrDrop,
+            );
             let stdout = TurmoilStream::new(
                 stdout_stream,
                 None,
@@ -1357,6 +1596,75 @@ impl RemoteBackend for TurmoilBackend {
                 None,
                 edges.for_role(role),
                 None,
+            );
+            let mut stdout_decoder = tla_trace::FrameDecoder::default();
+            let result_received = Arc::new(AtomicBool::new(false));
+            let result_received_eof = Arc::clone(&result_received);
+            let stdout_trace = trace.clone();
+            let stdout_eof_trace = trace.clone();
+            let stdout = tla_trace::TapStream::new(
+                stdout,
+                Some(Box::new(move |bytes: &[u8]| {
+                    stdout_decoder.push(bytes);
+                    loop {
+                        let msg =
+                            match stdout_decoder.next_object::<remote::protocol::RcpdToMaster>() {
+                                Ok(Some(msg)) => msg,
+                                Ok(None) => break,
+                                Err(err) => panic!("master stdout wire tap decode failed: {err:#}"),
+                            };
+                        if stdout_trace.master_crashed.load(Ordering::Acquire)
+                            || stdout_trace.master_done.load(Ordering::Acquire)
+                            || stdout_trace.is_stdin_closed(role)
+                        {
+                            continue;
+                        }
+                        match msg {
+                            remote::protocol::RcpdToMaster::SourceHello(_) => {
+                                stdout_trace.recorder.record("MasterRecvSourceHello");
+                            }
+                            remote::protocol::RcpdToMaster::DirectConnectFailed { .. } => {
+                                stdout_trace
+                                    .recorder
+                                    .record("MasterRecvDirectConnectFailed");
+                            }
+                            remote::protocol::RcpdToMaster::Result(res) => {
+                                result_received.store(true, Ordering::Release);
+                                let (ok, peer) = match res {
+                                    RcpdResult::Success { .. } => (true, true),
+                                    RcpdResult::Failure { peer_connected, .. } => {
+                                        (false, peer_connected)
+                                    }
+                                };
+                                let op = match role {
+                                    RcpdRole::Source => "MasterRecvSourceResult",
+                                    RcpdRole::Destination => "MasterRecvDestResult",
+                                };
+                                stdout_trace.recorder.record_result(op, ok, peer);
+                            }
+                            remote::protocol::RcpdToMaster::Tracing(_) => {}
+                        }
+                    }
+                })),
+                Some(Box::new(move |is_error: bool| {
+                    if !result_received_eof.load(Ordering::Acquire)
+                        && !stdout_eof_trace.master_crashed.load(Ordering::Acquire)
+                        && !stdout_eof_trace.master_done.load(Ordering::Acquire)
+                        && !stdout_eof_trace.is_stdin_closed(role)
+                    {
+                        if is_error {
+                            stdout_eof_trace.record_link_break(role);
+                        }
+                        let op = match role {
+                            RcpdRole::Source => "MasterSourceLost",
+                            RcpdRole::Destination => "MasterDestLost",
+                        };
+                        stdout_eof_trace.recorder.record(op);
+                    }
+                })),
+                None,
+                None,
+                tla_trace::ShutdownTrigger::PollShutdownOnly,
             );
             Ok(SpawnedDaemon {
                 readiness,
@@ -1378,54 +1686,70 @@ impl RemoteBackend for TurmoilBackend {
         let keepalive_sec = self.keepalive_sec;
         let active_tunnels = Arc::clone(&self.active_tunnels);
         let tunnels_closed_notify = Arc::clone(&self.tunnels_closed_notify);
+        let trace = self.trace.clone();
         Box::pin(async move {
+            let is_startup = !trace.dest_hello_sent.load(Ordering::Acquire);
             if let TunnelBehavior::StallUntilCancelled { started, dropped } = behavior {
                 let _flag = DropFlag(dropped);
                 started.store(true, Ordering::Release);
                 return std::future::pending::<anyhow::Result<OpenedTunnels>>().await;
             }
-            let master_ip = turmoil::lookup(MASTER_HOST);
-            let cancel = CancellationToken::new();
-            let mut tasks = Vec::new();
-            let control_listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-            let control_addr =
-                std::net::SocketAddr::new(master_ip, control_listener.local_addr()?.port());
-            tasks.push(Self::spawn_relay_listener(
-                control_listener,
-                request.target_control.port(),
-                edges.clone(),
-                keepalive_sec,
-                cancel.clone(),
-            ));
-            let mut data_addrs = Vec::new();
-            if let Some(target_data) = request.target_data {
-                let count = request.requested_tunnels.max(1);
-                for _ in 0..count {
-                    let data_listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-                    let addr =
-                        std::net::SocketAddr::new(master_ip, data_listener.local_addr()?.port());
-                    data_addrs.push(addr);
-                    tasks.push(Self::spawn_relay_listener(
-                        data_listener,
-                        target_data.port(),
-                        edges.clone(),
-                        keepalive_sec,
-                        cancel.clone(),
-                    ));
+            let open_res = async {
+                let master_ip = turmoil::lookup(MASTER_HOST);
+                let cancel = CancellationToken::new();
+                let mut tasks = Vec::new();
+                let control_listener = TcpListener::bind(("0.0.0.0", 0)).await?;
+                let control_addr =
+                    std::net::SocketAddr::new(master_ip, control_listener.local_addr()?.port());
+                tasks.push(Self::spawn_relay_listener(
+                    control_listener,
+                    request.target_control.port(),
+                    edges.clone(),
+                    keepalive_sec,
+                    cancel.clone(),
+                ));
+                let mut data_addrs = Vec::new();
+                if let Some(target_data) = request.target_data {
+                    let count = request.requested_tunnels.max(1);
+                    for _ in 0..count {
+                        let data_listener = TcpListener::bind(("0.0.0.0", 0)).await?;
+                        let addr = std::net::SocketAddr::new(
+                            master_ip,
+                            data_listener.local_addr()?.port(),
+                        );
+                        data_addrs.push(addr);
+                        tasks.push(Self::spawn_relay_listener(
+                            data_listener,
+                            target_data.port(),
+                            edges.clone(),
+                            keepalive_sec,
+                            cancel.clone(),
+                        ));
+                    }
                 }
+                let tunnel_count = data_addrs.len().max(1);
+                let active_guard = ActiveCounterGuard::enter(active_tunnels, tunnels_closed_notify);
+                anyhow::Ok(OpenedTunnels {
+                    control_addr,
+                    data_addrs,
+                    summary: format!("{tunnel_count} simulated SSH tunnel(s)"),
+                    handle: Box::new(TurmoilTunnelHandle {
+                        cancel,
+                        tasks,
+                        _active_guard: active_guard,
+                        trace: trace.clone(),
+                        closed_recorded: AtomicBool::new(false),
+                    }),
+                })
             }
-            let tunnel_count = data_addrs.len().max(1);
-            let active_guard = ActiveCounterGuard::enter(active_tunnels, tunnels_closed_notify);
-            Ok(OpenedTunnels {
-                control_addr,
-                data_addrs,
-                summary: format!("{tunnel_count} simulated SSH tunnel(s)"),
-                handle: Box::new(TurmoilTunnelHandle {
-                    cancel,
-                    tasks,
-                    _active_guard: active_guard,
-                }),
-            })
+            .await;
+            match &open_res {
+                Ok(_) if is_startup => trace.recorder.record("MasterOpenStartupTunnelsOk"),
+                Ok(_) => {}
+                Err(_) if is_startup => trace.recorder.record("MasterOpenStartupTunnelsFail"),
+                Err(_) => trace.recorder.record("MasterFallbackTunnelsFailed"),
+            }
+            open_res
         })
     }
 }
@@ -1724,17 +2048,27 @@ where
     let tunnels_closed_notify = Arc::new(Notify::new());
     let recorded_outcomes = Arc::new(Mutex::new(Vec::new()));
     let observations = Arc::new(BackendObservations::default());
+    let trace_mode = match (cfg.plan.transport, cfg.plan.initial_topology) {
+        (RemoteTransport::Ssh, InitialTopology::Download | InitialTopology::Upload) => "master_ssh",
+        (RemoteTransport::Auto, InitialTopology::Download | InitialTopology::Upload) => {
+            "auto_master"
+        }
+        _ => "direct",
+    };
+    let trace = SessionTraceCtx::default();
     let source_registry = HostDaemonRegistry::new(
         cfg.source_faults,
         Arc::clone(&active_daemons),
         Arc::clone(&exited_notify),
         Arc::clone(&recorded_outcomes),
+        trace.clone(),
     );
     let dest_registry = HostDaemonRegistry::new(
         cfg.dest_faults,
         Arc::clone(&active_daemons),
         Arc::clone(&exited_notify),
         Arc::clone(&recorded_outcomes),
+        trace.clone(),
     );
     {
         let edges = edges.clone();
@@ -1758,7 +2092,7 @@ where
     let keepalive_sec = cfg.plan.request.tcp.keepalive_sec;
     let master_plan = Arc::new(Mutex::new(Some(cfg.plan)));
     let master_outcome: Arc<Mutex<Option<MasterSessionOutcome>>> = Arc::new(Mutex::new(None));
-    let master_done = Arc::new(AtomicBool::new(false));
+    let master_done = Arc::clone(&trace.master_done);
     let master_done_notify = Arc::new(Notify::new());
     let master_backend_slot = Arc::new(Mutex::new(Some(TurmoilBackend {
         edges: edges.clone(),
@@ -1773,6 +2107,7 @@ where
         active_tunnels: Arc::clone(&active_tunnels),
         tunnels_closed_notify: Arc::clone(&tunnels_closed_notify),
         observations: Arc::clone(&observations),
+        trace: trace.clone(),
     })));
     {
         let plan_slot = Arc::clone(&master_plan);
@@ -1780,12 +2115,14 @@ where
         let outcome_slot = Arc::clone(&master_outcome);
         let done_flag = Arc::clone(&master_done);
         let done_notify = Arc::clone(&master_done_notify);
+        let master_trace = trace.clone();
         sim.host(MASTER_HOST, move || {
             let plan_slot = Arc::clone(&plan_slot);
             let backend_slot = Arc::clone(&backend_slot);
             let outcome_slot = Arc::clone(&outcome_slot);
             let done_flag = Arc::clone(&done_flag);
             let done_notify = Arc::clone(&done_notify);
+            let master_trace = master_trace.clone();
             async move {
                 let Some(plan) = plan_slot.lock().unwrap().take() else {
                     return Ok(());
@@ -1794,6 +2131,9 @@ where
                     return Ok(());
                 };
                 let outcome = run_master_session(plan, &mut backend).await;
+                master_trace
+                    .recorder
+                    .record_ok("MasterFinished", outcome.result.is_ok());
                 *outcome_slot.lock().unwrap() = Some(outcome);
                 done_flag.store(true, Ordering::Release);
                 done_notify.notify_waiters();
@@ -1826,10 +2166,13 @@ where
     tracing::subscriber::with_default(subscriber, || {
         loop {
             let elapsed = sim.elapsed();
+            trace.in_on_step.store(true, Ordering::Release);
             on_step(&mut sim, &edges, elapsed);
+            trace.in_on_step.store(false, Ordering::Release);
             // if a step crashed `"master"`, mark master_done so the observer waits exclusively
             // for all surviving daemons and tunnels to clean up and exit
             if !sim.is_host_running(MASTER_HOST) && !master_done.load(Ordering::Acquire) {
+                trace.record_master_crash();
                 master_done.store(true, Ordering::Release);
                 master_done_notify.notify_waiters();
             }
@@ -1851,6 +2194,11 @@ where
         }
     });
     let elapsed = sim.elapsed();
+    let scenario = std::thread::current()
+        .name()
+        .unwrap_or("three_host")
+        .to_owned();
+    trace.recorder.write_if_enabled(&scenario, trace_mode);
     ThreeHostRun {
         master_outcome: master_outcome.lock().unwrap().take(),
         observations,
