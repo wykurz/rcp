@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Model-check RCP's TLA+ protocol specifications and validate Rust execution traces.
+
+Discovers TLC automatically from:
+  1. --tlc-jar / RCP_TLC_JAR (invoked via `java -XX:+UseParallelGC -cp <jar> tlc2.TLC`)
+  2. --tlc-bin / RCP_TLC_BIN
+  3. `tlc` on PATH (provided by `nix develop` and CI's `.depot/actions/setup-tlc`)
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+SPEC_ROOT = Path(__file__).resolve().parent
+
+MODEL_CONFIGS: list[tuple[str, str, str]] = [
+    ("remote-session", "RemoteSession", "RemoteSession.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "DryRunMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "RootRejectMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "ReserveDepthMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "ReserveLaneMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "SiblingTeardownMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
+]
+
+SESSION_INVARIANTS = [
+    "TypeOK",
+    "HandshakeOrder",
+    "NoDestAfterSourceBootstrapFail",
+    "FallbackOnlyInAutoMaster",
+    "NoFalseSuccess",
+    "SourceSuccessRequiresDestDone",
+    "NoPrematureGraceCutoff",
+    "NoResourceLeaksOnMasterFinish",
+    "TraceAccepted",
+]
+
+TRANSFER_INVARIANTS = [
+    "TypeOK",
+    "CreditBounds",
+    "ReserveLaneExclusivity",
+    "ManifestPrecedesReady",
+    "NoPrematureFinalization",
+    "BoundedChildAccounting",
+    "ReleaseOrdering",
+    "DoneSoundness",
+    "NoFalseSourceSuccess",
+    "TraceAccepted",
+]
+
+
+VALID_SESSION_MODES = {"direct", "master_ssh", "auto_master"}
+
+
+def _jar_cmd(jar_path: Path) -> list[str]:
+    jar = jar_path.resolve(strict=True)
+    java = shutil.which("java")
+    if java is None:
+        raise FileNotFoundError(
+            f"Java runtime ('java') not found on PATH; required to run TLC JAR {jar}."
+        )
+    return [java, "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC"]
+
+
+def _bin_cmd(bin_name: str) -> list[str]:
+    resolved = shutil.which(bin_name)
+    if resolved is None:
+        raise FileNotFoundError(
+            f"TLC executable '{bin_name}' not found on PATH and RCP_TLC_JAR is unset. "
+            "Enter `nix develop` or pass `--tlc-jar /path/to/tla2tools.jar`."
+        )
+    return [resolved]
+
+
+def resolve_tlc_cmd(tlc_jar: Path | None, tlc_bin: str | None) -> list[str]:
+    if tlc_jar is not None:
+        return _jar_cmd(tlc_jar)
+    if tlc_bin is not None:
+        return _bin_cmd(tlc_bin)
+    jar_env = os.environ.get("RCP_TLC_JAR")
+    if jar_env:
+        return _jar_cmd(Path(jar_env))
+    bin_env = os.environ.get("RCP_TLC_BIN")
+    return _bin_cmd(bin_env or "tlc")
+
+
+def tla_str(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("\f", "\\f")
+    )
+    return f'"{escaped}"'
+
+
+def tla_bool(value: bool) -> str:
+    if not isinstance(value, bool):
+        raise ValueError(f"expected bool, got {value!r}")
+    return "TRUE" if value else "FALSE"
+
+
+def tla_set(values: list[str]) -> str:
+    return "{" + ", ".join(tla_str(v) for v in values) + "}"
+
+
+def tla_map(mapping: dict[str, str]) -> str:
+    if not mapping:
+        return '[x \\in {} |-> "NONE"]'
+    domain = tla_set(list(mapping.keys()))
+    if len(mapping) == 1:
+        val = next(iter(mapping.values()))
+        return f"[x \\in {domain} |-> {tla_str(val)}]"
+    branches = " [] ".join(
+        f"x = {tla_str(k)} -> {tla_str(v)}" for k, v in mapping.items()
+    )
+    return f"[x \\in {domain} |-> CASE {branches}]"
+
+
+def tla_record(fields: dict[str, object]) -> str:
+    parts = []
+    for key, value in fields.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", key):
+            raise ValueError(f"invalid TLA+ record field name: {key!r}")
+        if isinstance(value, bool):
+            encoded = tla_bool(value)
+        elif isinstance(value, int):
+            encoded = str(value)
+        elif isinstance(value, str):
+            encoded = tla_str(value)
+        else:
+            raise ValueError(f"unsupported TLA+ trace value for {key}: {value!r}")
+        parts.append(f"{key} |-> {encoded}")
+    return "[" + ", ".join(parts) + "]"
+
+
+def parse_tlc_state_counts(output: str) -> tuple[int, int] | None:
+    states_match = re.search(
+        r"(\d+)\s+states generated,\s+(\d+)\s+distinct states found", output
+    )
+    if not states_match:
+        return None
+    return int(states_match.group(1)), int(states_match.group(2))
+
+
+def verify_tlc_success(rc: int, output: str, min_distinct: int) -> tuple[bool, str]:
+    if rc != 0:
+        return False, output
+    if "Model checking completed. No error has been found." not in output:
+        return False, f"TLC exited 0 without completion banner:\n{output}"
+    counts = parse_tlc_state_counts(output)
+    if counts is None:
+        return False, f"TLC exited 0 without reporting state counts:\n{output}"
+    generated, distinct = counts
+    if distinct < min_distinct:
+        return (
+            False,
+            f"TLC vacuous run: expected at least {min_distinct} distinct states, "
+            f"found {distinct} distinct / {generated} generated:\n{output}",
+        )
+    return True, f"{distinct} distinct / {generated} generated states"
+
+
+def run_tlc(
+    tlc_cmd: list[str],
+    work: Path,
+    cfg_name: str,
+    module_name: str,
+    workers: str,
+) -> tuple[int, str]:
+    metadir = work / f"meta-{cfg_name}"
+    java_tmp = work / "java-tmp"
+    java_tmp.mkdir(exist_ok=True)
+    cmd = [
+        *tlc_cmd,
+        "-workers",
+        workers,
+        "-metadir",
+        str(metadir),
+        "-cleanup",
+        "-noGenerateSpecTE",
+        "-nowarning",
+        "-config",
+        str(work / cfg_name),
+        str(work / f"{module_name}.tla"),
+    ]
+    env = os.environ.copy()
+    existing_opts = env.get("JAVA_TOOL_OPTIONS", "").strip()
+    tmpdir_opt = f'"-Djava.io.tmpdir={java_tmp}"'
+    env["JAVA_TOOL_OPTIONS"] = f"{existing_opts} {tmpdir_opt}".strip()
+    proc = subprocess.run(
+        cmd,
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout
+
+
+def check_one_model(
+    tlc_cmd: list[str], subdir: str, module: str, cfg: str, workers: str
+) -> tuple[str, bool, float, str]:
+    started = time.monotonic()
+    label = f"{subdir}/{cfg}"
+    with tempfile.TemporaryDirectory(prefix="rcp-tla-mc-") as tmp:
+        work = Path(tmp)
+        src_dir = SPEC_ROOT / subdir
+        for src in src_dir.iterdir():
+            if src.suffix in {".tla", ".cfg"}:
+                shutil.copyfile(src, work / src.name)
+        rc, output = run_tlc(tlc_cmd, work, cfg, module, workers)
+        elapsed = time.monotonic() - started
+        ok, detail = verify_tlc_success(rc, output, min_distinct=1)
+        return label, ok, elapsed, detail
+
+
+def cmd_check_models(tlc_cmd: list[str], only: list[str], workers: str) -> int:
+    selected = MODEL_CONFIGS
+    if only:
+        selected = [
+            entry
+            for entry in MODEL_CONFIGS
+            if any(f in f"{entry[0]}/{entry[2]}" for f in only)
+        ]
+        if not selected:
+            print(f"No model configs matched filters: {only}", file=sys.stderr)
+            return 2
+
+    all_ok = True
+    started_all = time.monotonic()
+    for subdir, module, cfg in selected:
+        label, ok, elapsed, detail = check_one_model(tlc_cmd, subdir, module, cfg, workers)
+        if ok:
+            print(f"  PASS {label} ({detail}, {elapsed:.2f}s)")
+        else:
+            all_ok = False
+            print(f"  FAIL {label} ({elapsed:.2f}s)", file=sys.stderr)
+            print(detail, file=sys.stderr)
+    total = time.monotonic() - started_all
+    if all_ok:
+        print(f"All {len(selected)} TLA+ model checks passed in {total:.2f}s.")
+        return 0
+    return 1
+
+
+def generate_session_trace_module(work: Path, trace_data: dict) -> tuple[str, str]:
+    cfg = trace_data.get("config", {})
+    mode = cfg["mode"]
+    if mode not in VALID_SESSION_MODES:
+        raise ValueError(
+            f"invalid RemoteSession config.mode {mode!r}; expected one of {sorted(VALID_SESSION_MODES)}"
+        )
+    events = trace_data["events"]
+    if not isinstance(events, list) or not events:
+        raise ValueError("RemoteSession trace must contain a non-empty events list")
+    encoded_events = ",\n  ".join(tla_record(ev) for ev in events)
+    tla_src = (
+        "---- MODULE RunSessionTrace ----\n"
+        "EXTENDS RemoteSessionTrace\n"
+        f"RunMode == {tla_str(mode)}\n"
+        f"RunTrace == <<\n  {encoded_events}\n>>\n"
+        "====\n"
+    )
+    cfg_src = (
+        "INIT TraceInit\n"
+        "NEXT TraceNext\n"
+        "CHECK_DEADLOCK TRUE\n"
+        "CONSTANTS\n"
+        "  TraceMode <- RunMode\n"
+        "  Trace <- RunTrace\n"
+        + "".join(f"INVARIANT {inv}\n" for inv in SESSION_INVARIANTS)
+    )
+    (work / "RunSessionTrace.tla").write_text(tla_src, encoding="utf-8")
+    (work / "RunSessionTrace.cfg").write_text(cfg_src, encoding="utf-8")
+    return "RunSessionTrace", "RunSessionTrace.cfg"
+
+
+def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, str]:
+    cfg = trace_data.get("config", {})
+    dirs: list[str] = list(cfg.get("dirs", []))
+    root_dir: str = cfg.get("root_dir", "NONE")
+    parent: dict[str, str] = dict(cfg.get("parent", {}))
+    files: list[str] = list(cfg.get("files", []))
+    file_parent: dict[str, str] = dict(cfg.get("file_parent", {}))
+    file_kind: dict[str, str] = dict(cfg.get("file_kind", {}))
+    normal_limit: int = int(cfg["normal_limit"])
+    reserve_limit: int = int(cfg["reserve_limit"])
+    dry_run: bool = bool(cfg.get("dry_run", False))
+    fail_early: bool = bool(cfg.get("fail_early", False))
+    allow_manifests: bool = bool(cfg.get("allow_manifests", False))
+    events = trace_data["events"]
+    if not isinstance(events, list) or not events:
+        raise ValueError("RemoteTransfer trace must contain a non-empty events list")
+
+    rejected_in_trace = sorted(
+        {
+            ev["dir"]
+            for ev in events
+            if ev.get("op") == "DestSendSkipped" and "dir" in ev
+        }
+    )
+    encoded_events = ",\n  ".join(tla_record(ev) for ev in events)
+    tla_src = (
+        "---- MODULE RunTransferTrace ----\n"
+        "EXTENDS RemoteTransferTrace\n"
+        f"RunDirs == {tla_set(dirs)}\n"
+        f"RunRootDir == {tla_str(root_dir)}\n"
+        f"RunParent == {tla_map(parent)}\n"
+        f"RunFiles == {tla_set(files)}\n"
+        f"RunFileParent == {tla_map(file_parent)}\n"
+        f"RunFileKind == {tla_map(file_kind)}\n"
+        f"RunRejected == {tla_set(rejected_in_trace)}\n"
+        f"RunTrace == <<\n  {encoded_events}\n>>\n"
+        "====\n"
+    )
+    cfg_src = (
+        "INIT TraceInit\n"
+        "NEXT TraceNext\n"
+        "CHECK_DEADLOCK TRUE\n"
+        "CONSTANTS\n"
+        "  Dirs <- RunDirs\n"
+        "  RootDir <- RunRootDir\n"
+        "  Parent <- RunParent\n"
+        "  Files <- RunFiles\n"
+        "  FileParent <- RunFileParent\n"
+        "  FileKind <- RunFileKind\n"
+        f"  NormalLimit = {normal_limit}\n"
+        f"  ReserveLimit = {reserve_limit}\n"
+        f"  DryRun = {tla_bool(dry_run)}\n"
+        f"  FailEarly = {tla_bool(fail_early)}\n"
+        f"  AllowManifests = {tla_bool(allow_manifests)}\n"
+        "  RejectableDirs <- RunDirs\n"
+        "  StrictReserveEntry = FALSE\n"
+        "  RejectedInTrace <- RunRejected\n"
+        "  Trace <- RunTrace\n"
+        + "".join(f"INVARIANT {inv}\n" for inv in TRANSFER_INVARIANTS)
+    )
+    (work / "RunTransferTrace.tla").write_text(tla_src, encoding="utf-8")
+    (work / "RunTransferTrace.cfg").write_text(cfg_src, encoding="utf-8")
+    return "RunTransferTrace", "RunTransferTrace.cfg"
+
+
+def validate_one_trace(
+    tlc_cmd: list[str], trace_path: Path
+) -> tuple[str, bool, float, str]:
+    started = time.monotonic()
+    label = str(trace_path.name)
+    try:
+        data = json.loads(trace_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"trace root must be a JSON object, got {type(data).__name__}")
+        spec = data.get("spec")
+        scenario = data.get("scenario", trace_path.stem)
+        label = f"{spec}:{scenario} ({trace_path.name})"
+        if spec == "RemoteSession":
+            subdir = "remote-session"
+            generator = generate_session_trace_module
+        elif spec == "RemoteTransfer":
+            subdir = "remote-transfer"
+            generator = generate_transfer_trace_module
+        else:
+            return label, False, time.monotonic() - started, f"unknown spec {spec!r} in {trace_path}"
+
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-trace-") as tmp:
+            work = Path(tmp)
+            for src in (SPEC_ROOT / subdir).iterdir():
+                if src.suffix == ".tla":
+                    shutil.copyfile(src, work / src.name)
+            module_name, cfg_name = generator(work, data)
+            rc, output = run_tlc(tlc_cmd, work, cfg_name, module_name, workers="1")
+            elapsed = time.monotonic() - started
+            n_events = len(data["events"])
+            ok, detail = verify_tlc_success(rc, output, min_distinct=n_events + 1)
+            if ok:
+                return label, True, elapsed, f"{n_events} events, {detail}"
+            return label, False, elapsed, detail
+    except Exception as exc:
+        return label, False, time.monotonic() - started, f"invalid trace {trace_path}: {exc}"
+
+
+def collect_trace_files(paths: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for path in paths:
+        if path.is_dir():
+            candidates = sorted(path.rglob("*.json"))
+        elif path.is_file():
+            candidates = [path]
+        else:
+            raise FileNotFoundError(f"trace path does not exist: {path}")
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(candidate)
+    return found
+
+
+def cmd_validate_traces(
+    tlc_cmd: list[str], paths: list[Path], jobs: int, min_traces: int
+) -> int:
+    trace_files = collect_trace_files(paths)
+    if len(trace_files) < min_traces:
+        print(
+            f"Expected at least {min_traces} trace file(s), found {len(trace_files)} in {paths}",
+            file=sys.stderr,
+        )
+        return 2
+
+    started_all = time.monotonic()
+    results: list[tuple[str, bool, float, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futures = {
+            pool.submit(validate_one_trace, tlc_cmd, path): path for path in trace_files
+        }
+        for future in as_completed(futures):
+            results.append(future.result())
+
+    results.sort(key=lambda item: item[0])
+    all_ok = True
+    for label, ok, elapsed, detail in results:
+        if ok:
+            print(f"  PASS {label} ({detail}, {elapsed:.2f}s)")
+        else:
+            all_ok = False
+            print(f"  FAIL {label} ({elapsed:.2f}s)", file=sys.stderr)
+            print(detail, file=sys.stderr)
+    total = time.monotonic() - started_all
+    if all_ok:
+        print(f"All {len(results)} TLA+ traces validated in {total:.2f}s.")
+        return 0
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tlc-jar",
+        type=Path,
+        default=None,
+        help="Path to tla2tools.jar (overrides RCP_TLC_JAR and PATH `tlc`)",
+    )
+    parser.add_argument(
+        "--tlc-bin",
+        default=None,
+        help="Name or path of TLC wrapper binary (default: `tlc` on PATH)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_models = sub.add_parser("check-models", help="Exhaustively model-check all TLA+ specs")
+    p_models.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="Substring filter on '<subdir>/<cfg>' (repeatable)",
+    )
+    p_models.add_argument(
+        "--workers",
+        default="auto",
+        help="TLC -workers value (default: auto)",
+    )
+
+    p_traces = sub.add_parser("validate-traces", help="Validate JSON execution traces via TLC")
+    p_traces.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="Trace .json files or directories containing trace .json files",
+    )
+    p_traces.add_argument(
+        "--jobs",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Parallel TLC trace validation workers (default: min(4, CPUs))",
+    )
+    p_traces.add_argument(
+        "--min-traces",
+        type=int,
+        default=1,
+        help="Minimum number of trace files required (default: 1)",
+    )
+
+    args = parser.parse_args(argv)
+    try:
+        tlc_cmd = resolve_tlc_cmd(args.tlc_jar, args.tlc_bin)
+        if args.command == "check-models":
+            return cmd_check_models(tlc_cmd, args.only, args.workers)
+        return cmd_validate_traces(tlc_cmd, args.paths, args.jobs, args.min_traces)
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
