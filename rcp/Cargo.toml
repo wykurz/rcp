@@ -69,6 +69,10 @@ name = "filesystem_semantics"
 required-features = ["extended-tests"]
 
 [[test]]
+name = "mount_edge_conditions"
+required-features = ["extended-tests"]
+
+[[test]]
 name = "remote_tests"
 required-features = ["extended-tests"]
 

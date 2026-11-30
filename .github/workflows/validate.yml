@@ -416,7 +416,7 @@ jobs:
       run: |
         set -o pipefail
         # Run passwordless-sudo tests and the fixtures that create private mount namespaces.
-        ./scripts/cargo-host.sh nextest run --no-capture --run-ignored only -E 'test(~sudo) or binary(=directory_overlap)' 2>&1 | tee -a test_output_musl_debug.log
+        ./scripts/cargo-host.sh nextest run --no-capture --run-ignored only -E 'test(~sudo) or binary(=directory_overlap) or binary(=mount_edge_conditions)' 2>&1 | tee -a test_output_musl_debug.log
 
     - name: Doctests (musl debug)
       env:

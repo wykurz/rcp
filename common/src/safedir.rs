@@ -2049,6 +2049,53 @@ impl Dir {
         .await
     }
 
+    /// Verify `src_handle` and `self` share a hard-link-compatible mount and device so an
+    /// `--overwrite` removal is not followed by a cross-filesystem, cross-subvolume, or
+    /// cross-bind-mount `EXDEV`.
+    ///
+    /// Linux `linkat` reports `EEXIST` before `EXDEV` when the destination slot is occupied. An
+    /// `--overwrite` caller that unlinks first would destroy an existing file or directory tree
+    /// for a cross-mount link that can never succeed. Both descriptors are already open and pinned
+    /// to their immutable superblock and mount. On non-samefs OverlayFS (with `xino=off` or
+    /// overflow), regular files can report a layer `st_dev` that differs from the directory's
+    /// `st_dev` within the same mount, so a same-mount `st_dev` mismatch is allowed on OverlayFS
+    /// while Btrfs cross-subvolume links (same mount ID, distinct `st_dev`) still fail with
+    /// `EXDEV`.
+    pub(crate) async fn ensure_same_hard_link_mount(
+        &self,
+        src_handle: &Arc<HardLinkSource>,
+    ) -> std::io::Result<()> {
+        const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+        let captured_dev = self.captured_identity.map(|(dev, _)| dev);
+        let dst_dir = self.fd.clone();
+        let src = Arc::clone(src_handle);
+        let side = self.side;
+        run_metadata_probed_blocking(side, congestion::MetadataOp::Stat, move || {
+            if let (Ok(dst_mnt), Ok(src_mnt)) = (
+                overlap::mount_id(dst_dir.as_fd()),
+                overlap::mount_id(src.fd.as_fd()),
+            ) && dst_mnt != src_mnt
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            let dst_dev = match captured_dev {
+                Some(dev) => dev,
+                None => fstat(dst_dir.as_fd()).map_err(nix_to_io)?.st_dev,
+            };
+            if src.identity.0 != dst_dev {
+                let dst_is_overlay = rustix::fs::fstatfs(dst_dir.as_fd())
+                    .ok()
+                    .and_then(|st| u64::try_from(st.f_type).ok())
+                    .is_some_and(|magic| magic == OVERLAYFS_SUPER_MAGIC);
+                if !dst_is_overlay {
+                    return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Create a new child file, failing if it already exists and never following a symlink.
     ///
     /// The file is ALWAYS created at [`DST_FILE_CREATE_MODE`] — there is deliberately no mode

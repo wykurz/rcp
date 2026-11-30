@@ -205,6 +205,14 @@ async fn hard_link_entry_fd(
                     ..Default::default()
                 });
             }
+            let dst_snapshot = dst_handle.into_removal_snapshot();
+            // Linux linkat checks EEXIST before EXDEV; reject impossible cross-device /
+            // cross-bind-mount overwrites before removing the existing destination
+            dst_dir
+                .ensure_same_hard_link_mount(&file.source)
+                .await
+                .with_context(|| format!("failed to hard link to {dst_path:?}"))
+                .map_err(|err| Error::new(err, link_summary))?;
             tracing::info!("'dst' file type changed, removing and hard-linking");
             // fd-relative removal is contained to dst_dir (mirrors copy.rs).
             destination
@@ -216,7 +224,7 @@ async fn hard_link_entry_fd(
                 dst_dir,
                 dst_name,
                 dst_path,
-                dst_handle.into_removal_snapshot(),
+                dst_snapshot,
                 &settings.copy_settings,
                 Some(destination.protection()),
             )
