@@ -83,8 +83,8 @@ class WeeklySuiteTests(unittest.TestCase):
         self.assertEqual(common.MATRIX_WEEKLY, WEEKLY)
         # its cells never change: another choice of file sets or scenarios is another suite, with the next number
         self.assertRegex(WEEKLY, r"^matrix-weekly-[1-9][0-9]*$")
-        # what the schedule runs is changed in a step of its own, after this suite has run by hand
-        self.assertEqual(workflow.SCHEDULED_SUITE, "matrix-all-local+remote")
+        # and it is what the schedule asks for
+        self.assertEqual(workflow.SCHEDULED_SUITE, WEEKLY)
 
     def test_the_suite_before_it_stays_as_it_was_recorded(self):
         # it never ran, and a suite is not changed for that: its name, its cells and its plan are what they were
