@@ -13,6 +13,13 @@ MOUNT = "/bench/nfs destination\\copy"
 ESCAPED = r"/bench/nfs\040destination\134copy"
 DEVICE = "127.0.0.1:/exports/destination"
 INFO = f"42 17 0:58 / {ESCAPED} rw,relatime - nfs4 {DEVICE} rw,vers=4.2,proto=tcp\n"
+# a unit whose writable directory /bench is no mountpoint: the root, the mount as it was (now hidden),
+# the directory bound onto itself, and the mount the unit sees
+ROOT = "444 415 253:1 / / ro,nosuid,relatime shared:375 master:1 - ext4 /dev/vda1 rw\n"
+HIDDEN = INFO.replace("42 17", "469 444")
+BOUND = "493 444 253:1 /bench /bench rw,nosuid,relatime shared:424 master:1 - ext4 /dev/vda1 rw\n"
+SEEN = INFO.replace("42 17", "495 493")
+BOUND_STATISTICS = "device /dev/vda1 mounted on /bench with fstype ext4\n"
 BEFORE = """  NULL: 0 0 0 0 0 0 0 0 0
   LOOKUP: 10 11 0 2400 4500 5 57 60 0
   GETATTR: 2 2 0 210 320 0 10 10 0
@@ -93,6 +100,37 @@ class MountStatsTests(unittest.TestCase):
         # both mounts have parent 17; the NFS mount is hidden below the tmpfs overmount
         cover = "80 17 0:99 / /bench rw - tmpfs tmpfs rw\n"
         self.assertIsNone(self.point(section(AFTER), INFO + cover))
+
+    def test_a_directory_bound_onto_itself_leaves_the_counters_of_the_mount_a_unit_sees(self):
+        # as systemd lists it for a unit whose writable directory is no mountpoint: the directory is
+        # bound onto itself, and the mounts below it stay listed where they were, hidden, beside
+        # the ones the unit sees. Each listing has its statistics, which are the one filesystem's
+        inventory = ROOT + HIDDEN + BOUND + SEEN
+        before = self.point(section(BEFORE) + BOUND_STATISTICS + section(BEFORE), inventory)
+        after = section(AFTER) + BOUND_STATISTICS + section(AFTER)
+        self.assertEqual(nfs_rpc.difference(before, self.point(after, inventory)).get("total"), counters(16, 20, 4, 102))
+        # the window ends with the mount the unit sees, not with the hidden one
+        hidden_replaced, seen_replaced = inventory.replace("469 444", "470 444"), inventory.replace("495 493", "496 493")
+        self.assertEqual(nfs_rpc.difference(before, self.point(after, hidden_replaced)).get("status"), "available")
+        self.assertEqual(nfs_rpc.difference(before, self.point(after, seen_replaced)), dict(status="mount_changed"))
+        # the root of all mounts, where a machine runs on it, is listed as its own parent
+        own_parent = inventory.replace("444 415", "444 444")
+        self.assertEqual(nfs_rpc.difference(before, self.point(after, own_parent)).get("status"), "available")
+
+    def test_a_listing_that_does_not_single_out_one_filesystem_stays_unavailable(self):
+        twice = section(BEFORE) + BOUND_STATISTICS + section(BEFORE)
+        nested = ESCAPED + "/nested"
+        for name, data, info, root in (
+                # its statistics could not be told from those of the mount the unit sees
+                ("another filesystem hidden at the mountpoint", twice,
+                 ROOT + HIDDEN.replace("0:58", "0:57") + BOUND + SEEN, MOUNT),
+                ("two mounts on one mount at one place", twice,
+                 ROOT + BOUND + SEEN + SEEN.replace("495 493", "496 493"), MOUNT),
+                ("mounts on the way that hang from different places outside the listing",
+                 section(AFTER) + section(BEFORE, target=nested),
+                 INFO + f"77 18 0:79 / {nested} rw - nfs4 {DEVICE} rw,vers=4.2\n", MOUNT + "/nested/bench")):
+            with self.subTest(name):
+                self.assertIsNone(self.point(data, info, root))
 
     def test_a_replaced_mount_never_contributes_a_delta_even_if_its_counters_increased(self):
         before = self.point(section(BEFORE))

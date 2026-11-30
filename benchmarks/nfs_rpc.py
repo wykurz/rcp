@@ -48,20 +48,62 @@ def _mounts(proc):
     return mounts
 
 
-def _identity(mounts, target):
-    candidates = [mount for mount in mounts if target == mount[0] or target.startswith(mount[0].rstrip(b"/") + b"/")]
-    if not candidates:
+def _seen(mounts, target):
+    """The mount that a lookup of `target` ends in.
+
+    The inventory lists every mount of the namespace, the hidden ones too. A lookup crosses from a
+    mount into the mount on it that is nearest on the way to the target, and so does this: a mount
+    that another one covers is on no such way, wherever it is listed.
+    """
+    listed = set()
+    for _, fields, _ in mounts:
+        if fields[0] in listed:
+            raise ValueError("mount listed twice")
+        listed.add(fields[0])
+    # the mounts on the way, under the mount each is on. The first is on a mount outside the
+    # inventory, or is the root of all mounts and its own parent; of two on different such mounts,
+    # or two at one place, nothing says which is met
+    mounted_on, outside = {}, set()
+    for mount in mounts:
+        if target == mount[0] or target.startswith(mount[0].rstrip(b"/") + b"/"):
+            parent = mount[1][1]
+            if parent not in listed or parent == mount[1][0]:
+                outside.add(parent)
+                parent = None
+            mounted_on.setdefault(parent, []).append(mount)
+    if len(outside) > 1:
+        raise ValueError("ambiguous mount")
+    seen = parent = None
+    while parent in mounted_on:
+        seen = min(mounted_on[parent], key=lambda mount: len(mount[0]))
+        if sum(len(mount[0]) == len(seen[0]) for mount in mounted_on[parent]) > 1:
+            raise ValueError("ambiguous mount")
+        parent = seen[1][0]
+    if seen is None:
         raise ValueError("mount missing")
-    candidates.sort(key=lambda mount: len(mount[0]))
-    # a mount covered by another mount remains listed; every nested mount must belong to its visible parent
-    for (parent_path, parent, _), (child_path, child, _) in zip(candidates, candidates[1:]):
-        if parent_path == child_path or parent[0] != child[1]:
-            raise ValueError("ambiguous or hidden mount")
-    mountpoint, fields, filesystem = candidates[-1]
+    return seen
+
+
+def _identity(mounts, target):
+    mountpoint, fields, filesystem = _seen(mounts, target)
     if len(fields) < 6 or len(filesystem) != 3 or filesystem[0] != b"nfs4":
         raise ValueError("unsupported mount")
     # mount ID, device, root, mountpoint and export distinguish a replacement at the same path
     return _counter(fields[0]), fields[2], fields[3], mountpoint, filesystem[1]
+
+
+def _listings(mounts, identity):
+    """How many times the inventory lists the filesystem of this mount at its mountpoint.
+
+    A directory bound onto itself lists the mounts below it once more, and the statistics have a
+    filesystem once for each of its listings. Another filesystem at the mountpoint, hidden or
+    not, would have statistics there that cannot be told from these.
+    """
+    _, device, _, mountpoint, _ = identity
+    devices = [fields[2] for listed, fields, _ in mounts if listed == mountpoint]
+    if any(other != device for other in devices):
+        raise ValueError("another filesystem is listed at the mountpoint")
+    return len(devices)
 
 
 def _resolved_root(root, mounts):
@@ -82,19 +124,20 @@ def prepare_root(root, *, proc=Path("/proc/self")):
         return None
 
 
-def _section(data, target, device):
-    found = None
+def _section(data, target, device, listings):
+    """The statistics of the filesystem at `target`, which has them once for each of its listings."""
+    found = []
     for block in data.split(b"\ndevice "):
         header, _, body = block.partition(b"\n")
         fields = header.removeprefix(b"device ").split()
         if len(fields) >= 4 and _unescape(fields[3]) == target:
-            if found is not None or len(fields) != 8 or fields[:3] != [device, b"mounted", b"on"] or \
+            if len(fields) != 8 or fields[:3] != [device, b"mounted", b"on"] or \
                     fields[4:7] != [b"with", b"fstype", b"nfs4"] or fields[7] not in (b"statvers=1.0", b"statvers=1.1"):
                 raise ValueError("invalid mount statistics header")
-            found = body
-    if found is None:
-        raise ValueError("mount statistics missing")
-    return found
+            found.append(body)
+    if len(found) != listings:
+        raise ValueError("mount statistics missing" if not found else "mount statistics do not match the mounts")
+    return found[0]
 
 
 def _point(section, identity):
@@ -138,7 +181,7 @@ def snapshot(root, *, proc=Path("/proc/self"), resolve_after=False):
         target = _resolved_root(root, mounts) if resolve_after else os.fsencode(os.path.abspath(root))
         identity = _identity(mounts, target)
         mountpoint, export = identity[-2:]
-        section = _section(stats, mountpoint, export)
+        section = _section(stats, mountpoint, export, _listings(mounts, identity))
         if _identity(_mounts(proc), target) == identity:
             return _point(section, identity)
     except InterruptedError:

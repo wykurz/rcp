@@ -665,13 +665,16 @@ class StorageImageTests(unittest.TestCase):
         self.assertEqual((expected["User"], expected["PrivateNetwork"], expected["RestrictAddressFamilies"]),
                          ("rcp-benchmark", "yes", "AF_UNIX"))
         self.assertIn("--setenv=PYTHONPATH=/opt/rcp-benchmark", argv)
+        # the destination on NFS is where the runner counts the requests of rlink
         self.assertEqual(argv[-8:], ["/usr/bin/python3", "-B", "-c", storage_check.PROBE,
-                                     f"{data}/nfs-source:{data}/source", f"{data}/nfs-destination:{data}/destination",
+                                     f"{data}/nfs-source:{data}/source",
+                                     f"{data}/nfs-destination:{data}/destination:counted",
                                      f"{data}/memory-source:", f"{data}/memory-destination:"])
 
     def probe(self, *roots):
+        # from the checkout, as the unit runs it from the installed harness
         return subprocess.run([sys.executable, "-B", "-c", storage_check.PROBE, *roots], capture_output=True,
-                              text=True, timeout=60)
+                              text=True, timeout=60, cwd=ROOT)
 
     def test_the_probe_writes_through_a_mount_and_finds_the_file_where_the_tree_is_kept(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -688,6 +691,19 @@ class StorageImageTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in (root / "source").iterdir()), ["probe", "probe.link"])
             # and a root that cannot be written to fails it
             self.assertNotEqual(self.probe(f"{root / 'missing'}:").returncode, 0)
+
+    def test_the_probe_fails_where_the_requests_of_a_counted_root_cannot_be_counted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "source").mkdir()
+            # a directory is no NFS mount: the runner would record its counters as unavailable
+            done = self.probe(f"{root / 'source'}:{root / 'source'}:counted")
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn(f"the NFS requests of {root / 'source'} cannot be counted: {{'status': 'unavailable'}}",
+                          done.stderr)
+            # what it wrote is gone all the same, and without the mark nothing is counted
+            self.assertEqual(list((root / "source").iterdir()), [])
+            self.assertEqual(self.probe(f"{root / 'source'}:{root / 'source'}").returncode, 0)
 
     def test_everything_the_preparations_made_is_taken_down_whatever_fails_on_the_way(self):
         with tempfile.TemporaryDirectory() as temporary:
