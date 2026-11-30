@@ -58,6 +58,8 @@ tools:
 - `just check` — quick check (faster than build)
 - `just build` / `just build-release` — build
 - `just doc` — check docs build
+- `just tla` — run TLA+ protocol model checks, trace-validator unit tests, and Rust wire-trace
+  validation (`nix develop` provides `tlc`)
 - `just nix-targets` — evaluate Nix target behavior and realize native package/dev-shell smoke
   checks
 - `just ci` — full CI checks (lint + Nix target checks when available + doc + test-all + Docker)

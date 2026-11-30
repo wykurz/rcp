@@ -192,6 +192,8 @@ jobs:
       run: just test --no-run
     - name: Run debug tests
       run: just test
+    - name: Validate TLA+ execution traces (debug)
+      run: just tla-traces
   doctest:
     runs-on: depot-ubuntu-24.04-4
   test-release:
@@ -905,6 +907,10 @@ for job in test test-release; do
         fixture=$(mutated_fixture depot-test-runs-only-one-partition)
         sed -i 's@run: just test$@run: just test --partition count:1/2@' \
             "$fixture/.depot/workflows/ci.yml"
+        expect_failure "$coverage_error" "$fixture"
+
+        fixture=$(mutated_fixture depot-test-misses-tla-traces)
+        sed -i '/run: just tla-traces$/d' "$fixture/.depot/workflows/ci.yml"
         expect_failure "$coverage_error" "$fixture"
     fi
 

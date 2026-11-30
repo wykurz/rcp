@@ -226,6 +226,14 @@ jobs:
       if: needs.scope.outputs.mode == 'full'
       run: just aws-benchmark-test
 
+    - name: Install TLA+ TLC
+      if: needs.scope.outputs.mode == 'full' && inputs.ref == ''
+      uses: ./.depot/actions/setup-tlc
+
+    - name: Check TLA+ protocol specifications and trace validator
+      if: needs.scope.outputs.mode == 'full' && inputs.ref == ''
+      run: just tla-check
+
     - name: Check package metadata
       run: ./scripts/check-package-metadata.sh
 
@@ -334,6 +342,18 @@ jobs:
         set -o pipefail
         # Run tests with nextest for better output
         ./scripts/cargo-host.sh nextest run 2>&1 | tee test_output_musl_debug.log
+
+    - name: Install TLA+ TLC
+      if: inputs.ref == ''
+      uses: ./.depot/actions/setup-tlc
+
+    - name: Validate TLA+ execution traces (musl debug)
+      if: inputs.ref == ''
+      env:
+        PKG_CONFIG_ALLOW_CROSS: "1"
+      run: |
+        set -o pipefail
+        just tla-traces 2>&1 | tee -a test_output_musl_debug.log
 
     - name: Test filesystem semantics on Btrfs (musl debug)
       if: inputs.ref == ''
