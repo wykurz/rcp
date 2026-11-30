@@ -75,8 +75,8 @@ class RequestTests(unittest.TestCase):
                     cwd=ROOT, env=env, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
                 self.assertEqual(result.stdout, b"")
-                # a manual request without a suite keeps its default; the schedule asks for the matrix
-                suite = "matrix-all-local+remote" if event == "schedule" else "bulk-1g-metadata"
+                # a manual request without a suite keeps its default; the schedule asks for the weekly suite
+                suite = "matrix-weekly-2" if event == "schedule" else "bulk-1g-metadata"
                 self.assertEqual(output.read_text() if output.exists() else "",
                                  "revision=" + SHA + "\nsuite=" + suite + "\n" if valid else "")
 
