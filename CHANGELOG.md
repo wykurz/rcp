@@ -7,16 +7,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-11-29
+
 ### Added
 
 - Add SSH data transport and automatic direct-TCP fallback for remote copies:
-  `--remote-transport=<tcp|ssh|auto>` (default `tcp`), `--ssh-tunnels=<N>` (default `4`, stripes
-  data across parallel SSH connections and degrades gracefully down to `1`), `--ssh-forward-agent`
-  (opt-in agent forwarding to the destination host for 3-host SSH copies), and
-  `--remote-direct-probe-timeout-sec=<N>` (default `3`). Downloads tunnel via `-L`, uploads via
-  `-R`, 3-host copies open direct destination→source `-L` tunnels without relaying through the
-  master, and same-host copies stay on direct loopback without slow-path warnings. Advance the
-  remote compatibility revision to 14, requiring matching `rcp`/`rcpd` binaries.
+  `--remote-transport=<tcp|ssh|auto>` (default `tcp`), `--ssh-tunnels=<N>` (default: the number of
+  remote streams, at most `16`; stripes data across parallel SSH connections and degrades gracefully
+  down to `1`), `--ssh-forward-agent` (opt-in agent forwarding to the destination host for 3-host
+  SSH copies), and `--remote-direct-probe-timeout-sec=<N>` (default `3`). Downloads tunnel via `-L`,
+  uploads via `-R`, 3-host copies open direct destination→source `-L` tunnels without relaying
+  through the master, and same-host copies stay on direct loopback without slow-path warnings. Data
+  inside an SSH tunnel is not encrypted a second time with TLS. Advance the remote compatibility
+  revision to 15, requiring matching `rcp`/`rcpd` binaries (#489, #496).
+- Add `--progress-type=json-lines`: print cumulative copy and hard-link counters as JSON Lines on
+  stderr, every 10 s unless `--progress-delay` says otherwise (#495).
+- Include `rchm` in the release packages (#405).
 - Report context switches and page faults next to CPU time and peak memory in every tool's
   `--summary`, for the whole process, and for the source and destination `rcpd` of a remote copy.
   `rcmp`'s JSON summary carries the same figures. Advance the remote compatibility revision to 12
@@ -80,9 +86,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Give the hint to verify `AllowTcpForwarding` whenever a copy with `--no-encryption` fails because
   the SSH server refuses TCP forwarding. In some runs the copy failed with "data stream closed
   before the transfer completed" alone.
+- Fix remote dry runs (`--dry-run`) hiding traversal failures below the root: they are now reported
+  while sibling previews continue (#408).
+- Fix `--fail-early` remote copies waiting for a rejected file's unread payload before failing
+  (#427).
+- Keep a remote copy going with the next file after a destination write fails on a file's final
+  chunk, instead of ending the whole copy (#454).
+- Fix `~` paths with repeated separators (such as `~//dir`) losing the home directory, locally and
+  on remote hosts (#428).
+- Fix remote sources running out of file descriptors on deep trees under a low descriptor limit: a
+  directory is closed once its listing is read (#409).
+- Fix a failed and rolled-back directory creation leaving its destination claimed, which could
+  reject a later operand as overlapping (#412).
+- Point the "rcpd not found" and version-mismatch errors at the installation guide instead of a
+  `cargo install` command that could install a non-matching build (#468).
 
 ### Changed
 
+- Stop passing `StrictHostKeyChecking=no` to `ssh`. An explicit policy in `~/.ssh/config` now
+  applies untouched; where OpenSSH would ask, `rcp` accepts the key of a host it has not seen and
+  refuses a changed one (`accept-new`). Connections with agent forwarding stay strict (#498).
+- Name which operand is the source and which the `--update` tree in errors about overlapping inputs
+  and destinations (#418).
+- Speed up ownership and timestamp preservation of regular files by setting both on one worker where
+  possible (#453).
+- Reduce memory per directory in flight during copies; pruning state is allocated only with
+  `--delete` (#425).
 - Move `rcp` master↔`rcpd` control and tracing communication onto the existing SSH exec channel's
   `stdin`/`stdout` pipes instead of opening master-facing TCP/TLS listeners on each remote host.
   `--remote-keepalive-sec` now drives OpenSSH `ServerAlive` probing and periodic `stdin` heartbeats
@@ -1445,7 +1474,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 See git history for changes in previous versions.
 
-[Unreleased]: https://github.com/wykurz/rcp/compare/v0.42.0...HEAD
+[Unreleased]: https://github.com/wykurz/rcp/compare/v0.43.0...HEAD
+[0.43.0]: https://github.com/wykurz/rcp/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/wykurz/rcp/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/wykurz/rcp/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/wykurz/rcp/compare/v0.39.0...v0.40.0
