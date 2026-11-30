@@ -1,4 +1,7 @@
 //! Protocol conformance at the real copy endpoints, with a gated loopback relay.
+#[path = "../../../../tests/support/tla_trace.rs"]
+mod tla_trace;
+
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +38,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
     let data_addr = data.local_addr()?;
     let (source_control, relay_control) = tokio::io::duplex(64 * 1024);
     let (source_read, source_write) = tokio::io::split(source_control);
-    let (mut relay_read, relay_write) = tokio::io::split(relay_control);
+    let (relay_read, relay_write) = tokio::io::split(relay_control);
     let (source_data, relay_data) = tokio::io::duplex(64 * 1024);
     let (send, receive) = async_channel::bounded(1);
     send.try_send(SendStream::new(Box::new(source_data) as BoxedWrite))
@@ -45,6 +48,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
         return_tx: send,
     });
     let trace = Trace::default();
+    let tla_rec = tla_trace::TransferTraceRecorder::new(dst.clone(), false, false, false);
     let b_waiting = Arc::new(Notify::new());
     let hooks = Hooks::new({
         let waiting = b_waiting.clone();
@@ -112,6 +116,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
             "source did not preserve the control EOF: {error:#}"
         );
         trace.record("SourceError");
+        tla_rec.record_source_outcome(false);
         Ok::<_, anyhow::Error>(())
     };
     let destination = async {
@@ -143,6 +148,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
             error.source
         );
         trace.record("DestinationError");
+        tla_rec.record_dest_outcome(false);
         Ok::<_, anyhow::Error>(())
     };
     let control_relay = async {
@@ -154,6 +160,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
             .recv_object::<DirectoryLimits>()
             .await?
             .context("missing limits")?;
+        tla_rec.record_limits(&advertised);
         limits
             .0
             .send((
@@ -163,12 +170,35 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
             .ok()
             .context("source dropped the limits channel")?;
         let uplink = async {
-            tokio::io::copy(&mut relay_read, &mut write).await?;
+            let mut decoder = tla_trace::FrameDecoder::default();
+            let rec_msg = tla_rec.clone();
+            let rec_eof = tla_rec.clone();
+            let mut tapped = tla_trace::TapStream::new(
+                relay_read,
+                Some(Box::new(move |bytes: &[u8]| {
+                    decoder.push(bytes);
+                    loop {
+                        match decoder.next_object::<remote::protocol::SourceMessage>() {
+                            Ok(Some(msg)) => rec_msg.record_source_message(&msg),
+                            Ok(None) => break,
+                            Err(err) => panic!("teardown relay wire tap decode failed: {err:#}"),
+                        }
+                    }
+                })),
+                Some(Box::new(move |_is_err: bool| {
+                    rec_eof.record_control_src_eof();
+                })),
+                None,
+                None,
+                tla_trace::ShutdownTrigger::PollShutdownOnly,
+            );
+            tokio::io::copy(&mut tapped, &mut write).await?;
             write.shutdown().await
         };
         let downlink = async {
             let mut held_b_ready = None;
             while let Some(message) = destination.recv_object::<DestinationMessage>().await? {
+                tla_rec.record_destination_message(&message);
                 match &message {
                     DestinationMessage::DirectoryReady { dst: path, .. }
                         if path == &dst.join("b") =>
@@ -187,6 +217,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
                 to_source.send_control_message(&message).await?;
             }
             trace.record("ControlEOF");
+            tla_rec.record_control_dst_eof();
             to_source.close().await?;
             Ok::<_, anyhow::Error>(())
         };
@@ -225,6 +256,10 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
         b_waiting.notified().await;
         trace.record("ShortData");
         stream.shutdown().await?;
+        tla_rec.record_data_event(tla_trace::DataWireEvent::ShortData {
+            dst: header.dst.clone(),
+            is_root: false,
+        });
         // Keep the source data socket healthy until the real source has exited.
         Ok::<_, anyhow::Error>(from_source)
     };
@@ -238,9 +273,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
     .context("fatal teardown did not finish")??;
     let events = trace.0.lock().unwrap();
     assert_teardown_trace_order(&events);
-    if let Some(path) = std::env::var_os("RCP_TEARDOWN_TRACE") {
-        std::fs::write(path, events.join("\n") + "\n")?;
-    }
+    tla_rec.write_if_enabled("trace_teardown_loopback");
     Ok(())
 }
 
@@ -262,7 +295,7 @@ fn assert_teardown_trace_order(events: &[&str]) {
         for prereq in prereqs {
             assert!(
                 seen.contains(prereq),
-                "event {event:?} violated RemoteTeardown.tla prerequisite {prereq:?} in {events:?}"
+                "event {event:?} violated RemoteTransfer.tla prerequisite {prereq:?} in {events:?}"
             );
         }
         seen.insert(event);
@@ -390,6 +423,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         std::fs::write(src.join(name).join("file"), b"abcd")?;
     }
     let trace = Trace::default();
+    let tla_rec = tla_trace::TransferTraceRecorder::new(dst.clone(), false, false, false);
     let b_waiting = Arc::new(Notify::new());
     let (addrs_tx, addrs_rx) =
         tokio::sync::oneshot::channel::<(std::net::SocketAddr, std::net::SocketAddr)>();
@@ -402,6 +436,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
     let src_for_source = src.clone();
     let dst_for_source = dst.clone();
     let trace_for_source = trace.clone();
+    let tla_for_source = tla_rec.clone();
     let b_waiting_for_source = Arc::clone(&b_waiting);
     sim.client("source", async move {
         let control = turmoil::net::TcpListener::bind(("0.0.0.0", 0)).await?;
@@ -414,7 +449,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
             .map_err(|_| anyhow::anyhow!("destination dropped address channel"))?;
         let (source_control, relay_control) = tokio::io::duplex(64 * 1024);
         let (source_read, source_write) = tokio::io::split(source_control);
-        let (mut relay_read, relay_write) = tokio::io::split(relay_control);
+        let (relay_read, relay_write) = tokio::io::split(relay_control);
         let (source_data, relay_data) = tokio::io::duplex(64 * 1024);
         let (send, receive) = async_channel::bounded(1);
         send.try_send(SendStream::new(Box::new(source_data) as BoxedWrite))
@@ -447,6 +482,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
             )?);
         let configuration = settings(false);
         let limits = tokio::sync::oneshot::channel();
+        let tla_src_end = tla_for_source.clone();
         let source = async {
             let (recv, limits) = limits
                 .1
@@ -483,10 +519,12 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                 "source did not preserve the control EOF: {error:#}"
             );
             trace_for_source.record("SourceError");
+            tla_src_end.record_source_outcome(false);
             Ok::<_, anyhow::Error>(())
         };
         let trace_for_ctrl = trace_for_source.clone();
         let dst_for_ctrl = dst_for_source.clone();
+        let tla_for_ctrl = tla_for_source.clone();
         let control_relay = async move {
             let (stream, _) = control.accept().await?;
             let (read, mut write) = tokio::io::split(stream);
@@ -496,6 +534,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                 .recv_object::<DirectoryLimits>()
                 .await?
                 .context("missing limits")?;
+            tla_for_ctrl.record_limits(&advertised);
             limits
                 .0
                 .send((
@@ -505,12 +544,37 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                 .ok()
                 .context("source dropped the limits channel")?;
             let uplink = async {
-                tokio::io::copy(&mut relay_read, &mut write).await?;
+                let mut decoder = tla_trace::FrameDecoder::default();
+                let rec_msg = tla_for_ctrl.clone();
+                let rec_eof = tla_for_ctrl.clone();
+                let mut tapped = tla_trace::TapStream::new(
+                    relay_read,
+                    Some(Box::new(move |bytes: &[u8]| {
+                        decoder.push(bytes);
+                        loop {
+                            match decoder.next_object::<remote::protocol::SourceMessage>() {
+                                Ok(Some(msg)) => rec_msg.record_source_message(&msg),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    panic!("failed to decode tapped SourceMessage frame: {err:#}")
+                                }
+                            }
+                        }
+                    })),
+                    Some(Box::new(move |_is_err: bool| {
+                        rec_eof.record_control_src_eof();
+                    })),
+                    None,
+                    None,
+                    tla_trace::ShutdownTrigger::PollShutdownOnly,
+                );
+                tokio::io::copy(&mut tapped, &mut write).await?;
                 write.shutdown().await
             };
             let downlink = async {
                 let mut held_b_ready = None;
                 while let Some(message) = destination.recv_object::<DestinationMessage>().await? {
+                    tla_for_ctrl.record_destination_message(&message);
                     match &message {
                         DestinationMessage::DirectoryReady { dst: path, .. }
                             if path == &dst_for_ctrl.join("b") =>
@@ -529,6 +593,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                     to_source.send_control_message(&message).await?;
                 }
                 trace_for_ctrl.record("ControlEOF");
+                tla_for_ctrl.record_control_dst_eof();
                 to_source.close().await?;
                 Ok::<_, anyhow::Error>(())
             };
@@ -540,6 +605,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         };
         let trace_for_data = trace_for_source.clone();
         let dst_for_data = dst_for_source.clone();
+        let tla_for_data = tla_for_source;
         let data_relay = async move {
             let (mut stream, _) = data.accept().await?;
             let mut from_source = RecvStream::new(relay_data);
@@ -567,6 +633,10 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
             b_waiting_for_source.notified().await;
             trace_for_data.record("ShortData");
             stream.shutdown().await?;
+            tla_for_data.record_data_event(tla_trace::DataWireEvent::ShortData {
+                dst: header.dst.clone(),
+                is_root: false,
+            });
             Ok::<_, anyhow::Error>(from_source)
         };
         Box::pin(common::task_scope::scope_progress(
@@ -579,6 +649,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         Ok(())
     });
     let trace_for_dst = trace.clone();
+    let tla_for_dst = tla_rec.clone();
     sim.client("destination", async move {
         let (control_addr, data_addr) = addrs_rx.await?;
         let one = NonZeroUsize::MIN;
@@ -632,13 +703,12 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
             error.source
         );
         trace_for_dst.record("DestinationError");
+        tla_for_dst.record_dest_outcome(false);
         Ok(())
     });
     sim.run()?;
     let events = trace.0.lock().unwrap();
     assert_teardown_trace_order(&events);
-    if let Some(path) = std::env::var_os("RCP_TURMOIL_TEARDOWN_TRACE") {
-        std::fs::write(path, events.join("\n") + "\n")?;
-    }
+    tla_rec.write_if_enabled("trace_teardown_turmoil");
     Ok(())
 }
