@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Positive and negative trace-validation tests for RCP's TLA+ specifications.
+
+Verifies both directions:
+  1. Well-formed protocol traces are accepted by TLC under every invariant.
+  2. Deliberately corrupted traces (broken handshake order, premature grace
+     cutoff, masked post-copy exit errors, DestinationDone after short data,
+     manifest after Ready, release before End on accepted dir, duplicate
+     release, Normal dir inside Reserve subtree, credit overflow, file before
+     Ready, wrong DirectoryEnd count, truncated trace) are REJECTED by TLC.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check as tla_check
+
+
+def find_tlc_cmd() -> list[str]:
+    jar = os.environ.get("RCP_TLC_JAR")
+    bin_name = os.environ.get("RCP_TLC_BIN")
+    return tla_check.resolve_tlc_cmd(Path(jar) if jar else None, bin_name)
+
+
+def validate_payload(tlc_cmd: list[str], payload: dict) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="rcp-tla-unit-") as tmp:
+        trace_path = Path(tmp) / "trace.json"
+        trace_path.write_text(json.dumps(payload), encoding="utf-8")
+        _, ok, _, detail = tla_check.validate_one_trace(tlc_cmd, trace_path)
+        return ok, detail
+
+
+def happy_session_trace(mode: str = "direct") -> dict:
+    return {
+        "spec": "RemoteSession",
+        "scenario": f"happy_{mode}",
+        "config": {"mode": mode},
+        "events": [
+            {"op": "MasterSpawnSourceOk"},
+            {"op": "MasterSpawnDestOk"},
+            {"op": "MasterSendSourceHello"},
+            {"op": "SourceSendHello"},
+            {"op": "MasterRecvSourceHello"},
+            {"op": "MasterSendDestHello"},
+            {"op": "DestSendResult", "ok": True, "peer": True},
+            {"op": "SourceSendResult", "ok": True, "peer": True},
+            {"op": "MasterRecvDestResult", "ok": True, "peer": True},
+            {"op": "MasterRecvSourceResult", "ok": True, "peer": True},
+            {"op": "MasterCloseSourceStdin"},
+            {"op": "MasterCloseDestStdin"},
+            {"op": "SourceExit", "ok": True},
+            {"op": "DestExit", "ok": True},
+            {"op": "MasterFinished", "ok": True},
+        ],
+    }
+
+
+def happy_transfer_trace() -> dict:
+    return {
+        "spec": "RemoteTransfer",
+        "scenario": "happy_tree",
+        "config": {
+            "dirs": ["root", "d1", "d1a"],
+            "root_dir": "root",
+            "parent": {"d1": "root", "d1a": "d1"},
+            "files": ["d1/f1"],
+            "file_parent": {"d1/f1": "d1"},
+            "file_kind": {"d1/f1": "file"},
+            "normal_limit": 2,
+            "reserve_limit": 2,
+            "dry_run": False,
+            "fail_early": False,
+            "allow_manifests": True,
+        },
+        "events": [
+            {"op": "DestSendLimits"},
+            {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+            {"op": "DestSendReady", "dir": "root"},
+            {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+            {"op": "DestSendManifestChunk", "dir": "d1"},
+            {"op": "DestSendReady", "dir": "d1"},
+            {"op": "DestRecvBegin", "dir": "d1a", "class": "Reserve"},
+            {"op": "DestSendReady", "dir": "d1a"},
+            {"op": "DestRecvEnd", "dir": "d1a", "count": 0},
+            {"op": "DestSendRelease", "dir": "d1a"},
+            {"op": "DestProcessLeaf", "file": "d1/f1", "outcome": "unchanged"},
+            {"op": "DestRecvEnd", "dir": "d1", "count": 2},
+            {"op": "DestSendRelease", "dir": "d1"},
+            {"op": "DestRecvEnd", "dir": "root", "count": 1},
+            {"op": "DestSendRelease", "dir": "root"},
+            {"op": "DestRecvDiscoveryComplete", "has_root": True},
+            {"op": "DestSendDone"},
+            {"op": "SourceOutcome", "ok": True},
+            {"op": "DestOutcome", "ok": True},
+        ],
+    }
+
+
+class TestRemoteSessionTraceValidation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tlc_cmd = find_tlc_cmd()
+
+    def assertAccepted(self, payload: dict) -> None:
+        ok, detail = validate_payload(self.tlc_cmd, payload)
+        self.assertTrue(ok, f"expected trace to be accepted, got:\n{detail}")
+
+    def assertRejected(self, payload: dict) -> None:
+        ok, detail = validate_payload(self.tlc_cmd, payload)
+        self.assertFalse(ok, f"expected invalid trace to be rejected, but TLC accepted it ({detail})")
+
+    def test_accepts_happy_direct_session(self) -> None:
+        self.assertAccepted(happy_session_trace("direct"))
+
+    def test_accepts_auto_fallback_and_tunnel_close(self) -> None:
+        trace = {
+            "spec": "RemoteSession",
+            "scenario": "auto_fallback_ok",
+            "config": {"mode": "auto_master"},
+            "events": [
+                {"op": "MasterSpawnSourceOk"},
+                {"op": "MasterSpawnDestOk"},
+                {"op": "MasterSendSourceHello"},
+                {"op": "SourceSendHello"},
+                {"op": "MasterRecvSourceHello"},
+                {"op": "MasterSendDestHello"},
+                {"op": "DestDirectConnectFailed"},
+                {"op": "MasterRecvDirectConnectFailed"},
+                {"op": "MasterFallbackTunnelsOpened"},
+                {"op": "SourceSendResult", "ok": True, "peer": True},
+                {"op": "DestSendResult", "ok": True, "peer": True},
+                {"op": "MasterRecvSourceResult", "ok": True, "peer": True},
+                {"op": "MasterRecvDestResult", "ok": True, "peer": True},
+                {"op": "MasterCloseSourceStdin"},
+                {"op": "MasterCloseDestStdin"},
+                {"op": "MasterCloseTunnels"},
+                {"op": "SourceExit", "ok": True},
+                {"op": "DestExit", "ok": True},
+                {"op": "MasterFinished", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+
+    def test_accepts_post_copy_exit_error_failing_master(self) -> None:
+        trace = happy_session_trace("direct")
+        trace["events"][-3] = {"op": "SourceExit", "ok": False}
+        trace["events"][-1] = {"op": "MasterFinished", "ok": False}
+        self.assertAccepted(trace)
+
+    def test_accepts_master_crash_watchdog_cleanup(self) -> None:
+        trace = {
+            "spec": "RemoteSession",
+            "scenario": "master_crash_watchdog",
+            "config": {"mode": "direct"},
+            "events": [
+                {"op": "MasterSpawnSourceOk"},
+                {"op": "MasterSpawnDestOk"},
+                {"op": "MasterSendSourceHello"},
+                {"op": "SourceSendHello"},
+                {"op": "MasterRecvSourceHello"},
+                {"op": "MasterSendDestHello"},
+                {"op": "MasterCrash"},
+                {"op": "SourceSendResult", "ok": False, "peer": False},
+                {"op": "DestSendResult", "ok": False, "peer": False},
+                {"op": "SourceExit", "ok": False},
+                {"op": "DestExit", "ok": False},
+            ],
+        }
+        self.assertAccepted(trace)
+
+    def test_rejects_dest_hello_before_source_hello(self) -> None:
+        trace = happy_session_trace("direct")
+        # Swap MasterRecvSourceHello and MasterSendDestHello
+        trace["events"][4], trace["events"][5] = trace["events"][5], trace["events"][4]
+        self.assertRejected(trace)
+
+    def test_rejects_master_success_when_daemon_exited_nonzero(self) -> None:
+        trace = happy_session_trace("direct")
+        trace["events"][-3] = {"op": "SourceExit", "ok": False}
+        # Master falsely reports ok=True despite SourceExit(ok=False)
+        self.assertRejected(trace)
+
+    def test_rejects_premature_grace_cutoff_after_post_connect_failure(self) -> None:
+        trace = {
+            "spec": "RemoteSession",
+            "scenario": "bad_grace_after_post_connect",
+            "config": {"mode": "direct"},
+            "events": [
+                {"op": "MasterSpawnSourceOk"},
+                {"op": "MasterSpawnDestOk"},
+                {"op": "MasterSendSourceHello"},
+                {"op": "SourceSendHello"},
+                {"op": "MasterRecvSourceHello"},
+                {"op": "MasterSendDestHello"},
+                {"op": "DestSendResult", "ok": False, "peer": True},
+                {"op": "MasterRecvDestResult", "ok": False, "peer": True},
+                # Illegal: abandoning source via grace cutoff after peer_connected=True!
+                {"op": "MasterCloseSourceStdin"},
+                {"op": "MasterCloseDestStdin"},
+                {"op": "SourceSendResult", "ok": False, "peer": True},
+                {"op": "SourceExit", "ok": False},
+                {"op": "DestExit", "ok": False},
+                {"op": "MasterFinished", "ok": False},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_direct_connect_failed_in_direct_mode(self) -> None:
+        trace = {
+            "spec": "RemoteSession",
+            "scenario": "illegal_fallback_in_direct_mode",
+            "config": {"mode": "direct"},
+            "events": [
+                {"op": "MasterSpawnSourceOk"},
+                {"op": "MasterSpawnDestOk"},
+                {"op": "MasterSendSourceHello"},
+                {"op": "SourceSendHello"},
+                {"op": "MasterRecvSourceHello"},
+                {"op": "MasterSendDestHello"},
+                {"op": "DestDirectConnectFailed"},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_truncated_session_trace(self) -> None:
+        trace = happy_session_trace("direct")
+        trace["events"] = trace["events"][:-2]
+        self.assertRejected(trace)
+
+    def test_accepts_collect_errors_dest_failure_before_source_success(self) -> None:
+        trace = {
+            "spec": "RemoteSession",
+            "scenario": "collect_errors_dest_fail_then_src_ok",
+            "config": {"mode": "direct"},
+            "events": [
+                {"op": "MasterSpawnSourceOk"},
+                {"op": "MasterSpawnDestOk"},
+                {"op": "MasterSendSourceHello"},
+                {"op": "SourceSendHello"},
+                {"op": "MasterRecvSourceHello"},
+                {"op": "MasterSendDestHello"},
+                {"op": "DestSendResult", "ok": False, "peer": True},
+                {"op": "SourceSendResult", "ok": True, "peer": True},
+                {"op": "MasterRecvDestResult", "ok": False, "peer": True},
+                {"op": "MasterRecvSourceResult", "ok": True, "peer": True},
+                {"op": "MasterCloseSourceStdin"},
+                {"op": "MasterCloseDestStdin"},
+                {"op": "SourceExit", "ok": True},
+                {"op": "DestExit", "ok": False},
+                {"op": "MasterFinished", "ok": False},
+            ],
+        }
+        self.assertAccepted(trace)
+
+
+class TestRemoteTransferTraceValidation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tlc_cmd = find_tlc_cmd()
+
+    def assertAccepted(self, payload: dict) -> None:
+        ok, detail = validate_payload(self.tlc_cmd, payload)
+        self.assertTrue(ok, f"expected trace to be accepted, got:\n{detail}")
+
+    def assertRejected(self, payload: dict) -> None:
+        ok, detail = validate_payload(self.tlc_cmd, payload)
+        self.assertFalse(ok, f"expected invalid trace to be rejected, but TLC accepted it ({detail})")
+
+    def test_accepts_happy_transfer_with_reserve_lane_and_manifest(self) -> None:
+        self.assertAccepted(happy_transfer_trace())
+
+    def test_accepts_short_data_teardown_without_done(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "short_data_teardown",
+            "config": {
+                "dirs": ["root", "a", "b"],
+                "root_dir": "root",
+                "parent": {"a": "root", "b": "root"},
+                "files": ["a/file"],
+                "file_parent": {"a/file": "a"},
+                "file_kind": {"a/file": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "a", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "a"},
+                {"op": "DestRecvBegin", "dir": "b", "class": "Normal"},
+                {"op": "DestShortData", "file": "a/file"},
+                {"op": "ControlDestEOF"},
+                {"op": "DestOutcome", "ok": False},
+                {"op": "SourceOutcome", "ok": False},
+            ],
+        }
+        self.assertAccepted(trace)
+
+    def test_accepts_rejected_subtree_release_before_end(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "rejected_dir_release_before_end",
+            "config": {
+                "dirs": ["root", "bad", "bad/child", "good"],
+                "root_dir": "root",
+                "parent": {"bad": "root", "bad/child": "bad", "good": "root"},
+                "files": [],
+                "file_parent": {},
+                "file_kind": {},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "bad", "class": "Normal"},
+                {"op": "DestRecvBegin", "dir": "bad/child", "class": "Normal"},
+                {"op": "DestSendSkipped", "dir": "bad"},
+                # Rejected dir may release its descriptors before End arrives!
+                {"op": "DestSendRelease", "dir": "bad"},
+                {"op": "DestSendSkipped", "dir": "bad/child"},
+                {"op": "DestSendRelease", "dir": "bad/child"},
+                {"op": "DestRecvEnd", "dir": "bad/child", "count": 0},
+                {"op": "DestRecvEnd", "dir": "bad", "count": 1},
+                {"op": "DestRecvBegin", "dir": "good", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "good"},
+                {"op": "DestRecvEnd", "dir": "good", "count": 0},
+                {"op": "DestSendRelease", "dir": "good"},
+                {"op": "DestRecvEnd", "dir": "root", "count": 2},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": False},
+            ],
+        }
+        self.assertAccepted(trace)
+
+    def test_rejects_destination_done_after_short_data(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "illegal_done_after_short_data",
+            "config": {
+                "dirs": ["root"],
+                "root_dir": "root",
+                "parent": {},
+                "files": ["root/f1"],
+                "file_parent": {"root/f1": "root"},
+                "file_kind": {"root/f1": "file"},
+                "normal_limit": 2,
+                "reserve_limit": 1,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestShortData", "file": "root/f1"},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_source_success_without_destination_done(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "illegal_source_ok_after_eof",
+            "config": {
+                "dirs": ["root"],
+                "root_dir": "root",
+                "parent": {},
+                "files": ["root/f1"],
+                "file_parent": {"root/f1": "root"},
+                "file_kind": {"root/f1": "file"},
+                "normal_limit": 2,
+                "reserve_limit": 1,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestShortData", "file": "root/f1"},
+                {"op": "ControlDestEOF"},
+                {"op": "DestOutcome", "ok": False},
+                {"op": "SourceOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_manifest_chunk_after_ready(self) -> None:
+        trace = happy_transfer_trace()
+        # Swap DestSendManifestChunk(d1) and DestSendReady(d1)
+        trace["events"][4], trace["events"][5] = trace["events"][5], trace["events"][4]
+        self.assertRejected(trace)
+
+    def test_rejects_release_before_end_on_accepted_directory(self) -> None:
+        trace = happy_transfer_trace()
+        # Swap DestRecvEnd(d1a) and DestSendRelease(d1a)
+        trace["events"][8], trace["events"][9] = trace["events"][9], trace["events"][8]
+        self.assertRejected(trace)
+
+    def test_rejects_duplicate_directory_release(self) -> None:
+        trace = happy_transfer_trace()
+        trace["events"].insert(10, {"op": "DestSendRelease", "dir": "d1a"})
+        self.assertRejected(trace)
+
+    def test_rejects_normal_directory_inside_reserved_subtree(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "illegal_normal_under_reserve",
+            "config": {
+                "dirs": ["root", "d1", "d1a", "d1b"],
+                "root_dir": "root",
+                "parent": {"d1": "root", "d1a": "d1", "d1b": "d1a"},
+                "files": [],
+                "file_parent": {},
+                "file_kind": {},
+                "normal_limit": 3,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "DestRecvBegin", "dir": "d1a", "class": "Reserve"},
+                {"op": "DestSendReady", "dir": "d1a"},
+                # Illegal: Normal child under active Reserve parent!
+                {"op": "DestRecvBegin", "dir": "d1b", "class": "Normal"},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_normal_credit_overflow(self) -> None:
+        trace = happy_transfer_trace()
+        # Try admitting 3 concurrent Normal dirs when normal_limit = 2
+        trace["events"][6] = {"op": "DestRecvBegin", "dir": "d1a", "class": "Normal"}
+        self.assertRejected(trace)
+
+    def test_rejects_file_before_parent_ready(self) -> None:
+        trace = happy_transfer_trace()
+        # Move DestProcessLeaf(d1/f1) before DestSendReady(d1)
+        leaf = trace["events"].pop(10)
+        trace["events"].insert(4, leaf)
+        self.assertRejected(trace)
+
+    def test_rejects_wrong_directory_end_count(self) -> None:
+        trace = happy_transfer_trace()
+        # d1 has 2 children (d1a + d1/f1); lie and report count=3
+        trace["events"][11] = {"op": "DestRecvEnd", "dir": "d1", "count": 3}
+        self.assertRejected(trace)
+
+    def test_rejects_done_before_directory_released(self) -> None:
+        trace = happy_transfer_trace()
+        # Remove DestSendRelease(root) before DestSendDone
+        trace["events"].pop(14)
+        self.assertRejected(trace)
+
+    def test_rejects_undercounted_directory_end(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "undercounted_end",
+            "config": {
+                "dirs": ["root", "d1"],
+                "root_dir": "root",
+                "parent": {"d1": "root"},
+                "files": [],
+                "file_parent": {},
+                "file_kind": {},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "d1"},
+                # Lie: root has child d1, but claims count=0 and releases before d1 ends
+                {"op": "DestRecvEnd", "dir": "root", "count": 0},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 0},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_child_begin_after_parent_finalized(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "late_child_after_finalized_parent",
+            "config": {
+                "dirs": ["root", "d1"],
+                "root_dir": "root",
+                "parent": {"d1": "root"},
+                "files": [],
+                "file_parent": {},
+                "file_kind": {},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvEnd", "dir": "root", "count": 0},
+                {"op": "DestSendRelease", "dir": "root"},
+                # Illegal: child arrives after root already finalized
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 0},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_interleaved_reply_during_manifest_burst(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "interleaved_manifest_burst",
+            "config": {
+                "dirs": ["root", "d1", "d2"],
+                "root_dir": "root",
+                "parent": {"d1": "root", "d2": "root"},
+                "files": [],
+                "file_parent": {},
+                "file_kind": {},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                {"op": "DestRecvBegin", "dir": "d2", "class": "Normal"},
+                {"op": "DestSendManifestChunk", "dir": "d1"},
+                # Illegal: d2 Ready interleaved before d1's manifest burst closes with d1 Ready
+                {"op": "DestSendReady", "dir": "d2"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 0},
+                {"op": "DestRecvEnd", "dir": "d2", "count": 0},
+                {"op": "DestRecvEnd", "dir": "root", "count": 2},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestSendRelease", "dir": "d2"},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_accepts_ignore_existing_dir_skip_under_fail_early(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "ignore_existing_dir_skip_fail_early",
+            "config": {
+                "dirs": ["root", "existing"],
+                "root_dir": "root",
+                "parent": {"existing": "root"},
+                "files": [],
+                "file_parent": {},
+                "file_kind": {},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": True,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "existing", "class": "Normal"},
+                {"op": "DestSendSkipped", "dir": "existing"},
+                {"op": "DestSendRelease", "dir": "existing"},
+                {"op": "DestRecvEnd", "dir": "existing", "count": 0},
+                {"op": "DestRecvEnd", "dir": "root", "count": 1},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+
+
+class TestCheckCliHelpers(unittest.TestCase):
+    def test_verify_tlc_success_rejects_vacuous_zero_state_run(self) -> None:
+        output = (
+            "Model checking completed. No error has been found.\n"
+            "0 states generated, 0 distinct states found, 0 states left on queue.\n"
+        )
+        ok, detail = tla_check.verify_tlc_success(0, output, min_distinct=1)
+        self.assertFalse(ok)
+        self.assertIn("vacuous", detail)
+
+    def test_verify_tlc_success_rejects_short_trace_state_count(self) -> None:
+        output = (
+            "Model checking completed. No error has been found.\n"
+            "3 states generated, 2 distinct states found, 0 states left on queue.\n"
+        )
+        ok, _ = tla_check.verify_tlc_success(0, output, min_distinct=5)
+        self.assertFalse(ok)
+        ok2, _ = tla_check.verify_tlc_success(0, output, min_distinct=2)
+        self.assertTrue(ok2)
+
+    def test_verify_tlc_success_requires_completion_banner(self) -> None:
+        output = "5 states generated, 5 distinct states found, 0 states left on queue.\n"
+        ok, detail = tla_check.verify_tlc_success(0, output, min_distinct=1)
+        self.assertFalse(ok)
+        self.assertIn("completion banner", detail)
+
+    def test_tla_str_escapes_control_chars(self) -> None:
+        self.assertEqual(tla_check.tla_str('a\\b"c\nd\re\tf'), '"a\\\\b\\"c\\nd\\re\\tf"')
+
+    def test_collect_trace_files_deduplicates_and_rejects_missing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-collect-") as tmp:
+            root = Path(tmp)
+            f1 = root / "a.json"
+            f1.write_text("{}", encoding="utf-8")
+            found = tla_check.collect_trace_files([root, f1])
+            self.assertEqual(len(found), 1)
+            with self.assertRaises(FileNotFoundError):
+                tla_check.collect_trace_files([root / "missing.json"])
+
+    def test_validate_one_trace_returns_failure_on_malformed_json_or_bad_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-bad-") as tmp:
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            _, ok, _, detail = tla_check.validate_one_trace(["true"], bad_json)
+            self.assertFalse(ok)
+            self.assertIn("invalid trace", detail)
+
+            bad_mode = Path(tmp) / "bad_mode.json"
+            bad_mode.write_text(
+                json.dumps(
+                    {
+                        "spec": "RemoteSession",
+                        "scenario": "bad_mode",
+                        "config": {"mode": "ssh"},
+                        "events": [{"op": "MasterSpawnSourceOk"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _, ok2, _, detail2 = tla_check.validate_one_trace(["true"], bad_mode)
+            self.assertFalse(ok2)
+            self.assertIn("invalid RemoteSession config.mode", detail2)
+
+
+if __name__ == "__main__":
+    unittest.main()
