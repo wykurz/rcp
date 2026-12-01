@@ -2963,9 +2963,11 @@ async fn set_or_remove_acl_fd(
     name: &'static CStr,
     blob: Option<Vec<u8>>,
 ) -> std::io::Result<()> {
-    set_or_remove_acl_owned(fd.try_clone_to_owned()?, side, name, blob)
-        .await
-        .map(drop)
+    let owned = fd.try_clone_to_owned()?;
+    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
+        apply_one_acl(owned.as_raw_fd(), name, blob.as_deref())
+    })
+    .await
 }
 
 async fn set_or_remove_acl_owned(
@@ -2973,11 +2975,16 @@ async fn set_or_remove_acl_owned(
     side: congestion::Side,
     name: &'static CStr,
     blob: Option<Vec<u8>>,
-) -> std::io::Result<OwnedFd> {
-    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
-        apply_one_acl(owned.as_raw_fd(), name, blob.as_deref())?;
-        Ok(owned)
-    })
+) -> Result<OwnedFd, FileFinalizeError> {
+    run_metadata_probed_blocking_result(
+        side,
+        congestion::MetadataOp::Chmod,
+        FileFinalizeError::Close,
+        move || match apply_one_acl(owned.as_raw_fd(), name, blob.as_deref()) {
+            Ok(()) => Ok(owned),
+            Err(err) => Err(close_on_metadata_error(owned, err)),
+        },
+    )
     .await
 }
 
@@ -3400,9 +3407,18 @@ async fn fchown_fd(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> std::io::Result<()> {
-    fchown_owned(fd.try_clone_to_owned()?, side, uid, gid)
-        .await
-        .map(drop)
+    let owned = fd.try_clone_to_owned()?;
+    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
+        #[cfg(test)]
+        let _visit = resource_tests::gate_opened_descriptor(owned.as_raw_fd())?;
+        fchown(
+            owned.as_fd(),
+            uid.map(Uid::from_raw),
+            gid.map(Gid::from_raw),
+        )
+        .map_err(nix_to_io)
+    })
+    .await
 }
 
 async fn fchown_owned(
@@ -3410,10 +3426,13 @@ async fn fchown_owned(
     side: congestion::Side,
     uid: Option<u32>,
     gid: Option<u32>,
-) -> std::io::Result<OwnedFd> {
-    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
-        fchown_owned_sync(owned, uid, gid)
-    })
+) -> Result<OwnedFd, FileFinalizeError> {
+    run_metadata_probed_blocking_result(
+        side,
+        congestion::MetadataOp::Chmod,
+        FileFinalizeError::Close,
+        move || fchown_owned_sync(owned, uid, gid),
+    )
     .await
 }
 
@@ -3421,16 +3440,20 @@ fn fchown_owned_sync(
     owned: OwnedFd,
     uid: Option<u32>,
     gid: Option<u32>,
-) -> std::io::Result<OwnedFd> {
+) -> Result<OwnedFd, FileFinalizeError> {
     #[cfg(test)]
-    let _visit = resource_tests::gate_opened_descriptor(owned.as_raw_fd())?;
-    fchown(
+    let _visit = match resource_tests::gate_opened_descriptor(owned.as_raw_fd()) {
+        Ok(visit) => visit,
+        Err(err) => return Err(close_on_metadata_error(owned, err)),
+    };
+    match fchown(
         owned.as_fd(),
         uid.map(Uid::from_raw),
         gid.map(Gid::from_raw),
-    )
-    .map_err(nix_to_io)?;
-    Ok(owned)
+    ) {
+        Ok(()) => Ok(owned),
+        Err(err) => Err(close_on_metadata_error(owned, nix_to_io(err))),
+    }
 }
 
 /// `fchmod` on a real file descriptor. `mode` is masked to the permission bits
@@ -3441,20 +3464,27 @@ fn fchown_owned_sync(
 /// writable file / directory fd. For an `O_PATH` [`Handle`] (e.g. rchm's classified
 /// entry), use [`chmod_via_proc_fd`] instead.
 async fn fchmod_fd(fd: BorrowedFd<'_>, side: congestion::Side, mode: u32) -> std::io::Result<()> {
-    fchmod_owned(fd.try_clone_to_owned()?, side, mode)
-        .await
-        .map(drop)
+    let owned = fd.try_clone_to_owned()?;
+    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
+        fchmod(owned.as_fd(), Mode::from_bits_truncate(mode)).map_err(nix_to_io)
+    })
+    .await
 }
 
 async fn fchmod_owned(
     owned: OwnedFd,
     side: congestion::Side,
     mode: u32,
-) -> std::io::Result<OwnedFd> {
-    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
-        fchmod(owned.as_fd(), Mode::from_bits_truncate(mode)).map_err(nix_to_io)?;
-        Ok(owned)
-    })
+) -> Result<OwnedFd, FileFinalizeError> {
+    run_metadata_probed_blocking_result(
+        side,
+        congestion::MetadataOp::Chmod,
+        FileFinalizeError::Close,
+        move || match fchmod(owned.as_fd(), Mode::from_bits_truncate(mode)) {
+            Ok(()) => Ok(owned),
+            Err(err) => Err(close_on_metadata_error(owned, nix_to_io(err))),
+        },
+    )
     .await
 }
 
@@ -3467,16 +3497,15 @@ async fn futimens_fd(
     mtime: i64,
     mtime_nsec: i64,
 ) -> std::io::Result<()> {
-    futimens_owned(
-        fd.try_clone_to_owned()?,
-        side,
-        atime,
-        atime_nsec,
-        mtime,
-        mtime_nsec,
-    )
+    let owned = fd.try_clone_to_owned()?;
+    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
+        let times = [
+            TimeSpec::new(atime, atime_nsec),
+            TimeSpec::new(mtime, mtime_nsec),
+        ];
+        futimens(owned.as_fd(), &times[0], &times[1]).map_err(nix_to_io)
+    })
     .await
-    .map(drop)
 }
 
 async fn futimens_owned(
@@ -3486,22 +3515,29 @@ async fn futimens_owned(
     atime_nsec: i64,
     mtime: i64,
     mtime_nsec: i64,
-) -> std::io::Result<OwnedFd> {
-    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
-        futimens_owned_sync(
-            owned,
-            [
-                TimeSpec::new(atime, atime_nsec),
-                TimeSpec::new(mtime, mtime_nsec),
-            ],
-        )
-    })
+) -> Result<OwnedFd, FileFinalizeError> {
+    run_metadata_probed_blocking_result(
+        side,
+        congestion::MetadataOp::Chmod,
+        FileFinalizeError::Close,
+        move || {
+            futimens_owned_sync(
+                owned,
+                [
+                    TimeSpec::new(atime, atime_nsec),
+                    TimeSpec::new(mtime, mtime_nsec),
+                ],
+            )
+        },
+    )
     .await
 }
 
-fn futimens_owned_sync(owned: OwnedFd, times: [TimeSpec; 2]) -> std::io::Result<OwnedFd> {
-    futimens(owned.as_fd(), &times[0], &times[1]).map_err(nix_to_io)?;
-    Ok(owned)
+fn futimens_owned_sync(owned: OwnedFd, times: [TimeSpec; 2]) -> Result<OwnedFd, FileFinalizeError> {
+    match futimens(owned.as_fd(), &times[0], &times[1]) {
+        Ok(()) => Ok(owned),
+        Err(err) => Err(close_on_metadata_error(owned, nix_to_io(err))),
+    }
 }
 
 /// Set ownership and then timestamps, in one blocking job where that is possible.
@@ -3518,20 +3554,21 @@ async fn fchown_and_futimens_owned(
     uid: Option<u32>,
     gid: Option<u32>,
     times: [TimeSpec; 2],
-) -> std::io::Result<OwnedFd> {
+) -> Result<OwnedFd, FileFinalizeError> {
     use futures::FutureExt as _;
 
-    let operation = prepare_metadata_operation(side, congestion::MetadataOp::Chmod, move || {
-        fchown_owned_sync(owned, uid, gid)
-    })
-    .await;
+    let operation =
+        prepare_metadata_operation_result(side, congestion::MetadataOp::Chmod, move || {
+            fchown_owned_sync(owned, uid, gid)
+        })
+        .await;
     let timing = operation.timing.clone();
     let operation = operation.into_blocking();
     // only the async waiter owns a strong reference. An upgrade is the timestamp syscall's
     // start/cancel claim; the first job still owns its descriptor and admission if cancelled.
     let waiter = Arc::new(());
     let live_waiter = Arc::downgrade(&waiter);
-    let next = run_fd_admitted_blocking(move || {
+    let next = run_fd_admitted_blocking_result(FileFinalizeError::Close, move || {
         let owned = operation()?;
         if live_waiter.upgrade().is_none() {
             return Ok(MetadataHandoff::Cancelled);
@@ -3563,7 +3600,11 @@ async fn fchown_and_futimens_owned(
     match next {
         MetadataHandoff::Complete(owned) => Ok(owned),
         MetadataHandoff::AwaitAdmission(admission) => {
-            run_fd_admitted_blocking(admission.await.into_blocking()).await
+            run_fd_admitted_blocking_result(
+                FileFinalizeError::Close,
+                admission.await.into_blocking(),
+            )
+            .await
         }
         MetadataHandoff::Cancelled => {
             unreachable!("timestamp continuation cancelled while its waiter was alive")
@@ -3765,25 +3806,121 @@ async fn symlink_utimes_fd(
     .await
 }
 
-/// Apply file metadata (owner, timestamps, mode, ACL) while consuming the destination's
-/// existing writable descriptor, in the chown → utimens → mode order.
+/// Close a file descriptor explicitly and surface any kernel error.
+///
+/// Dropping an [`OwnedFd`] or [`std::fs::File`] silently ignores the return value of `close(2)`.
+/// On NFS, Lustre, and FUSE filesystems, delayed writeback failures (`ENOSPC`, `EDQUOT`, `EIO`)
+/// are frequently delivered only at `close(2)`.
+///
+/// On Linux, `close(2)` always releases the descriptor slot even when it returns an error
+/// (including `EINTR`), so this function consumes `fd` and never retries.
+pub(crate) fn close_fd(fd: OwnedFd) -> std::io::Result<()> {
+    let raw = fd.into_raw_fd();
+    // SAFETY: `raw` was uniquely owned by `fd`, which was consumed via `into_raw_fd`.
+    // Linux `close(2)` always closes the descriptor even on error and must not be retried.
+    if unsafe { libc::close(raw) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Failure returned by [`set_file_metadata_owned`].
+///
+/// Separates metadata failures (where the file's written bytes were still closed cleanly) from
+/// `close(2)` failures (where delayed writeback may have lost data).
+#[derive(Debug, thiserror::Error)]
+pub enum FileFinalizeError {
+    /// Applying owner, timestamps, ACL, or mode failed; closing the descriptor afterwards
+    /// succeeded.
+    #[error("failed setting file metadata")]
+    Metadata(#[source] std::io::Error),
+    /// Metadata succeeded, but closing the written descriptor failed (e.g. delayed writeback
+    /// `ENOSPC`, `EDQUOT`, or `EIO` on NFS/FUSE), or the blocking worker failed to join before
+    /// `close(2)` could be verified.
+    #[error("failed closing file descriptor")]
+    Close(#[source] std::io::Error),
+    /// Both applying metadata and closing the written descriptor failed; the close error is
+    /// primary because written data may not have been flushed to storage.
+    #[error("failed closing file descriptor after metadata error ({metadata})")]
+    MetadataAndClose {
+        metadata: std::io::Error,
+        #[source]
+        close: std::io::Error,
+    },
+}
+
+impl FileFinalizeError {
+    /// Whether the file descriptor closed cleanly so written bytes were committed to the
+    /// filesystem (true only when metadata failed after a clean `close(2)`).
+    pub fn bytes_committed(&self) -> bool {
+        matches!(self, Self::Metadata(_))
+    }
+
+    #[cfg(test)]
+    fn io_error(&self) -> &std::io::Error {
+        match self {
+            Self::Metadata(err) | Self::Close(err) => err,
+            Self::MetadataAndClose { close, .. } => close,
+        }
+    }
+
+    #[cfg(test)]
+    fn kind(&self) -> std::io::ErrorKind {
+        self.io_error().kind()
+    }
+
+    #[cfg(test)]
+    fn raw_os_error(&self) -> Option<i32> {
+        self.io_error().raw_os_error()
+    }
+
+    /// Convert into an [`anyhow::Error`] with path-specific context while keeping the primary
+    /// [`std::io::Error`] as the error chain's root cause.
+    pub fn into_context_error(self, dst_path: &Path) -> anyhow::Error {
+        match self {
+            Self::Metadata(err) => {
+                anyhow::Error::new(err).context(format!("failed setting metadata on {dst_path:?}"))
+            }
+            Self::Close(err) => {
+                anyhow::Error::new(err).context(format!("failed closing {dst_path:?}"))
+            }
+            Self::MetadataAndClose { metadata, close } => anyhow::Error::new(close).context(
+                format!("failed closing {dst_path:?} after metadata error ({metadata})"),
+            ),
+        }
+    }
+}
+
+fn close_on_metadata_error(owned: OwnedFd, metadata: std::io::Error) -> FileFinalizeError {
+    match close_fd(owned) {
+        Ok(()) => FileFinalizeError::Metadata(metadata),
+        Err(close) => FileFinalizeError::MetadataAndClose { metadata, close },
+    }
+}
+
+/// Apply file metadata (owner, timestamps, mode, ACL) while consuming and explicitly closing
+/// the destination's writable descriptor via `close(2)`, in the chown → utimens → mode → close
+/// order.
 ///
 /// `fd` must be the destination file's own fd (typically the write fd returned by
 /// [`Dir::create_file`]). The same descriptor moves through individually gated metadata
-/// operations, without duplication or reopening. Each blocking output owns it until consumed
-/// or dropped, including cancellation. Callers must finish pending writes and check their errors
-/// before transferring the descriptor so later writes cannot overwrite the applied timestamps.
-/// Gating on `settings.file`: chown only when uid or gid is requested, chmod
-/// always (the masked mode honors `mode_mask`), timestamps only when requested, ACLs only when
-/// `settings.file.acl` is on — in which case `acls` must carry what was read from the source, or
-/// the call fails rather than guessing (see `acls_to_apply`).
+/// operations, without duplication or reopening, and is always closed explicitly via `close_fd` on
+/// both success and error paths, returning [`FileFinalizeError`] to distinguish metadata-only
+/// failures from `close(2)` failures. Each blocking output owns it until consumed or dropped,
+/// including cancellation. Callers must finish pending writes and check their errors before
+/// transferring the descriptor so later writes cannot overwrite the applied timestamps. Gating on
+/// `settings.file`: chown only when uid or gid is requested, chmod always (the masked mode honors
+/// `mode_mask`), timestamps only when requested, ACLs only when `settings.file.acl` is on — in
+/// which case `acls` must carry what was read from the source, or the call fails rather than
+/// guessing (see `acls_to_apply`).
 ///
 /// # The widening invariant
 ///
 /// > EXACTLY ONE step widens the destination from its owner-only create mode, and it is the LAST
-/// > fallible step here. Without a source access ACL that step is the `fchmod`; with one it is the
-/// > `fsetxattr`, and the `fchmod` before it is narrowed to `(mode & 0o7000) | DST_FILE_CREATE_MODE`
-/// > so that it cannot widen.
+/// > fallible metadata step here (followed only by the checked `close(2)`). Without a source
+/// > access ACL that step is the `fchmod`; with one it is the `fsetxattr`, and the `fchmod` before
+/// > it is narrowed to `(mode & 0o7000) | DST_FILE_CREATE_MODE` so that it cannot widen.
 ///
 /// This is what makes [`DST_FILE_CREATE_MODE`] safe to use for every destination file: a failure
 /// part-way through metadata application must not publish the final mode on a file the copy is
@@ -3819,7 +3956,7 @@ pub async fn set_file_metadata_owned<Meta: crate::preserve::Metadata>(
     acls: Option<&Acls>,
     fd: OwnedFd,
     side: congestion::Side,
-) -> std::io::Result<()> {
+) -> Result<(), FileFinalizeError> {
     let ut = &settings.file.user_and_time;
     let fd = if (ut.uid || ut.gid) && ut.time && !settings.file.acl {
         fchown_and_futimens_owned(
@@ -3855,7 +3992,15 @@ pub async fn set_file_metadata_owned<Meta: crate::preserve::Metadata>(
             fd
         }
     };
-    let acls = acls_to_apply(settings.file.acl, acls)?;
+    let acls = match acls_to_apply(settings.file.acl, acls) {
+        Ok(acls) => acls,
+        Err(meta_err) => {
+            return run_fd_admitted_blocking_result(FileFinalizeError::Close, move || {
+                Err(close_on_metadata_error(fd, meta_err))
+            })
+            .await;
+        }
+    };
     let mode = crate::preserve::masked_mode(settings.file.mode_mask, meta);
     if let Some(acls) = acls.filter(|acls| acls.access.is_some()) {
         // the ACL is the widening step; this chmod carries only the special bits
@@ -3879,24 +4024,31 @@ pub async fn set_file_metadata_owned<Meta: crate::preserve::Metadata>(
     }
 }
 
-/// Run the last metadata call on an owned descriptor and close the descriptor in the same blocking
-/// job.
+/// Run the last metadata call on an owned descriptor and explicitly check `close(2)` in the same
+/// blocking job.
 ///
 /// A close can wait for the filesystem: NFSv4 sends CLOSE and waits for the reply unless the client
 /// holds a delegation, and other network filesystems close through a metadata server too. Handed
 /// back to async code and dropped there, the descriptor would spend that wait on a runtime worker
 /// thread, and with more files in flight than workers the runtime stands still while ready tasks
 /// wait for a thread. Here the wait occupies the blocking thread that already holds the descriptor,
-/// with no further hand-off. The descriptor is closed whether or not `last` succeeds, and the
-/// latency probe of the call covers the close.
+/// with no further hand-off. The descriptor is always closed via [`close_fd`] whether or not `last`
+/// succeeds, any `close(2)` error is surfaced instead of swallowed, and the latency probe covers
+/// the close.
 async fn finish_owned(
     owned: OwnedFd,
     side: congestion::Side,
     last: impl FnOnce(BorrowedFd<'_>) -> std::io::Result<()> + Send + 'static,
-) -> std::io::Result<()> {
-    run_metadata_probed_blocking(side, congestion::MetadataOp::Chmod, move || {
-        last(owned.as_fd())
-    })
+) -> Result<(), FileFinalizeError> {
+    run_metadata_probed_blocking_result(
+        side,
+        congestion::MetadataOp::Chmod,
+        FileFinalizeError::Close,
+        move || match last(owned.as_fd()) {
+            Ok(()) => close_fd(owned).map_err(FileFinalizeError::Close),
+            Err(err) => Err(close_on_metadata_error(owned, err)),
+        },
+    )
     .await
 }
 
@@ -4202,15 +4354,12 @@ struct BlockingJob<F> {
     admission: Option<throttle::BlockingFdAdmissionLease>,
 }
 
-type BlockingJobOutput<T> = (
-    std::io::Result<T>,
-    Option<throttle::BlockingFdAdmissionLease>,
-);
+type BlockingJobOutput<R> = (R, Option<throttle::BlockingFdAdmissionLease>);
 
 impl<F> BlockingJob<F> {
-    fn run<T>(self) -> BlockingJobOutput<T>
+    fn run<R>(self) -> BlockingJobOutput<R>
     where
-        F: FnOnce() -> std::io::Result<T>,
+        F: FnOnce() -> R,
     {
         let Self { work, admission } = self;
         (work(), admission)
@@ -4227,13 +4376,13 @@ fn take_blocking_job<F>(
 }
 
 /// Wait for a blocking job while retaining control of work that has not started.
-struct BlockingJobWaiter<F, T> {
+struct BlockingJobWaiter<F, R> {
     shared_job: Arc<std::sync::Mutex<Option<BlockingJob<F>>>>,
-    handle: tokio::task::JoinHandle<Option<BlockingJobOutput<T>>>,
+    handle: tokio::task::JoinHandle<Option<BlockingJobOutput<R>>>,
 }
 
-impl<F, T> std::future::Future for BlockingJobWaiter<F, T> {
-    type Output = Result<Option<BlockingJobOutput<T>>, tokio::task::JoinError>;
+impl<F, R> std::future::Future for BlockingJobWaiter<F, R> {
+    type Output = Result<Option<BlockingJobOutput<R>>, tokio::task::JoinError>;
 
     fn poll(
         self: std::pin::Pin<&mut Self>,
@@ -4244,7 +4393,7 @@ impl<F, T> std::future::Future for BlockingJobWaiter<F, T> {
     }
 }
 
-impl<F, T> Drop for BlockingJobWaiter<F, T> {
+impl<F, R> Drop for BlockingJobWaiter<F, R> {
     fn drop(&mut self) {
         let queued_job = take_blocking_job(&self.shared_job);
         drop(queued_job);
@@ -4258,16 +4407,31 @@ where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
+    run_fd_admitted_blocking_result(std::convert::identity, f).await
+}
+
+async fn run_fd_admitted_blocking_result<F, T, E>(
+    map_join_err: impl FnOnce(std::io::Error) -> E,
+    f: F,
+) -> Result<T, E>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
     // upgrade immediately before submission. if the ambient weak reference has expired (ordinary
     // directory recursion dropped its provisional guard), this remains an unadmitted directory
     // operation; an admitted outer leaf such as copy -> recursive rm stays represented.
     let blocking_admission = FD_ADMISSION
         .try_with(throttle::FdAdmission::blocking_lease)
         .ok();
-    run_blocking_job(BlockingJob {
-        work: f,
-        admission: blocking_admission,
-    })
+    run_blocking_job_result(
+        BlockingJob {
+            work: f,
+            admission: blocking_admission,
+        },
+        map_join_err,
+    )
     .await
 }
 
@@ -4290,17 +4454,24 @@ where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    run_blocking_job(BlockingJob {
-        work: f,
-        admission: Some(admission.admission().blocking_lease()),
-    })
+    run_blocking_job_result(
+        BlockingJob {
+            work: f,
+            admission: Some(admission.admission().blocking_lease()),
+        },
+        std::convert::identity,
+    )
     .await
 }
 
-async fn run_blocking_job<F, T>(job: BlockingJob<F>) -> std::io::Result<T>
+async fn run_blocking_job_result<F, T, E>(
+    job: BlockingJob<F>,
+    map_join_err: impl FnOnce(std::io::Error) -> E,
+) -> Result<T, E>
 where
-    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
     T: Send + 'static,
+    E: Send + 'static,
 {
     let shared_job = Arc::new(std::sync::Mutex::new(Some(job)));
     let worker_job = Arc::clone(&shared_job);
@@ -4310,7 +4481,7 @@ where
         tokio::task::spawn_blocking(move || take_blocking_job(&worker_job).map(BlockingJob::run));
     let (result, _blocking_admission) = BlockingJobWaiter { shared_job, handle }
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(|err| map_join_err(std::io::Error::other(err)))?
         .expect("blocking job disappeared while its waiter was alive");
     result
 }
@@ -4442,8 +4613,22 @@ where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    let operation = prepare_metadata_operation(side, op, f).await;
-    run_fd_admitted_blocking(operation.into_blocking()).await
+    run_metadata_probed_blocking_result(side, op, std::convert::identity, f).await
+}
+
+async fn run_metadata_probed_blocking_result<F, T, E>(
+    side: congestion::Side,
+    op: congestion::MetadataOp,
+    map_join_err: impl FnOnce(std::io::Error) -> E,
+    f: F,
+) -> Result<T, E>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let operation = prepare_metadata_operation_result(side, op, f).await;
+    run_fd_admitted_blocking_result(map_join_err, operation.into_blocking()).await
 }
 
 /// Caller-owned attribution for metadata scopes, including work continued on another thread.
@@ -4482,9 +4667,9 @@ struct PreparedMetadataOperation<F> {
 }
 
 impl<F> PreparedMetadataOperation<F> {
-    fn run<T>(self) -> std::io::Result<T>
+    fn run<T, E>(self) -> Result<T, E>
     where
-        F: FnOnce() -> std::io::Result<T>,
+        F: FnOnce() -> Result<T, E>,
     {
         let Self {
             work,
@@ -4507,10 +4692,11 @@ impl<F> PreparedMetadataOperation<F> {
         result
     }
 
-    fn into_blocking<T>(self) -> impl FnOnce() -> std::io::Result<T> + Send + 'static
+    fn into_blocking<T, E>(self) -> impl FnOnce() -> Result<T, E> + Send + 'static
     where
-        F: FnOnce() -> std::io::Result<T> + Send + 'static,
+        F: FnOnce() -> Result<T, E> + Send + 'static,
         T: Send + 'static,
+        E: Send + 'static,
     {
         // create this before submission. Inline continuations call run directly and have no
         // worker queue scope; cancellation of a queued job interrupts this scope on drop.
@@ -4533,16 +4719,30 @@ where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
+    prepare_metadata_operation_result(side, op, f).await
+}
+
+async fn prepare_metadata_operation_result<F, T, E>(
+    side: congestion::Side,
+    op: congestion::MetadataOp,
+    f: F,
+) -> PreparedMetadataOperation<F>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
     prepare_metadata_operation_with_timing(MetadataOperationTiming::capture(side, op), f).await
 }
 
-async fn prepare_metadata_operation_with_timing<F, T>(
+async fn prepare_metadata_operation_with_timing<F, T, E>(
     timing: MetadataOperationTiming,
     f: F,
 ) -> PreparedMetadataOperation<F>
 where
-    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
     T: Send + 'static,
+    E: Send + 'static,
 {
     let rate = timing.scope(MetadataTimingPhase::Rate);
     throttle::get_ops_token().await;
@@ -4579,13 +4779,14 @@ where
     admit_metadata_operation(MetadataOperationTiming::capture(side, op), f).await
 }
 
-async fn admit_metadata_operation<F, T>(
+async fn admit_metadata_operation<F, T, E>(
     timing: MetadataOperationTiming,
     f: F,
 ) -> PreparedMetadataOperation<F>
 where
-    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
     T: Send + 'static,
+    E: Send + 'static,
 {
     let admission = timing.scope(MetadataTimingPhase::Admission);
     let ops_permit =
@@ -9043,5 +9244,47 @@ mod tests {
             "a disarmed guard must refuse the write — landing it would undo the restore"
         );
         Ok(())
+    }
+
+    #[test]
+    fn close_fd_closes_owned_descriptor() -> anyhow::Result<()> {
+        use std::io::Read as _;
+        let (read_end, write_end) = nix::unistd::pipe()?;
+        close_fd(write_end)?;
+        // closing the sole write end delivers EOF on the read end deterministically
+        let mut reader = std::fs::File::from(read_end);
+        let mut buf = [0u8; 1];
+        assert_eq!(reader.read(&mut buf)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn file_finalize_error_distinguishes_metadata_and_close_semantics() {
+        let dst = std::path::Path::new("/tmp/target.bin");
+        let meta_err = FileFinalizeError::Metadata(std::io::Error::from_raw_os_error(libc::EPERM));
+        assert!(meta_err.bytes_committed());
+        assert_eq!(meta_err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(meta_err.kind(), std::io::ErrorKind::PermissionDenied);
+        let meta_ctx = meta_err.into_context_error(dst);
+        assert!(format!("{meta_ctx:#}").contains("failed setting metadata on"));
+        let close_err = FileFinalizeError::Close(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(!close_err.bytes_committed());
+        assert_eq!(close_err.raw_os_error(), Some(libc::ENOSPC));
+        let close_ctx = close_err.into_context_error(dst);
+        assert!(format!("{close_ctx:#}").contains("failed closing"));
+        let both_err = FileFinalizeError::MetadataAndClose {
+            metadata: std::io::Error::from_raw_os_error(libc::EIO),
+            close: std::io::Error::from_raw_os_error(libc::ENOSPC),
+        };
+        assert!(!both_err.bytes_committed());
+        assert_eq!(both_err.raw_os_error(), Some(libc::ENOSPC));
+        let both_ctx = both_err.into_context_error(dst);
+        let rendered = format!("{both_ctx:#}");
+        assert!(rendered.contains("failed closing") && rendered.contains("after metadata error"));
+        assert!(both_ctx.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.raw_os_error() == Some(libc::ENOSPC))
+        }));
     }
 }

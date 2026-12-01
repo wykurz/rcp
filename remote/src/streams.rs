@@ -472,34 +472,51 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
             scratch[..filled].copy_from_slice(&read_buffer[..filled]);
             read_buffer.advance(filled);
             while filled < wanted {
-                let count = self
+                let read_result = self
                     .framed
                     .get_mut()
                     .read(&mut scratch[filled..wanted])
-                    .await?;
-                if count == 0 {
-                    anyhow::bail!(
-                        "unexpected EOF: expected {} bytes, got {}",
-                        size,
-                        copied + filled as u64
-                    );
-                }
+                    .await;
+                let count = match read_result {
+                    Ok(0) => {
+                        let _ =
+                            common::safedir::run_fd_admitted_blocking_with(admission, move || {
+                                drop(writer);
+                                Ok(())
+                            })
+                            .await;
+                        anyhow::bail!(
+                            "unexpected EOF: expected {} bytes, got {}",
+                            size,
+                            copied + filled as u64
+                        );
+                    }
+                    Ok(count) => count,
+                    Err(err) => {
+                        let _ =
+                            common::safedir::run_fd_admitted_blocking_with(admission, move || {
+                                drop(writer);
+                                Ok(())
+                            })
+                            .await;
+                        return Err(err.into());
+                    }
+                };
                 filled += count;
             }
-            let (write_result, returned_writer, returned_scratch) =
+            let (write_result, returned_scratch) =
                 common::safedir::run_fd_admitted_blocking_with(admission, move || {
-                    let result = writer.write_all(&scratch[..filled]);
-                    Ok((result, writer, scratch))
+                    let result = writer.write_all(&scratch[..filled]).map(|()| writer);
+                    Ok((result, scratch))
                 })
                 .await
                 .context("failed to write destination payload")?;
-            writer = returned_writer;
             scratch = returned_scratch;
-            if copied + filled as u64 == size {
-                write_result.context(PayloadConsumedOnWriteError)?;
+            writer = if copied + filled as u64 == size {
+                write_result.context(PayloadConsumedOnWriteError)?
             } else {
-                write_result.context("failed to write destination payload")?;
-            }
+                write_result.context("failed to write destination payload")?
+            };
             copied += filled as u64;
         }
         if retain {

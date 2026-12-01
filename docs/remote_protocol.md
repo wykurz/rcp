@@ -967,17 +967,20 @@ defaults and what they cost in memory.
 When processing a file fails, the destination must determine if the connection can continue
 receiving more files:
 
-| State            | Cause                                                                             | Recovery                                               |
-| ---------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| **NeedsDrain**   | Error before reading data (e.g., can't create file)                               | Drain `size` bytes, continue with next file            |
-| **DataConsumed** | Ordinary final-chunk write error after consuming all payload, or metadata failure | Next frame intact; collect the file error and continue |
-| **Corrupted**    | Incomplete payload, read error, nonfinal write error, or blocking-worker failure  | Discard the stream and abort the session               |
+| State            | Cause                                                                                                 | Recovery                                               |
+| ---------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| **NeedsDrain**   | Error before reading data (e.g., can't create file)                                                   | Drain `size` bytes, continue with next file            |
+| **DataConsumed** | Ordinary final-chunk write error after consuming all payload, metadata failure, or `close(2)` failure | Next frame intact; collect the file error and continue |
+| **Corrupted**    | Incomplete payload, read error, nonfinal write error, or blocking-worker failure                      | Discard the stream and abort the session               |
 
 **After the payload.** A file whose last write fails has still consumed its whole payload
 (`DataConsumed`): the file fails, gets no metadata and is not counted as copied, and what was
-written of it stays in its private creation mode. A metadata failure is `DataConsumed` as well, but
-the bytes were copied and stay counted. A completed payload means that the kernel accepted the
-writes. It does not mean that they are durable: there is no `fsync`.
+written of it stays in its private creation mode. A metadata-only failure whose descriptor still
+closes cleanly is `DataConsumed` as well, and its bytes stay counted. A `close(2)` failure (whether
+alone or paired with a metadata failure) is `DataConsumed` and is **not** counted as copied, because
+network or FUSE filesystems can deliver delayed writeback failures (`ENOSPC`, `EDQUOT`, `EIO`) only
+at `close(2)`. A completed file means that the kernel accepted the writes and closed the descriptor
+cleanly. It does not mean that they are durable: there is no `fsync`.
 
 Recoverable file errors are collected while other files continue, unless `--fail-early` is set. With
 `--fail-early` the destination returns the first file failure at once, without reading the rest of

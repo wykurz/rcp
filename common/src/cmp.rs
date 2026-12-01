@@ -185,7 +185,7 @@ impl serde::Serialize for Summary {
 
 #[derive(Clone)]
 pub struct LogWriter {
-    file: Option<std::sync::Arc<tokio::sync::Mutex<tokio::io::BufWriter<tokio::fs::File>>>>,
+    file: Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::io::BufWriter<tokio::fs::File>>>>>,
     stdout: Option<std::sync::Arc<tokio::sync::Mutex<tokio::io::BufWriter<tokio::io::Stdout>>>>,
     format: crate::OutputFormat,
 }
@@ -218,8 +218,9 @@ impl LogWriter {
                 .open(log_path)
                 .await
                 .with_context(|| format!("Failed to open log file: {log_path:?}"))?;
-            let log =
-                std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::BufWriter::new(log_file)));
+            let log = std::sync::Arc::new(tokio::sync::Mutex::new(Some(
+                tokio::io::BufWriter::new(log_file),
+            )));
             Ok(Self {
                 file: Some(log),
                 stdout: None,
@@ -285,8 +286,12 @@ impl LogWriter {
 
     async fn write(&self, msg: &str) -> Result<()> {
         if let Some(log) = &self.file {
-            let mut log = log.lock().await;
-            log.write_all(msg.as_bytes())
+            let mut guard = log.lock().await;
+            let writer = guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("log file already closed"))?;
+            writer
+                .write_all(msg.as_bytes())
                 .await
                 .context("Failed to write to log file")?;
         }
@@ -300,12 +305,41 @@ impl LogWriter {
         Ok(())
     }
 
-    pub async fn flush(&self) -> Result<()> {
-        if let Some(log) = &self.file {
-            let mut log = log.lock().await;
-            log.flush().await.context("Failed to flush log file")?;
+    /// Flush buffered output and explicitly check `close(2)` on any log file descriptor.
+    pub async fn finish(self) -> Result<()> {
+        if let Some(log) = self.file {
+            let writer = {
+                let mut guard = log.lock().await;
+                guard.take()
+            };
+            if let Some(mut writer) = writer {
+                let flush_result = writer.flush().await;
+                let file = writer.into_inner().into_std().await;
+                let close_result =
+                    tokio::task::spawn_blocking(move || crate::safedir::close_fd(file.into()))
+                        .await
+                        .context("Failed joining log file close task")?;
+                match (flush_result, close_result) {
+                    (Ok(()), Ok(())) => {}
+                    (Err(flush_err), Ok(())) => {
+                        return Err(
+                            anyhow::Error::new(flush_err).context("Failed to flush log file")
+                        );
+                    }
+                    (Ok(()), Err(close_err)) => {
+                        return Err(
+                            anyhow::Error::new(close_err).context("Failed to close log file")
+                        );
+                    }
+                    (Err(flush_err), Err(close_err)) => {
+                        return Err(anyhow::Error::new(close_err).context(format!(
+                            "Failed to close log file after flush error ({flush_err})"
+                        )));
+                    }
+                }
+            }
         }
-        if let Some(stdout) = &self.stdout {
+        if let Some(stdout) = self.stdout {
             let mut stdout = stdout.lock().await;
             stdout.flush().await.context("Failed to flush stdout")?;
         }

@@ -381,10 +381,15 @@ impl TimingGuard {
                     .map(|(&name, aggregate)| aggregate.summary(name))
                     .collect(),
             };
-            let mut writer = std::io::BufWriter::new(file);
-            let result = serde_json::to_writer_pretty(&mut writer, &summary)
-                .context("failed to write timing summary")
-                .and_then(|()| writer.flush().context("failed to flush timing summary"));
+            let write_result = {
+                let mut writer = std::io::BufWriter::new(&file);
+                serde_json::to_writer_pretty(&mut writer, &summary)
+                    .context("failed to write timing summary")
+                    .and_then(|()| writer.flush().context("failed to flush timing summary"))
+            };
+            let close_result =
+                crate::safedir::close_fd(file.into()).context("failed to close timing summary");
+            let result = write_result.and(close_result);
             if error.is_none() {
                 error = result.err();
             }
@@ -395,10 +400,14 @@ impl TimingGuard {
             } else {
                 b"[]\n"
             };
-            let result = timeline
+            let write_result = timeline
                 .write_all(closing)
                 .and_then(|()| timeline.flush())
                 .context("failed to flush elapsed scope timeline");
+            let (file, _) = timeline.into_parts();
+            let close_result = crate::safedir::close_fd(file.into())
+                .context("failed to close elapsed scope timeline");
+            let result = write_result.and(close_result);
             if error.is_none() {
                 error = result.err();
             }

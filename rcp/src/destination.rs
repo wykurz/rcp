@@ -493,14 +493,6 @@ async fn finalize_received_file(
         file_header.dst.display(),
         file_header.size
     );
-    // Count the file BEFORE applying metadata: its bytes are already on disk, so a metadata
-    // failure below must not erase it from the summary. This mirrors the local path
-    // (`common::copy`, which increments its progress counters before `set_file_metadata_owned`) —
-    // the remote summary is built from these counters, so incrementing after would report
-    // "files copied: 0" for a tree whose data transferred completely and only failed to be
-    // chowned. The metadata error is still recorded and still fails the copy.
-    prog.files_copied.inc();
-    prog.bytes_copied.add(file_header.size);
     // metadata errors happen after all bytes consumed - stream is at clean boundary.
     // apply through the file's OWN fd (fd-relative): no path re-resolution of dst.
     // The source's ACLs travel in the wire header. A `Captured` all-`None` value means the source
@@ -511,7 +503,7 @@ async fn finalize_received_file(
     // (A source that cannot READ a file's ACL sends `FileSkipped`, never a `File` header, so an
     // `Unknown` here is never a degraded read.)
     let src_acls = file_header.metadata.captured_acls();
-    common::timing_scope!(trace, "destination.file.metadata")
+    let finalize_result = common::timing_scope!(trace, "destination.file.metadata")
         .measure(common::safedir::set_file_metadata_owned(
             preserve,
             &file_header.metadata,
@@ -519,9 +511,25 @@ async fn finalize_received_file(
             file.into(),
             common::Side::Destination,
         ))
-        .await
-        .with_context(|| format!("failed setting metadata on {:?}", file_header.dst))?;
-    Ok(())
+        .await;
+    // count the file once `close(2)` has confirmed its bytes on disk — including when metadata
+    // alone failed afterwards (`bytes_committed()`), so a `chown`/`chmod` error does not erase a
+    // fully written file from the remote summary, while a `close(2)` writeback failure (`ENOSPC`,
+    // `EDQUOT`, `EIO`) leaves the file uncounted.
+    match finalize_result {
+        Ok(()) => {
+            prog.files_copied.inc();
+            prog.bytes_copied.add(file_header.size);
+            Ok(())
+        }
+        Err(err) => {
+            if err.bytes_committed() {
+                prog.files_copied.inc();
+                prog.bytes_copied.add(file_header.size);
+            }
+            Err(err.into_context_error(&file_header.dst))
+        }
+    }
 }
 
 /// What to do about whatever occupies the destination's slot — the destination counterpart of

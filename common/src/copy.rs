@@ -1739,8 +1739,7 @@ async fn copy_file_fd(
 // the destination precedes the test visit token so abandoned output closes its fd before the
 // token witnesses admission release, matching the canonical blocking-output ownership contract
 struct FileDataOutput {
-    result: std::io::Result<u64>,
-    destination: std::fs::File,
+    result: std::io::Result<(u64, std::fs::File)>,
     #[cfg(test)]
     gate_visit: Option<crate::testutils::BlockingPathGateVisit>,
 }
@@ -1769,10 +1768,19 @@ fn copy_file_payload(
             destination.as_fd().as_raw_fd(),
         )
     };
-    let result = copy_file_data(&source, &destination, len, reflink, retention);
+    let result = match copy_file_data(&source, &destination, len, reflink, retention) {
+        Ok(copied) => Ok((copied, destination)),
+        Err(err) => {
+            // close the failed destination on the blocking thread so NFS/FUSE close(2) cannot
+            // stall an async runtime worker thread, keeping the payload error as primary
+            if let Err(close_err) = crate::safedir::close_fd(destination.into()) {
+                tracing::debug!("closing failed destination after copy error: {close_err:#}");
+            }
+            Err(err)
+        }
+    };
     FileDataOutput {
         result,
-        destination,
         #[cfg(test)]
         gate_visit,
     }
@@ -1978,20 +1986,14 @@ async fn copy_current_regular(
     };
     let FileDataOutput {
         result: copy_result,
-        destination: dst_file,
         #[cfg(test)]
             gate_visit: _gate_visit,
     } = data_output;
-    let copied = copy_result
+    let (copied, dst_file) = copy_result
         .with_context(|| format!("failed copying data to {:?}", dst_path))
         .map_err(|err| Error::new(err, copy_summary))?;
-    // account for the bytes ACTUALLY copied, not `len` (the size snapshotted at open): if the source
-    // is concurrently truncated, `copy_file_data` returns the shorter real count, so using `len`
-    // would over-report. `len` still drives the copy loop and the iops-token reservation above.
-    prog_track.files_copied.inc();
-    prog_track.bytes_copied.add(copied);
     tracing::debug!("setting permissions");
-    safedir::set_file_metadata_owned(
+    if let Err(err) = safedir::set_file_metadata_owned(
         preserve,
         &src_meta,
         src_acls.as_ref(),
@@ -1999,9 +2001,21 @@ async fn copy_current_regular(
         congestion::Side::Destination,
     )
     .await
-    .with_context(|| format!("failed setting metadata on {:?}", dst_path))
-    .map_err(|err| Error::new(err, copy_summary))?;
-    // count the file as copied only after all metadata has been applied (actual bytes, see above).
+    {
+        if err.bytes_committed() {
+            // bytes were written and closed cleanly; only metadata failed, so report the live
+            // progress transfer while leaving copy_summary uncounted on error
+            prog_track.files_copied.inc();
+            prog_track.bytes_copied.add(copied);
+        }
+        return Err(Error::new(err.into_context_error(dst_path), copy_summary));
+    }
+    // account for the bytes ACTUALLY copied, not `len` (the size snapshotted at open): if the source
+    // is concurrently truncated, `copy_file_data` returns the shorter real count, so using `len`
+    // would over-report. `len` still drives the copy loop and the iops-token reservation above.
+    prog_track.files_copied.inc();
+    prog_track.bytes_copied.add(copied);
+    // count the file as copied only after metadata and close(2) succeed (actual bytes, see above).
     copy_summary.bytes_copied += copied;
     copy_summary.files_copied += 1;
     Ok(copy_summary)

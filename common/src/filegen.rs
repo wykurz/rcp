@@ -144,46 +144,47 @@ pub async fn write_file(
                     bytes.unwrap_or_else(|| allocate_write_buffer(&write_path, bufsize));
                 // rng state is thread-local and never crosses a blocking boundary.
                 rand::fill(&mut bytes[..]);
-                let result = file
+                let result = match file
                     .write_all(&bytes[..writesize])
-                    .with_context(|| format!("Error writing to {:?}", &write_path));
+                    .with_context(|| format!("Error writing to {:?}", &write_path))
+                {
+                    Ok(()) => Ok(file),
+                    Err(err) => {
+                        // close on the blocking thread rather than dropping on an async worker
+                        if let Err(close_err) = crate::safedir::close_fd(file.into()) {
+                            tracing::debug!(
+                                "closing failed filegen destination {:?} after write error: {close_err:#}",
+                                &write_path
+                            );
+                        }
+                        Err(err)
+                    }
+                };
                 #[cfg(test)]
                 {
-                    Ok((result, file, gate_visit, bytes))
+                    Ok((result, gate_visit, bytes))
                 }
                 #[cfg(not(test))]
                 {
-                    Ok((result, file, bytes))
+                    Ok((result, bytes))
                 }
             })
             .await
             .with_context(|| format!("Error running file writer for {:?}", &path))
             .map_err(|err| Error::new(err, Default::default()))?;
             #[cfg(test)]
-            let (write_result, returned_file, _gate_visit, returned_bytes) = chunk_output;
+            let (write_result, _gate_visit, returned_bytes) = chunk_output;
             #[cfg(not(test))]
-            let (write_result, returned_file, returned_bytes) = chunk_output;
-            file = returned_file;
+            let (write_result, returned_bytes) = chunk_output;
             bytes = Some(returned_bytes);
-            write_result.map_err(|err| Error::new(err, Default::default()))?;
+            file = write_result.map_err(|err| Error::new(err, Default::default()))?;
             filesize -= writesize;
             prog_track.bytes_copied.add(writesize as u64);
         }
-        let flush_path = path.clone();
-        let (flush_result, file) = crate::safedir::run_fd_admitted_blocking(move || {
-            use std::io::Write as _;
-
-            let mut file = file;
-            let result = file
-                .flush()
-                .with_context(|| format!("Error flushing {:?}", &flush_path));
-            Ok((result, file))
-        })
-        .await
-        .with_context(|| format!("Error running file writer for {:?}", &path))
-        .map_err(|err| Error::new(err, Default::default()))?;
-        flush_result.map_err(|err| Error::new(err, Default::default()))?;
-        drop(file);
+        crate::safedir::run_fd_admitted_blocking(move || crate::safedir::close_fd(file.into()))
+            .await
+            .with_context(|| format!("Error closing {:?}", &path))
+            .map_err(|err| Error::new(err, Default::default()))?;
         prog_track.files_copied.inc();
         Ok(Summary {
             files_created: 1,
