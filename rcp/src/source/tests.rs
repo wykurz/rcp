@@ -967,6 +967,14 @@ async fn final_flush_failure_discards_complete_and_empty_frames() -> anyhow::Res
 
 #[tokio::test]
 async fn send_file_tcp_respects_sparse_auto_always_and_never() -> anyhow::Result<()> {
+    common::task_scope::scope_progress(
+        std::sync::Arc::new(common::progress::Progress::new()),
+        run_send_file_tcp_sparse_modes(),
+    )
+    .await
+}
+
+async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
     use std::os::unix::fs::FileExt as _;
     let temp = tempfile::tempdir()?;
     // sparse 8 MiB file with writes at 0 and 4 MiB (leaves 2 MiB-aligned holes even on THP tmpfs)

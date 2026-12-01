@@ -887,13 +887,16 @@ async fn small_prefetched_sparse_file_bypasses_buffered_file_fast_path() {
         name: std::ffi::OsStr::new("small_sparse"),
         parent_was_created: true,
     };
-    process_single_file(
-        &testutils::copy_settings(),
-        &common::preserve::preserve_none(),
-        &mut recv,
-        &received_header,
-        slot,
-        &admission,
+    common::task_scope::scope_progress(
+        std::sync::Arc::new(common::progress::Progress::new()),
+        process_single_file(
+            &testutils::copy_settings(),
+            &common::preserve::preserve_none(),
+            &mut recv,
+            &received_header,
+            slot,
+            &admission,
+        ),
     )
     .await
     .map_err(|err| err.source)

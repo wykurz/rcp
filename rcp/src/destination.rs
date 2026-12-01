@@ -5966,17 +5966,20 @@ mod teardown_tests {
         }
         source.shutdown().await.unwrap();
         let peer_connected = std::sync::atomic::AtomicBool::new(false);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            handle_file_stream(
-                testutils::copy_settings(),
-                common::preserve::preserve_none(),
-                remote::streams::RecvStream::new(
-                    Box::new(destination) as remote::streams::BoxedRead
+        common::task_scope::scope_progress(
+            std::sync::Arc::new(common::progress::Progress::new()),
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle_file_stream(
+                    testutils::copy_settings(),
+                    common::preserve::preserve_none(),
+                    remote::streams::RecvStream::new(
+                        Box::new(destination) as remote::streams::BoxedRead
+                    ),
+                    tracker.clone(),
+                    errors.clone(),
+                    &peer_connected,
                 ),
-                tracker.clone(),
-                errors.clone(),
-                &peer_connected,
             ),
         )
         .await
@@ -6802,26 +6805,29 @@ mod ssh_transport_tests {
             writer_shutdown.clone(),
         ));
         let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            run_destination(
-                &control_addr,
-                &[data_addr],
-                "test-source",
-                &testutils::copy_settings(),
-                false,
-                0,
-                &common::preserve::preserve_none(),
-                &tcp,
-                concurrency,
-                common::EndpointAdmission::Disabled,
-                None,
-                &remote::protocol::PeerAuth::None,
-                &remote::protocol::DestinationTransport::MasterSshTunnel,
-                &control_tx,
-                None,
-                &cleanup,
-                &peer_connected,
+        let result = common::task_scope::scope_progress(
+            std::sync::Arc::new(common::progress::Progress::new()),
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                run_destination(
+                    &control_addr,
+                    &[data_addr],
+                    "test-source",
+                    &testutils::copy_settings(),
+                    false,
+                    0,
+                    &common::preserve::preserve_none(),
+                    &tcp,
+                    concurrency,
+                    common::EndpointAdmission::Disabled,
+                    None,
+                    &remote::protocol::PeerAuth::None,
+                    &remote::protocol::DestinationTransport::MasterSshTunnel,
+                    &control_tx,
+                    None,
+                    &cleanup,
+                    &peer_connected,
+                ),
             ),
         )
         .await
