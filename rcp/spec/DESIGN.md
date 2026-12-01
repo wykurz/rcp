@@ -135,31 +135,28 @@ stream taps (`rcp/tests/support/tla_trace.rs`) wrap the simulated transport stre
   the gated loopback and Turmoil short-data teardown conformance tests.
 
 When `RCP_TLA_TRACE_DIR` is set, those tests decode the real `bitcode`-framed protocol messages on
-the wire and write JSON traces. `rcp/spec/check.py validate-traces` compiles each trace into a
-concrete TLA+ constant and runs TLC on `RemoteSessionTrace.tla` or `RemoteTransferTrace.tla` with
-`CHECK_DEADLOCK TRUE` and every safety invariant enabled. Any illegal wire ordering, credit
-overflow, premature release, leaked tunnel, or incomplete termination deadlocks TLC and fails CI.
+the wire and write JSON traces, which `rcp/spec/check.py validate-traces` checks against
+`RemoteSessionTrace.tla` or `RemoteTransferTrace.tla` with `CHECK_DEADLOCK TRUE` and every safety
+invariant enabled. Any illegal wire ordering, credit overflow, premature release, leaked tunnel, or
+incomplete termination deadlocks TLC and fails CI.
 
-Trace validation observes frames at the destination wire boundary (for `RemoteTransfer`) and the
-master/daemon stdio streams (for `RemoteSession`). Unobserved peer-internal transitions (such as
-source acquiring credit before destination reads `DirectoryBegin`, or destination finalizing a
-ready, complete descendant before flushing `DirectoryReleased`) are stepped deterministically only
-when every precondition of the underlying spec action holds. This wire-boundary view has three
-deliberate scope boundaries:
+Because trace validation observes the destination wire boundary (for `RemoteTransfer`) and the
+master/daemon stdio streams (for `RemoteSession`) rather than instrumenting internal Rust locks or
+encrypted payloads, three observation boundaries are covered by the exhaustive models rather than by
+wire traces alone:
 
-- In `RemoteTransferTrace`, `StrictReserveEntry` is set to `FALSE` (vs. `TRUE` during exhaustive
-  model checking) because asynchronous wire delay allows source to enter the reserve lane right as
-  destination releases a normal slot; all credit bounds, reserve exclusivity, and reserve ancestor
-  invariants remain strictly enforced.
-- In `RemoteSessionTrace`, `turmoil_three_host` encrypts the source-to-destination connection with
-  mTLS, so the master/daemon stdio tap does not inspect `DestinationDone` directly on that wire;
-  `RemoteSessionTrace` checks `SourceSuccessRequiresDestDone` via the exhaustive `RemoteSession`
-  model, while `RemoteTransferTrace` checks `DestinationDone` directly on the plaintext transfer
-  wire.
-- In `RemoteTransferTrace`, destination-local recoverable write errors after a full file stream is
-  read do not carry a separate wire error frame; `RemoteTransfer` models both collect-errors and
-  `--fail-early` write errors exhaustively, while wire traces observe recoverable errors through
-  `DirectorySkipped`, `FileSkipped`, and final endpoint outcomes.
+- Asynchronous wire delay between source and destination means a destination-side wire observer
+  cannot enforce simultaneous normal-slot saturation at the instant source enters the reserve lane;
+  strict saturation is checked exhaustively in `RemoteTransfer`, while wire traces still enforce all
+  credit bounds, reserve exclusivity, and reserve ancestor invariants.
+- `turmoil_three_host` encrypts the source-to-destination connection with mTLS, so the master/daemon
+  stdio tap does not inspect `DestinationDone` directly on that wire;
+  `SourceSuccessRequiresDestDone` is checked exhaustively in `RemoteSession` and directly on the
+  plaintext transfer wire in `RemoteTransferTrace`.
+- Destination-local recoverable write errors after a full file stream is read do not carry a
+  separate wire error frame; `RemoteTransfer` models both collect-errors and `--fail-early` write
+  errors exhaustively, while wire traces observe recoverable errors through `DirectorySkipped`,
+  `FileSkipped`, and final endpoint outcomes.
 
 ### Negative Trace Regression Tests (`test_check.py`)
 

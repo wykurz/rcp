@@ -122,6 +122,7 @@ enum DataDecoderState {
 }
 
 pub enum DataWireEvent {
+    FileHeader { dst: PathBuf, is_root: bool },
     FileComplete { dst: PathBuf, is_root: bool },
     ShortData { dst: PathBuf, is_root: bool },
 }
@@ -153,6 +154,10 @@ impl DataStreamDecoder {
                         .expect("in-memory File header decode is synchronous")
                         .unwrap_or_else(|err| panic!("wire tap File header decode failed: {err:#}"))
                         .expect("complete length-delimited File header must yield Some");
+                    events.push(DataWireEvent::FileHeader {
+                        dst: file.dst.clone(),
+                        is_root: file.is_root,
+                    });
                     if file.size == 0 {
                         events.push(DataWireEvent::FileComplete {
                             dst: file.dst,
@@ -593,6 +598,17 @@ impl TransferTraceRecorder {
         }
         let dst_root = s.dst_root.clone();
         match event {
+            DataWireEvent::FileHeader { dst, is_root } => {
+                let id = Self::rel_id(&dst_root, &dst);
+                let parent = Self::parent_id(&dst_root, &dst, is_root);
+                s.files.insert(id.clone());
+                s.file_parent.insert(id.clone(), parent);
+                s.file_kind.insert(id.clone(), "file".to_owned());
+                s.events.push(json!({
+                    "op": "SourceSendFile",
+                    "file": id,
+                }));
+            }
             DataWireEvent::FileComplete { dst, is_root } => {
                 let id = Self::rel_id(&dst_root, &dst);
                 let parent = Self::parent_id(&dst_root, &dst, is_root);

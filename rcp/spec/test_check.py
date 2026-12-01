@@ -300,6 +300,7 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
                 {"op": "DestRecvBegin", "dir": "a", "class": "Normal"},
                 {"op": "DestSendReady", "dir": "a"},
                 {"op": "DestRecvBegin", "dir": "b", "class": "Normal"},
+                {"op": "SourceSendFile", "file": "a/file"},
                 {"op": "DestShortData", "file": "a/file"},
                 {"op": "ControlDestEOF"},
                 {"op": "DestOutcome", "ok": False},
@@ -373,6 +374,7 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
                 {"op": "DestSendLimits"},
                 {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
                 {"op": "DestSendReady", "dir": "root"},
+                {"op": "SourceSendFile", "file": "root/f1"},
                 {"op": "DestShortData", "file": "root/f1"},
                 {"op": "DestSendDone"},
                 {"op": "SourceOutcome", "ok": True},
@@ -402,6 +404,7 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
                 {"op": "DestSendLimits"},
                 {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
                 {"op": "DestSendReady", "dir": "root"},
+                {"op": "SourceSendFile", "file": "root/f1"},
                 {"op": "DestShortData", "file": "root/f1"},
                 {"op": "ControlDestEOF"},
                 {"op": "DestOutcome", "ok": False},
@@ -469,6 +472,81 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
         # Move DestProcessLeaf(d1/f1) before DestSendReady(d1)
         leaf = trace["events"].pop(10)
         trace["events"].insert(4, leaf)
+        self.assertRejected(trace)
+
+    def test_accepts_file_header_and_completion_after_parent_ready(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "file_header_after_ready",
+            "config": {
+                "dirs": ["root", "d1"],
+                "root_dir": "root",
+                "parent": {"d1": "root"},
+                "files": ["d1/f1"],
+                "file_parent": {"d1/f1": "d1"},
+                "file_kind": {"d1/f1": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "SourceSendFile", "file": "d1/f1"},
+                {"op": "DestProcessLeaf", "file": "d1/f1", "outcome": "ok"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 1},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestRecvEnd", "dir": "root", "count": 1},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+
+    def test_rejects_file_header_before_parent_ready_even_if_completed_after_ready(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "file_header_before_ready",
+            "config": {
+                "dirs": ["root", "d1"],
+                "root_dir": "root",
+                "parent": {"d1": "root"},
+                "files": ["d1/f1"],
+                "file_parent": {"d1/f1": "d1"},
+                "file_kind": {"d1/f1": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                # Illegal: file header arrives before d1's DirectoryReady, even though payload completes after!
+                {"op": "SourceSendFile", "file": "d1/f1"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "DestProcessLeaf", "file": "d1/f1", "outcome": "ok"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 1},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestRecvEnd", "dir": "root", "count": 1},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
         self.assertRejected(trace)
 
     def test_rejects_wrong_directory_end_count(self) -> None:

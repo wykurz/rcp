@@ -8,10 +8,21 @@
  *
  * Events are recorded at the Destination wire boundary (plus endpoint
  * SourceOutcome / DestOutcome), where every causal protocol dependency is
- * preserved. Deterministically infers only unobserved peer-side or internal
- * transitions (e.g. SourceBeginDir before DestRecvBegin, DestFinalizeDir before
- * DestSendRelease) without ever bypassing a credit limit, reserve-lane rule,
- * manifest contiguity rule, finalization precondition, or DoneSoundness guard.
+ * preserved. Regular file transfers emit `SourceSendFile` as soon as the `File`
+ * header is decoded (checking parent `DirectoryReady` immediately) and
+ * `DestProcessLeaf` / `DestShortData` when the payload completes or truncates.
+ *
+ * Deterministically infers only unobserved peer-side or internal transitions
+ * (e.g. SourceBeginDir before DestRecvBegin, SourceRecvReady before
+ * SourceSendFile, DestFinalizeDir before DestSendRelease) without ever
+ * bypassing a credit limit, reserve-lane rule, manifest contiguity rule,
+ * finalization precondition, or DoneSoundness guard.
+ *
+ * Trace validation binds `StrictReserveEntry = FALSE` (vs. `TRUE` in exhaustive
+ * model checking) because asynchronous wire delay allows source to enter the
+ * reserve lane right as destination releases a normal slot; CreditBounds,
+ * ReserveLaneExclusivity, and reserve ancestor invariants remain strictly
+ * enforced on every state.
  *
  * Checked with CHECK_DEADLOCK TRUE and all 9 RemoteTransfer safety invariants:
  *   - Any protocol violation deadlocks before `pc = Len(Trace)`.
@@ -152,33 +163,35 @@ StepEvent(ev) ==
            /\ dstDirExpected'[ev.dir] = ev.count
            /\ pc' = pc + 1
 
-    [] ev.op = "DestProcessLeaf" ->
-         LET p == FileParent[ev.file] IN
-         IF ~limitsRecv THEN
-           SourceRecvLimits /\ UNCHANGED pc
-         ELSE IF ev.outcome \in {"ok", "recoverable_err", "unchanged"}
-                 /\ p # "NONE" /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
-           SourceRecvReady(p) /\ UNCHANGED pc
-         ELSE IF srcFileState[ev.file] = "unseen" THEN
-           /\ CASE ev.outcome \in {"ok", "recoverable_err"} -> SourceSendFile(ev.file)
-                [] ev.outcome = "symlink_ok"                -> SourceSendSymlink(ev.file)
-                [] ev.outcome = "skipped"                   -> SourceSendFileSkipped(ev.file)
-                [] ev.outcome = "unchanged"                 -> SourceSendFileUnchanged(ev.file)
-                [] OTHER                                    -> FALSE
-           /\ UNCHANGED pc
-         ELSE
-           DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
-
-    [] ev.op = "DestShortData" ->
+    [] ev.op = "SourceSendFile" ->
          LET p == FileParent[ev.file] IN
          IF ~limitsRecv THEN
            SourceRecvLimits /\ UNCHANGED pc
          ELSE IF p # "NONE" /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
            SourceRecvReady(p) /\ UNCHANGED pc
-         ELSE IF srcFileState[ev.file] = "unseen" THEN
-           SourceSendFile(ev.file) /\ UNCHANGED pc
          ELSE
-           DestShortDataFault(ev.file) /\ pc' = pc + 1
+           SourceSendFile(ev.file) /\ pc' = pc + 1
+
+    [] ev.op = "DestProcessLeaf" ->
+         LET p == FileParent[ev.file] IN
+         IF ev.outcome \in {"ok", "recoverable_err"} THEN
+           DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
+         ELSE IF ~limitsRecv THEN
+           SourceRecvLimits /\ UNCHANGED pc
+         ELSE IF ev.outcome = "unchanged"
+                 /\ p # "NONE" /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
+           SourceRecvReady(p) /\ UNCHANGED pc
+         ELSE IF srcFileState[ev.file] = "unseen" THEN
+           /\ CASE ev.outcome = "symlink_ok" -> SourceSendSymlink(ev.file)
+                [] ev.outcome = "skipped"    -> SourceSendFileSkipped(ev.file)
+                [] ev.outcome = "unchanged"  -> SourceSendFileUnchanged(ev.file)
+                [] OTHER                     -> FALSE
+           /\ UNCHANGED pc
+         ELSE
+           DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
+
+    [] ev.op = "DestShortData" ->
+         DestShortDataFault(ev.file) /\ pc' = pc + 1
 
     [] ev.op = "DestSendRelease" ->
          IF PendingRejectedDescendants(ev.dir) # {} THEN
