@@ -39,6 +39,7 @@ impl tokio::io::AsyncWrite for HeaderMutation {
 fn settings(dereference: bool) -> common::copy::Settings {
     common::copy::Settings {
         reflink: Default::default(),
+        sparse: Default::default(),
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference,
@@ -960,6 +961,156 @@ async fn final_flush_failure_discards_complete_and_empty_frames() -> anyhow::Res
             assert!(format!("{error:#}").contains("flush-failure"));
             assert_eq!(pool.recv.len(), 0);
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_file_tcp_respects_sparse_auto_always_and_never() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let temp = tempfile::tempdir()?;
+    // sparse 8 MiB file with writes at 0 and 4 MiB (leaves 2 MiB-aligned holes even on THP tmpfs)
+    let sparse_len: u64 = 8 * 1024 * 1024;
+    let sparse_path = temp.path().join("sparse.bin");
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&sparse_path)?;
+        file.set_len(sparse_len)?;
+        file.write_all_at(b"HEAD", 0)?;
+        file.write_all_at(b"TAIL", 4 * 1024 * 1024)?;
+        file.sync_all()?;
+    }
+    // dense 32 KiB file with non-zero bytes
+    let dense_path = temp.path().join("dense.bin");
+    std::fs::write(&dense_path, vec![0x5Au8; 32 * 1024])?;
+    // dense 256 KiB all-zero file
+    let zeros_len: u64 = 256 * 1024;
+    let zeros_path = temp.path().join("zeros.bin");
+    std::fs::write(&zeros_path, vec![0u8; zeros_len as usize])?;
+    for dereference in [false, true] {
+        // 1. sparse file under Auto -> SparseExtents with compact wire bytes
+        let (writer, mut reader) = tokio::io::duplex(256 * 1024);
+        let p = pool(Box::new(writer));
+        let mut s = settings(dereference);
+        s.sparse = common::copy_data::SparseMode::Auto;
+        s.remote_copy_buffer_size = 64 * 1024;
+        let send_fut = send(p.clone(), &sparse_path, &s);
+        let read_fut = async {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await?;
+            anyhow::Ok(buf)
+        };
+        let (_, wire) = tokio::try_join!(
+            async {
+                send_fut.await?;
+                // drop pooled stream so reader sees EOF
+                let _ = p.recv.recv().await;
+                anyhow::Ok(())
+            },
+            read_fut
+        )?;
+        assert!(
+            wire.len() < 128 * 1024,
+            "sparse auto should omit holes (dereference={dereference}), got {} bytes",
+            wire.len()
+        );
+        let mut recv = remote::streams::RecvStream::new(wire.as_slice());
+        let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
+        assert_eq!(header.size, sparse_len);
+        assert_eq!(
+            header.payload_mode,
+            remote::protocol::FilePayloadMode::SparseExtents
+        );
+        recv.drain_sparse_extents(header.size).await?;
+        assert!(
+            recv.recv_object::<remote::protocol::File>()
+                .await?
+                .is_none()
+        );
+        // 2. dense non-zero file under Auto -> Raw
+        let (writer, mut reader) = tokio::io::duplex(256 * 1024);
+        let p = pool(Box::new(writer));
+        let send_fut = send(p.clone(), &dense_path, &s);
+        let (_, wire) = tokio::try_join!(
+            async {
+                send_fut.await?;
+                let _ = p.recv.recv().await;
+                anyhow::Ok(())
+            },
+            async {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).await?;
+                anyhow::Ok(buf)
+            }
+        )?;
+        let mut recv = remote::streams::RecvStream::new(wire.as_slice());
+        let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
+        assert_eq!(header.size, 32 * 1024);
+        assert_eq!(header.payload_mode, remote::protocol::FilePayloadMode::Raw);
+        // 3. sparse file under Never -> Raw with full logical size
+        let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let p = pool(Box::new(writer));
+        let mut s_never = settings(dereference);
+        s_never.sparse = common::copy_data::SparseMode::Never;
+        s_never.remote_copy_buffer_size = 64 * 1024;
+        let send_fut = send(p.clone(), &sparse_path, &s_never);
+        let (_, wire) = tokio::try_join!(
+            async {
+                send_fut.await?;
+                let _ = p.recv.recv().await;
+                anyhow::Ok(())
+            },
+            async {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).await?;
+                anyhow::Ok(buf)
+            }
+        )?;
+        assert!(wire.len() > sparse_len as usize);
+        let mut recv = remote::streams::RecvStream::new(wire.as_slice());
+        let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
+        assert_eq!(header.size, sparse_len);
+        assert_eq!(header.payload_mode, remote::protocol::FilePayloadMode::Raw);
+        // 4. dense all-zero file under Always -> SparseExtents with only 16-byte terminator
+        let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let p = pool(Box::new(writer));
+        let mut s_always = settings(dereference);
+        s_always.sparse = common::copy_data::SparseMode::Always;
+        s_always.remote_copy_buffer_size = 64 * 1024;
+        let send_fut = send(p.clone(), &zeros_path, &s_always);
+        let (_, wire) = tokio::try_join!(
+            async {
+                send_fut.await?;
+                let _ = p.recv.recv().await;
+                anyhow::Ok(())
+            },
+            async {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).await?;
+                anyhow::Ok(buf)
+            }
+        )?;
+        assert!(
+            wire.len() < 4096,
+            "sparse always on all-zero file should emit only header + terminator, got {} bytes",
+            wire.len()
+        );
+        let mut recv = remote::streams::RecvStream::new(wire.as_slice());
+        let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
+        assert_eq!(header.size, zeros_len);
+        assert_eq!(
+            header.payload_mode,
+            remote::protocol::FilePayloadMode::SparseExtents
+        );
+        recv.drain_sparse_extents(header.size).await?;
+        assert!(
+            recv.recv_object::<remote::protocol::File>()
+                .await?
+                .is_none()
+        );
     }
     Ok(())
 }

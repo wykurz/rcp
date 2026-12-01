@@ -29,6 +29,7 @@ async fn make_tempdir(label: &str) -> std::path::PathBuf {
 fn default_copy_settings() -> copy::Settings {
     copy::Settings {
         reflink: Default::default(),
+        sparse: Default::default(),
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,

@@ -56,7 +56,9 @@ pub struct ProtocolVersion {
 /// Revision 15 replaces bare optional TLS fingerprints in `MasterHello` with `PeerAuth`
 /// (`Tls`, `SshSharedSecret`, `AutoTlsOrSshSecret`, `None`) so SSH-tunneled streams authenticate
 /// via 1-RTT loopback mutual HMAC-SHA256 instead of double-encrypting with TLS.
-pub const WIRE_REVISION: u32 = 15;
+/// Revision 16 adds sparse-extent file payload framing (`FilePayloadMode` on `File`) and the
+/// `--sparse` rcpd spawn argument.
+pub const WIRE_REVISION: u32 = 16;
 
 impl ProtocolVersion {
     /// Get the current protocol version

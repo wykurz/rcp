@@ -319,6 +319,7 @@ async fn async_main(args: Args) -> Result<common::link::Summary> {
     let settings = common::link::Settings {
         copy_settings: common::copy::Settings {
             reflink: args.reflink,
+            sparse: Default::default(),
             local_copy_handoff: args.local_copy_handoff,
             local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
             dereference: false, // currently not supported

@@ -14048,3 +14048,198 @@ fn test_remote_filesystem_multi_batch_cursor_and_dereference() {
         entry_count + 2
     );
 }
+
+#[test]
+fn test_remote_sparse_files_auto_always_never_and_drain() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_tree = src_dir.path().join("sparse_tree");
+    std::fs::create_dir_all(&src_tree).unwrap();
+    // 8 MiB fixtures leave 2 MiB-aligned holes even on THP tmpfs
+    let logical: u64 = 8 * 1024 * 1024;
+    let sparse_limit: u64 = 6 * 1024 * 1024;
+    // 1. all-hole sparse file
+    let all_hole = src_tree.join("all_hole.bin");
+    {
+        let file = std::fs::File::create(&all_hole).unwrap();
+        file.set_len(logical).unwrap();
+        file.sync_all().unwrap();
+    }
+    // 2. mixed sparse file (leading hole, middle extent at 4 MiB, trailing hole)
+    let mixed = src_tree.join("mixed.bin");
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&mixed)
+            .unwrap();
+        file.set_len(logical).unwrap();
+        file.write_all_at(b"MIDDLE-DATA-REGION", 4 * 1024 * 1024)
+            .unwrap();
+        file.sync_all().unwrap();
+    }
+    // 3. dense zero-filled file (allocated zeros on disk)
+    let dense_zeros = src_tree.join("dense_zeros.bin");
+    let mut zeros_buf = vec![0u8; logical as usize];
+    zeros_buf[..8].copy_from_slice(b"HEADZERO");
+    zeros_buf[4 * 1024 * 1024..4 * 1024 * 1024 + 8].copy_from_slice(b"MIDDZERO");
+    {
+        let mut file = std::fs::File::create(&dense_zeros).unwrap();
+        file.write_all(&zeros_buf).unwrap();
+        file.sync_all().unwrap();
+    }
+    let expected_mixed = std::fs::read(&mixed).unwrap();
+    let src_spec = format!("localhost:{}", src_tree.to_str().unwrap());
+    // case A: default (--sparse=auto) preserves holes on sparse files and logical bytes_copied
+    let dst_auto = dst_dir.path().join("auto");
+    let dst_auto_spec = format!("localhost:{}", dst_auto.to_str().unwrap());
+    let out = run_rcp_with_args(&["--summary", &src_spec, &dst_auto_spec]);
+    assert!(
+        out.status.success(),
+        "remote --sparse=auto failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary = parse_summary_from_output(&out).expect("parse summary");
+    assert_eq!(summary.files_copied, 3);
+    assert_eq!(summary.bytes_copied, "24.0 MiB");
+    assert_eq!(
+        std::fs::metadata(dst_auto.join("all_hole.bin"))
+            .unwrap()
+            .len(),
+        logical
+    );
+    assert!(
+        std::fs::metadata(dst_auto.join("all_hole.bin"))
+            .unwrap()
+            .blocks()
+            * 512
+            < sparse_limit,
+        "remote --sparse=auto must preserve all-hole sparseness"
+    );
+    assert_eq!(
+        std::fs::read(dst_auto.join("mixed.bin")).unwrap(),
+        expected_mixed
+    );
+    assert!(
+        std::fs::metadata(dst_auto.join("mixed.bin"))
+            .unwrap()
+            .blocks()
+            * 512
+            < sparse_limit,
+        "remote --sparse=auto must preserve mixed sparse holes"
+    );
+    assert_eq!(
+        std::fs::read(dst_auto.join("dense_zeros.bin")).unwrap(),
+        zeros_buf
+    );
+    // case B: --sparse=never transfers and allocates holes densely
+    let dst_never = dst_dir.path().join("never");
+    let dst_never_spec = format!("localhost:{}", dst_never.to_str().unwrap());
+    let out = run_rcp_with_args(&["--sparse=never", &src_spec, &dst_never_spec]);
+    assert!(
+        out.status.success(),
+        "remote --sparse=never failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dst_never.join("mixed.bin")).unwrap(),
+        expected_mixed
+    );
+    for name in ["all_hole.bin", "mixed.bin"] {
+        let f = std::fs::File::open(dst_never.join(name)).unwrap();
+        assert_eq!(
+            common::copy_data::probe_initial_sparse_extent(&f, logical).unwrap(),
+            common::copy_data::InitialSparseProbe::Dense,
+            "remote --sparse=never must write {name} densely with no kernel holes"
+        );
+    }
+    // case C: --sparse=always punches holes in dense zero-filled files too
+    let dst_always = dst_dir.path().join("always");
+    let dst_always_spec = format!("localhost:{}", dst_always.to_str().unwrap());
+    let out = run_rcp_with_args(&["--sparse=always", &src_spec, &dst_always_spec]);
+    assert!(
+        out.status.success(),
+        "remote --sparse=always failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dst_always.join("dense_zeros.bin")).unwrap(),
+        zeros_buf
+    );
+    assert!(
+        std::fs::metadata(dst_always.join("dense_zeros.bin"))
+            .unwrap()
+            .blocks()
+            * 512
+            < sparse_limit,
+        "remote --sparse=always must turn dense zeros into sparse holes"
+    );
+    assert!(
+        std::fs::metadata(dst_always.join("mixed.bin"))
+            .unwrap()
+            .blocks()
+            * 512
+            < sparse_limit
+    );
+    // case D: single pooled connection with pre-existing destination file + manifest disabled
+    // forces destination NeedsDrain of a sparse file followed by healthy sparse files
+    let dst_drain = dst_dir.path().join("drain");
+    std::fs::create_dir_all(&dst_drain).unwrap();
+    std::fs::write(dst_drain.join("all_hole.bin"), b"existing").unwrap();
+    let dst_drain_spec = format!("localhost:{}", dst_drain.to_str().unwrap());
+    let out = run_rcp_with_args(&[
+        "--ignore-existing",
+        "--overwrite-manifest-max-entries=0",
+        "--max-connections=1",
+        "--sparse=auto",
+        &src_spec,
+        &dst_drain_spec,
+    ]);
+    assert!(
+        out.status.success(),
+        "remote sparse skip/drain on single connection failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dst_drain.join("all_hole.bin")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read(dst_drain.join("mixed.bin")).unwrap(),
+        expected_mixed
+    );
+    assert!(
+        std::fs::metadata(dst_drain.join("mixed.bin"))
+            .unwrap()
+            .blocks()
+            * 512
+            < sparse_limit,
+        "sparse file following drained sparse file on same connection must stay sparse"
+    );
+    // case E: single root sparse file copy (is_root = true)
+    let dst_root = dst_dir.path().join("root_sparse.bin");
+    let src_root_spec = format!("localhost:{}", mixed.to_str().unwrap());
+    let dst_root_spec = format!("localhost:{}", dst_root.to_str().unwrap());
+    let out = run_rcp_with_args(&["--summary", &src_root_spec, &dst_root_spec]);
+    assert!(
+        out.status.success(),
+        "remote root sparse file copy failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root_summary = parse_summary_from_output(&out).expect("parse root summary");
+    assert_eq!(root_summary.files_copied, 1);
+    assert_eq!(root_summary.bytes_copied, "8.0 MiB");
+    assert_eq!(std::fs::read(&dst_root).unwrap(), expected_mixed);
+    assert!(
+        std::fs::metadata(&dst_root).unwrap().blocks() * 512 < sparse_limit,
+        "remote root sparse file must preserve holes"
+    );
+}

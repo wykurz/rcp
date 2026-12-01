@@ -868,6 +868,7 @@ fn build_daemon_session_config(
     let overwrite_compare = common::parse_metadata_cmp_settings(&config.overwrite_compare)?;
     let copy_settings_base = common::copy::Settings {
         reflink: Default::default(),
+        sparse: config.sparse,
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: config.dereference,
@@ -1871,6 +1872,7 @@ impl PlanBuilder {
             auto_meta_histogram: false,
             auto_meta_histogram_log: None,
             auto_meta_histogram_interval: Duration::from_secs(1),
+            sparse: common::copy_data::SparseMode::Auto,
             dereference: self.dereference,
             require_toctou_safe: false,
             overwrite: false,

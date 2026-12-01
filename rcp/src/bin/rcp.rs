@@ -54,7 +54,7 @@ struct Args {
 
     /// Control reflink-capable acceleration for local file copies
     ///
-    /// In auto mode, use filesystem acceleration when available. In never mode, use sparse-aware
+    /// In auto mode, use filesystem acceleration when available. In never mode, use userspace
     /// read/write copying, bypassing all copy_file_range acceleration (including
     /// non-reflink kernel and server-side copying). Remote transfers already stream
     /// bytes, so both values have the same effect there.
@@ -66,6 +66,22 @@ struct Args {
         help_heading = "Copy options"
     )]
     reflink: common::copy_data::ReflinkMode,
+
+    /// Control detection and preservation of sparse file holes
+    ///
+    /// In auto mode (default), preserve holes detected in sparse source files. In always mode,
+    /// preserve holes and also punch holes for all-zero 4 KiB blocks. In never mode, transfer and
+    /// write files densely without skipping holes. For local copies, --reflink=auto still uses
+    /// in-kernel copy_file_range (including reflinks) when available; pass --reflink=never to
+    /// force userspace sparse handling locally.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "WHEN",
+        help_heading = "Copy options"
+    )]
+    sparse: common::copy_data::SparseMode,
 
     /// Control worker reuse when copying local regular files
     #[arg(
@@ -683,6 +699,7 @@ fn build_master_remote_request(
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         auto_meta_histogram_interval: args.common.auto_meta_histogram_interval.into(),
+        sparse: args.sparse,
         dereference: args.dereference,
         require_toctou_safe: args.require_toctou_safe,
         overwrite: args.overwrite,
@@ -1130,6 +1147,7 @@ async fn async_main(
     };
     let settings = common::copy::Settings {
         reflink: args.reflink,
+        sparse: args.sparse,
         local_copy_handoff: args.local_copy_handoff,
         local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
         dereference: args.dereference,

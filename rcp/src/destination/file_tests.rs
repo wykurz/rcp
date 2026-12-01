@@ -48,6 +48,7 @@ fn file_header(path: &std::path::Path) -> remote::protocol::File {
         size: PAYLOAD.len() as u64,
         metadata,
         is_root: true,
+        payload_mode: remote::protocol::FilePayloadMode::Raw,
     }
 }
 
@@ -114,6 +115,7 @@ async fn two_file_stream(
             size: payload.len() as u64,
             metadata: metadata.clone(),
             is_root: false,
+            payload_mode: remote::protocol::FilePayloadMode::Raw,
         };
         remote::streams::SendStream::new(&mut wire)
             .send_control_message(&header)
@@ -831,4 +833,73 @@ fn final_write_failure_collects_and_continues_but_fail_early_stops() {
         }
     });
     crate::test_process::completed(TEST_NAME);
+}
+
+#[tokio::test]
+async fn small_prefetched_sparse_file_bypasses_buffered_file_fast_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let dst_path = temp.path().join("small_sparse");
+    let metadata = remote::protocol::Metadata::from(&std::fs::metadata(temp.path()).unwrap());
+    let logical_size: u64 = 64;
+    let header = remote::protocol::File {
+        src: "/source/small_sparse".into(),
+        dst: dst_path.clone(),
+        size: logical_size,
+        metadata,
+        is_root: false,
+        payload_mode: remote::protocol::FilePayloadMode::SparseExtents,
+    };
+    let mut wire = Vec::new();
+    remote::streams::SendStream::new(&mut wire)
+        .send_control_message(&header)
+        .await
+        .unwrap();
+    // extent at offset 32 with 4 bytes, followed by (0, 0) terminator — total 36 bytes < logical 64,
+    // and the whole stream is already buffered inside the cursor/decoder!
+    let mut ext_hdr = [0u8; remote::streams::SPARSE_EXTENT_HEADER_LEN];
+    ext_hdr[..8].copy_from_slice(&32u64.to_le_bytes());
+    ext_hdr[8..].copy_from_slice(&4u64.to_le_bytes());
+    wire.extend_from_slice(&ext_hdr);
+    wire.extend_from_slice(b"ABCD");
+    wire.extend_from_slice(&[0u8; remote::streams::SPARSE_EXTENT_HEADER_LEN]);
+    // append a sentinel frame so the decoder's read_buffer has > logical_size (64) bytes prefetched
+    // — guaranteeing `buffered_file(64, 64)` WOULD return `Some` if the Raw guard were missing
+    let sentinel = vec![0xEEu8; 128];
+    remote::streams::SendStream::new(&mut wire)
+        .send_control_message(&sentinel)
+        .await
+        .unwrap();
+    let mut recv: remote::streams::BoxedRecvStream =
+        remote::streams::RecvStream::new(Box::new(std::io::Cursor::new(wire)));
+    let received_header = recv
+        .recv_object::<remote::protocol::File>()
+        .await
+        .unwrap()
+        .unwrap();
+    let parent = Arc::new(
+        Dir::open_root_dir(temp.path(), false, common::Side::Destination)
+            .await
+            .unwrap(),
+    );
+    let admission = throttle::open_file_permit().await;
+    let slot = FileDestination {
+        parent,
+        name: std::ffi::OsStr::new("small_sparse"),
+        parent_was_created: true,
+    };
+    process_single_file(
+        &testutils::copy_settings(),
+        &common::preserve::preserve_none(),
+        &mut recv,
+        &received_header,
+        slot,
+        &admission,
+    )
+    .await
+    .map_err(|err| err.source)
+    .unwrap();
+    let mut expected = vec![0u8; logical_size as usize];
+    expected[32..36].copy_from_slice(b"ABCD");
+    assert_eq!(std::fs::read(&dst_path).unwrap(), expected);
+    assert_eq!(recv.recv_object::<Vec<u8>>().await.unwrap(), Some(sentinel));
 }

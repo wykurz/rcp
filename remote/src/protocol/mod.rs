@@ -266,7 +266,19 @@ pub fn chunk_manifest(entries: Vec<ExistingEntry>, byte_budget: usize) -> Vec<Ve
     chunks
 }
 
-/// File header sent on unidirectional streams, followed by raw file data.
+/// Wire encoding of the payload bytes immediately following a [`File`] header on a data stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum FilePayloadMode {
+    /// Exactly `File::size` contiguous raw payload bytes follow the header.
+    #[default]
+    Raw,
+    /// Self-delimited sequence of 16-byte little-endian `(offset: u64, len: u64)` extent headers
+    /// each followed by `len` raw bytes, terminated by a 16-byte all-zero `(0, 0)` record.
+    SparseExtents,
+}
+
+/// File header sent on unidirectional streams, followed by file payload bytes encoded per
+/// [`File::payload_mode`].
 #[derive(Debug, Deserialize, Serialize)]
 pub struct File {
     pub src: std::path::PathBuf,
@@ -274,6 +286,7 @@ pub struct File {
     pub size: u64,
     pub metadata: Metadata,
     pub is_root: bool,
+    pub payload_mode: FilePayloadMode,
 }
 
 /// Wrapper that includes size for comparison purposes.
@@ -449,6 +462,7 @@ pub struct RcpdConfig {
     /// Mirror of master's --auto-meta-histogram-interval.
     pub auto_meta_histogram_interval: std::time::Duration,
     // common::copy::Settings
+    pub sparse: common::copy_data::SparseMode,
     pub dereference: bool,
     /// Mirror of master's --require-toctou-safe flag: arms strict operand
     /// resolution (openat2 RESOLVE_NO_SYMLINKS root opens) on the rcpd side.
@@ -512,6 +526,7 @@ impl RcpdConfig {
             format!("--ops-throttle={}", self.ops_throttle),
             format!("--iops-throttle={}", self.iops_throttle),
             format!("--chunk-size={}", self.chunk_size),
+            format!("--sparse={}", self.sparse),
             format!("--overwrite-compare={}", self.overwrite_compare),
             format!(
                 "--overwrite-manifest-max-entries={}",
@@ -1369,6 +1384,7 @@ mod tests {
             auto_meta_histogram: false,
             auto_meta_histogram_log: None,
             auto_meta_histogram_interval: std::time::Duration::from_secs(1),
+            sparse: common::copy_data::SparseMode::Auto,
             dereference: false,
             require_toctou_safe: false,
             overwrite: false,
@@ -1432,6 +1448,23 @@ mod tests {
                 .any(|a| a == "--overwrite-manifest-max-entries=123456"),
             "expected manifest cap flag in {args:?}"
         );
+    }
+
+    #[test]
+    fn to_args_propagates_sparse_mode() {
+        for (mode, expected) in [
+            (common::copy_data::SparseMode::Auto, "--sparse=auto"),
+            (common::copy_data::SparseMode::Always, "--sparse=always"),
+            (common::copy_data::SparseMode::Never, "--sparse=never"),
+        ] {
+            let mut config = minimal_rcpd_config();
+            config.sparse = mode;
+            let args = config.to_args();
+            assert!(
+                args.iter().any(|arg| arg == expected),
+                "expected {expected} in {args:?}"
+            );
+        }
     }
 
     #[test]

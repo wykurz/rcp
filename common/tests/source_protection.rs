@@ -26,6 +26,7 @@ impl Drop for RestoreMode {
 fn settings(delete: bool, preview: bool) -> copy::Settings {
     copy::Settings {
         reflink: Default::default(),
+        sparse: Default::default(),
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,

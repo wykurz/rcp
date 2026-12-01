@@ -25,7 +25,7 @@ use fuse_faults::{FaultFuseMount, FaultRule};
 
 #[path = "support/local_rcpd.rs"]
 mod local_rcpd;
-use local_rcpd::run_remote_copy;
+use local_rcpd::{RemoteCopyOptions, run_remote_copy, run_remote_copy_with_options};
 
 static PROGRESS: LazyLock<progress::Progress> = LazyLock::new(progress::Progress::new);
 
@@ -48,6 +48,7 @@ fn default_compare_settings() -> filecmp::MetadataCmpSettings {
 fn default_copy_settings() -> copy::Settings {
     copy::Settings {
         reflink: copy_data::ReflinkMode::Auto,
+        sparse: copy_data::SparseMode::Auto,
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,
@@ -1509,6 +1510,288 @@ fn rcp_delete_unlink_eio_fails_and_deletes_other_stale_entries() -> anyhow::Resu
         assert_eq!(std::fs::read(fuse.backing().join("dst/keep.txt"))?, b"keep");
         assert!(!fuse.backing().join("dst/removable_extra.txt").exists());
         assert!(fuse.backing().join("dst/stuck_extra.txt").exists());
+        anyhow::Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
+fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    build_runtime()?.block_on(async {
+        let logical: u64 = 8 * 1024 * 1024;
+        let sparse_limit: u64 = 6 * 1024 * 1024;
+        // subcase A: normal FUSE source -> local dst under Auto vs Never
+        let fuse_src = FaultFuseMount::builder().mount()?;
+        std::fs::create_dir(fuse_src.backing().join("src"))?;
+        let sparse_backing = fuse_src.backing().join("src/sparse.bin");
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&sparse_backing)?;
+            file.set_len(logical)?;
+            file.write_all_at(b"HEAD", 0)?;
+            file.write_all_at(b"MIDDLE", 4 * 1024 * 1024)?;
+            file.sync_all()?;
+        }
+        let expected = std::fs::read(&sparse_backing)?;
+        let dst_auto_dir = tempfile::tempdir()?;
+        let outcome = run_remote_copy_with_options(
+            &fuse_src.path().join("src"),
+            &dst_auto_dir.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Auto,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let summary = outcome.result?;
+        assert_eq!(summary.files_copied, 1);
+        assert_eq!(summary.bytes_copied, logical);
+        let dst_auto_file = dst_auto_dir.path().join("dst/sparse.bin");
+        assert_eq!(std::fs::read(&dst_auto_file)?, expected);
+        assert!(
+            std::fs::metadata(&dst_auto_file)?.blocks() * 512 < sparse_limit,
+            "remote Auto over FUSE must preserve holes"
+        );
+        let dst_never_dir = tempfile::tempdir()?;
+        let outcome_never = run_remote_copy_with_options(
+            &fuse_src.path().join("src"),
+            &dst_never_dir.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Never,
+                ..Default::default()
+            },
+        )
+        .await?;
+        outcome_never.result?;
+        let dst_never_file = dst_never_dir.path().join("dst/sparse.bin");
+        assert_eq!(std::fs::read(&dst_never_file)?, expected);
+        assert_eq!(
+            copy_data::probe_initial_sparse_extent(
+                &std::fs::File::open(&dst_never_file)?,
+                logical
+            )?,
+            copy_data::InitialSparseProbe::Dense,
+            "remote Never over FUSE must write holes densely"
+        );
+        // subcase B: FUSE --no-seek-data source with dense zeros -> Auto falls back to Raw,
+        // Always still punches holes via zero-block scanning
+        let fuse_no_seek = FaultFuseMount::builder().no_seek_data(true).mount()?;
+        std::fs::create_dir(fuse_no_seek.backing().join("src"))?;
+        let mut dense_zeros = vec![0u8; logical as usize];
+        dense_zeros[..8].copy_from_slice(b"NOSEEKHD");
+        dense_zeros[4 * 1024 * 1024..4 * 1024 * 1024 + 8].copy_from_slice(b"NOSEEKMD");
+        {
+            let mut file = std::fs::File::create(fuse_no_seek.backing().join("src/zeros.bin"))?;
+            file.write_all(&dense_zeros)?;
+            file.sync_all()?;
+        }
+        let dst_noseek_auto = tempfile::tempdir()?;
+        run_remote_copy_with_options(
+            &fuse_no_seek.path().join("src"),
+            &dst_noseek_auto.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Auto,
+                ..Default::default()
+            },
+        )
+        .await?
+        .result?;
+        assert_eq!(
+            std::fs::read(dst_noseek_auto.path().join("dst/zeros.bin"))?,
+            dense_zeros
+        );
+        let dst_noseek_always = tempfile::tempdir()?;
+        run_remote_copy_with_options(
+            &fuse_no_seek.path().join("src"),
+            &dst_noseek_always.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Always,
+                ..Default::default()
+            },
+        )
+        .await?
+        .result?;
+        let dst_always_file = dst_noseek_always.path().join("dst/zeros.bin");
+        assert_eq!(std::fs::read(&dst_always_file)?, dense_zeros);
+        assert!(
+            std::fs::metadata(&dst_always_file)?.blocks() * 512 < sparse_limit,
+            "remote Always on --no-seek-data FUSE must punch holes from zero blocks"
+        );
+        anyhow::Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
+fn remote_sparse_lseek_eio_skips_failed_file_and_copies_sibling() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    build_runtime()?.block_on(async {
+        let logical: u64 = 8 * 1024 * 1024;
+        let sparse_limit: u64 = 6 * 1024 * 1024;
+        let fuse_src = FaultFuseMount::builder()
+            .rule(FaultRule::errno("lseek", libc::EIO).path("src/bad_sparse.bin"))
+            .mount()?;
+        std::fs::create_dir(fuse_src.backing().join("src"))?;
+        for name in ["bad_sparse.bin", "good_sparse.bin"] {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(fuse_src.backing().join("src").join(name))?;
+            file.set_len(logical)?;
+            file.write_all_at(b"DATA", 0)?;
+            file.write_all_at(b"END!", 4 * 1024 * 1024)?;
+            file.sync_all()?;
+        }
+        let expected_good = std::fs::read(fuse_src.backing().join("src/good_sparse.bin"))?;
+        let dst_dir = tempfile::tempdir()?;
+        let outcome = run_remote_copy_with_options(
+            &fuse_src.path().join("src"),
+            &dst_dir.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Auto,
+                max_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let err = outcome
+            .result
+            .expect_err("lseek EIO on sparse source must fail the copy");
+        fuse_src.assert_errno_hit("lseek", libc::EIO);
+        assert_remote_error_contains(&err, EIO_DIAGNOSTICS);
+        // pre-header probe failure sends FileSkipped, so bad_sparse.bin was never created
+        assert!(!dst_dir.path().join("dst/bad_sparse.bin").exists());
+        // sibling sparse file still succeeded cleanly over the same single pooled connection
+        let good_dst = dst_dir.path().join("dst/good_sparse.bin");
+        assert_eq!(std::fs::read(&good_dst)?, expected_good);
+        assert!(std::fs::metadata(&good_dst)?.blocks() * 512 < sparse_limit);
+        // root sparse file pre-header lseek EIO is fatal without creating destination
+        let root_dst_dir = tempfile::tempdir()?;
+        let root_outcome = run_remote_copy_with_options(
+            &fuse_src.path().join("src/bad_sparse.bin"),
+            &root_dst_dir.path().join("bad_root.bin"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Auto,
+                max_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let root_err = root_outcome
+            .result
+            .expect_err("root sparse file lseek EIO must fail fatally");
+        assert_remote_error_contains(&root_err, EIO_DIAGNOSTICS);
+        assert!(!root_dst_dir.path().join("bad_root.bin").exists());
+        anyhow::Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
+fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    build_runtime()?.block_on(async {
+        let logical: u64 = 8 * 1024 * 1024;
+        let sparse_limit: u64 = 6 * 1024 * 1024;
+        // subcase A: short reads on source + short writes on destination preserve sparse bytes and holes
+        let fuse_src = FaultFuseMount::builder()
+            .rule(FaultRule::short_io("read", 2500).path("src/short_sparse.bin"))
+            .mount()?;
+        let fuse_dst = FaultFuseMount::builder()
+            .rule(FaultRule::short_io("write", 700).path("dst/short_sparse.bin"))
+            .mount()?;
+        std::fs::create_dir(fuse_src.backing().join("src"))?;
+        let src_file = fuse_src.backing().join("src/short_sparse.bin");
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&src_file)?;
+            file.set_len(logical)?;
+            file.write_all_at(&vec![0x5Au8; 16 * 1024], 4096)?;
+            file.write_all_at(&vec![0xA5u8; 12 * 1024], 4 * 1024 * 1024)?;
+            file.sync_all()?;
+        }
+        let expected = std::fs::read(&src_file)?;
+        run_remote_copy_with_options(
+            &fuse_src.path().join("src"),
+            &fuse_dst.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Auto,
+                ..Default::default()
+            },
+        )
+        .await?
+        .result?;
+        fuse_src.assert_short_io_hit("read");
+        fuse_dst.assert_short_io_hit("write");
+        let dst_backing = fuse_dst.backing().join("dst/short_sparse.bin");
+        assert_eq!(std::fs::read(&dst_backing)?, expected);
+        assert!(std::fs::metadata(&dst_backing)?.blocks() * 512 < sparse_limit);
+        // subcase B: post-terminator ftruncate EIO on an all-hole file is DataConsumed, so
+        // the single pooled connection continues cleanly and copies the sibling sparse file
+        let src_dir = tempfile::tempdir()?;
+        let bad_hole = src_dir.path().join("a_bad_trunc.bin");
+        std::fs::File::create(&bad_hole)?.set_len(logical)?;
+        std::fs::set_permissions(&bad_hole, std::fs::Permissions::from_mode(0o644))?;
+        let good_sibling = src_dir.path().join("b_good_sibling.bin");
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&good_sibling)?;
+            file.set_len(logical)?;
+            file.write_all_at(b"SIBLING-DATA", 4 * 1024 * 1024)?;
+            file.sync_all()?;
+        }
+        std::fs::set_permissions(&good_sibling, std::fs::Permissions::from_mode(0o644))?;
+        let expected_sibling = std::fs::read(&good_sibling)?;
+        let fuse_trunc = FaultFuseMount::builder()
+            .rule(
+                FaultRule::errno("setattr", libc::EIO)
+                    .path("dst/a_bad_trunc.bin")
+                    .setattr_kind("size"),
+            )
+            .mount()?;
+        let outcome = run_remote_copy_with_options(
+            src_dir.path(),
+            &fuse_trunc.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparseMode::Auto,
+                preserve: preserve::preserve_all(),
+                max_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let err = outcome
+            .result
+            .expect_err("destination ftruncate EIO must fail the copy");
+        fuse_trunc.assert_errno_hit("setattr", libc::EIO);
+        assert_remote_error_contains(&err, EIO_DIAGNOSTICS);
+        // failed file stays un-widened at 0o600 and uncounted
+        assert_eq!(
+            std::fs::metadata(fuse_trunc.backing().join("dst/a_bad_trunc.bin"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "file failing post-terminator ftruncate must stay 0o600"
+        );
+        let summary = remote_error_summary(&err);
+        assert_eq!(summary.files_copied, 1);
+        assert_eq!(summary.bytes_copied, logical);
+        let dst_sibling = fuse_trunc.backing().join("dst/b_good_sibling.bin");
+        assert_eq!(std::fs::read(&dst_sibling)?, expected_sibling);
+        assert!(std::fs::metadata(&dst_sibling)?.blocks() * 512 < sparse_limit);
         anyhow::Ok(())
     })
 }

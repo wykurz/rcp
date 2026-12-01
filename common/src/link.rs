@@ -2947,6 +2947,7 @@ mod link_tests {
         Settings {
             copy_settings: CopySettings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference,
@@ -4172,6 +4173,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -4317,6 +4319,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5342,6 +5345,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5401,6 +5405,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5460,6 +5465,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5529,6 +5535,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5600,6 +5607,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: copy::Settings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5677,6 +5685,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: copy::Settings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5751,6 +5760,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: copy::Settings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -5825,6 +5835,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: copy::Settings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -6533,6 +6544,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -6587,6 +6599,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,
@@ -6646,6 +6659,7 @@ mod link_tests {
                 &Settings {
                     copy_settings: CopySettings {
                         reflink: Default::default(),
+                        sparse: Default::default(),
                         local_copy_handoff: Default::default(),
                         local_copy_buffer_retention_limit: Default::default(),
                         dereference: false,

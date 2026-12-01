@@ -130,6 +130,30 @@ impl RemoteBackend for LocalRcpdBackend {
     }
 }
 
+/// Options for [`run_remote_copy_with_options`].
+#[derive(Clone, Debug)]
+pub struct RemoteCopyOptions {
+    pub fail_early: bool,
+    pub overwrite: bool,
+    pub ignore_existing: bool,
+    pub preserve: preserve::Settings,
+    pub sparse: common::copy_data::SparseMode,
+    pub max_connections: usize,
+}
+
+impl Default for RemoteCopyOptions {
+    fn default() -> Self {
+        Self {
+            fail_early: false,
+            overwrite: false,
+            ignore_existing: false,
+            preserve: preserve::preserve_none(),
+            sparse: common::copy_data::SparseMode::Auto,
+            max_connections: 4,
+        }
+    }
+}
+
 /// Run a full remote copy session (`master_session` + source/destination `rcpd` over loopback TLS).
 pub async fn run_remote_copy(
     src: &Path,
@@ -138,10 +162,29 @@ pub async fn run_remote_copy(
     overwrite: bool,
     preserve: preserve::Settings,
 ) -> anyhow::Result<MasterSessionOutcome> {
+    run_remote_copy_with_options(
+        src,
+        dst,
+        RemoteCopyOptions {
+            fail_early,
+            overwrite,
+            preserve,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Run a full remote copy session with explicit [`RemoteCopyOptions`].
+pub async fn run_remote_copy_with_options(
+    src: &Path,
+    dst: &Path,
+    options: RemoteCopyOptions,
+) -> anyhow::Result<MasterSessionOutcome> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
-    let max_connections = NonZeroUsize::new(4).expect("nonzero");
+    let max_connections = NonZeroUsize::new(options.max_connections).expect("nonzero");
     let pending_writes_multiplier = NonZeroUsize::new(4).expect("nonzero");
     let tcp = remote::TcpConfig {
         port_ranges: None,
@@ -153,7 +196,7 @@ pub async fn run_remote_copy(
     };
     let rcpd = RcpdConfig {
         verbose: 0,
-        fail_early,
+        fail_early: options.fail_early,
         preview_only: false,
         max_workers: 2,
         max_blocking_threads: 4,
@@ -165,13 +208,14 @@ pub async fn run_remote_copy(
         auto_meta_histogram: false,
         auto_meta_histogram_log: None,
         auto_meta_histogram_interval: Duration::from_secs(60),
+        sparse: options.sparse,
         dereference: false,
         require_toctou_safe: false,
-        overwrite,
+        overwrite: options.overwrite,
         overwrite_compare: "size,mtime".to_owned(),
         overwrite_manifest_max_entries: remote::protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
         overwrite_filter: None,
-        ignore_existing: false,
+        ignore_existing: options.ignore_existing,
         skip_specials: false,
         debug_log_prefix: None,
         port_ranges: None,
@@ -208,7 +252,7 @@ pub async fn run_remote_copy(
         ssh_tunnels: None,
         remote_direct_probe_timeout_sec: 3,
         dry_run: None,
-        preserve,
+        preserve: options.preserve,
         resolved_src_ssh: None,
         resolved_dst_ssh: None,
         request: MasterRemoteRequest {

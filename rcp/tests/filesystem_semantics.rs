@@ -214,6 +214,7 @@ fn write_sparse_pattern(path: &Path) -> Vec<u8> {
 fn base_copy_settings() -> common::copy::Settings {
     common::copy::Settings {
         reflink: Default::default(),
+        sparse: Default::default(),
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,

@@ -179,6 +179,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 fn overwrite_copy_settings() -> common::copy::Settings {
     common::copy::Settings {
         reflink: Default::default(),
+        sparse: Default::default(),
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,

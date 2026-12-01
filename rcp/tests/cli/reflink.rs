@@ -260,3 +260,92 @@ async fn rejects_a_buffer_retention_limit_that_is_not_a_size_before_copying() {
         ));
     assert!(!dst.exists());
 }
+
+#[test]
+fn sparse_cli_policies_control_local_userspace_allocation() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    let tmp = tempfile::tempdir().unwrap();
+    let logical: u64 = 8 * 1024 * 1024;
+    // sparse fixture leaving 2 MiB-aligned holes even on THP tmpfs
+    let sparse_src = tmp.path().join("sparse.bin");
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&sparse_src)
+            .unwrap();
+        file.set_len(logical).unwrap();
+        file.write_all_at(b"HEAD", 0).unwrap();
+        file.write_all_at(b"TAIL", 4 * 1024 * 1024).unwrap();
+        file.sync_all().unwrap();
+    }
+    let sparse_expected = std::fs::read(&sparse_src).unwrap();
+    // dense zero-filled fixture
+    let dense_zeros_src = tmp.path().join("dense_zeros.bin");
+    let mut dense_zeros = vec![0u8; logical as usize];
+    dense_zeros[..4].copy_from_slice(b"ZERO");
+    dense_zeros[4 * 1024 * 1024..4 * 1024 * 1024 + 4].copy_from_slice(b"MID!");
+    {
+        let mut file = std::fs::File::create(&dense_zeros_src).unwrap();
+        file.write_all(&dense_zeros).unwrap();
+        file.sync_all().unwrap();
+    }
+    // --sparse=auto preserves holes under --reflink=never
+    let dst_auto = tmp.path().join("dst_auto");
+    Command::cargo_bin("rcp")
+        .unwrap()
+        .args(["--reflink=never", "--sparse=auto"])
+        .arg(&sparse_src)
+        .arg(&dst_auto)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&dst_auto).unwrap(), sparse_expected);
+    assert!(std::fs::metadata(&dst_auto).unwrap().blocks() * 512 < 6 * 1024 * 1024);
+    // --sparse=never writes holes densely under --reflink=never
+    let dst_never = tmp.path().join("dst_never");
+    Command::cargo_bin("rcp")
+        .unwrap()
+        .args(["--reflink=never", "--sparse=never"])
+        .arg(&sparse_src)
+        .arg(&dst_never)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&dst_never).unwrap(), sparse_expected);
+    let dst_never_file = std::fs::File::open(&dst_never).unwrap();
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(&dst_never_file, logical).unwrap(),
+        common::copy_data::InitialSparseProbe::Dense
+    );
+    // --sparse=always punches holes in dense zero blocks under --reflink=never
+    let dst_always = tmp.path().join("dst_always");
+    Command::cargo_bin("rcp")
+        .unwrap()
+        .args(["--reflink=never", "--sparse=always"])
+        .arg(&dense_zeros_src)
+        .arg(&dst_always)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&dst_always).unwrap(), dense_zeros);
+    assert!(std::fs::metadata(&dst_always).unwrap().blocks() * 512 < 6 * 1024 * 1024);
+}
+
+#[test]
+fn rejects_unsupported_sparse_policy_before_copying() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::write(&src, b"hello").unwrap();
+    Command::cargo_bin("rcp")
+        .unwrap()
+        .arg("--sparse=sometimes")
+        .arg(&src)
+        .arg(&dst)
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "possible values: auto, always, never",
+        ));
+    assert!(!dst.exists());
+}

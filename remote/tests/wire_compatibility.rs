@@ -16,7 +16,7 @@ struct Fixtures {
 impl Fixtures {
     fn new(direction: Direction) -> Self {
         let text = match remote::version::WIRE_REVISION {
-            15 => include_str!("fixtures/wire-v15.txt"),
+            16 => include_str!("fixtures/wire-v16.txt"),
             revision => panic!(
                 "wire revision {revision} needs reviewed fixtures; see remote/tests/fixtures/README.md"
             ),
@@ -495,7 +495,7 @@ fn check_messages(direction: Direction) {
         },
     );
     fixtures.check("destination-done", DestinationMessage::DestinationDone);
-    for (name, acls, is_root) in [
+    for (name, acls, is_root, payload_mode) in [
         (
             "file-acl",
             WireAcls::Captured {
@@ -503,6 +503,7 @@ fn check_messages(direction: Direction) {
                 default: None,
             },
             false,
+            FilePayloadMode::Raw,
         ),
         (
             "file-no-acl",
@@ -511,6 +512,7 @@ fn check_messages(direction: Direction) {
                 default: None,
             },
             true,
+            FilePayloadMode::SparseExtents,
         ),
     ] {
         fixtures.check(
@@ -521,6 +523,7 @@ fn check_messages(direction: Direction) {
                 size: 0x56789abcd,
                 metadata: metadata(acls),
                 is_root,
+                payload_mode,
             },
         );
     }

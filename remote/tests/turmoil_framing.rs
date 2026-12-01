@@ -111,6 +111,7 @@ fn file(name: &str, size: u64) -> File {
             acls: WireAcls::Unknown,
         },
         is_root: false,
+        payload_mode: remote::protocol::FilePayloadMode::Raw,
     }
 }
 

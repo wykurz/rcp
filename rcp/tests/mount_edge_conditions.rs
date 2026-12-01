@@ -53,6 +53,7 @@ fn default_compare_settings() -> filecmp::MetadataCmpSettings {
 fn default_copy_settings() -> copy::Settings {
     copy::Settings {
         reflink: copy_data::ReflinkMode::Auto,
+        sparse: copy_data::SparseMode::Auto,
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,

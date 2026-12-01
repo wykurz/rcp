@@ -5026,6 +5026,7 @@ mod tests {
                 auto_meta_histogram: false,
                 auto_meta_histogram_log: None,
                 auto_meta_histogram_interval: std::time::Duration::from_secs(1),
+                sparse: common::copy_data::SparseMode::Auto,
                 dereference: false,
                 require_toctou_safe: false,
                 overwrite: false,

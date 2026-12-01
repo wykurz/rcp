@@ -139,7 +139,7 @@ enum ConnectOutcome {
 ///
 /// Destination opens connections to source's data port to receive file data.
 /// A connection carries MULTIPLE files: each file is length-prefixed by its
-/// `File` header (the `size` field delimits its bytes), and a worker keeps
+/// `File` header (the `size` and `payload_mode` fields delimit its payload), and a worker keeps
 /// reading files from the connection until the source closes the stream (EOF).
 /// See `handle_file_stream` and the source-side reuse note in `rcp::source`.
 struct DataConnectionPool {
@@ -263,7 +263,8 @@ impl DataConnectionPool {
 /// Stream state after a file processing error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamState {
-    /// No data was read yet - drain `file_header.size` bytes to recover.
+    /// No data was read yet - drain the file's payload (`size` bytes or sparse extents through
+    /// `(0, 0)`) to recover.
     NeedsDrain,
     /// All data was consumed successfully (e.g., metadata error after full read).
     /// Stream is at a clean boundary and can continue with the next file.
@@ -272,19 +273,30 @@ enum StreamState {
     Corrupted,
 }
 
-/// Drain `size` bytes of a file's data off the stream into a sink, without writing it.
+/// Drain a file's wire payload without writing it.
 ///
-/// Used when a file is skipped (already exists, identical, dest-newer) so the next file's header
-/// lands at a clean stream boundary. A failure here means the stream position is now unknown.
+/// Used when a file is skipped (already exists, identical, dest-newer) or failed before reading so
+/// the next file's header lands at a clean stream boundary. A failure here means the stream
+/// position is now unknown.
 async fn drain_file_data(
     stream: &mut remote::streams::BoxedRecvStream,
     size: u64,
+    payload_mode: remote::protocol::FilePayloadMode,
 ) -> anyhow::Result<()> {
-    let mut sink = tokio::io::sink();
     common::timing_scope!(trace, "destination.file.drain")
-        .measure(stream.copy_exact_to_buffered(&mut sink, size, 8192))
-        .await?;
-    Ok(())
+        .measure(async {
+            match payload_mode {
+                remote::protocol::FilePayloadMode::Raw => {
+                    let mut sink = tokio::io::sink();
+                    stream.copy_exact_to_buffered(&mut sink, size, 8192).await?;
+                }
+                remote::protocol::FilePayloadMode::SparseExtents => {
+                    stream.drain_sparse_extents(size).await?;
+                }
+            }
+            anyhow::Ok(())
+        })
+        .await
 }
 
 /// Error from processing a single file, with stream recovery information.
@@ -311,9 +323,10 @@ impl ProcessFileError {
 
 /// Process a single file from the stream.
 ///
-/// On success, all `file_header.size` bytes have been consumed.
+/// On success, the file's entire payload has been consumed.
 /// On error, check `stream_state`:
-/// - `NeedsDrain`: no data was read yet, drain `file_header.size` bytes to recover
+/// - `NeedsDrain`: no data was read yet, drain the file's payload (`size` bytes or sparse extents)
+///   to recover
 /// - `DataConsumed`: all data consumed, stream at clean boundary, can continue
 /// - `Corrupted`: mid-read error, stream position unknown, must close
 #[instrument(skip(file_recv_stream, slot, admission), fields(dst_name = ?slot.name))]
@@ -360,7 +373,7 @@ async fn process_single_file(
     };
     // a skipped file's bytes are already on the wire and must come off it before the next header.
     if matches!(plan, DstFilePlan::Skip) {
-        drain_file_data(file_recv_stream, file_header.size)
+        drain_file_data(file_recv_stream, file_header.size, file_header.payload_mode)
             .await
             .map_err(err_corrupted)?;
         return Ok(());
@@ -392,6 +405,7 @@ async fn process_single_file(
     let buffer_size =
         remote::streams::file_buffer_size(file_header.size, settings.remote_copy_buffer_size);
     let created = if slot.parent_was_created
+        && file_header.payload_mode == remote::protocol::FilePayloadMode::Raw
         && let Some(payload) = file_recv_stream.buffered_file(file_header.size, buffer_size)
     {
         match common::timing_scope!(trace, "destination.file.create_and_write_buffered")
@@ -426,7 +440,7 @@ async fn process_single_file(
                 .await
                 .map_err(err_needs_drain)?;
             if matches!(plan, DstFilePlan::Skip) {
-                drain_file_data(file_recv_stream, file_header.size)
+                drain_file_data(file_recv_stream, file_header.size, file_header.payload_mode)
                     .await
                     .map_err(err_corrupted)?;
                 return Ok(());
@@ -462,13 +476,36 @@ async fn process_single_file(
     // and the destination share the chunk bound.
     let file = common::timing_scope!(trace, "destination.file.receive")
         .measure(
-            file_recv_stream
-                .copy_exact_to_blocking_writer(std_file, file_header.size, buffer_size, admission)
-                .instrument(tracing::trace_span!(
-                    "recv_data",
-                    size = file_header.size,
-                    buffer_size
-                )),
+            async {
+                match file_header.payload_mode {
+                    remote::protocol::FilePayloadMode::Raw => {
+                        file_recv_stream
+                            .copy_exact_to_blocking_writer(
+                                std_file,
+                                file_header.size,
+                                buffer_size,
+                                admission,
+                            )
+                            .await
+                    }
+                    remote::protocol::FilePayloadMode::SparseExtents => {
+                        file_recv_stream
+                            .copy_sparse_extents_to_blocking_file(
+                                std_file,
+                                file_header.size,
+                                buffer_size,
+                                admission,
+                            )
+                            .await
+                    }
+                }
+            }
+            .instrument(tracing::trace_span!(
+                "recv_data",
+                size = file_header.size,
+                buffer_size,
+                payload_mode = ?file_header.payload_mode,
+            )),
         )
         .await
         .map_err(ProcessFileError::payload)?;
@@ -818,8 +855,12 @@ async fn handle_file_stream(
             match e.stream_state {
                 StreamState::NeedsDrain => {
                     // no data was read yet, drain the file's data to stay in sync
-                    if let Err(drain_err) =
-                        drain_file_data(&mut file_recv_stream, file_header.size).await
+                    if let Err(drain_err) = drain_file_data(
+                        &mut file_recv_stream,
+                        file_header.size,
+                        file_header.payload_mode,
+                    )
+                    .await
                     {
                         tracing::error!("Failed to drain file data: {:#}", drain_err);
                         // drain failed, stream is now corrupted
@@ -5102,6 +5143,7 @@ mod teardown_tests {
                 size: 0,
                 metadata: metadata.clone(),
                 is_root: true,
+                payload_mode: remote::protocol::FilePayloadMode::Raw,
             })
             .await
             .unwrap();
@@ -5261,6 +5303,7 @@ mod teardown_tests {
                             size: 0,
                             metadata: metadata.clone(),
                             is_root: true,
+                            payload_mode: remote::protocol::FilePayloadMode::Raw,
                         })
                         .await
                         .unwrap();
@@ -5731,6 +5774,7 @@ mod teardown_tests {
                 size: 1,
                 metadata: remote::protocol::Metadata::from(&std::fs::metadata(&existing).unwrap()),
                 is_root: true,
+                payload_mode: remote::protocol::FilePayloadMode::Raw,
             };
             remote::streams::SendStream::new(&mut source)
                 .send_control_message(&header)
@@ -5815,6 +5859,7 @@ mod teardown_tests {
                 size: payload.len() as u64,
                 metadata: remote::protocol::Metadata::from(&std::fs::metadata(&existing).unwrap()),
                 is_root: false,
+                payload_mode: remote::protocol::FilePayloadMode::Raw,
             };
             remote::streams::SendStream::new(&mut source)
                 .send_control_message(&header)
@@ -5848,6 +5893,113 @@ mod teardown_tests {
         assert!(!tracker.with_state(|state| state.is_closing()));
         assert_eq!(std::fs::read(existing).unwrap(), b"original");
         assert_eq!(std::fs::read(copied).unwrap(), b"copied bytes");
+    }
+
+    #[tokio::test]
+    async fn collected_file_error_drains_sparse_payload_before_copying_next_file() {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("existing_sparse");
+        let copied = temp.path().join("copied_sparse");
+        std::fs::write(&existing, b"original").unwrap();
+        let errors = Arc::new(common::error_collector::ErrorCollector::default());
+        let send = remote::streams::SendStream::new(
+            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite
+        );
+        let tracker = directory_tracker::SharedDirectoryTracker::new(
+            Arc::new(tokio::sync::Mutex::new(send)),
+            common::preserve::preserve_none(),
+            false,
+            errors.clone(),
+        );
+        let admission = tracker
+            .with_state(|state| state.admit_directory(temp.path(), true))
+            .unwrap();
+        let directory = Arc::new(
+            Dir::open_root_dir(temp.path(), false, common::Side::Destination)
+                .await
+                .unwrap(),
+        );
+        tracker
+            .register_directory(
+                admission,
+                directory,
+                remote::protocol::Metadata::from(&std::fs::metadata(temp.path()).unwrap()),
+                true,
+                true,
+                None,
+            )
+            .unwrap();
+        tracker.mark_announced(temp.path()).await.unwrap();
+        tracker.seal_directory(temp.path(), 2).await.unwrap();
+        tracker
+            .with_state(|state| state.finish_discovery(true))
+            .unwrap();
+        let logical: u64 = 8 * 1024 * 1024;
+        let (mut source, destination) = tokio::io::duplex(64 * 1024);
+        let meta = remote::protocol::Metadata::from(&std::fs::metadata(&existing).unwrap());
+        for (path, offset, payload) in [
+            (&existing, 4096u64, b"discard-sparse".as_slice()),
+            (&copied, 4 * 1024 * 1024, b"kept-sparse!".as_slice()),
+        ] {
+            let header = remote::protocol::File {
+                src: "/source".into(),
+                dst: path.to_owned(),
+                size: logical,
+                metadata: meta.clone(),
+                is_root: false,
+                payload_mode: remote::protocol::FilePayloadMode::SparseExtents,
+            };
+            remote::streams::SendStream::new(&mut source)
+                .send_control_message(&header)
+                .await
+                .unwrap();
+            let mut ext_hdr = [0u8; remote::streams::SPARSE_EXTENT_HEADER_LEN];
+            ext_hdr[..8].copy_from_slice(&offset.to_le_bytes());
+            ext_hdr[8..].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            source.write_all(&ext_hdr).await.unwrap();
+            source.write_all(payload).await.unwrap();
+            source
+                .write_all(&[0u8; remote::streams::SPARSE_EXTENT_HEADER_LEN])
+                .await
+                .unwrap();
+        }
+        source.shutdown().await.unwrap();
+        let peer_connected = std::sync::atomic::AtomicBool::new(false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_file_stream(
+                testutils::copy_settings(),
+                common::preserve::preserve_none(),
+                remote::streams::RecvStream::new(
+                    Box::new(destination) as remote::streams::BoxedRead
+                ),
+                tracker.clone(),
+                errors.clone(),
+                &peer_connected,
+            ),
+        )
+        .await
+        .expect("recoverable sparse file error prevented the next file from completing")
+        .unwrap();
+        let error = errors
+            .take_error()
+            .expect("destination collision must be reported");
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        assert!(tracker.with_state(|state| state.is_done()));
+        assert!(!tracker.with_state(|state| state.is_closing()));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        let copied_meta = std::fs::metadata(&copied).unwrap();
+        assert_eq!(copied_meta.len(), logical);
+        assert!(
+            copied_meta.blocks() * 512 < 6 * 1024 * 1024,
+            "second sparse file after drained collision must remain sparse"
+        );
+        let copied_bytes = std::fs::read(&copied).unwrap();
+        assert_eq!(
+            &copied_bytes[4 * 1024 * 1024..4 * 1024 * 1024 + b"kept-sparse!".len()],
+            b"kept-sparse!"
+        );
     }
 
     /// A CLEAN framed EOF (an empty reader) before completion must be fatal, exactly like a
@@ -6462,6 +6614,7 @@ mod ssh_transport_tests {
                         &std::fs::metadata(&existing_for_source).unwrap(),
                     ),
                     is_root: true,
+                    payload_mode: remote::protocol::FilePayloadMode::Raw,
                 };
                 data_send.send_control_message(&header).await.unwrap();
                 // hold control open until destination aborts on fail_early collision

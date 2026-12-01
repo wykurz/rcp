@@ -194,6 +194,7 @@ pub struct FileMeta {
     ctime_nsec: i64,
     mode: u32,
     size: u64,
+    blocks: u64,
     dev: u64,
     ino: u64,
 }
@@ -211,9 +212,16 @@ impl FileMeta {
             ctime_nsec: st.st_ctime_nsec,
             mode: st.st_mode,
             size: st.st_size as u64,
+            blocks: u64::try_from(st.st_blocks).unwrap_or(0),
             dev: st.st_dev,
             ino: st.st_ino,
         }
+    }
+
+    /// Number of 512-byte blocks allocated for this entry (`st_blocks`).
+    #[must_use]
+    pub fn blocks(&self) -> u64 {
+        self.blocks
     }
 
     /// The device number of the filesystem this entry lives on.
