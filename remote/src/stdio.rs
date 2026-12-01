@@ -56,14 +56,6 @@ fn master_heartbeat_interval(keepalive_sec: u64) -> Option<std::time::Duration> 
     Some(std::time::Duration::from_secs(keepalive_sec) / 3)
 }
 
-struct NonBlockingFd(std::os::fd::OwnedFd);
-
-impl AsRawFd for NonBlockingFd {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.0.as_raw_fd()
-    }
-}
-
 fn dup_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
     loop {
         // SAFETY: `F_DUPFD_CLOEXEC` duplicates an existing descriptor atomically with `FD_CLOEXEC`.
@@ -131,21 +123,28 @@ fn inspect_fd_kind(fd: std::os::fd::RawFd) -> std::io::Result<FdKind> {
     })
 }
 
-fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+fn register_nonblocking(
+    fd: std::os::fd::OwnedFd,
+    interest: tokio::io::Interest,
+) -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    let raw_fd = fd.as_raw_fd();
     // SAFETY: `F_GETFL` reads status flags of a live descriptor.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `F_SETFL` sets `O_NONBLOCK` on a dedicated pipe/socketpair descriptor.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    // SAFETY: `AsyncFd` takes ownership of the open descriptor. The reader and writer keep it
+    // private and never replace or close it while registered.
+    unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, interest) }
+        .map_err(std::io::Error::from)
 }
 
 enum StdioReaderInner {
-    NonBlocking(tokio::io::unix::AsyncFd<NonBlockingFd>),
+    NonBlocking(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>),
     File(tokio::fs::File),
 }
 
@@ -159,15 +158,9 @@ pub struct StdioReader(StdioReaderInner);
 impl StdioReader {
     fn from_owned_fd(fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
         match inspect_fd_kind(fd.as_raw_fd())? {
-            FdKind::Pipe | FdKind::Socket => {
-                set_nonblocking(fd.as_raw_fd())?;
-                Ok(Self(StdioReaderInner::NonBlocking(
-                    tokio::io::unix::AsyncFd::with_interest(
-                        NonBlockingFd(fd),
-                        tokio::io::Interest::READABLE,
-                    )?,
-                )))
-            }
+            FdKind::Pipe | FdKind::Socket => Ok(Self(StdioReaderInner::NonBlocking(
+                register_nonblocking(fd, tokio::io::Interest::READABLE)?,
+            ))),
             FdKind::Other => Ok(Self(StdioReaderInner::File(tokio::fs::File::from_std(
                 std::fs::File::from(fd),
             )))),
@@ -223,7 +216,7 @@ impl tokio::io::AsyncRead for StdioReader {
 
 enum StdioWriterInner {
     NonBlocking {
-        async_fd: Option<tokio::io::unix::AsyncFd<NonBlockingFd>>,
+        async_fd: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
         is_socket: bool,
     },
     File(Option<tokio::fs::File>),
@@ -240,16 +233,10 @@ pub struct StdioWriter(StdioWriterInner);
 impl StdioWriter {
     fn from_owned_fd(fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
         match inspect_fd_kind(fd.as_raw_fd())? {
-            kind @ (FdKind::Pipe | FdKind::Socket) => {
-                set_nonblocking(fd.as_raw_fd())?;
-                Ok(Self(StdioWriterInner::NonBlocking {
-                    async_fd: Some(tokio::io::unix::AsyncFd::with_interest(
-                        NonBlockingFd(fd),
-                        tokio::io::Interest::WRITABLE,
-                    )?),
-                    is_socket: matches!(kind, FdKind::Socket),
-                }))
-            }
+            kind @ (FdKind::Pipe | FdKind::Socket) => Ok(Self(StdioWriterInner::NonBlocking {
+                async_fd: Some(register_nonblocking(fd, tokio::io::Interest::WRITABLE)?),
+                is_socket: matches!(kind, FdKind::Socket),
+            })),
             FdKind::Other => Ok(Self(StdioWriterInner::File(Some(
                 tokio::fs::File::from_std(std::fs::File::from(fd)),
             )))),
