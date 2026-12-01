@@ -4,6 +4,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -403,6 +404,29 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(setup["uses"], "./.depot/actions/setup-actionlint")
                 self.assertEqual(check["run"], "just workflow-lint-test lint-workflows")
                 self.assertLess(steps.index(setup), steps.index(check))
+
+    def test_changed_dependency_candidate_passes_ci_clippy_before_publication(self):
+        update = REFS.workflow("cargo-update.yml")
+        steps = update["jobs"]["build"]["steps"]
+        checks = [step for step in steps if "clippy" in step.get("run", "")]
+        self.assertEqual(len(checks), 1, "the updater must lint its candidate on the build runner")
+        check, = checks
+        upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertLess(steps.index(upload), steps.index(check))
+        for changed, expected in (("true", True), ("false", False), ("", False)):
+            with self.subTest(changed=changed):
+                values = REFS.WorkflowContext({"steps.diff.outputs.has-changes": changed})
+                self.assertEqual(REFS.Condition(check.get("if", "true"), values, []).result(), expected)
+        ci = next(step["run"] for step in self.steps("full") if step.get("name") == "Lint")
+        args = shlex.split(ci)
+        if "--locked" not in args:
+            args.insert(args.index("--"), "--locked")
+        self.assertEqual(shlex.split(check["run"]),
+                         ["nix", "develop", "--no-update-lock-file", "--command", *args])
+        self.assertEqual(check["env"]["RUSTFLAGS"], self.flow["env"]["RUSTFLAGS"])
+        self.assertEqual(check.get("continue-on-error", "false"), "false")
+        states = {"preflight": "success", "build": "failure"}
+        self.assertFalse(REFS.runs(update, "publish", states, event="schedule"))
 
     def test_pinned_validation_does_not_require_workflow_lint_support(self):
         names = {s.get("name") for s in self.steps(

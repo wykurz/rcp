@@ -10,9 +10,8 @@ name: Cargo update
 # hold-back releases itself once the MSRV is raised.
 #
 # ── Why three jobs ─────────────────────────────────────────────────────────────────────────────
-# `cargo upgrade`/`cargo update`/`cargo check` all execute code from the dependencies being
-# upgraded -- build scripts and proc macros run at check time -- and that code has not been
-# reviewed by anyone. It must therefore never share a machine with a write credential:
+# The MSRV and Clippy checks execute build scripts and proc macros from the updated dependencies.
+# That code has not been reviewed and must never share a machine with a write credential:
 #
 #   preflight  no checkout. Reads the App secret only to confirm it is set, so a misconfigured
 #              repository fails in seconds instead of after a 20-minute build.
@@ -87,7 +86,7 @@ jobs:
         ref: ${{ github.event.repository.default_branch }}
         persist-credentials: false
 
-    # Record exactly which commit the update is built and MSRV-checked against. `publish` checks
+    # Record exactly which commit the update is built and checked against. `publish` checks
     # this out rather than resolving the branch again: the default branch can advance during the
     # ~20 minutes this job takes, and applying the patch to a newer tree would publish a
     # combination nothing ever validated -- precisely the red automated PR this workflow exists to
@@ -108,8 +107,8 @@ jobs:
           just update-deps --report-out "$RUNNER_TEMP/msrv-report.md"
 
     # Captured BEFORE anything compiles. `cargo upgrade` and `cargo update` only read the registry
-    # and rewrite manifests -- neither runs a build script -- whereas the MSRV check below compiles
-    # the workspace and therefore executes build scripts and proc macros from the very versions
+    # and rewrite manifests -- neither runs a build script -- whereas the checks below compile the
+    # workspace and therefore execute build scripts and proc macros from the very versions
     # just selected. Taking the patch first means the artifact `publish` trusts was produced while
     # no dependency code had run, so a build script cannot rewrite the manifests, the lockfile or
     # the report into something that was never verified.
@@ -130,7 +129,7 @@ jobs:
 
     # Uploaded before anything compiles, not merely captured before it. A build script runs as the
     # runner user and can write anywhere the runner can, RUNNER_TEMP included -- so a patch sitting
-    # on disk while the MSRV check runs could be rewritten underneath us and then uploaded as if it
+    # on disk while either check runs could be rewritten underneath us and then uploaded as if it
     # were the verified one. Once the artifact has left the machine it is out of reach, which is
     # what actually makes `publish` able to trust it.
     - name: Upload the patch
@@ -150,9 +149,8 @@ jobs:
     # fails the `msrv` job -- the exact regression this automation exists to prevent. Check here
     # instead, so the failure lands on this job with the reason, and no such PR is created.
     #
-    # Last, so that the only step which executes dependency code can no longer affect anything
-    # `publish` consumes. It still gates publication: a failure fails this job, and `publish`
-    # needs it, so the uploaded artifact is simply never used.
+    # Both checks follow the immutable upload. A failure in either fails this job and skips
+    # `publish`, so the uploaded artifact is simply never used.
     - name: Verify the update still builds on the MSRV
       run: |
         if ! nix develop --no-update-lock-file --command just msrv; then
@@ -161,6 +159,15 @@ jobs:
                "this needs a human: pin the offending crate, or raise rust-version."
           exit 1
         fi
+
+    # Dependencies can deprecate APIs the workspace uses while still building on the MSRV.
+    - name: Lint the updated dependencies with the CI toolchain
+      if: steps.diff.outputs.has-changes == 'true'
+      env:
+        RUSTFLAGS: --cfg tokio_unstable
+      run: >-
+        nix develop --no-update-lock-file --command
+        ./scripts/cargo-host.sh clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   publish:
     needs: build
@@ -200,7 +207,7 @@ jobs:
     # .git/config are the ones GitHub just cloned.
     #
     # Pinned to the commit `build` validated, not to the branch tip, so the tree pushed below is
-    # exactly the one the MSRV check passed on. The pull request still targets the branch, so it
+    # exactly the one the checks passed on. The pull request still targets the branch, so it
     # merges forward normally.
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -210,8 +217,8 @@ jobs:
     # Fetched by ID, not by name. Artifacts are immutable once finalised, so substituting content
     # means deleting and re-uploading -- which yields a *different* id. Asking for the exact id the
     # upload returned therefore fails closed: a replacement is not found rather than silently
-    # trusted. That matters because the MSRV check runs on the same runner afterwards, and code it
-    # compiles could otherwise reach the artifact API with the run's own credentials.
+    # trusted. That matters because the checks run on the same runner afterwards, and code they
+    # compile could otherwise reach the artifact API with the run's own credentials.
     - name: Download the patch
       if: needs.build.outputs.has-changes == 'true'
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -318,7 +325,7 @@ jobs:
           echo "Monthly dependency update from \`just update-deps\`, which reads \`rust-version\`"
           echo "so that no MSRV-breaking version is ever *preferred*. Cargo can still fall back to"
           echo "one where a requirement admits no compatible version, so this branch was checked"
-          echo "with \`just msrv\` before the pull request was opened. Reproduce locally with:"
+          echo "with \`just msrv\` and CI's warnings-as-errors Clippy check. Preview updates locally with:"
           echo
           echo '```'
           echo "just update-deps -n"
