@@ -396,14 +396,13 @@ fn receiver_finalization_applies_metadata_to_the_created_inode_through_its_descr
             pending,
             "the metadata job must wait for the occupied worker"
         );
-        // the payload is on disk and counted before its metadata is applied; until then the file
-        // keeps its private creation mode
+        // the payload is written, but stays private and uncounted until metadata and close(2) complete
         assert_eq!(before.len(), header.size);
         assert_eq!(
             before.mode() & 0o7777,
             common::safedir::DST_FILE_CREATE_MODE
         );
-        assert_eq!(counted, (counts.0 + 1, counts.1 + header.size));
+        assert_eq!(counted, counts);
         // the name was given to another file meanwhile: the metadata follows the descriptor
         let held = std::fs::metadata(&held_path).unwrap();
         assert_eq!(held.ino(), before.ino());

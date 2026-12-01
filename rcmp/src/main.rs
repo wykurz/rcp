@@ -140,6 +140,7 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
         &args.include,
         &args.exclude,
     )?;
+    let compare = common::parse_compare_settings(&args.metadata_compare)?;
     // output to stdout if no log file and not quiet
     let use_stdout = args.log.is_none() && !args.quiet;
     let log_handle =
@@ -152,17 +153,17 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
             fail_early: args.fail_early,
             exit_early: args.exit_early,
             expand_missing: args.expand_missing,
-            compare: common::parse_compare_settings(&args.metadata_compare)?,
+            compare,
             filter,
         },
     )
     .await;
-    if let Err(flush_error) = log_handle.flush().await {
+    if let Err(finish_error) = log_handle.finish().await {
         if comparison.is_ok() {
-            return Err(flush_error);
+            return Err(finish_error);
         }
         // keep the comparison error as the primary diagnostic
-        tracing::error!("{flush_error:#}");
+        tracing::error!("{finish_error:#}");
     }
     comparison
 }

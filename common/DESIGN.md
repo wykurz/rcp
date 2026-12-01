@@ -22,7 +22,7 @@ access ACL, clear any inherited access ACL when preservation is requested and us
 to set the mode. A directory's default ACL is mode-neutral.
 
 ```text
-File, after payload       requested owner/time → permission step (last fallible step)
+File, after payload       requested owner/time → permission step (last fallible metadata step) → close(2)
 Directory, after children   requested owner    → permission step → requested timestamps
 
 Permission step:
@@ -34,9 +34,10 @@ Permission step:
 `set_file_metadata_owned` and `set_dir_metadata_fd_inner` implement these paths. The ordinary
 directory applier applies or clears the default ACL before the access ACL; a locked reused directory
 handles the default ACL separately through its guard, before ownership changes. Only the file
-applier promises that widening is its last fallible step. Directory timestamps are post-order so
-child creation cannot invalidate them. If a directory's ACL apply fails after restricted chmod, its
-mode can remain owner-only plus special bits.
+applier promises that widening is its last fallible metadata step (followed only by checked
+`close(2)`). Directory timestamps are post-order so child creation cannot invalidate them. If a
+directory's ACL apply fails after restricted chmod, its mode can remain owner-only plus special
+bits.
 
 ### Containment and rollback
 

@@ -101,6 +101,7 @@
 //! };
 //!
 //! let summary = common::cmp(src, dst, &log, &settings).await?;
+//! log.finish().await?;
 //! println!("Comparison complete: {}", summary);
 //! # Ok(())
 //! # }
