@@ -2420,6 +2420,7 @@ impl Transport for TransferTapTransport {
                 .inner
                 .connect_data(addr, profile, keepalive_sec)
                 .await?;
+            self.recorder.record_data_stream_opened();
             let truncate = match &self.truncate_first_data {
                 Some(cfg) if !cfg.triggered.swap(true, Ordering::AcqRel) => {
                     Some((cfg.limit, Arc::clone(&cfg.events)))
@@ -2796,5 +2797,229 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             "mid-transfer partition must not emit DestinationDone"
         );
     }
+    // 9. sparse files (mixed + all-hole) followed by a nonempty Raw file on one reused data stream
+    {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        // 8 MiB sparse fixtures leave 2 MiB-aligned holes even on THP tmpfs, with far fewer wire
+        // bytes than logical size so a Raw-only tap would misalign on the following File header.
+        let logical: u64 = 8 * 1024 * 1024;
+        let sparse_limit: u64 = 6 * 1024 * 1024;
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(src.join("sparse.bin"))
+                .unwrap();
+            file.set_len(logical).unwrap();
+            file.write_all_at(b"HEAD-SPARSE", 0).unwrap();
+            file.write_all_at(b"TAIL-SPARSE", 4 * 1024 * 1024).unwrap();
+            file.sync_all().unwrap();
+        }
+        {
+            let file = std::fs::File::create(src.join("all_hole.bin")).unwrap();
+            file.set_len(logical).unwrap();
+            file.sync_all().unwrap();
+        }
+        std::fs::write(src.join("sub/dense.bin"), vec![0x5Au8; 64 * 1024]).unwrap();
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "sparse_then_raw_reused_stream",
+            src.clone(),
+            dst.clone(),
+            default_copy_settings(),
+            1,
+            None,
+            2009,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_ok(),
+            "{:?}",
+            outcome.destination_result
+        );
+        assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
+        assert!(
+            std::fs::metadata(dst.join("sparse.bin")).unwrap().blocks() * 512 < sparse_limit,
+            "traced sparse.bin must stay sparse on destination"
+        );
+        assert!(
+            std::fs::metadata(dst.join("all_hole.bin"))
+                .unwrap()
+                .blocks()
+                * 512
+                < sparse_limit,
+            "traced all_hole.bin must stay sparse on destination"
+        );
+        assert_eq!(
+            rec.data_streams_opened(),
+            1,
+            "all files must share one reused data stream"
+        );
+        assert_eq!(
+            rec.file_payload_mode("sparse.bin"),
+            Some(remote::protocol::FilePayloadMode::SparseExtents)
+        );
+        assert_eq!(
+            rec.file_payload_mode("all_hole.bin"),
+            Some(remote::protocol::FilePayloadMode::SparseExtents)
+        );
+        assert_eq!(
+            rec.file_payload_mode("sub/dense.bin"),
+            Some(remote::protocol::FilePayloadMode::Raw)
+        );
+        let completed = rec.completed_files();
+        let sparse_pos = completed
+            .iter()
+            .position(|f| f == "sparse.bin")
+            .expect("tap must emit FileComplete for sparse.bin");
+        let hole_pos = completed
+            .iter()
+            .position(|f| f == "all_hole.bin")
+            .expect("tap must emit FileComplete for all_hole.bin");
+        let dense_pos = completed
+            .iter()
+            .position(|f| f == "sub/dense.bin")
+            .expect("tap must emit FileComplete for sub/dense.bin");
+        assert!(
+            sparse_pos < dense_pos && hole_pos < dense_pos,
+            "sparse files must complete before the following Raw file on the reused stream: {completed:?}"
+        );
+        assert!(
+            !rec.saw_op("DestShortData"),
+            "sparse-then-raw stream must not report ShortData"
+        );
+        assert!(rec.saw_op("DestSendDone"));
+    }
     Ok(())
+}
+
+#[test]
+fn tla_data_stream_decoder_handles_sparse_extents_and_short_data() {
+    use futures::FutureExt as _;
+    use remote::protocol::{File, FilePayloadMode, Metadata, WireAcls};
+    use remote::streams::{SPARSE_EXTENT_HEADER_LEN, SendStream};
+    let meta = Metadata {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        atime: 0,
+        mtime: 0,
+        atime_nsec: 0,
+        mtime_nsec: 0,
+        acls: WireAcls::Unknown,
+    };
+    let encode_header = |dst: &str, size: u64, payload_mode: FilePayloadMode| {
+        let mut out = Vec::new();
+        let header = File {
+            src: PathBuf::from(dst),
+            dst: PathBuf::from(dst),
+            size,
+            metadata: meta.clone(),
+            is_root: false,
+            payload_mode,
+        };
+        SendStream::new(&mut out)
+            .send_control_message(&header)
+            .now_or_never()
+            .expect("in-memory encode")
+            .unwrap();
+        out
+    };
+    let encode_extent = |offset: u64, data: &[u8]| {
+        let mut out = Vec::with_capacity(SPARSE_EXTENT_HEADER_LEN + data.len());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    };
+    // 1. all-hole SparseExtents + multi-extent SparseExtents + nonempty Raw fed byte-by-byte
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&encode_header(
+        "all_hole.bin",
+        8 * 1024 * 1024,
+        FilePayloadMode::SparseExtents,
+    ));
+    wire.extend_from_slice(&[0u8; SPARSE_EXTENT_HEADER_LEN]);
+    wire.extend_from_slice(&encode_header(
+        "sparse.bin",
+        8 * 1024 * 1024,
+        FilePayloadMode::SparseExtents,
+    ));
+    wire.extend_from_slice(&encode_extent(0, b"HEAD"));
+    wire.extend_from_slice(&encode_extent(4 * 1024 * 1024, b"TAIL"));
+    wire.extend_from_slice(&[0u8; SPARSE_EXTENT_HEADER_LEN]);
+    wire.extend_from_slice(&encode_header("dense.bin", 9, FilePayloadMode::Raw));
+    wire.extend_from_slice(b"raw-bytes");
+    let mut decoder = tla_trace::DataStreamDecoder::default();
+    let mut events = Vec::new();
+    for byte in &wire {
+        events.extend(decoder.push(std::slice::from_ref(byte)));
+    }
+    assert_eq!(decoder.on_eof(), None);
+    assert_eq!(
+        events,
+        vec![
+            tla_trace::DataWireEvent::FileHeader {
+                dst: PathBuf::from("all_hole.bin"),
+                is_root: false,
+                payload_mode: FilePayloadMode::SparseExtents,
+            },
+            tla_trace::DataWireEvent::FileComplete {
+                dst: PathBuf::from("all_hole.bin"),
+                is_root: false,
+            },
+            tla_trace::DataWireEvent::FileHeader {
+                dst: PathBuf::from("sparse.bin"),
+                is_root: false,
+                payload_mode: FilePayloadMode::SparseExtents,
+            },
+            tla_trace::DataWireEvent::FileComplete {
+                dst: PathBuf::from("sparse.bin"),
+                is_root: false,
+            },
+            tla_trace::DataWireEvent::FileHeader {
+                dst: PathBuf::from("dense.bin"),
+                is_root: false,
+                payload_mode: FilePayloadMode::Raw,
+            },
+            tla_trace::DataWireEvent::FileComplete {
+                dst: PathBuf::from("dense.bin"),
+                is_root: false,
+            },
+        ]
+    );
+    // 2. EOF before sparse terminator or mid-extent reports ShortData
+    let header_only = encode_header("trunc.bin", 1024, FilePayloadMode::SparseExtents);
+    let mut partial_header = header_only.clone();
+    partial_header.extend_from_slice(&[0u8; 7]);
+    let mut mid_extent = header_only.clone();
+    mid_extent.extend_from_slice(&0u64.to_le_bytes());
+    mid_extent.extend_from_slice(&10u64.to_le_bytes());
+    mid_extent.extend_from_slice(b"1234");
+    for truncated in [header_only, partial_header, mid_extent] {
+        let mut decoder = tla_trace::DataStreamDecoder::default();
+        let events = decoder.push(&truncated);
+        assert_eq!(
+            events,
+            vec![tla_trace::DataWireEvent::FileHeader {
+                dst: PathBuf::from("trunc.bin"),
+                is_root: false,
+                payload_mode: FilePayloadMode::SparseExtents,
+            }]
+        );
+        assert_eq!(
+            decoder.on_eof(),
+            Some(tla_trace::DataWireEvent::ShortData {
+                dst: PathBuf::from("trunc.bin"),
+                is_root: false,
+            })
+        );
+    }
 }

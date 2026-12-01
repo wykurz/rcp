@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use futures::FutureExt as _;
-use remote::protocol::{DestinationMessage, DirectoryClass, DirectoryLimits, File, SourceMessage};
-use remote::streams::RecvStream;
+use remote::protocol::{
+    DestinationMessage, DirectoryClass, DirectoryLimits, File, FilePayloadMode, SourceMessage,
+};
+use remote::streams::{RecvStream, SPARSE_EXTENT_HEADER_LEN};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -102,8 +104,10 @@ impl FrameDecoder {
     }
 }
 
-/// Incremental decoder for pooled `File` data streams (framed `File` header followed by `size`
-/// raw payload bytes, repeating for each file on the connection).
+/// Incremental decoder for pooled `File` data streams (framed `File` header followed by either
+/// `size` raw payload bytes for [`FilePayloadMode::Raw`] or `(offset, len)` sparse extent records
+/// terminated by `(0, 0)` for [`FilePayloadMode::SparseExtents`], repeating for each file on the
+/// connection).
 #[derive(Default)]
 pub struct DataStreamDecoder {
     buf: Vec<u8>,
@@ -113,18 +117,42 @@ pub struct DataStreamDecoder {
 #[derive(Default)]
 enum DataDecoderState {
     #[default]
-    ExpectHeader,
-    ExpectBody {
+    Header,
+    RawBody {
         dst: PathBuf,
         is_root: bool,
         remaining: u64,
     },
+    SparseExtentHeader {
+        dst: PathBuf,
+        is_root: bool,
+        logical_size: u64,
+        prev_end: u64,
+    },
+    SparseExtentBody {
+        dst: PathBuf,
+        is_root: bool,
+        logical_size: u64,
+        prev_end: u64,
+        remaining: u64,
+    },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataWireEvent {
-    FileHeader { dst: PathBuf, is_root: bool },
-    FileComplete { dst: PathBuf, is_root: bool },
-    ShortData { dst: PathBuf, is_root: bool },
+    FileHeader {
+        dst: PathBuf,
+        is_root: bool,
+        payload_mode: FilePayloadMode,
+    },
+    FileComplete {
+        dst: PathBuf,
+        is_root: bool,
+    },
+    ShortData {
+        dst: PathBuf,
+        is_root: bool,
+    },
 }
 
 impl DataStreamDecoder {
@@ -133,7 +161,7 @@ impl DataStreamDecoder {
         let mut events = Vec::new();
         loop {
             match &mut self.state {
-                DataDecoderState::ExpectHeader => {
+                DataDecoderState::Header => {
                     if self.buf.len() < 4 {
                         break;
                     }
@@ -157,21 +185,34 @@ impl DataStreamDecoder {
                     events.push(DataWireEvent::FileHeader {
                         dst: file.dst.clone(),
                         is_root: file.is_root,
+                        payload_mode: file.payload_mode,
                     });
-                    if file.size == 0 {
-                        events.push(DataWireEvent::FileComplete {
-                            dst: file.dst,
-                            is_root: file.is_root,
-                        });
-                    } else {
-                        self.state = DataDecoderState::ExpectBody {
-                            dst: file.dst,
-                            is_root: file.is_root,
-                            remaining: file.size,
-                        };
+                    match file.payload_mode {
+                        FilePayloadMode::Raw => {
+                            if file.size == 0 {
+                                events.push(DataWireEvent::FileComplete {
+                                    dst: file.dst,
+                                    is_root: file.is_root,
+                                });
+                            } else {
+                                self.state = DataDecoderState::RawBody {
+                                    dst: file.dst,
+                                    is_root: file.is_root,
+                                    remaining: file.size,
+                                };
+                            }
+                        }
+                        FilePayloadMode::SparseExtents => {
+                            self.state = DataDecoderState::SparseExtentHeader {
+                                dst: file.dst,
+                                is_root: file.is_root,
+                                logical_size: file.size,
+                                prev_end: 0,
+                            };
+                        }
                     }
                 }
-                DataDecoderState::ExpectBody {
+                DataDecoderState::RawBody {
                     dst,
                     is_root,
                     remaining,
@@ -185,8 +226,78 @@ impl DataStreamDecoder {
                     if *remaining == 0 {
                         let dst = std::mem::take(dst);
                         let is_root = *is_root;
-                        self.state = DataDecoderState::ExpectHeader;
+                        self.state = DataDecoderState::Header;
                         events.push(DataWireEvent::FileComplete { dst, is_root });
+                    }
+                }
+                DataDecoderState::SparseExtentHeader {
+                    dst,
+                    is_root,
+                    logical_size,
+                    prev_end,
+                } => {
+                    if self.buf.len() < SPARSE_EXTENT_HEADER_LEN {
+                        break;
+                    }
+                    let header: Vec<u8> = self.buf.drain(..SPARSE_EXTENT_HEADER_LEN).collect();
+                    let offset = u64::from_le_bytes(header[..8].try_into().expect("8-byte offset"));
+                    let len = u64::from_le_bytes(header[8..].try_into().expect("8-byte length"));
+                    let dst = std::mem::take(dst);
+                    let is_root = *is_root;
+                    let logical_size = *logical_size;
+                    let prev_end = *prev_end;
+                    if offset == 0 && len == 0 {
+                        self.state = DataDecoderState::Header;
+                        events.push(DataWireEvent::FileComplete { dst, is_root });
+                    } else {
+                        assert!(
+                            len > 0,
+                            "wire tap saw zero-length sparse extent at non-zero offset {offset}"
+                        );
+                        assert!(
+                            offset >= prev_end,
+                            "wire tap saw overlapping sparse extent offset {offset} < prev_end {prev_end}"
+                        );
+                        let end = offset
+                            .checked_add(len)
+                            .expect("wire tap sparse extent offset + len overflow");
+                        assert!(
+                            end <= logical_size,
+                            "wire tap saw sparse extent [{offset}, {end}) exceeding declared size {logical_size}"
+                        );
+                        self.state = DataDecoderState::SparseExtentBody {
+                            dst,
+                            is_root,
+                            logical_size,
+                            prev_end: end,
+                            remaining: len,
+                        };
+                    }
+                }
+                DataDecoderState::SparseExtentBody {
+                    dst,
+                    is_root,
+                    logical_size,
+                    prev_end,
+                    remaining,
+                } => {
+                    let take = (*remaining).min(self.buf.len() as u64);
+                    if take == 0 {
+                        break;
+                    }
+                    self.buf.drain(..take as usize);
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        let dst = std::mem::take(dst);
+                        let is_root = *is_root;
+                        let logical_size = *logical_size;
+                        let prev_end = *prev_end;
+                        self.state = DataDecoderState::SparseExtentHeader {
+                            dst,
+                            is_root,
+                            logical_size,
+                            prev_end,
+                        };
                     }
                 }
             }
@@ -196,11 +307,15 @@ impl DataStreamDecoder {
 
     pub fn on_eof(&mut self) -> Option<DataWireEvent> {
         match std::mem::take(&mut self.state) {
-            DataDecoderState::ExpectBody {
+            DataDecoderState::RawBody {
                 dst,
                 is_root,
                 remaining,
             } if remaining > 0 => Some(DataWireEvent::ShortData { dst, is_root }),
+            DataDecoderState::SparseExtentHeader { dst, is_root, .. }
+            | DataDecoderState::SparseExtentBody { dst, is_root, .. } => {
+                Some(DataWireEvent::ShortData { dst, is_root })
+            }
             _ => None,
         }
     }
@@ -398,6 +513,9 @@ struct TransferTraceState {
     files: BTreeSet<String>,
     file_parent: BTreeMap<String, String>,
     file_kind: BTreeMap<String, String>,
+    file_payload_modes: BTreeMap<String, FilePayloadMode>,
+    completed_files: Vec<String>,
+    data_streams_opened: usize,
     done_sent: bool,
     dst_fatal: bool,
     control_dst_eof_recorded: bool,
@@ -421,6 +539,9 @@ impl TransferTraceRecorder {
                 files: BTreeSet::new(),
                 file_parent: BTreeMap::new(),
                 file_kind: BTreeMap::new(),
+                file_payload_modes: BTreeMap::new(),
+                completed_files: Vec::new(),
+                data_streams_opened: 0,
                 done_sent: false,
                 dst_fatal: false,
                 control_dst_eof_recorded: false,
@@ -591,6 +712,28 @@ impl TransferTraceRecorder {
         }
     }
 
+    pub fn record_data_stream_opened(&self) {
+        let mut s = self.inner.lock().unwrap();
+        s.data_streams_opened += 1;
+    }
+
+    pub fn data_streams_opened(&self) -> usize {
+        self.inner.lock().unwrap().data_streams_opened
+    }
+
+    pub fn file_payload_mode(&self, file: &str) -> Option<FilePayloadMode> {
+        self.inner
+            .lock()
+            .unwrap()
+            .file_payload_modes
+            .get(file)
+            .copied()
+    }
+
+    pub fn completed_files(&self) -> Vec<String> {
+        self.inner.lock().unwrap().completed_files.clone()
+    }
+
     pub fn record_data_event(&self, event: DataWireEvent) {
         let mut s = self.inner.lock().unwrap();
         if s.dst_fatal {
@@ -598,12 +741,17 @@ impl TransferTraceRecorder {
         }
         let dst_root = s.dst_root.clone();
         match event {
-            DataWireEvent::FileHeader { dst, is_root } => {
+            DataWireEvent::FileHeader {
+                dst,
+                is_root,
+                payload_mode,
+            } => {
                 let id = Self::rel_id(&dst_root, &dst);
                 let parent = Self::parent_id(&dst_root, &dst, is_root);
                 s.files.insert(id.clone());
                 s.file_parent.insert(id.clone(), parent);
                 s.file_kind.insert(id.clone(), "file".to_owned());
+                s.file_payload_modes.insert(id.clone(), payload_mode);
                 s.events.push(json!({
                     "op": "SourceSendFile",
                     "file": id,
@@ -615,6 +763,7 @@ impl TransferTraceRecorder {
                 s.files.insert(id.clone());
                 s.file_parent.insert(id.clone(), parent);
                 s.file_kind.insert(id.clone(), "file".to_owned());
+                s.completed_files.push(id.clone());
                 s.events.push(json!({
                     "op": "DestProcessLeaf",
                     "file": id,
