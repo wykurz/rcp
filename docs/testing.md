@@ -175,11 +175,11 @@ name-based skip lists in `flake.nix` or downstream package recipes:
    builds can omit compiling and linking them without changing production binaries:
    - Default `extended-tests` feature: gates deterministic network simulations (`turmoil_framing`,
      `turmoil_protocol`, `turmoil_three_host`), multi-filesystem and mount-backed edge harnesses
-     (`filesystem_semantics`, `mount_edge_conditions`, `rcp_test_fuse`), and whole-target
-     sandbox-excluded suites (`remote_tests`, `rlink/tests/acls`). Ordinary `cargo test`,
-     `just test`, `just test-release`, and upstream CI run all of these by default; Nix package
-     builds set `buildNoDefaultFeatures = true` to omit them while still running core unit, library,
-     and CLI tests.
+     (`filesystem_semantics`, `fuse_fault_injection`, `mount_edge_conditions`, `rcp_test_fuse`), and
+     whole-target sandbox-excluded suites (`remote_tests`, `rlink/tests/acls`). Ordinary
+     `cargo test`, `just test`, `just test-release`, and upstream CI run all of these by default;
+     Nix package builds set `buildNoDefaultFeatures = true` to omit them while still running core
+     unit, library, and CLI tests.
    - Opt-in `docker-tests` feature: gates the seven `docker_*` integration binaries so ordinary
      `cargo test`, `just test`, and downstream builds never compile or link them (enabled by
      `just docker-*`, `just lint`, and `just msrv`).
@@ -361,6 +361,21 @@ sandbox (the plain `EACCES` test runs in ordinary `just test` and is omitted in 
 `test(~sudo) or binary(=directory_overlap) or binary(=mount_edge_conditions)`. CI sets
 `RCP_TEST_MOUNT_SUDO=1` to use its passwordless sudo for private mount namespaces; local runs
 default to unprivileged user/mount namespaces.
+
+**Programmable FUSE syscall fault injection** (`rcp/tests/fuse_fault_injection.rs`, gated behind
+`extended-tests`) exercises deterministic per-syscall errors (`ENOSPC`/`EIO` on `close(2)` via
+`FUSE_FLUSH`, mid-file `read`/`write` `EIO`/`ENOSPC`/`ESTALE`, `ShortIo` short reads and short
+writes, and `readdir`/`readlink`/`lookup`/`mkdir`/`setattr`/`unlink`/`rmdir`/`link` failures) across
+local and remote `rcp`, `rrm`, `rlink`, `rcmp`, `rchm`, and `filegen`. Each test mounts a disposable
+unprivileged `rcp_test_fuse` instance via `common/tests/support/fuse_faults.rs` with `--direct-io`
+(preventing page-cache coalescing from hiding offsets or short I/O), `--faults-file`, and
+`--fault-log`, and asserts positively that the intended fault rule fired. All tests stay `#[ignore]`
+so ordinary `just test`, Nix sandboxes, and Depot runs without `fuse3` are unaffected; GitHub's musl
+debug job runs them right after `just test-fs fuse`:
+
+```bash
+just test-fuse-faults
+```
 
 **POSIX ACL tests** (`rcp/tests/cli/acls.rs`, `rlink/tests/acls.rs`, and unit tests in
 `common/src/safedir.rs`) need a temp filesystem that can hold `system.posix_acl_*` extended
@@ -693,6 +708,10 @@ are close proxies for the full hosted matrix; a few CI steps live outside them:
   `btrfs-noacl`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42` mounts. All nine
   profiles are opt-in locally (`just test-fs <profile>` or `just test-fs-all`, with `fuse` runnable
   unprivileged via `fusermount3`) and live outside `just ci` and `just depot-ci`.
+
+- **Programmable FUSE fault injection.** The debug job runs `just test-fuse-faults` right after the
+  `fuse` profile. It runs unprivileged via `fusermount3` and lives outside `just ci` and
+  `just depot-ci`.
 
 - **Sudo-gated and isolated mount tests.** CI runs `test(~sudo)` in a separate step in both debug
   and release. The debug step also selects ignored `binary(=directory_overlap)` and

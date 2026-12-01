@@ -121,6 +121,16 @@ test-fs-all *ARGS:
 test-btrfs *ARGS:
     ./scripts/run-fs-tests.sh btrfs "$@"
 
+# Run programmable FUSE syscall fault-injection tests across all tools (unprivileged via fusermount3)
+test-fuse-faults *ARGS:
+    @set -eu; \
+    ./scripts/cargo-host.sh build -p rcp-tools-common --example rcp_test_fuse; \
+    target=$(./scripts/cargo-host.sh --print-target); \
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"; \
+    case "$target_dir" in /*) ;; *) target_dir="$PWD/$target_dir" ;; esac; \
+    RCP_TEST_FUSE_BIN="$target_dir/$target/debug/examples/rcp_test_fuse" \
+        ./scripts/cargo-host.sh nextest run --no-tests=fail -p rcp-tools-rcp --test fuse_fault_injection --run-ignored only "$@"
+
 # exercise release-tag identity and workflow propagation without publishing anything
 release-ref-test:
     python3 scripts/test-release-refs.py

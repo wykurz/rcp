@@ -13,6 +13,13 @@
 //!   `common::copy_data` through its tier-3 dense read/write fallback.
 //! - `--no-xattr`: returns `EOPNOTSUPP` from all extended-attribute opcodes and omits
 //!   `FUSE_POSIX_ACL`, modelling FUSE filesystems without xattr/ACL support.
+//! - `--direct-io`: returns `FOPEN_DIRECT_IO` on file opens/creates so every `read(2)` and
+//!   `write(2)` hits the FUSE server directly without page-cache coalescing or hiding short I/O.
+//! - `--faults-file <json>`: loads a JSON array of programmable fault-injection rules matching
+//!   FUSE opcodes, relative paths, offsets, open write mode, and `setattr` kinds (including
+//!   `FUSE_FLUSH` for `close(2)` writeback errors, `Errno`, and `ShortIo`).
+//! - `--fault-log <jsonl>`: appends a JSON line whenever a fault rule fires so tests can assert
+//!   positively that the expected fault was exercised.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -78,10 +85,12 @@ const FUSE_BIG_WRITES: u32 = 1 << 5;
 const FUSE_DONT_MASK: u32 = 1 << 6;
 const FUSE_PARALLEL_DIROPS: u32 = 1 << 18;
 const FUSE_HANDLE_KILLPRIV: u32 = 1 << 19;
+const FUSE_POSIX_ACL: u32 = 1 << 20;
 const FUSE_ABORT_ERROR: u32 = 1 << 21;
 const FUSE_MAX_PAGES: u32 = 1 << 22;
 
 // FUSE open_flags / getattr_flags / setattr valid masks
+const FOPEN_DIRECT_IO: u32 = 1 << 0;
 const FOPEN_NONSEEKABLE: u32 = 1 << 2;
 const FUSE_GETATTR_FH: u32 = 1 << 0;
 const FATTR_MODE: u32 = 1 << 0;
@@ -299,6 +308,15 @@ struct FuseOpenOut {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct FuseFlushIn {
+    fh: u64,
+    unused: u32,
+    padding: u32,
+    lock_owner: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct FuseReleaseIn {
     fh: u64,
     flags: u32,
@@ -413,6 +431,7 @@ const _: () = {
     assert!(std::mem::size_of::<FuseAttrOut>() == 104);
     assert!(std::mem::size_of::<FuseInitOut>() == 64);
     assert!(std::mem::size_of::<FuseSetattrIn>() == 88);
+    assert!(std::mem::size_of::<FuseFlushIn>() == 24);
     assert!(std::mem::size_of::<FuseReadIn>() == 40);
     assert!(std::mem::size_of::<FuseWriteIn>() == 40);
     assert!(std::mem::size_of::<FuseKstatfs>() == 80);
@@ -430,6 +449,9 @@ struct Config {
     dt_unknown: bool,
     no_seek_data: bool,
     no_xattr: bool,
+    direct_io: bool,
+    faults_file: Option<PathBuf>,
+    fault_log: Option<PathBuf>,
 }
 
 impl Config {
@@ -443,6 +465,9 @@ impl Config {
         let mut dt_unknown = false;
         let mut no_seek_data = false;
         let mut no_xattr = false;
+        let mut direct_io = false;
+        let mut faults_file = None;
+        let mut fault_log = None;
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -477,6 +502,17 @@ impl Config {
                 Some("--dt-unknown") => dt_unknown = true,
                 Some("--no-seek-data") => no_seek_data = true,
                 Some("--no-xattr") => no_xattr = true,
+                Some("--direct-io") => direct_io = true,
+                Some("--faults-file") => {
+                    faults_file = Some(PathBuf::from(
+                        args.next().ok_or("missing --faults-file value")?,
+                    ));
+                }
+                Some("--fault-log") => {
+                    fault_log = Some(PathBuf::from(
+                        args.next().ok_or("missing --fault-log value")?,
+                    ));
+                }
                 _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
             }
         }
@@ -490,13 +526,264 @@ impl Config {
             dt_unknown,
             no_seek_data,
             no_xattr,
+            direct_io,
+            faults_file,
+            fault_log,
         })
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FaultAction {
+    Errno { errno: i32 },
+    ShortIo { max_bytes: u32 },
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct FaultRule {
+    op: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    path_suffix: Option<String>,
+    #[serde(default)]
+    path_prefix: Option<String>,
+    #[serde(default)]
+    writable_only: bool,
+    #[serde(default)]
+    min_offset: Option<u64>,
+    #[serde(default)]
+    setattr_kind: Option<String>,
+    #[serde(default)]
+    skip: u64,
+    #[serde(default)]
+    count: Option<u64>,
+    action: FaultAction,
+}
+
+const KNOWN_FAULT_OPS: &[&str] = &[
+    "lookup",
+    "getattr",
+    "setattr",
+    "readlink",
+    "symlink",
+    "mknod",
+    "mkdir",
+    "unlink",
+    "rmdir",
+    "rename",
+    "link",
+    "open",
+    "create",
+    "read",
+    "write",
+    "flush",
+    "fsync",
+    "fsyncdir",
+    "opendir",
+    "readdir",
+    "lseek",
+    "getxattr",
+    "listxattr",
+    "setxattr",
+    "removexattr",
+];
+
+struct FaultRuleState {
+    rule: FaultRule,
+    seen: u64,
+    fired: u64,
+}
+
+struct FaultContext<'a> {
+    op: &'a str,
+    path: &'a str,
+    writable: bool,
+    offset: u64,
+    setattr_valid: u32,
+    io_len: Option<u32>,
+}
+
+struct FaultEngineState {
+    rules: Vec<FaultRuleState>,
+    log_file: Option<std::fs::File>,
+}
+
+struct FaultEngine {
+    state: Mutex<FaultEngineState>,
+}
+
+impl FaultEngine {
+    fn validate_rule(idx: usize, rule: &FaultRule) -> Result<(), String> {
+        if !KNOWN_FAULT_OPS.contains(&rule.op.as_str()) {
+            return Err(format!("fault rule #{idx}: unknown op {:?}", rule.op));
+        }
+        match &rule.action {
+            FaultAction::Errno { errno } if *errno <= 0 => {
+                return Err(format!(
+                    "fault rule #{idx}: errno must be positive, got {errno}"
+                ));
+            }
+            FaultAction::ShortIo { .. } if rule.op != "read" && rule.op != "write" => {
+                return Err(format!(
+                    "fault rule #{idx}: short_io is only valid for \"read\" or \"write\", got {:?}",
+                    rule.op
+                ));
+            }
+            _ => {}
+        }
+        if let Some(kind) = &rule.setattr_kind {
+            if rule.op != "setattr" {
+                return Err(format!(
+                    "fault rule #{idx}: setattr_kind is only valid for op \"setattr\", got {:?}",
+                    rule.op
+                ));
+            }
+            if !matches!(kind.as_str(), "owner" | "mode" | "time" | "size") {
+                return Err(format!("fault rule #{idx}: unknown setattr_kind {kind:?}"));
+            }
+        }
+        Ok(())
+    }
+    fn load(faults_file: &Path, fault_log: Option<&Path>) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(faults_file)
+            .map_err(|e| format!("reading faults file {}: {e}", faults_file.display()))?;
+        let parsed: Vec<FaultRule> = serde_json::from_str(&raw)
+            .map_err(|e| format!("parsing faults file {}: {e}", faults_file.display()))?;
+        for (idx, rule) in parsed.iter().enumerate() {
+            Self::validate_rule(idx, rule)?;
+        }
+        let rules = parsed
+            .into_iter()
+            .map(|rule| FaultRuleState {
+                rule,
+                seen: 0,
+                fired: 0,
+            })
+            .collect();
+        let log_file = match fault_log {
+            Some(path) => Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| format!("opening fault log {}: {e}", path.display()))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            state: Mutex::new(FaultEngineState { rules, log_file }),
+        })
+    }
+    fn matches_rule(rule: &FaultRule, ctx: &FaultContext<'_>) -> bool {
+        if rule.op != ctx.op {
+            return false;
+        }
+        if let Some(expected) = &rule.path
+            && ctx.path != expected
+        {
+            return false;
+        }
+        if let Some(suffix) = &rule.path_suffix
+            && !ctx.path.ends_with(suffix)
+        {
+            return false;
+        }
+        if let Some(prefix) = &rule.path_prefix
+            && !ctx.path.starts_with(prefix)
+        {
+            return false;
+        }
+        if rule.writable_only && !ctx.writable {
+            return false;
+        }
+        if let Some(min_offset) = rule.min_offset
+            && ctx.offset < min_offset
+        {
+            return false;
+        }
+        if let Some(kind) = &rule.setattr_kind {
+            let mask = match kind.as_str() {
+                "owner" => FATTR_UID | FATTR_GID,
+                "mode" => FATTR_MODE,
+                "time" => FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW,
+                "size" => FATTR_SIZE,
+                _ => return false,
+            };
+            if (ctx.setattr_valid & mask) == 0 {
+                return false;
+            }
+        }
+        if let FaultAction::ShortIo { max_bytes } = rule.action
+            && ctx.io_len.is_none_or(|len| max_bytes >= len)
+        {
+            return false;
+        }
+        true
+    }
+    fn check(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        let mut state = self.state.lock().expect("fault engine lock poisoned");
+        let mut matched: Option<(usize, FaultAction)> = None;
+        for (idx, entry) in state.rules.iter_mut().enumerate() {
+            if let Some(limit) = entry.rule.count
+                && entry.fired >= limit
+            {
+                continue;
+            }
+            if !Self::matches_rule(&entry.rule, ctx) {
+                continue;
+            }
+            entry.seen += 1;
+            if entry.seen <= entry.rule.skip {
+                continue;
+            }
+            entry.fired += 1;
+            matched = Some((idx, entry.rule.action.clone()));
+            break;
+        }
+        if let Some((rule_index, action)) = matched {
+            if let Some(log) = state.log_file.as_mut() {
+                let record = match &action {
+                    FaultAction::Errno { errno } => serde_json::json!({
+                        "rule_index": rule_index,
+                        "op": ctx.op,
+                        "path": ctx.path,
+                        "offset": ctx.offset,
+                        "errno": errno,
+                    }),
+                    FaultAction::ShortIo { max_bytes } => serde_json::json!({
+                        "rule_index": rule_index,
+                        "op": ctx.op,
+                        "path": ctx.path,
+                        "offset": ctx.offset,
+                        "short_io": max_bytes,
+                    }),
+                };
+                // serialize the complete JSON line first so a single O_APPEND write(2) is atomic
+                let mut line = record.to_string();
+                line.push('\n');
+                let _ = log.write_all(line.as_bytes());
+            }
+            return Some(action);
+        }
+        None
+    }
+}
+
+fn join_rel_path(parent: &str, name: &CStr) -> String {
+    let component = String::from_utf8_lossy(name.to_bytes());
+    if parent.is_empty() {
+        component.into_owned()
+    } else {
+        format!("{parent}/{component}")
     }
 }
 
 struct InodeEntry {
     fd: Arc<OwnedFd>,
     key: (u64, u64),
+    rel_path: String,
     lookup_count: u64,
 }
 
@@ -515,6 +802,7 @@ impl InodeTable {
             InodeEntry {
                 fd: Arc::new(root_fd),
                 key,
+                rel_path: String::new(),
                 lookup_count: 1,
             },
         );
@@ -528,11 +816,19 @@ impl InodeTable {
     fn get_fd(&self, nodeid: u64) -> Option<Arc<OwnedFd>> {
         self.by_id.get(&nodeid).map(|e| Arc::clone(&e.fd))
     }
-    fn insert_or_ref(&mut self, fd: OwnedFd, key: (u64, u64)) -> u64 {
+    fn get_fd_and_path(&self, nodeid: u64) -> Option<(Arc<OwnedFd>, String)> {
+        self.by_id
+            .get(&nodeid)
+            .map(|e| (Arc::clone(&e.fd), e.rel_path.clone()))
+    }
+    fn insert_or_ref(&mut self, fd: OwnedFd, key: (u64, u64), rel_path: String) -> u64 {
         if let Some(&existing) = self.by_key.get(&key)
             && let Some(entry) = self.by_id.get_mut(&existing)
         {
             entry.lookup_count = entry.lookup_count.saturating_add(1);
+            if !rel_path.is_empty() {
+                entry.rel_path = rel_path;
+            }
             return existing;
         }
         let id = self.next_id;
@@ -542,11 +838,27 @@ impl InodeTable {
             InodeEntry {
                 fd: Arc::new(fd),
                 key,
+                rel_path,
                 lookup_count: 1,
             },
         );
         self.by_key.insert(key, id);
         id
+    }
+    fn update_path_by_key(&mut self, key: (u64, u64), old_path: &str, new_path: String) {
+        if let Some(&id) = self.by_key.get(&key)
+            && let Some(entry) = self.by_id.get_mut(&id)
+        {
+            entry.rel_path = new_path.clone();
+        }
+        if !old_path.is_empty() && old_path != new_path {
+            let old_prefix = format!("{old_path}/");
+            for entry in self.by_id.values_mut() {
+                if let Some(suffix) = entry.rel_path.strip_prefix(&old_prefix) {
+                    entry.rel_path = format!("{new_path}/{suffix}");
+                }
+            }
+        }
     }
     fn forget(&mut self, nodeid: u64, nlookup: u64) {
         if nodeid == FUSE_ROOT_ID {
@@ -573,8 +885,15 @@ struct DirRecord {
     d_type: u32,
 }
 
+struct FileHandle {
+    fd: Arc<OwnedFd>,
+    rel_path: String,
+    writable: bool,
+}
+
 struct DirHandle {
     fd: OwnedFd,
+    rel_path: String,
     entries: Option<Vec<DirRecord>>,
 }
 
@@ -582,8 +901,9 @@ struct Server {
     config: Config,
     dev_fd: OwnedFd,
     inodes: Mutex<InodeTable>,
-    files: Mutex<HashMap<u64, Arc<OwnedFd>>>,
+    files: Mutex<HashMap<u64, Arc<FileHandle>>>,
     dirs: Mutex<HashMap<u64, Arc<Mutex<DirHandle>>>>,
+    faults: Option<FaultEngine>,
     next_fh: AtomicU64,
 }
 
@@ -626,6 +946,7 @@ impl_pod!(
     FuseOpenIn,
     FuseCreateIn,
     FuseOpenOut,
+    FuseFlushIn,
     FuseReleaseIn,
     FuseReadIn,
     FuseWriteIn,
@@ -817,6 +1138,13 @@ fn get_errno() -> i32 {
 }
 
 impl Server {
+    fn inode_fd_and_path(&self, nodeid: u64) -> Result<(Arc<OwnedFd>, String), i32> {
+        self.inodes
+            .lock()
+            .expect("inode table lock poisoned")
+            .get_fd_and_path(nodeid)
+            .ok_or(libc::ENOENT)
+    }
     fn inode_fd(&self, nodeid: u64) -> Result<Arc<OwnedFd>, i32> {
         self.inodes
             .lock()
@@ -824,7 +1152,7 @@ impl Server {
             .get_fd(nodeid)
             .ok_or(libc::ENOENT)
     }
-    fn file_fd(&self, fh: u64) -> Result<Arc<OwnedFd>, i32> {
+    fn file_handle(&self, fh: u64) -> Result<Arc<FileHandle>, i32> {
         self.files
             .lock()
             .expect("file table lock poisoned")
@@ -840,15 +1168,37 @@ impl Server {
             .cloned()
             .ok_or(libc::EBADF)
     }
-    fn register_child(&self, parent_fd: RawFd, name: &CStr) -> Result<FuseEntryOut, i32> {
+    fn check_fault(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        self.faults.as_ref().and_then(|engine| engine.check(ctx))
+    }
+    fn check_errno_fault(&self, op: &str, path: &str) -> Result<(), i32> {
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op,
+            path,
+            writable: false,
+            offset: 0,
+            setattr_valid: 0,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
+        Ok(())
+    }
+    fn register_child(
+        &self,
+        parent_fd: RawFd,
+        parent_path: &str,
+        name: &CStr,
+    ) -> Result<FuseEntryOut, i32> {
         let fd = open_o_path(parent_fd, name)?;
         let st = fstat_empty_path(fd.as_raw_fd())?;
         let key = (st.st_dev, st.st_ino);
+        let rel_path = join_rel_path(parent_path, name);
         let nodeid = self
             .inodes
             .lock()
             .expect("inode table lock poisoned")
-            .insert_or_ref(fd, key);
+            .insert_or_ref(fd, key, rel_path);
         Ok(FuseEntryOut {
             nodeid,
             generation: 0,
@@ -924,7 +1274,7 @@ impl Server {
             FUSE_CREATE => self.reply_bytes(hdr.unique, self.op_create(hdr.nodeid, body)),
             FUSE_READ => self.reply_bytes(hdr.unique, self.op_read(body)),
             FUSE_WRITE => self.reply_result(hdr.unique, self.op_write(body)),
-            FUSE_FLUSH => self.send_reply(hdr.unique, 0, &[]),
+            FUSE_FLUSH => self.reply_unit(hdr.unique, self.op_flush(body)),
             FUSE_RELEASE => self.reply_unit(hdr.unique, self.op_release(body)),
             FUSE_FSYNC => self.reply_unit(hdr.unique, self.op_fsync(body, false)),
             FUSE_OPENDIR => self.reply_result(hdr.unique, self.op_opendir(hdr.nodeid)),
@@ -974,7 +1324,7 @@ impl Server {
             return;
         };
         let minor = req.minor.min(FUSE_MAX_MINOR_VERSION);
-        let desired = FUSE_ASYNC_READ
+        let mut desired = FUSE_ASYNC_READ
             | FUSE_ATOMIC_O_TRUNC
             | FUSE_BIG_WRITES
             | FUSE_DONT_MASK
@@ -982,6 +1332,15 @@ impl Server {
             | FUSE_HANDLE_KILLPRIV
             | FUSE_ABORT_ERROR
             | FUSE_MAX_PAGES;
+        if !self.config.no_xattr {
+            desired |= FUSE_POSIX_ACL;
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(4096);
+        let max_pages = (FUSE_MAX_WRITE as usize / page_size).max(1) as u16;
         let out = FuseInitOut {
             major: FUSE_KERNEL_VERSION,
             minor,
@@ -991,23 +1350,27 @@ impl Server {
             congestion_threshold: 12,
             max_write: FUSE_MAX_WRITE,
             time_gran: 1,
-            max_pages: (FUSE_MAX_WRITE / 4096) as u16,
+            max_pages,
             ..Default::default()
         };
         self.send_reply(unique, 0, as_bytes(&out));
     }
     fn op_lookup(&self, parent: u64, body: &[u8]) -> Result<FuseEntryOut, i32> {
         let (name, _) = split_cstr(body)?;
-        let parent_fd = self.inode_fd(parent)?;
-        self.register_child(parent_fd.as_raw_fd(), name)
+        let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
+        let child_path = join_rel_path(&parent_path, name);
+        self.check_errno_fault("lookup", &child_path)?;
+        self.register_child(parent_fd.as_raw_fd(), &parent_path, name)
     }
     fn op_getattr(&self, nodeid: u64, body: &[u8]) -> Result<FuseAttrOut, i32> {
         let req = read_struct::<FuseGetattrIn>(body)?;
         let st = if (req.getattr_flags & FUSE_GETATTR_FH) != 0 {
-            let fd = self.file_fd(req.fh)?;
-            fstat_empty_path(fd.as_raw_fd())?
+            let handle = self.file_handle(req.fh)?;
+            self.check_errno_fault("getattr", &handle.rel_path)?;
+            fstat_empty_path(handle.fd.as_raw_fd())?
         } else {
-            let fd = self.inode_fd(nodeid)?;
+            let (fd, rel_path) = self.inode_fd_and_path(nodeid)?;
+            self.check_errno_fault("getattr", &rel_path)?;
             fstat_empty_path(fd.as_raw_fd())?
         };
         Ok(FuseAttrOut {
@@ -1019,12 +1382,26 @@ impl Server {
     }
     fn op_setattr(&self, nodeid: u64, body: &[u8]) -> Result<FuseAttrOut, i32> {
         let req = read_struct::<FuseSetattrIn>(body)?;
-        let inode_fd = self.inode_fd(nodeid)?;
-        let fh_fd = if (req.valid & FATTR_FH) != 0 {
-            Some(self.file_fd(req.fh)?)
+        let (inode_fd, inode_path) = self.inode_fd_and_path(nodeid)?;
+        let fh_handle = if (req.valid & FATTR_FH) != 0 {
+            Some(self.file_handle(req.fh)?)
         } else {
             None
         };
+        let target_path = fh_handle
+            .as_ref()
+            .map_or(inode_path.as_str(), |h| h.rel_path.as_str());
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op: "setattr",
+            path: target_path,
+            writable: fh_handle.as_ref().is_some_and(|h| h.writable),
+            offset: 0,
+            setattr_valid: req.valid,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
+        let fh_fd = fh_handle.map(|h| Arc::clone(&h.fd));
         if (req.valid & (FATTR_UID | FATTR_GID)) != 0 {
             let uid = if (req.valid & FATTR_UID) != 0 {
                 req.uid
@@ -1147,7 +1524,8 @@ impl Server {
         })
     }
     fn op_readlink(&self, nodeid: u64) -> Result<Vec<u8>, i32> {
-        let fd = self.inode_fd(nodeid)?;
+        let (fd, rel_path) = self.inode_fd_and_path(nodeid)?;
+        self.check_errno_fault("readlink", &rel_path)?;
         let mut buf = vec![0u8; 4096];
         // SAFETY: `buf` is writable for `buf.len()` bytes and `""` is NUL-terminated.
         let n = unsafe {
@@ -1167,17 +1545,21 @@ impl Server {
     fn op_symlink(&self, parent: u64, body: &[u8]) -> Result<FuseEntryOut, i32> {
         let (name, rest) = split_cstr(body)?;
         let (target, _) = split_cstr(rest)?;
-        let parent_fd = self.inode_fd(parent)?;
+        let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
+        let child_path = join_rel_path(&parent_path, name);
+        self.check_errno_fault("symlink", &child_path)?;
         // SAFETY: `target` and `name` are valid NUL-terminated strings.
         if unsafe { libc::symlinkat(target.as_ptr(), parent_fd.as_raw_fd(), name.as_ptr()) } != 0 {
             return Err(errno_from_last());
         }
-        self.register_child(parent_fd.as_raw_fd(), name)
+        self.register_child(parent_fd.as_raw_fd(), &parent_path, name)
     }
     fn op_mknod(&self, parent: u64, body: &[u8]) -> Result<FuseEntryOut, i32> {
         let req = read_struct::<FuseMknodIn>(body)?;
         let (name, _) = split_cstr(&body[std::mem::size_of::<FuseMknodIn>()..])?;
-        let parent_fd = self.inode_fd(parent)?;
+        let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
+        let child_path = join_rel_path(&parent_path, name);
+        self.check_errno_fault("mknod", &child_path)?;
         let mode = (req.mode & !0o7777) | (req.mode & 0o7777 & !req.umask);
         // SAFETY: `name` is NUL-terminated.
         if unsafe {
@@ -1191,22 +1573,31 @@ impl Server {
         {
             return Err(errno_from_last());
         }
-        self.register_child(parent_fd.as_raw_fd(), name)
+        self.register_child(parent_fd.as_raw_fd(), &parent_path, name)
     }
     fn op_mkdir(&self, parent: u64, body: &[u8]) -> Result<FuseEntryOut, i32> {
         let req = read_struct::<FuseMkdirIn>(body)?;
         let (name, _) = split_cstr(&body[std::mem::size_of::<FuseMkdirIn>()..])?;
-        let parent_fd = self.inode_fd(parent)?;
+        let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
+        let child_path = join_rel_path(&parent_path, name);
+        self.check_errno_fault("mkdir", &child_path)?;
         let mode = req.mode & !req.umask;
         // SAFETY: `name` is NUL-terminated.
         if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), mode) } != 0 {
             return Err(errno_from_last());
         }
-        self.register_child(parent_fd.as_raw_fd(), name)
+        self.register_child(parent_fd.as_raw_fd(), &parent_path, name)
     }
     fn op_unlink(&self, parent: u64, body: &[u8], flags: i32) -> Result<(), i32> {
         let (name, _) = split_cstr(body)?;
-        let parent_fd = self.inode_fd(parent)?;
+        let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
+        let child_path = join_rel_path(&parent_path, name);
+        let op = if (flags & libc::AT_REMOVEDIR) != 0 {
+            "rmdir"
+        } else {
+            "unlink"
+        };
+        self.check_errno_fault(op, &child_path)?;
         // SAFETY: `name` is NUL-terminated.
         if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name.as_ptr(), flags) } != 0 {
             return Err(errno_from_last());
@@ -1227,8 +1618,10 @@ impl Server {
         };
         let (oldname, rest) = split_cstr(rest)?;
         let (newname, _) = split_cstr(rest)?;
-        let old_fd = self.inode_fd(parent)?;
-        let new_fd = self.inode_fd(newdir)?;
+        let (old_fd, old_parent_path) = self.inode_fd_and_path(parent)?;
+        let (new_fd, new_parent_path) = self.inode_fd_and_path(newdir)?;
+        let old_path = join_rel_path(&old_parent_path, oldname);
+        self.check_errno_fault("rename", &old_path)?;
         // SAFETY: `oldname` and `newname` are valid NUL-terminated strings.
         let rc = unsafe {
             libc::syscall(
@@ -1243,13 +1636,37 @@ impl Server {
         if rc != 0 {
             return Err(errno_from_last());
         }
+        let new_path = join_rel_path(&new_parent_path, newname);
+        let moved_key = open_o_path(new_fd.as_raw_fd(), newname)
+            .and_then(|fd| fstat_empty_path(fd.as_raw_fd()))
+            .ok()
+            .map(|st| (st.st_dev, st.st_ino));
+        let exchanged_key = if (flags & libc::RENAME_EXCHANGE) != 0 {
+            open_o_path(old_fd.as_raw_fd(), oldname)
+                .and_then(|fd| fstat_empty_path(fd.as_raw_fd()))
+                .ok()
+                .map(|st| (st.st_dev, st.st_ino))
+        } else {
+            None
+        };
+        if moved_key.is_some() || exchanged_key.is_some() {
+            let mut table = self.inodes.lock().expect("inode table lock poisoned");
+            if let Some(key) = moved_key {
+                table.update_path_by_key(key, &old_path, new_path.clone());
+            }
+            if let Some(key) = exchanged_key {
+                table.update_path_by_key(key, &new_path, old_path);
+            }
+        }
         Ok(())
     }
     fn op_link(&self, newparent: u64, body: &[u8]) -> Result<FuseEntryOut, i32> {
         let req = read_struct::<FuseLinkIn>(body)?;
         let (newname, _) = split_cstr(&body[std::mem::size_of::<FuseLinkIn>()..])?;
         let old_fd = self.inode_fd(req.oldnodeid)?;
-        let new_parent_fd = self.inode_fd(newparent)?;
+        let (new_parent_fd, new_parent_path) = self.inode_fd_and_path(newparent)?;
+        let dst_path = join_rel_path(&new_parent_path, newname);
+        self.check_errno_fault("link", &dst_path)?;
         // link via /proc/self/fd with AT_SYMLINK_FOLLOW works without CAP_DAC_READ_SEARCH
         let proc_path = proc_fd_path(old_fd.as_raw_fd());
         // SAFETY: both paths are valid NUL-terminated strings.
@@ -1265,11 +1682,29 @@ impl Server {
         if rc != 0 {
             return Err(errno_from_last());
         }
-        self.register_child(new_parent_fd.as_raw_fd(), newname)
+        self.register_child(new_parent_fd.as_raw_fd(), &new_parent_path, newname)
+    }
+    fn file_open_flags(&self) -> u32 {
+        if self.config.direct_io {
+            FOPEN_DIRECT_IO
+        } else {
+            0
+        }
     }
     fn op_open(&self, nodeid: u64, body: &[u8]) -> Result<FuseOpenOut, i32> {
         let req = read_struct::<FuseOpenIn>(body)?;
-        let inode_fd = self.inode_fd(nodeid)?;
+        let (inode_fd, rel_path) = self.inode_fd_and_path(nodeid)?;
+        let writable = ((req.flags as i32) & libc::O_ACCMODE) != libc::O_RDONLY;
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op: "open",
+            path: &rel_path,
+            writable,
+            offset: 0,
+            setattr_valid: 0,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
         // FUSE VFS already enforced O_NOFOLLOW during lookup and resolves append offsets into
         // `fuse_write_in.offset`; keeping O_NOFOLLOW on `/proc/self/fd/<n>` yields ELOOP, and
         // O_DIRECT would reject unaligned packet buffers in op_read/op_write
@@ -1289,20 +1724,36 @@ impl Server {
         // SAFETY: `raw` is a newly opened valid file descriptor.
         let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.files
-            .lock()
-            .expect("file table lock poisoned")
-            .insert(fh, fd);
+        self.files.lock().expect("file table lock poisoned").insert(
+            fh,
+            Arc::new(FileHandle {
+                fd,
+                rel_path,
+                writable,
+            }),
+        );
         Ok(FuseOpenOut {
             fh,
-            open_flags: 0,
+            open_flags: self.file_open_flags(),
             backing_id: 0,
         })
     }
     fn op_create(&self, parent: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
         let req = read_struct::<FuseCreateIn>(body)?;
         let (name, _) = split_cstr(&body[std::mem::size_of::<FuseCreateIn>()..])?;
-        let parent_fd = self.inode_fd(parent)?;
+        let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
+        let rel_path = join_rel_path(&parent_path, name);
+        let writable = ((req.flags as i32) & libc::O_ACCMODE) != libc::O_RDONLY;
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op: "create",
+            path: &rel_path,
+            writable,
+            offset: 0,
+            setattr_valid: 0,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
         let flags = ((req.flags as i32) & !(libc::O_NOCTTY | libc::O_APPEND | libc::O_DIRECT))
             | libc::O_CREAT
             | libc::O_NOFOLLOW;
@@ -1321,15 +1772,19 @@ impl Server {
         }
         // SAFETY: `raw` is a newly opened valid file descriptor.
         let file_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
-        let entry = self.register_child(parent_fd.as_raw_fd(), name)?;
+        let entry = self.register_child(parent_fd.as_raw_fd(), &parent_path, name)?;
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.files
-            .lock()
-            .expect("file table lock poisoned")
-            .insert(fh, file_fd);
+        self.files.lock().expect("file table lock poisoned").insert(
+            fh,
+            Arc::new(FileHandle {
+                fd: file_fd,
+                rel_path,
+                writable,
+            }),
+        );
         let open_out = FuseOpenOut {
             fh,
-            open_flags: 0,
+            open_flags: self.file_open_flags(),
             backing_id: 0,
         };
         let mut out = Vec::with_capacity(
@@ -1341,12 +1796,31 @@ impl Server {
     }
     fn op_read(&self, body: &[u8]) -> Result<Vec<u8>, i32> {
         let req = read_struct::<FuseReadIn>(body)?;
-        let fd = self.file_fd(req.fh)?;
-        let mut buf = vec![0u8; req.size as usize];
+        let handle = self.file_handle(req.fh)?;
+        let mut read_len = req.size as usize;
+        if let Some(action) = self.check_fault(&FaultContext {
+            op: "read",
+            path: &handle.rel_path,
+            writable: handle.writable,
+            offset: req.offset,
+            setattr_valid: 0,
+            io_len: Some(req.size),
+        }) {
+            match action {
+                FaultAction::Errno { errno } => return Err(errno),
+                FaultAction::ShortIo { max_bytes } => {
+                    read_len = read_len.min(max_bytes as usize);
+                }
+            }
+        }
+        if read_len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; read_len];
         // SAFETY: `buf` is writable for `buf.len()` bytes.
         let n = unsafe {
             libc::pread(
-                fd.as_raw_fd(),
+                handle.fd.as_raw_fd(),
                 buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
                 req.offset as libc::off_t,
@@ -1361,12 +1835,34 @@ impl Server {
     fn op_write(&self, body: &[u8]) -> Result<FuseWriteOut, i32> {
         let req = read_struct::<FuseWriteIn>(body)?;
         let data = &body[std::mem::size_of::<FuseWriteIn>()..];
-        let to_write = data.get(..req.size as usize).ok_or(libc::EINVAL)?;
-        let fd = self.file_fd(req.fh)?;
+        let mut to_write = data.get(..req.size as usize).ok_or(libc::EINVAL)?;
+        let handle = self.file_handle(req.fh)?;
+        if let Some(action) = self.check_fault(&FaultContext {
+            op: "write",
+            path: &handle.rel_path,
+            writable: handle.writable,
+            offset: req.offset,
+            setattr_valid: 0,
+            io_len: Some(req.size),
+        }) {
+            match action {
+                FaultAction::Errno { errno } => return Err(errno),
+                FaultAction::ShortIo { max_bytes } => {
+                    let cap = to_write.len().min(max_bytes as usize);
+                    to_write = &to_write[..cap];
+                }
+            }
+        }
+        if to_write.is_empty() {
+            return Ok(FuseWriteOut {
+                size: 0,
+                padding: 0,
+            });
+        }
         // SAFETY: `to_write` points to readable bytes for `to_write.len()`.
         let n = unsafe {
             libc::pwrite(
-                fd.as_raw_fd(),
+                handle.fd.as_raw_fd(),
                 to_write.as_ptr().cast::<libc::c_void>(),
                 to_write.len(),
                 req.offset as libc::off_t,
@@ -1379,6 +1875,21 @@ impl Server {
             size: n as u32,
             padding: 0,
         })
+    }
+    fn op_flush(&self, body: &[u8]) -> Result<(), i32> {
+        let req = read_struct::<FuseFlushIn>(body)?;
+        let handle = self.file_handle(req.fh)?;
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op: "flush",
+            path: &handle.rel_path,
+            writable: handle.writable,
+            offset: 0,
+            setattr_valid: 0,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
+        Ok(())
     }
     fn op_release(&self, body: &[u8]) -> Result<(), i32> {
         let req = read_struct::<FuseReleaseIn>(body)?;
@@ -1408,20 +1919,36 @@ impl Server {
         if is_dir {
             let handle = self.dir_handle(req.fh)?;
             let guard = handle.lock().expect("dir handle lock poisoned");
+            self.check_errno_fault("fsyncdir", &guard.rel_path)?;
             sync_fd(guard.fd.as_raw_fd())
         } else {
-            let fd = self.file_fd(req.fh)?;
-            sync_fd(fd.as_raw_fd())
+            let handle = self.file_handle(req.fh)?;
+            if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+                op: "fsync",
+                path: &handle.rel_path,
+                writable: handle.writable,
+                offset: 0,
+                setattr_valid: 0,
+                io_len: None,
+            }) {
+                return Err(errno);
+            }
+            sync_fd(handle.fd.as_raw_fd())
         }
     }
     fn op_opendir(&self, nodeid: u64) -> Result<FuseOpenOut, i32> {
-        let inode_fd = self.inode_fd(nodeid)?;
+        let (inode_fd, rel_path) = self.inode_fd_and_path(nodeid)?;
+        self.check_errno_fault("opendir", &rel_path)?;
         let fd = open_dir_for_read(inode_fd.as_raw_fd())?;
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.dirs
-            .lock()
-            .expect("dir table lock poisoned")
-            .insert(fh, Arc::new(Mutex::new(DirHandle { fd, entries: None })));
+        self.dirs.lock().expect("dir table lock poisoned").insert(
+            fh,
+            Arc::new(Mutex::new(DirHandle {
+                fd,
+                rel_path,
+                entries: None,
+            })),
+        );
         let open_flags = if self.config.nonseekable {
             FOPEN_NONSEEKABLE
         } else {
@@ -1437,6 +1964,16 @@ impl Server {
         let req = read_struct::<FuseReadIn>(body)?;
         let handle = self.dir_handle(req.fh)?;
         let mut guard = handle.lock().expect("dir handle lock poisoned");
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op: "readdir",
+            path: &guard.rel_path,
+            writable: false,
+            offset: req.offset,
+            setattr_valid: 0,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
         if req.offset == 0 || guard.entries.is_none() {
             let entries = read_all_dir_records(guard.fd.as_raw_fd(), self.config.dt_unknown)?;
             guard.entries = Some(entries);
@@ -1497,20 +2034,36 @@ impl Server {
             return Err(libc::EOPNOTSUPP);
         }
         let req = read_struct::<FuseLseekIn>(body)?;
-        let fd = self.file_fd(req.fh)?;
-        // SAFETY: `fd` is a valid open file descriptor.
-        let off =
-            unsafe { libc::lseek(fd.as_raw_fd(), req.offset as libc::off_t, req.whence as i32) };
+        let handle = self.file_handle(req.fh)?;
+        if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
+            op: "lseek",
+            path: &handle.rel_path,
+            writable: handle.writable,
+            offset: req.offset,
+            setattr_valid: 0,
+            io_len: None,
+        }) {
+            return Err(errno);
+        }
+        // SAFETY: `handle.fd` is a valid open file descriptor.
+        let off = unsafe {
+            libc::lseek(
+                handle.fd.as_raw_fd(),
+                req.offset as libc::off_t,
+                req.whence as i32,
+            )
+        };
         if off < 0 {
             return Err(errno_from_last());
         }
         Ok(FuseLseekOut { offset: off as u64 })
     }
-    fn xattr_proc_path(&self, nodeid: u64) -> Result<(Arc<OwnedFd>, CString), i32> {
+    fn xattr_proc_path(&self, op: &str, nodeid: u64) -> Result<(Arc<OwnedFd>, CString), i32> {
         if self.config.no_xattr {
             return Err(libc::EOPNOTSUPP);
         }
-        let fd = self.inode_fd(nodeid)?;
+        let (fd, rel_path) = self.inode_fd_and_path(nodeid)?;
+        self.check_errno_fault(op, &rel_path)?;
         let st = fstat_empty_path(fd.as_raw_fd())?;
         // `/proc/self/fd/<symlink_o_path>` would dereference to the symlink target
         if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
@@ -1520,7 +2073,7 @@ impl Server {
         Ok((fd, path))
     }
     fn op_getxattr(&self, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
-        let (_fd, path) = self.xattr_proc_path(nodeid)?;
+        let (_fd, path) = self.xattr_proc_path("getxattr", nodeid)?;
         let req = read_struct::<FuseGetxattrIn>(body)?;
         let (name, _) = split_cstr(&body[std::mem::size_of::<FuseGetxattrIn>()..])?;
         if req.size == 0 {
@@ -1553,7 +2106,7 @@ impl Server {
         Ok(buf)
     }
     fn op_listxattr(&self, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
-        let (_fd, path) = self.xattr_proc_path(nodeid)?;
+        let (_fd, path) = self.xattr_proc_path("listxattr", nodeid)?;
         let req = read_struct::<FuseGetxattrIn>(body)?;
         if req.size == 0 {
             // SAFETY: `path` is NUL-terminated.
@@ -1583,7 +2136,7 @@ impl Server {
         Ok(buf)
     }
     fn op_setxattr(&self, nodeid: u64, body: &[u8]) -> Result<(), i32> {
-        let (_fd, path) = self.xattr_proc_path(nodeid)?;
+        let (_fd, path) = self.xattr_proc_path("setxattr", nodeid)?;
         let req = read_struct::<FuseSetxattrIn>(body)?;
         let (name, rest) = split_cstr(&body[std::mem::size_of::<FuseSetxattrIn>()..])?;
         let val = rest.get(..req.size as usize).ok_or(libc::EINVAL)?;
@@ -1603,7 +2156,7 @@ impl Server {
         Ok(())
     }
     fn op_removexattr(&self, nodeid: u64, body: &[u8]) -> Result<(), i32> {
-        let (_fd, path) = self.xattr_proc_path(nodeid)?;
+        let (_fd, path) = self.xattr_proc_path("removexattr", nodeid)?;
         let (name, _) = split_cstr(body)?;
         // SAFETY: `path` and `name` are NUL-terminated.
         if unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) } != 0 {
@@ -1886,6 +2439,10 @@ fn run() -> Result<(), String> {
         mount_fuse_via_fusermount(&config.mount)?
     };
     let (root_fd, root_key) = open_backing_root(&config.backing)?;
+    let faults = match &config.faults_file {
+        Some(path) => Some(FaultEngine::load(path, config.fault_log.as_deref())?),
+        None => None,
+    };
     let ready_file = config.ready_file.clone();
     let server = Arc::new(Server {
         config,
@@ -1893,6 +2450,7 @@ fn run() -> Result<(), String> {
         inodes: Mutex::new(InodeTable::new(root_fd, root_key)),
         files: Mutex::new(HashMap::new()),
         dirs: Mutex::new(HashMap::new()),
+        faults,
         next_fh: AtomicU64::new(1),
     });
     let mut handles = Vec::with_capacity(WORKER_THREADS);
