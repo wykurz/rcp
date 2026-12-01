@@ -33,7 +33,7 @@ runs:
       "$GITHUB_ACTION_PATH/runner-architecture.sh" "$RUNNER_ARCH" >>"$GITHUB_OUTPUT"
 
   - name: Setup Rust
-    uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+    uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
     with:
       # Depot does not run rust-cache's save hook inside this composite; workflows cache directly.
       cache: "false"
@@ -143,13 +143,13 @@ runs:
       test "$remote_gid" = "$(id -g)"
 
   - name: Install just
-    uses: taiki-e/install-action@742a3317eac7bd62f91cd888b4eead5e784ba833 # v2
+    uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
     with:
       tool: just
 
   - name: Install cargo-nextest
     if: inputs.install-nextest == 'true'
-    uses: taiki-e/install-action@742a3317eac7bd62f91cd888b4eead5e784ba833 # v2
+    uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
     with:
       tool: cargo-nextest@0.9.85
 

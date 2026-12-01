@@ -17,7 +17,7 @@ RESOLVER = "resolve-release"
 COMMIT = "${{ needs.resolve-release.outputs.commit }}"
 TAG = "${{ needs.resolve-release.outputs.tag }}"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-RELEASE_ACTION = "softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64"
+RELEASE_ACTION = "softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3"
 BUILDS = {"build-deb-amd64", "build-rpm-amd64", "build-deb-arm64", "build-rpm-arm64"}
 spec = importlib.util.spec_from_file_location("check_yaml_duplicates", ROOT / "scripts/check-yaml-duplicates.py")
 DUPLICATES = importlib.util.module_from_spec(spec)
@@ -1149,7 +1149,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(job["outputs"], {"artifact-id": "${{ steps.package.outputs.artifact-id }}"})
             self.assertFalse(any("softprops/" in step.get("uses", "") for step in job["steps"]))
             artifact = next(step for step in job["steps"] if step.get("id") == "package")
-            self.assertEqual(artifact["uses"], "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a")
+            self.assertEqual(artifact["uses"], "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9")
             kind = name.removeprefix("build-")
             self.assertEqual(artifact["with"], {
                 "name": "release-" + kind + "-" + COMMIT + "-${{ github.run_attempt }}",
