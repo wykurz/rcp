@@ -137,7 +137,7 @@ pub struct RemoteCopyOptions {
     pub overwrite: bool,
     pub ignore_existing: bool,
     pub preserve: preserve::Settings,
-    pub sparse: common::copy_data::SparseMode,
+    pub sparse: common::copy_data::SparsePolicy,
     pub max_connections: usize,
 }
 
@@ -148,7 +148,7 @@ impl Default for RemoteCopyOptions {
             overwrite: false,
             ignore_existing: false,
             preserve: preserve::preserve_none(),
-            sparse: common::copy_data::SparseMode::Auto,
+            sparse: common::copy_data::SparsePolicy::Auto,
             max_connections: 4,
         }
     }

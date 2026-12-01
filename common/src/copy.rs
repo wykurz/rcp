@@ -120,7 +120,7 @@ pub struct Settings {
     /// Reflink policy for local file data copies.
     pub reflink: crate::copy_data::ReflinkMode,
     /// Sparse hole detection and preservation policy for local userspace and remote file copies.
-    pub sparse: crate::copy_data::SparseMode,
+    pub sparse: crate::copy_data::SparsePolicy,
     /// Scheduling policy for local regular-file creation and data copying.
     pub local_copy_handoff: LocalCopyHandoff,
     /// The largest read/write buffer a copying thread keeps between local files; defaults to
@@ -1759,7 +1759,7 @@ fn copy_file_payload(
     destination: std::fs::File,
     len: u64,
     reflink: crate::copy_data::ReflinkMode,
-    sparse: crate::copy_data::SparseMode,
+    sparse: crate::copy_data::SparsePolicy,
     retention: crate::copy_data::BufferRetentionLimit,
     #[cfg(test)] data_gate_path: &std::path::Path,
 ) -> FileDataOutput {

@@ -48,7 +48,7 @@ fn default_compare_settings() -> filecmp::MetadataCmpSettings {
 fn default_copy_settings() -> copy::Settings {
     copy::Settings {
         reflink: copy_data::ReflinkMode::Auto,
-        sparse: copy_data::SparseMode::Auto,
+        sparse: copy_data::SparsePolicy::Auto,
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,
@@ -1543,7 +1543,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             &fuse_src.path().join("src"),
             &dst_auto_dir.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Auto,
+                sparse: copy_data::SparsePolicy::Auto,
                 ..Default::default()
             },
         )
@@ -1562,7 +1562,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             &fuse_src.path().join("src"),
             &dst_never_dir.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Never,
+                sparse: copy_data::SparsePolicy::Never,
                 ..Default::default()
             },
         )
@@ -1595,7 +1595,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             &fuse_no_seek.path().join("src"),
             &dst_noseek_auto.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Auto,
+                sparse: copy_data::SparsePolicy::Auto,
                 ..Default::default()
             },
         )
@@ -1610,7 +1610,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             &fuse_no_seek.path().join("src"),
             &dst_noseek_always.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Always,
+                sparse: copy_data::SparsePolicy::Always(copy_data::SparseZeroBlockSize::default()),
                 ..Default::default()
             },
         )
@@ -1654,7 +1654,7 @@ fn remote_sparse_lseek_eio_skips_failed_file_and_copies_sibling() -> anyhow::Res
             &fuse_src.path().join("src"),
             &dst_dir.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Auto,
+                sparse: copy_data::SparsePolicy::Auto,
                 max_connections: 1,
                 ..Default::default()
             },
@@ -1677,7 +1677,7 @@ fn remote_sparse_lseek_eio_skips_failed_file_and_copies_sibling() -> anyhow::Res
             &fuse_src.path().join("src/bad_sparse.bin"),
             &root_dst_dir.path().join("bad_root.bin"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Auto,
+                sparse: copy_data::SparsePolicy::Auto,
                 max_connections: 1,
                 ..Default::default()
             },
@@ -1724,7 +1724,7 @@ fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<
             &fuse_src.path().join("src"),
             &fuse_dst.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Auto,
+                sparse: copy_data::SparsePolicy::Auto,
                 ..Default::default()
             },
         )
@@ -1765,7 +1765,7 @@ fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<
             src_dir.path(),
             &fuse_trunc.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparseMode::Auto,
+                sparse: copy_data::SparsePolicy::Auto,
                 preserve: preserve::preserve_all(),
                 max_connections: 1,
                 ..Default::default()

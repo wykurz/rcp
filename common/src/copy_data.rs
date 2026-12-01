@@ -17,12 +17,13 @@
 //!    and exists purely for robustness — it does not preserve holes).
 //!
 //! [`ReflinkMode::Never`] starts at tier 2, bypassing `copy_file_range` and all
-//! of its acceleration. [`SparseMode`] controls how the userspace path handles holes:
-//! - [`SparseMode::Auto`] walks `SEEK_DATA`/`SEEK_HOLE` and degrades to dense reads/writes when
+//! of its acceleration. [`SparsePolicy`] controls how the userspace path handles holes:
+//! - [`SparsePolicy::Auto`] walks `SEEK_DATA`/`SEEK_HOLE` and degrades to dense reads/writes when
 //!   those whences are unsupported;
-//! - [`SparseMode::Always`] skips kernel holes and also scans read chunks in
-//!   [`SPARSE_ZERO_BLOCK_SIZE`] blocks to leave all-zero runs unallocated;
-//! - [`SparseMode::Never`] copies densely without skipping holes.
+//! - [`SparsePolicy::Always`] skips kernel holes and also scans read chunks in blocks of its
+//!   configured [`SparseZeroBlockSize`] (default [`DEFAULT_SPARSE_ZERO_BLOCK_SIZE`], 4 KiB) to
+//!   leave all-zero runs unallocated;
+//! - [`SparsePolicy::Never`] copies densely without skipping holes.
 //!
 //! Remote transfers reuse the same `SEEK_DATA`/`SEEK_HOLE` extent discovery, zero-block scanning,
 //! and positioned I/O primitives exposed by this module.
@@ -64,8 +65,8 @@ use std::os::unix::fs::FileExt;
 
 /// Maximum userspace copy buffer size (1 MiB), bounded further by each extent.
 const FALLBACK_BUF_SIZE: usize = 1024 * 1024;
-/// Fixed block size in bytes scanned for all-zero runs under [`SparseMode::Always`].
-pub const SPARSE_ZERO_BLOCK_SIZE: usize = 4096;
+/// Default block size in bytes scanned for all-zero runs under [`SparseMode::Always`] (4 KiB).
+pub const DEFAULT_SPARSE_ZERO_BLOCK_SIZE: usize = 4096;
 /// Size in bytes of one POSIX `st_blocks` unit.
 const STAT_BLOCK_SIZE: u64 = 512;
 
@@ -183,7 +184,81 @@ pub enum ReflinkMode {
     Never,
 }
 
-/// Policy for detecting and preserving sparse file holes.
+/// Non-zero block size in bytes scanned for all-zero runs under [`SparseMode::Always`].
+///
+/// Defaults to [`DEFAULT_SPARSE_ZERO_BLOCK_SIZE`] (4 KiB). Larger blocks reduce scanning work,
+/// wire extent-header overhead, and destination write fragmentation at the cost of coarser hole
+/// detection; smaller blocks detect smaller zero runs. Each read chunk is scanned in blocks of
+/// this size (capped by the chunk length), so an all-zero chunk smaller than the block size is
+/// still omitted as a hole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct SparseZeroBlockSize(std::num::NonZeroUsize);
+
+impl SparseZeroBlockSize {
+    /// Construct a validated non-zero scan block size, returning `None` for zero.
+    #[must_use]
+    pub const fn new(bytes: usize) -> Option<Self> {
+        match std::num::NonZeroUsize::new(bytes) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    /// Return the configured scan block size in bytes.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+
+    /// Parse a command-line byte size against an explicit addressable host maximum.
+    fn parse_for_host_max(size: &str, host_max: usize) -> Result<Self, String> {
+        let parsed: bytesize::ByteSize = size.parse()?;
+        let raw = parsed.as_u64();
+        if raw > host_max as u64 {
+            return Err(format!(
+                "sparse zero block size ({raw} bytes) exceeds this platform's addressable size (max {host_max})"
+            ));
+        }
+        Self::new(raw as usize)
+            .ok_or_else(|| "sparse zero block size must be greater than zero".to_string())
+    }
+}
+
+impl Default for SparseZeroBlockSize {
+    fn default() -> Self {
+        Self(
+            std::num::NonZeroUsize::new(DEFAULT_SPARSE_ZERO_BLOCK_SIZE)
+                .expect("DEFAULT_SPARSE_ZERO_BLOCK_SIZE is non-zero"),
+        )
+    }
+}
+
+impl std::str::FromStr for SparseZeroBlockSize {
+    type Err = String;
+
+    /// A positive size as written on a command line: `"4KiB"`, `"64KiB"`, `"1MiB"`, or a plain
+    /// number of bytes. Rejects zero and sizes exceeding `usize::MAX`.
+    fn from_str(size: &str) -> Result<Self, Self::Err> {
+        Self::parse_for_host_max(size, usize::MAX)
+    }
+}
+
+impl std::fmt::Display for SparseZeroBlockSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MIB: usize = 1024 * 1024;
+        const KIB: usize = 1024;
+        let bytes = self.0.get();
+        if bytes.is_multiple_of(MIB) {
+            write!(f, "{}MiB", bytes / MIB)
+        } else if bytes.is_multiple_of(KIB) {
+            write!(f, "{}KiB", bytes / KIB)
+        } else {
+            write!(f, "{bytes}")
+        }
+    }
+}
+
+/// CLI policy for detecting and preserving sparse file holes.
 #[derive(
     Debug,
     Clone,
@@ -206,6 +281,18 @@ pub enum SparseMode {
     Never,
 }
 
+impl SparseMode {
+    /// Resolve this CLI mode with the configured zero-scan block size.
+    #[must_use]
+    pub const fn with_zero_block_size(self, block_size: SparseZeroBlockSize) -> SparsePolicy {
+        match self {
+            Self::Auto => SparsePolicy::Auto,
+            Self::Always => SparsePolicy::Always(block_size),
+            Self::Never => SparsePolicy::Never,
+        }
+    }
+}
+
 impl std::fmt::Display for SparseMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -214,6 +301,18 @@ impl std::fmt::Display for SparseMode {
             Self::Never => "never",
         })
     }
+}
+
+/// Resolved sparse-file handling policy for local userspace and remote copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum SparsePolicy {
+    /// Preserve holes detected in sparse source files (default).
+    #[default]
+    Auto,
+    /// Preserve source holes and also punch holes for all-zero blocks of this granularity.
+    Always(SparseZeroBlockSize),
+    /// Transfer and write files densely without skipping holes.
+    Never,
 }
 
 /// Returns `true` when `st_blocks` indicates the file may contain unallocated holes.
@@ -362,12 +461,13 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     chunks.remainder().iter().all(|&b| b == 0)
 }
 
-/// Iterator yielding contiguous non-zero slices from a buffer, skipping all-zero blocks of
-/// [`SPARSE_ZERO_BLOCK_SIZE`] bytes (and an all-zero trailing partial block).
+/// Iterator yielding contiguous non-zero slices from a buffer, skipping all-zero blocks of the
+/// configured [`SparseZeroBlockSize`] (and an all-zero trailing partial block).
 pub struct NonZeroRuns<'a> {
     base_offset: u64,
     data: &'a [u8],
     pos: usize,
+    block_size: usize,
 }
 
 impl<'a> Iterator for NonZeroRuns<'a> {
@@ -375,7 +475,10 @@ impl<'a> Iterator for NonZeroRuns<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.pos < self.data.len() {
-            let block_end = (self.pos + SPARSE_ZERO_BLOCK_SIZE).min(self.data.len());
+            let block_end = self
+                .pos
+                .saturating_add(self.block_size)
+                .min(self.data.len());
             if is_all_zero(&self.data[self.pos..block_end]) {
                 self.pos = block_end;
                 continue;
@@ -384,7 +487,7 @@ impl<'a> Iterator for NonZeroRuns<'a> {
             let mut run_end = block_end;
             let mut next_pos = block_end;
             while run_end < self.data.len() {
-                let next_end = (run_end + SPARSE_ZERO_BLOCK_SIZE).min(self.data.len());
+                let next_end = run_end.saturating_add(self.block_size).min(self.data.len());
                 if is_all_zero(&self.data[run_end..next_end]) {
                     next_pos = next_end;
                     break;
@@ -403,13 +506,18 @@ impl<'a> Iterator for NonZeroRuns<'a> {
 }
 
 /// Split `data` positioned at `base_offset` into coalesced non-zero runs, skipping all-zero
-/// [`SPARSE_ZERO_BLOCK_SIZE`] blocks.
+/// `block_size` blocks.
 #[must_use]
-pub fn split_nonzero_runs(base_offset: u64, data: &[u8]) -> NonZeroRuns<'_> {
+pub fn split_nonzero_runs(
+    base_offset: u64,
+    data: &[u8],
+    block_size: SparseZeroBlockSize,
+) -> NonZeroRuns<'_> {
     NonZeroRuns {
         base_offset,
         data,
         pos: 0,
+        block_size: block_size.get(),
     }
 }
 
@@ -431,7 +539,7 @@ pub fn copy_file_data(
     dst: &File,
     len: u64,
     reflink: ReflinkMode,
-    sparse: SparseMode,
+    sparse: SparsePolicy,
     retention: BufferRetentionLimit,
 ) -> std::io::Result<u64> {
     let result = match reflink {
@@ -456,7 +564,7 @@ fn copy_file_range_all(
     src: &File,
     dst: &File,
     len: u64,
-    sparse: SparseMode,
+    sparse: SparsePolicy,
 ) -> std::io::Result<u64> {
     copy_file_range_all_with(
         src,
@@ -486,7 +594,7 @@ fn copy_file_range_all_with(
     src: &File,
     dst: &File,
     len: u64,
-    sparse: SparseMode,
+    sparse: SparsePolicy,
     mut copy_range: impl FnMut(&mut i64, &mut i64, usize) -> nix::Result<usize>,
 ) -> std::io::Result<u64> {
     let mut copied: u64 = 0;
@@ -598,7 +706,7 @@ fn copy_sparse_fallback(
     dst: &File,
     start: u64,
     len: u64,
-    sparse: SparseMode,
+    sparse: SparsePolicy,
 ) -> std::io::Result<u64> {
     copy_sparse_fallback_with_seek(src, dst, start, len, sparse, |offset, whence| {
         nix::unistd::lseek(src.as_fd(), offset, whence)
@@ -610,7 +718,7 @@ fn copy_sparse_fallback_with_seek(
     dst: &File,
     start: u64,
     len: u64,
-    sparse: SparseMode,
+    sparse: SparsePolicy,
     mut seek: impl FnMut(libc::off_t, nix::unistd::Whence) -> nix::Result<libc::off_t>,
 ) -> std::io::Result<u64> {
     debug_assert!(start <= len);
@@ -623,7 +731,7 @@ fn copy_sparse_fallback_with_seek(
     let mut read_eof = None;
     let mut buf = KeptBuffer::take();
     while off < len {
-        let extent = if sparse == SparseMode::Never {
+        let extent = if sparse == SparsePolicy::Never {
             off..len
         } else {
             match next_copy_extent(&mut seek, off, len)? {
@@ -719,7 +827,7 @@ fn copy_data_extent(
     from: u64,
     to: u64,
     buf: &mut [u8],
-    sparse: SparseMode,
+    sparse: SparsePolicy,
 ) -> std::io::Result<ExtentCopyOutcome> {
     let mut pos = from;
     let mut written_end = None;
@@ -729,14 +837,17 @@ fn copy_data_extent(
         if n == 0 {
             break;
         }
-        if sparse == SparseMode::Always {
-            for (run_offset, run_bytes) in split_nonzero_runs(pos, &buf[..n]) {
-                write_all_at(dst, run_offset, run_bytes)?;
-                written_end = Some(run_offset + run_bytes.len() as u64);
+        match sparse {
+            SparsePolicy::Always(block_size) => {
+                for (run_offset, run_bytes) in split_nonzero_runs(pos, &buf[..n], block_size) {
+                    write_all_at(dst, run_offset, run_bytes)?;
+                    written_end = Some(run_offset + run_bytes.len() as u64);
+                }
             }
-        } else {
-            write_all_at(dst, pos, &buf[..n])?;
-            written_end = Some(pos + n as u64);
+            SparsePolicy::Auto | SparsePolicy::Never => {
+                write_all_at(dst, pos, &buf[..n])?;
+                written_end = Some(pos + n as u64);
+            }
         }
         pos += n as u64;
     }
@@ -764,14 +875,19 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     fn dense_copy(src: &File, dst: &File, start: u64, len: u64) -> std::io::Result<u64> {
-        copy_sparse_fallback_with_seek(src, dst, start, len, SparseMode::Auto, |offset, whence| {
-            match whence {
+        copy_sparse_fallback_with_seek(
+            src,
+            dst,
+            start,
+            len,
+            SparsePolicy::Auto,
+            |offset, whence| match whence {
                 nix::unistd::Whence::SeekData | nix::unistd::Whence::SeekHole => {
                     Err(nix::errno::Errno::EOPNOTSUPP)
                 }
                 _ => nix::unistd::lseek(src.as_fd(), offset, whence),
-            }
-        })
+            },
+        )
     }
 
     fn make_file(dir: &std::path::Path, name: &str) -> File {
@@ -800,7 +916,7 @@ mod tests {
             &dst,
             start,
             contents.len() as u64,
-            SparseMode::Auto,
+            SparsePolicy::Auto,
             |offset, whence| {
                 if matches!(whence, nix::unistd::Whence::SeekEnd) {
                     return nix::unistd::lseek(src.as_fd(), offset, whence);
@@ -832,7 +948,7 @@ mod tests {
             src,
             dst,
             len,
-            SparseMode::Auto,
+            SparsePolicy::Auto,
             |src_offset, dst_offset, remaining| {
                 let (step, &(offset, expected_remaining, result)) = steps.next().unwrap();
                 assert_eq!(
@@ -885,7 +1001,7 @@ mod tests {
                 &dst,
                 len as u64,
                 ReflinkMode::Never,
-                SparseMode::Auto,
+                SparsePolicy::Auto,
                 limit
             )
             .unwrap(),
@@ -1045,7 +1161,7 @@ mod tests {
                 &dst,
                 64 * 1024,
                 ReflinkMode::Auto,
-                SparseMode::Auto,
+                SparsePolicy::Auto,
                 BufferRetentionLimit(0),
             )
             .unwrap();
@@ -1068,7 +1184,7 @@ mod tests {
                 &dst,
                 0,
                 64 * 1024,
-                SparseMode::Auto,
+                SparsePolicy::Auto,
                 |offset, whence| match (whence, offset) {
                     (nix::unistd::Whence::SeekData, 0) => Ok(0),
                     (nix::unistd::Whence::SeekHole, _) => Ok(4096),
@@ -1105,7 +1221,7 @@ mod tests {
                     &dst,
                     64 * 1024,
                     ReflinkMode::Never,
-                    SparseMode::Auto,
+                    SparsePolicy::Auto,
                     limit,
                 )
                 .unwrap_err();
@@ -1326,7 +1442,7 @@ mod tests {
         src.write_all(b"data").unwrap();
         let dst = make_file(tmp.path(), "dst");
         let error =
-            copy_sparse_fallback_with_seek(&src, &dst, 0, 4, SparseMode::Auto, |_, whence| {
+            copy_sparse_fallback_with_seek(&src, &dst, 0, 4, SparsePolicy::Auto, |_, whence| {
                 match whence {
                     nix::unistd::Whence::SeekData => Ok(0),
                     nix::unistd::Whence::SeekHole => Err(nix::errno::Errno::EIO),
@@ -1352,7 +1468,7 @@ mod tests {
             0,
             contents.len() as u64,
             &mut [0; 8],
-            SparseMode::Auto,
+            SparsePolicy::Auto,
         )
         .unwrap();
         assert_eq!(std::fs::read(tmp.path().join("dst")).unwrap(), contents);
@@ -1374,7 +1490,7 @@ mod tests {
                     &dst,
                     start,
                     16,
-                    SparseMode::Auto,
+                    SparsePolicy::Auto,
                     |_, whence| match whence {
                         nix::unistd::Whence::SeekData if sparse => Ok(start as libc::off_t),
                         nix::unistd::Whence::SeekData => Err(nix::errno::Errno::EOPNOTSUPP),
@@ -1403,7 +1519,7 @@ mod tests {
                 &dst,
                 start,
                 contents.len() as u64,
-                SparseMode::Auto,
+                SparsePolicy::Auto,
                 |offset, whence| match whence {
                     nix::unistd::Whence::SeekData => Ok(start as libc::off_t),
                     nix::unistd::Whence::SeekHole => Ok(contents.len() as libc::off_t),
@@ -1429,7 +1545,7 @@ mod tests {
         src.sync_all().unwrap();
         let dst = make_file(tmp.path(), "dst");
         let copied =
-            copy_file_range_all(&src, &dst, contents.len() as u64, SparseMode::Auto).unwrap();
+            copy_file_range_all(&src, &dst, contents.len() as u64, SparsePolicy::Auto).unwrap();
         assert_eq!(copied, contents.len() as u64);
         let got = std::fs::read(tmp.path().join("dst")).unwrap();
         assert_eq!(got, contents);
@@ -1449,7 +1565,7 @@ mod tests {
                 &dst,
                 len,
                 ReflinkMode::Never,
-                SparseMode::Auto,
+                SparsePolicy::Auto,
                 Default::default(),
             )
             .unwrap();
@@ -1469,7 +1585,7 @@ mod tests {
             &dst,
             contents.len() as u64,
             ReflinkMode::Auto,
-            SparseMode::Auto,
+            SparsePolicy::Auto,
             Default::default(),
         )
         .unwrap();
@@ -1496,7 +1612,7 @@ mod tests {
                 &dst,
                 len,
                 policy,
-                SparseMode::Auto,
+                SparsePolicy::Auto,
                 Default::default(),
             )
             .unwrap();
@@ -1563,7 +1679,7 @@ mod tests {
             &dst,
             logical,
             ReflinkMode::Auto,
-            SparseMode::Auto,
+            SparsePolicy::Auto,
             Default::default(),
         )
         .unwrap();
@@ -1588,7 +1704,7 @@ mod tests {
         src.write_all(&data).unwrap();
         src.sync_all().unwrap();
         let dst = make_file(tmp.path(), "dst");
-        let copied = copy_file_range_all(&src, &dst, len as u64, SparseMode::Auto).unwrap();
+        let copied = copy_file_range_all(&src, &dst, len as u64, SparsePolicy::Auto).unwrap();
         assert_eq!(copied, len as u64);
         let got = std::fs::read(tmp.path().join("dst")).unwrap();
         assert_eq!(got.len(), len);
@@ -1616,7 +1732,7 @@ mod tests {
             &dst,
             logical,
             ReflinkMode::Never,
-            SparseMode::Auto,
+            SparsePolicy::Auto,
             Default::default(),
         )
         .unwrap();
@@ -1679,7 +1795,7 @@ mod tests {
                 .write(true)
                 .open(&dst_path)
                 .unwrap();
-            let copied = copy_file_range_all(&src, &dst, claimed, SparseMode::Auto).unwrap();
+            let copied = copy_file_range_all(&src, &dst, claimed, SparsePolicy::Auto).unwrap();
             tx.send(copied).unwrap();
         });
         let copied = rx
@@ -1702,14 +1818,14 @@ mod tests {
         src.sync_all().unwrap();
         // primary path.
         let dst_cfr = make_file(tmp.path(), "dst_cfr");
-        let copied_cfr = copy_file_range_all(&src, &dst_cfr, len, SparseMode::Auto).unwrap();
+        let copied_cfr = copy_file_range_all(&src, &dst_cfr, len, SparsePolicy::Auto).unwrap();
         assert_eq!(copied_cfr, len);
         let got_cfr = std::fs::read(tmp.path().join("dst_cfr")).unwrap();
         assert_eq!(got_cfr.len() as u64, len);
         assert_eq!(got_cfr, &full[..len as usize]);
         // fallback path called directly.
         let dst_fb = make_file(tmp.path(), "dst_fb");
-        let copied_fb = copy_sparse_fallback(&src, &dst_fb, 0, len, SparseMode::Auto).unwrap();
+        let copied_fb = copy_sparse_fallback(&src, &dst_fb, 0, len, SparsePolicy::Auto).unwrap();
         assert_eq!(copied_fb, len);
         let got_fb = std::fs::read(tmp.path().join("dst_fb")).unwrap();
         assert_eq!(got_fb.len() as u64, len);
@@ -1728,7 +1844,7 @@ mod tests {
         src.write_all(&contents).unwrap();
         src.sync_all().unwrap();
         let dst = make_file(tmp.path(), "dst");
-        let copied = copy_sparse_fallback(&src, &dst, 0, s + 8192, SparseMode::Auto).unwrap();
+        let copied = copy_sparse_fallback(&src, &dst, 0, s + 8192, SparsePolicy::Auto).unwrap();
         assert_eq!(
             copied, s,
             "must return actual source bytes, not the claimed len"
@@ -1751,7 +1867,7 @@ mod tests {
         src.sync_all().unwrap();
         let dst = make_file(tmp.path(), "dst");
         let calls_before = crate::testutils::copy_file_range_calls();
-        let copied = copy_file_range_all(&src, &dst, 0, SparseMode::Auto).unwrap();
+        let copied = copy_file_range_all(&src, &dst, 0, SparsePolicy::Auto).unwrap();
         assert_eq!(copied, 0);
         assert_eq!(crate::testutils::copy_file_range_calls(), calls_before);
         let dst_meta = std::fs::metadata(tmp.path().join("dst")).unwrap();
@@ -1774,7 +1890,7 @@ mod tests {
             &dst,
             logical,
             ReflinkMode::Never,
-            SparseMode::Auto,
+            SparsePolicy::Auto,
             Default::default(),
         )
         .unwrap();
@@ -1977,44 +2093,210 @@ mod tests {
     }
 
     #[test]
+    fn sparse_zero_block_size_parses_validates_and_round_trips_losslessly() {
+        assert_eq!(
+            SparseZeroBlockSize::default().get(),
+            DEFAULT_SPARSE_ZERO_BLOCK_SIZE
+        );
+        assert_eq!(SparseZeroBlockSize::default().to_string(), "4KiB");
+        for (input, expected) in [
+            ("1", 1),
+            ("4096", 4096),
+            ("4097", 4097),
+            ("4KiB", 4096),
+            ("64KiB", 64 * 1024),
+            ("1MiB", 1024 * 1024),
+            ("1.0 MiB", 1024 * 1024),
+        ] {
+            let parsed: SparseZeroBlockSize = input.parse().expect(input);
+            assert_eq!(parsed.get(), expected, "{input}");
+            assert_eq!(
+                parsed.to_string().parse::<SparseZeroBlockSize>(),
+                Ok(parsed),
+                "display must round-trip losslessly for {input}"
+            );
+        }
+        for invalid in ["", "0", "0KiB", "-1", "plenty", "1 mile"] {
+            assert!(
+                invalid.parse::<SparseZeroBlockSize>().is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+        let host_max = u32::MAX as usize;
+        assert_eq!(
+            SparseZeroBlockSize::parse_for_host_max(&host_max.to_string(), host_max)
+                .unwrap()
+                .get(),
+            host_max
+        );
+        let err =
+            SparseZeroBlockSize::parse_for_host_max(&(host_max as u64 + 1).to_string(), host_max)
+                .unwrap_err();
+        assert!(err.contains("exceeds this platform's addressable size"));
+    }
+
+    #[test]
     fn split_nonzero_runs_coalesces_data_and_skips_zero_blocks() {
-        assert!(split_nonzero_runs(100, &[]).next().is_none());
+        let default_block = SparseZeroBlockSize::default();
+        let bs = default_block.get();
+        assert!(split_nonzero_runs(100, &[], default_block).next().is_none());
         assert!(
-            split_nonzero_runs(0, &vec![0u8; SPARSE_ZERO_BLOCK_SIZE * 3])
+            split_nonzero_runs(0, &vec![0u8; bs * 3], default_block)
                 .next()
                 .is_none()
         );
-        assert!(split_nonzero_runs(12, &[0u8; 77]).next().is_none());
-        let mut buf = vec![0u8; SPARSE_ZERO_BLOCK_SIZE * 5 + 123];
+        assert!(
+            split_nonzero_runs(12, &[0u8; 77], default_block)
+                .next()
+                .is_none()
+        );
+        let mut buf = vec![0u8; bs * 5 + 123];
         // block 0: zero, blocks 1..=2: non-zero (must coalesce), block 3: zero,
         // block 4: non-zero, tail 123 bytes: non-zero (must coalesce with block 4)
-        buf[SPARSE_ZERO_BLOCK_SIZE + 5] = 0x11;
-        buf[SPARSE_ZERO_BLOCK_SIZE * 2 + 4095] = 0x22;
-        buf[SPARSE_ZERO_BLOCK_SIZE * 4] = 0x33;
-        buf[SPARSE_ZERO_BLOCK_SIZE * 5 + 122] = 0x44;
-        let runs: Vec<(u64, usize)> = split_nonzero_runs(1024, &buf)
+        buf[bs + 5] = 0x11;
+        buf[bs * 2 + 4095] = 0x22;
+        buf[bs * 4] = 0x33;
+        buf[bs * 5 + 122] = 0x44;
+        let runs: Vec<(u64, usize)> = split_nonzero_runs(1024, &buf, default_block)
             .map(|(off, slice)| (off, slice.len()))
             .collect();
         assert_eq!(
             runs,
             vec![
-                (
-                    1024 + SPARSE_ZERO_BLOCK_SIZE as u64,
-                    SPARSE_ZERO_BLOCK_SIZE * 2
-                ),
-                (
-                    1024 + (SPARSE_ZERO_BLOCK_SIZE * 4) as u64,
-                    SPARSE_ZERO_BLOCK_SIZE + 123
-                ),
+                (1024 + bs as u64, bs * 2),
+                (1024 + (bs * 4) as u64, bs + 123),
             ]
         );
         // trailing all-zero partial block is skipped
-        let mut trailing_zero = vec![0x55u8; SPARSE_ZERO_BLOCK_SIZE + 100];
-        trailing_zero[SPARSE_ZERO_BLOCK_SIZE..].fill(0);
-        let runs: Vec<(u64, usize)> = split_nonzero_runs(0, &trailing_zero)
+        let mut trailing_zero = vec![0x55u8; bs + 100];
+        trailing_zero[bs..].fill(0);
+        let runs: Vec<(u64, usize)> = split_nonzero_runs(0, &trailing_zero, default_block)
             .map(|(off, slice)| (off, slice.len()))
             .collect();
-        assert_eq!(runs, vec![(0, SPARSE_ZERO_BLOCK_SIZE)]);
+        assert_eq!(runs, vec![(0, bs)]);
+    }
+
+    #[test]
+    fn split_nonzero_runs_honors_custom_block_granularities_and_avoids_overflow() {
+        // 1-byte granularity strips individual zero bytes
+        let b1 = SparseZeroBlockSize::new(1).unwrap();
+        let runs: Vec<(u64, Vec<u8>)> = split_nonzero_runs(10, &[0, 0, 1, 2, 0, 3, 0], b1)
+            .map(|(off, slice)| (off, slice.to_vec()))
+            .collect();
+        assert_eq!(runs, vec![(12, vec![1, 2]), (15, vec![3])]);
+        // non-16-byte-aligned granularities exercise is_all_zero remainder handling
+        for grain in [15, 17] {
+            let bs = SparseZeroBlockSize::new(grain).unwrap();
+            let mut data = vec![0u8; grain * 3];
+            data[grain - 1] = 0xAA;
+            data[grain * 2] = 0xBB;
+            let runs: Vec<(u64, usize)> = split_nonzero_runs(0, &data, bs)
+                .map(|(off, slice)| (off, slice.len()))
+                .collect();
+            assert_eq!(runs, vec![(0, grain), ((grain * 2) as u64, grain)]);
+        }
+        // larger block size coalesces across smaller zero gaps while skipping full zero blocks
+        let mut interspersed = vec![0u8; 80 * 1024];
+        interspersed[..4096].fill(0x11);
+        // [4 KiB..8 KiB) is a 4 KiB zero gap
+        interspersed[8 * 1024..12 * 1024].fill(0x22);
+        // [12 KiB..76 KiB) is 64 KiB of zeros
+        interspersed[76 * 1024..80 * 1024].fill(0x33);
+        let runs_4k: Vec<(u64, usize)> =
+            split_nonzero_runs(0, &interspersed, SparseZeroBlockSize::new(4096).unwrap())
+                .map(|(off, slice)| (off, slice.len()))
+                .collect();
+        assert_eq!(
+            runs_4k,
+            vec![(0, 4096), (8 * 1024, 4096), (76 * 1024, 4096)]
+        );
+        let runs_16k: Vec<(u64, usize)> = split_nonzero_runs(
+            0,
+            &interspersed,
+            SparseZeroBlockSize::new(16 * 1024).unwrap(),
+        )
+        .map(|(off, slice)| (off, slice.len()))
+        .collect();
+        assert_eq!(runs_16k, vec![(0, 16 * 1024), (64 * 1024, 16 * 1024)]);
+        // usize::MAX never overflows pos + block_size
+        let max_bs = SparseZeroBlockSize::new(usize::MAX).unwrap();
+        assert!(split_nonzero_runs(0, &[0u8; 64], max_bs).next().is_none());
+        let runs_max: Vec<(u64, usize)> = split_nonzero_runs(0, &interspersed, max_bs)
+            .map(|(off, slice)| (off, slice.len()))
+            .collect();
+        assert_eq!(runs_max, vec![(0, interspersed.len())]);
+    }
+
+    #[test]
+    fn copy_data_extent_respects_configured_zero_scan_granularity() {
+        struct RecordingFile {
+            bytes: std::cell::RefCell<Vec<u8>>,
+            writes: std::cell::RefCell<Vec<(u64, usize)>>,
+        }
+        impl FileExt for RecordingFile {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+                let bytes = self.bytes.borrow();
+                let start = (offset as usize).min(bytes.len());
+                let n = (bytes.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&bytes[start..start + n]);
+                Ok(n)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+                self.writes.borrow_mut().push((offset, buf.len()));
+                let mut bytes = self.bytes.borrow_mut();
+                let end = offset as usize + buf.len();
+                if bytes.len() < end {
+                    bytes.resize(end, 0);
+                }
+                bytes[offset as usize..end].copy_from_slice(buf);
+                Ok(buf.len())
+            }
+        }
+        let mut src_bytes = vec![0u8; 80 * 1024];
+        src_bytes[..4096].fill(0xAA);
+        src_bytes[8 * 1024..12 * 1024].fill(0xBB);
+        src_bytes[76 * 1024..80 * 1024].fill(0xCC);
+        let src = RecordingFile {
+            bytes: std::cell::RefCell::new(src_bytes.clone()),
+            writes: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut buf = vec![0u8; src_bytes.len()];
+        let dst_4k = RecordingFile {
+            bytes: std::cell::RefCell::new(Vec::new()),
+            writes: std::cell::RefCell::new(Vec::new()),
+        };
+        copy_data_extent(
+            &src,
+            &dst_4k,
+            0,
+            src_bytes.len() as u64,
+            &mut buf,
+            SparsePolicy::Always(SparseZeroBlockSize::new(4096).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            *dst_4k.writes.borrow(),
+            vec![(0, 4096), (8 * 1024, 4096), (76 * 1024, 4096)]
+        );
+        assert_eq!(*dst_4k.bytes.borrow(), src_bytes);
+        let dst_16k = RecordingFile {
+            bytes: std::cell::RefCell::new(Vec::new()),
+            writes: std::cell::RefCell::new(Vec::new()),
+        };
+        copy_data_extent(
+            &src,
+            &dst_16k,
+            0,
+            src_bytes.len() as u64,
+            &mut buf,
+            SparsePolicy::Always(SparseZeroBlockSize::new(16 * 1024).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            *dst_16k.writes.borrow(),
+            vec![(0, 16 * 1024), (64 * 1024, 16 * 1024)]
+        );
+        assert_eq!(*dst_16k.bytes.borrow(), src_bytes);
     }
 
     #[test]
@@ -2032,14 +2314,14 @@ mod tests {
             src.metadata().unwrap().blocks() * 512 >= logical as u64,
             "source fixture must be densely allocated"
         );
-        // even when SEEK_DATA is unsupported, SparseMode::Always turns zero blocks into holes
+        // even when SEEK_DATA is unsupported, SparsePolicy::Always turns zero blocks into holes
         let dst = make_file(tmp.path(), "dst");
         let copied = copy_sparse_fallback_with_seek(
             &src,
             &dst,
             0,
             logical as u64,
-            SparseMode::Always,
+            SparsePolicy::Always(SparseZeroBlockSize::default()),
             |offset, whence| match whence {
                 nix::unistd::Whence::SeekData | nix::unistd::Whence::SeekHole => {
                     Err(nix::errno::Errno::EOPNOTSUPP)
@@ -2053,7 +2335,7 @@ mod tests {
         let dst_allocated = dst.metadata().unwrap().blocks() * 512;
         assert!(
             dst_allocated < (logical as u64) / 2,
-            "SparseMode::Always should punch holes: dst_allocated={dst_allocated}, logical={logical}"
+            "SparsePolicy::Always should punch holes: dst_allocated={dst_allocated}, logical={logical}"
         );
     }
 
@@ -2073,7 +2355,7 @@ mod tests {
             &dst,
             logical,
             ReflinkMode::Never,
-            SparseMode::Never,
+            SparsePolicy::Never,
             Default::default(),
         )
         .unwrap();
@@ -2085,7 +2367,7 @@ mod tests {
         assert_eq!(
             probe_initial_sparse_extent(&dst, logical).unwrap(),
             InitialSparseProbe::Dense,
-            "SparseMode::Never must write all bytes densely with no kernel holes"
+            "SparsePolicy::Never must write all bytes densely with no kernel holes"
         );
     }
 
@@ -2095,8 +2377,15 @@ mod tests {
         let contents = vec![0u8; 64 * 1024];
         let mut src = make_file(tmp.path(), "src");
         src.write_all(&contents).unwrap();
-        for sparse in [SparseMode::Auto, SparseMode::Always, SparseMode::Never] {
-            let dst = make_file(tmp.path(), &format!("dst_{sparse}"));
+        for (name, sparse) in [
+            ("auto", SparsePolicy::Auto),
+            (
+                "always",
+                SparsePolicy::Always(SparseZeroBlockSize::default()),
+            ),
+            ("never", SparsePolicy::Never),
+        ] {
+            let dst = make_file(tmp.path(), &format!("dst_{name}"));
             let before = crate::testutils::copy_file_range_calls();
             let copied = copy_file_data(
                 &src,
@@ -2113,7 +2402,7 @@ mod tests {
                 "ReflinkMode::Auto must try copy_file_range first for sparse={sparse:?}"
             );
             assert_eq!(
-                std::fs::read(tmp.path().join(format!("dst_{sparse}"))).unwrap(),
+                std::fs::read(tmp.path().join(format!("dst_{name}"))).unwrap(),
                 contents
             );
         }

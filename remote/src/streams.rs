@@ -50,9 +50,9 @@ pub enum SparseReadPlan {
 pub enum SparseZeroScan {
     /// Forward extents discovered by `SEEK_DATA`/`SEEK_HOLE` without scanning data bytes.
     Disabled,
-    /// Scan read data in [`common::copy_data::SPARSE_ZERO_BLOCK_SIZE`] blocks and omit all-zero
-    /// runs (implements `--sparse=always`).
-    Blocks,
+    /// Scan read data in blocks of this configured granularity and omit all-zero runs (implements
+    /// `--sparse=always`).
+    Blocks(common::copy_data::SparseZeroBlockSize),
 }
 
 enum SparseReadState {
@@ -580,11 +580,13 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
                         SparseZeroScan::Disabled => {
                             write_sparse_extent(self.framed.get_mut(), offset, &buffer[..len]).await
                         }
-                        SparseZeroScan::Blocks => {
+                        SparseZeroScan::Blocks(block_size) => {
                             let mut res = Ok(());
-                            for (run_offset, run_bytes) in
-                                common::copy_data::split_nonzero_runs(offset, &buffer[..len])
-                            {
+                            for (run_offset, run_bytes) in common::copy_data::split_nonzero_runs(
+                                offset,
+                                &buffer[..len],
+                                block_size,
+                            ) {
                                 if let Err(err) = write_sparse_extent(
                                     self.framed.get_mut(),
                                     run_offset,

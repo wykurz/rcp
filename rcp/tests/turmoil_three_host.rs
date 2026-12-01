@@ -1872,7 +1872,7 @@ impl PlanBuilder {
             auto_meta_histogram: false,
             auto_meta_histogram_log: None,
             auto_meta_histogram_interval: Duration::from_secs(1),
-            sparse: common::copy_data::SparseMode::Auto,
+            sparse: common::copy_data::SparsePolicy::Auto,
             dereference: self.dereference,
             require_toctou_safe: false,
             overwrite: false,

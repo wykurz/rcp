@@ -462,7 +462,7 @@ pub struct RcpdConfig {
     /// Mirror of master's --auto-meta-histogram-interval.
     pub auto_meta_histogram_interval: std::time::Duration,
     // common::copy::Settings
-    pub sparse: common::copy_data::SparseMode,
+    pub sparse: common::copy_data::SparsePolicy,
     pub dereference: bool,
     /// Mirror of master's --require-toctou-safe flag: arms strict operand
     /// resolution (openat2 RESOLVE_NO_SYMLINKS root opens) on the rcpd side.
@@ -526,13 +526,24 @@ impl RcpdConfig {
             format!("--ops-throttle={}", self.ops_throttle),
             format!("--iops-throttle={}", self.iops_throttle),
             format!("--chunk-size={}", self.chunk_size),
-            format!("--sparse={}", self.sparse),
             format!("--overwrite-compare={}", self.overwrite_compare),
             format!(
                 "--overwrite-manifest-max-entries={}",
                 self.overwrite_manifest_max_entries
             ),
         ];
+        match self.sparse {
+            common::copy_data::SparsePolicy::Auto => {
+                args.push("--sparse=auto".to_string());
+            }
+            common::copy_data::SparsePolicy::Always(block_size) => {
+                args.push("--sparse=always".to_string());
+                args.push(format!("--sparse-zero-block-size={}", block_size.get()));
+            }
+            common::copy_data::SparsePolicy::Never => {
+                args.push("--sparse=never".to_string());
+            }
+        }
         if self.verbose > 0 {
             args.push(format!("-{}", "v".repeat(self.verbose as usize)));
         }
@@ -1384,7 +1395,7 @@ mod tests {
             auto_meta_histogram: false,
             auto_meta_histogram_log: None,
             auto_meta_histogram_interval: std::time::Duration::from_secs(1),
-            sparse: common::copy_data::SparseMode::Auto,
+            sparse: common::copy_data::SparsePolicy::Auto,
             dereference: false,
             require_toctou_safe: false,
             overwrite: false,
@@ -1452,17 +1463,51 @@ mod tests {
 
     #[test]
     fn to_args_propagates_sparse_mode() {
-        for (mode, expected) in [
-            (common::copy_data::SparseMode::Auto, "--sparse=auto"),
-            (common::copy_data::SparseMode::Always, "--sparse=always"),
-            (common::copy_data::SparseMode::Never, "--sparse=never"),
+        for (policy, expected_sparse, expected_block_size) in [
+            (common::copy_data::SparsePolicy::Auto, "--sparse=auto", None),
+            (
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::default(),
+                ),
+                "--sparse=always",
+                Some("--sparse-zero-block-size=4096"),
+            ),
+            (
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::new(64 * 1024).unwrap(),
+                ),
+                "--sparse=always",
+                Some("--sparse-zero-block-size=65536"),
+            ),
+            (
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::new(4097).unwrap(),
+                ),
+                "--sparse=always",
+                Some("--sparse-zero-block-size=4097"),
+            ),
+            (
+                common::copy_data::SparsePolicy::Never,
+                "--sparse=never",
+                None,
+            ),
         ] {
             let mut config = minimal_rcpd_config();
-            config.sparse = mode;
+            config.sparse = policy;
             let args = config.to_args();
             assert!(
-                args.iter().any(|arg| arg == expected),
-                "expected {expected} in {args:?}"
+                args.iter().any(|arg| arg == expected_sparse),
+                "expected {expected_sparse} in {args:?}"
+            );
+            let block_args: Vec<_> = args
+                .iter()
+                .filter(|arg| arg.starts_with("--sparse-zero-block-size="))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                block_args,
+                expected_block_size.into_iter().collect::<Vec<_>>(),
+                "unexpected block-size args for {policy:?}: {args:?}"
             );
         }
     }

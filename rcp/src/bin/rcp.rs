@@ -70,10 +70,11 @@ struct Args {
     /// Control detection and preservation of sparse file holes
     ///
     /// In auto mode (default), preserve holes detected in sparse source files. In always mode,
-    /// preserve holes and also punch holes for all-zero 4 KiB blocks. In never mode, transfer and
-    /// write files densely without skipping holes. For local copies, --reflink=auto still uses
-    /// in-kernel copy_file_range (including reflinks) when available; pass --reflink=never to
-    /// force userspace sparse handling locally.
+    /// preserve holes and also punch holes for all-zero blocks (controlled by
+    /// --sparse-zero-block-size, default 4 KiB). In never mode, transfer and write files densely
+    /// without skipping holes. For local copies, --reflink=auto still uses in-kernel
+    /// copy_file_range (including reflinks) when available; pass --reflink=never to force
+    /// userspace sparse handling locally.
     #[arg(
         long,
         value_enum,
@@ -82,6 +83,22 @@ struct Args {
         help_heading = "Copy options"
     )]
     sparse: common::copy_data::SparseMode,
+
+    /// Block size scanned for all-zero runs under --sparse=always
+    ///
+    /// Only used with --sparse=always, for both local userspace and remote copies. Each read
+    /// chunk is scanned in blocks of this size (capped by the chunk length); all-zero blocks are
+    /// omitted as holes. Larger sizes reduce scan work, wire extent-header overhead, and
+    /// destination write fragmentation at the cost of coarser hole detection; smaller sizes
+    /// detect smaller zero runs. Independent of I/O chunk size. Must be greater than zero.
+    /// Accepts sizes like "4KiB", "64KiB", "1MiB", or plain numbers in bytes.
+    #[arg(
+        long,
+        default_value_t,
+        value_name = "SIZE",
+        help_heading = "Copy options"
+    )]
+    sparse_zero_block_size: common::copy_data::SparseZeroBlockSize,
 
     /// Control worker reuse when copying local regular files
     #[arg(
@@ -699,7 +716,9 @@ fn build_master_remote_request(
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         auto_meta_histogram_interval: args.common.auto_meta_histogram_interval.into(),
-        sparse: args.sparse,
+        sparse: args
+            .sparse
+            .with_zero_block_size(args.sparse_zero_block_size),
         dereference: args.dereference,
         require_toctou_safe: args.require_toctou_safe,
         overwrite: args.overwrite,
@@ -1147,7 +1166,9 @@ async fn async_main(
     };
     let settings = common::copy::Settings {
         reflink: args.reflink,
-        sparse: args.sparse,
+        sparse: args
+            .sparse
+            .with_zero_block_size(args.sparse_zero_block_size),
         local_copy_handoff: args.local_copy_handoff,
         local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
         dereference: args.dereference,
@@ -2075,5 +2096,73 @@ mod tests {
         )
         .unwrap();
         assert!(auto_req.rcpd.encryption);
+    }
+
+    #[test]
+    fn master_propagates_sparse_policy_and_zero_block_size_to_both_roles() {
+        let files =
+            common::ResolvedFilesInFlight::explicit(std::num::NonZeroUsize::new(4).unwrap());
+        for (options, expected_sparse, expected_block_arg) in [
+            (vec![], "--sparse=auto", None),
+            (
+                vec!["--sparse=auto", "--sparse-zero-block-size=64KiB"],
+                "--sparse=auto",
+                None,
+            ),
+            (
+                vec!["--sparse=always"],
+                "--sparse=always",
+                Some("--sparse-zero-block-size=4096"),
+            ),
+            (
+                vec!["--sparse=always", "--sparse-zero-block-size=64KiB"],
+                "--sparse=always",
+                Some("--sparse-zero-block-size=65536"),
+            ),
+            (
+                vec!["--sparse=always", "--sparse-zero-block-size=4097"],
+                "--sparse=always",
+                Some("--sparse-zero-block-size=4097"),
+            ),
+            (vec!["--sparse=never"], "--sparse=never", None),
+        ] {
+            let args = master_args(&options);
+            let request = build_master_remote_request(&args, files).unwrap();
+            let source = build_source_remote_config(&request);
+            let destination =
+                build_destination_remote_config(&request, &readiness(files.limit(), 4)).unwrap();
+            for config in [&source, &destination] {
+                let spawn_args = config.to_args();
+                assert!(
+                    spawn_args.iter().any(|arg| arg == expected_sparse),
+                    "{options:?}: expected {expected_sparse} in {spawn_args:?}"
+                );
+                let block_args: Vec<_> = spawn_args
+                    .iter()
+                    .filter(|arg| arg.starts_with("--sparse-zero-block-size="))
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(
+                    block_args,
+                    expected_block_arg.into_iter().collect::<Vec<_>>(),
+                    "{options:?}: {spawn_args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn master_rejects_invalid_sparse_zero_block_sizes() {
+        for value in ["0", "0KiB", "-1", "nonsense"] {
+            let error = Args::try_parse_from([
+                "rcp",
+                &format!("--sparse-zero-block-size={value}"),
+                "localhost:/src",
+                "/dst",
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("--sparse-zero-block-size"));
+        }
     }
 }

@@ -164,18 +164,18 @@ async fn send_file_tcp(
             Ok((file, size, blocks, meta, src_acls)) => {
                 let should_probe = size > 0
                     && match sparse {
-                        common::copy_data::SparseMode::Never => false,
-                        common::copy_data::SparseMode::Auto => {
+                        common::copy_data::SparsePolicy::Never => false,
+                        common::copy_data::SparsePolicy::Auto => {
                             common::copy_data::is_likely_sparse(size, blocks)
                         }
-                        common::copy_data::SparseMode::Always => true,
+                        common::copy_data::SparsePolicy::Always(_) => true,
                     };
                 if !should_probe {
                     Ok((file, size, meta, src_acls, SourcePayloadPlan::Raw))
                 } else {
                     common::safedir::run_fd_admitted_blocking_with(&file_guard, move || {
                         let plan = match sparse {
-                            common::copy_data::SparseMode::Auto => {
+                            common::copy_data::SparsePolicy::Auto => {
                                 match common::copy_data::probe_initial_sparse_extent(&file, size)? {
                                     common::copy_data::InitialSparseProbe::Dense => {
                                         SourcePayloadPlan::Raw
@@ -194,7 +194,7 @@ async fn send_file_tcp(
                                     },
                                 }
                             }
-                            common::copy_data::SparseMode::Always => {
+                            common::copy_data::SparsePolicy::Always(zero_block_size) => {
                                 let plan =
                                     match common::copy_data::next_sparse_extent(&file, 0, size)? {
                                         common::copy_data::SparseExtent::End => {
@@ -209,10 +209,12 @@ async fn send_file_tcp(
                                     };
                                 SourcePayloadPlan::Sparse {
                                     plan,
-                                    zero_scan: remote::streams::SparseZeroScan::Blocks,
+                                    zero_scan: remote::streams::SparseZeroScan::Blocks(
+                                        zero_block_size,
+                                    ),
                                 }
                             }
-                            common::copy_data::SparseMode::Never => unreachable!(),
+                            common::copy_data::SparsePolicy::Never => unreachable!(),
                         };
                         Ok((file, plan))
                     })
