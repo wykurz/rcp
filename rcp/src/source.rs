@@ -41,6 +41,14 @@ enum FileRead {
     Path,
 }
 
+enum SourcePayloadPlan {
+    Raw,
+    Sparse {
+        plan: remote::streams::SparseReadPlan,
+        zero_scan: remote::streams::SparseZeroScan,
+    },
+}
+
 #[instrument(skip(error_collector, control_send_stream, stream_pool, file_read, fatal))]
 #[allow(clippy::too_many_arguments)]
 async fn send_file_tcp(
@@ -94,7 +102,14 @@ async fn send_file_tcp(
                 .open_file_read(name)
                 .instrument(tracing::trace_span!("file_open"))
                 .await
-                .map(|(file, meta)| (file, meta.size(), remote::protocol::Metadata::from(&meta))),
+                .map(|(file, meta)| {
+                    (
+                        file,
+                        meta.size(),
+                        meta.blocks(),
+                        remote::protocol::Metadata::from(&meta),
+                    )
+                }),
             FileRead::Path => {
                 let src = src.to_owned();
                 common::safedir::run_metadata_probed_blocking(
@@ -113,7 +128,14 @@ async fn send_file_tcp(
                 )
                 .instrument(tracing::trace_span!("file_open"))
                 .await
-                .map(|(file, meta)| (file, meta.len(), remote::protocol::Metadata::from(&meta)))
+                .map(|(file, meta)| {
+                    (
+                        file,
+                        meta.len(),
+                        std::os::unix::fs::MetadataExt::blocks(&meta),
+                        remote::protocol::Metadata::from(&meta),
+                    )
+                })
             }
         };
         file_open.finish();
@@ -125,15 +147,83 @@ async fn send_file_tcp(
         // Folded into `open_result` so a failure takes the same accounted path as a failed open: the
         // header has not been sent, so the destination is still owed exactly one entry for this file.
         let open_result = match open_result {
-            Ok((file, size, meta)) if capture.file_acl => {
+            Ok((file, size, blocks, meta)) if capture.file_acl => {
                 common::safedir::read_acls_fd(file.as_fd(), common::Side::Source, false)
                     .await
-                    .map(|acls| (file, size, meta, Some(acls)))
+                    .map(|acls| (file, size, blocks, meta, Some(acls)))
             }
-            Ok((file, size, meta)) => Ok((file, size, meta, None)),
+            Ok((file, size, blocks, meta)) => Ok((file, size, blocks, meta, None)),
             Err(e) => Err(e),
         };
-        let (file, size, metadata, src_acls) = match open_result {
+        // probe sparse extents from the same held fd BEFORE emitting the File header so dense
+        // files pay zero extra syscalls under `auto`, Btrfs compressed files fall back to `Raw`,
+        // and genuine `SEEK_DATA`/`SEEK_HOLE` I/O errors take the pre-header `FileSkipped` path
+        // without corrupting the pooled data stream.
+        let sparse = settings.sparse;
+        let open_result = match open_result {
+            Ok((file, size, blocks, meta, src_acls)) => {
+                let should_probe = size > 0
+                    && match sparse {
+                        common::copy_data::SparseMode::Never => false,
+                        common::copy_data::SparseMode::Auto => {
+                            common::copy_data::is_likely_sparse(size, blocks)
+                        }
+                        common::copy_data::SparseMode::Always => true,
+                    };
+                if !should_probe {
+                    Ok((file, size, meta, src_acls, SourcePayloadPlan::Raw))
+                } else {
+                    common::safedir::run_fd_admitted_blocking_with(&file_guard, move || {
+                        let plan = match sparse {
+                            common::copy_data::SparseMode::Auto => {
+                                match common::copy_data::probe_initial_sparse_extent(&file, size)? {
+                                    common::copy_data::InitialSparseProbe::Dense => {
+                                        SourcePayloadPlan::Raw
+                                    }
+                                    common::copy_data::InitialSparseProbe::Sparse(None) => {
+                                        SourcePayloadPlan::Sparse {
+                                            plan: remote::streams::SparseReadPlan::HoleOnly,
+                                            zero_scan: remote::streams::SparseZeroScan::Disabled,
+                                        }
+                                    }
+                                    common::copy_data::InitialSparseProbe::Sparse(Some(
+                                        current,
+                                    )) => SourcePayloadPlan::Sparse {
+                                        plan: remote::streams::SparseReadPlan::Extents { current },
+                                        zero_scan: remote::streams::SparseZeroScan::Disabled,
+                                    },
+                                }
+                            }
+                            common::copy_data::SparseMode::Always => {
+                                let plan =
+                                    match common::copy_data::next_sparse_extent(&file, 0, size)? {
+                                        common::copy_data::SparseExtent::End => {
+                                            remote::streams::SparseReadPlan::HoleOnly
+                                        }
+                                        common::copy_data::SparseExtent::Data(current) => {
+                                            remote::streams::SparseReadPlan::Extents { current }
+                                        }
+                                        common::copy_data::SparseExtent::DenseRemainder => {
+                                            remote::streams::SparseReadPlan::Dense
+                                        }
+                                    };
+                                SourcePayloadPlan::Sparse {
+                                    plan,
+                                    zero_scan: remote::streams::SparseZeroScan::Blocks,
+                                }
+                            }
+                            common::copy_data::SparseMode::Never => unreachable!(),
+                        };
+                        Ok((file, plan))
+                    })
+                    .instrument(tracing::trace_span!("sparse_probe"))
+                    .await
+                    .map(|(file, plan)| (file, size, meta, src_acls, plan))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let (file, size, metadata, src_acls, payload_plan) = match open_result {
             Ok(f) => f,
             Err(e) => {
                 tracing::error!("Failed to read file {src:?} for sending: {e:#}");
@@ -175,6 +265,10 @@ async fn send_file_tcp(
             Some(acls) => metadata.with_acls(acls),
             None => metadata,
         };
+        let payload_mode = match &payload_plan {
+            SourcePayloadPlan::Raw => remote::protocol::FilePayloadMode::Raw,
+            SourcePayloadPlan::Sparse { .. } => remote::protocol::FilePayloadMode::SparseExtents,
+        };
         let buffer_size = remote::streams::file_buffer_size(size, settings.remote_copy_buffer_size);
         let file_header = remote::protocol::File {
             src: src.to_path_buf(),
@@ -182,31 +276,55 @@ async fn send_file_tcp(
             size,
             metadata,
             is_root,
+            payload_mode,
         };
         let send = common::timing_scope!(trace, "source.file.send");
         let send_result = async {
-            let bytes_sent = pooled_stream
-                .stream_mut()
-                .send_message_with_file(
-                    &file_header,
-                    file,
-                    size,
-                    settings.remote_copy_buffer_size,
-                    &file_guard,
-                )
-                .await?;
-            if bytes_sent != size {
-                let error = std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "source payload ended after {bytes_sent} bytes; header promised {size}"
-                    ),
-                );
-                return Err(error.into());
+            match payload_plan {
+                SourcePayloadPlan::Raw => {
+                    let bytes_sent = pooled_stream
+                        .stream_mut()
+                        .send_message_with_file(
+                            &file_header,
+                            file,
+                            size,
+                            settings.remote_copy_buffer_size,
+                            &file_guard,
+                        )
+                        .await?;
+                    if bytes_sent != size {
+                        let error = std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "source payload ended after {bytes_sent} bytes; header promised {size}"
+                            ),
+                        );
+                        return Err(error.into());
+                    }
+                }
+                SourcePayloadPlan::Sparse { plan, zero_scan } => {
+                    pooled_stream
+                        .stream_mut()
+                        .send_message_with_sparse_file(
+                            &file_header,
+                            file,
+                            size,
+                            settings.remote_copy_buffer_size,
+                            plan,
+                            zero_scan,
+                            &file_guard,
+                        )
+                        .await?;
+                }
             }
             anyhow::Ok(())
         }
-        .instrument(tracing::trace_span!("send_data", size, buffer_size))
+        .instrument(tracing::trace_span!(
+            "send_data",
+            size,
+            buffer_size,
+            payload_mode = ?payload_mode
+        ))
         .map_err(|error| {
             let error = error.context(format!("failed to send source file {src:?} to {dst:?}"));
             tracing::error!("Failed to send file content for {src:?}: {error:#}");
@@ -234,8 +352,8 @@ type PoolShutdownToken = tokio_util::sync::CancellationToken;
 ///
 /// The source accepts incoming TCP connections from the destination on its data port,
 /// wraps them as SendStreams, and provides them via a channel for file sending tasks.
-/// Connections are reused for multiple files - the `size` field in file headers delimits
-/// file boundaries within a connection.
+/// Connections are reused for multiple files - the `size` and `payload_mode` fields in file
+/// headers delimit file boundaries within a connection.
 struct AcceptingSendStreamPool {
     recv: async_channel::Receiver<remote::streams::BoxedSendStream>,
     return_tx: async_channel::Sender<remote::streams::BoxedSendStream>,

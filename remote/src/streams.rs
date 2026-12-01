@@ -1,17 +1,23 @@
 //! Framed streams between the two daemons, and the transfer of file payloads over them.
 //!
 //! A [`SendStream`] and a [`RecvStream`] carry length-delimited messages. A file travels as one
-//! such message, its header, followed by exactly as many raw bytes as the header's size says. A
-//! connection therefore carries many files one after another, and it stays usable only while both
-//! sides agree where the next header begins.
+//! such message, its header, followed by its payload in the encoding named by
+//! [`crate::protocol::FilePayloadMode`]: either [`crate::protocol::FilePayloadMode::Raw`] (exactly
+//! `size` raw bytes) or [`crate::protocol::FilePayloadMode::SparseExtents`] (a self-delimited
+//! sequence of 16-byte little-endian `(offset, len)` extent records followed by `len` raw bytes,
+//! terminated by `(0, 0)`). A connection therefore carries many files one after another, and it
+//! stays usable only while both sides agree where the next header begins.
 //!
 //! Each stream keeps one initialized buffer between files: the sender the buffer it reads a file
-//! into ([`SendStream::send_message_with_file`]), the receiver the scratch in which it collects a
-//! chunk before writing it ([`RecvStream::copy_exact_to_blocking_writer`]). A buffer is as large as
-//! the chunk of the file that needed it ([`file_buffer_size`]) and is kept only up to the stream's
-//! retention limit. A larger chunk gets storage of its own for that file. Keeping the buffer saves
-//! an allocation and its initialization per file. Under the allocator that static builds had before
-//! mimalloc, that was most of a daemon's CPU time for files of 1 MB.
+//! into ([`SendStream::send_message_with_file`] / [`SendStream::send_message_with_sparse_file`]),
+//! the receiver the scratch in which it collects a chunk before writing it
+//! ([`RecvStream::copy_exact_to_blocking_writer`] /
+//! [`RecvStream::copy_sparse_extents_to_blocking_file`]). A buffer is as large as the chunk of the
+//! file that needed it ([`file_buffer_size`]) and is kept only up to the stream's retention limit;
+//! all-hole sparse files allocate no payload buffer. A larger chunk gets storage of its own for
+//! that file. Keeping the buffer saves an allocation and its initialization per file. Under the
+//! allocator that static builds had before mimalloc, that was most of a daemon's CPU time for
+//! files of 1 MB.
 //!
 //! File I/O runs as blocking jobs that take the file and the buffer and hand both back, so there is
 //! one copy of the payload on each side and no buffering in between.
@@ -22,6 +28,115 @@ use futures::SinkExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tracing::instrument;
+
+/// Fixed byte length of each `(offset: u64, len: u64)` little-endian sparse extent header and of
+/// the `(0, 0)` end-of-payload terminator.
+pub const SPARSE_EXTENT_HEADER_LEN: usize = 16;
+
+/// Initial read plan for [`SendStream::send_message_with_sparse_file`], decided from the source
+/// descriptor before emitting the [`crate::protocol::File`] header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SparseReadPlan {
+    /// Entire `[0, size)` is a hole: emit no data extents, verify file length, and send `(0, 0)`.
+    HoleOnly,
+    /// Read `current` first and continue discovering subsequent extents via `SEEK_DATA`/`SEEK_HOLE`.
+    Extents { current: std::ops::Range<u64> },
+    /// `SEEK_DATA`/`SEEK_HOLE` is unavailable; read `[0, size)` sequentially.
+    Dense,
+}
+
+/// Whether [`SendStream::send_message_with_sparse_file`] scans read chunks for all-zero blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparseZeroScan {
+    /// Forward extents discovered by `SEEK_DATA`/`SEEK_HOLE` without scanning data bytes.
+    Disabled,
+    /// Scan read data in [`common::copy_data::SPARSE_ZERO_BLOCK_SIZE`] blocks and omit all-zero
+    /// runs (implements `--sparse=always`).
+    Blocks,
+}
+
+enum SparseReadState {
+    HoleOnly,
+    Extents {
+        current: std::ops::Range<u64>,
+        pos: u64,
+    },
+    Dense {
+        pos: u64,
+    },
+}
+
+enum SparseReadStep {
+    Chunk {
+        offset: u64,
+        len: usize,
+        next: Option<(std::fs::File, SparseReadState)>,
+    },
+    Done,
+}
+
+enum WireSparseExtent {
+    End,
+    Data { offset: u64, len: u64 },
+}
+
+async fn drop_on_blocking<T: Send + 'static>(admission: &throttle::OpenFileGuard, value: T) {
+    let _ = common::safedir::run_fd_admitted_blocking_with(admission, move || {
+        drop(value);
+        Ok(())
+    })
+    .await;
+}
+
+/// Write `first` followed immediately by `second`, coalescing into one vectored write when
+/// supported by the underlying writer.
+async fn write_all_pair<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    first: &[u8],
+    second: &[u8],
+) -> std::io::Result<()> {
+    let mut first_off = 0;
+    let mut second_off = 0;
+    while first_off < first.len() || second_off < second.len() {
+        let written = if first_off < first.len() && second_off < second.len() {
+            let bufs = [
+                std::io::IoSlice::new(&first[first_off..]),
+                std::io::IoSlice::new(&second[second_off..]),
+            ];
+            writer.write_vectored(&bufs).await?
+        } else if first_off < first.len() {
+            writer.write(&first[first_off..]).await?
+        } else {
+            writer.write(&second[second_off..]).await?
+        };
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        let first_rem = first.len() - first_off;
+        if written <= first_rem {
+            first_off += written;
+        } else {
+            first_off = first.len();
+            second_off += written - first_rem;
+        }
+    }
+    Ok(())
+}
+
+async fn write_sparse_extent<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    offset: u64,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    debug_assert!(!data.is_empty());
+    let mut header = [0u8; SPARSE_EXTENT_HEADER_LEN];
+    header[..8].copy_from_slice(&offset.to_le_bytes());
+    header[8..].copy_from_slice(&(data.len() as u64).to_le_bytes());
+    write_all_pair(writer, &header, data)
+        .await
+        .context("failed to write sparse extent")?;
+    Ok(())
+}
 
 /// Bound a transfer chunk by configuration, snapshot length, and representable byte lengths.
 pub fn file_buffer_size(size: u64, configured: usize) -> usize {
@@ -228,6 +343,294 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
             self.payload_buffer = buffer;
         }
         Ok(sent)
+    }
+
+    /// Send a header followed by a [`crate::protocol::FilePayloadMode::SparseExtents`] payload from
+    /// an owned source descriptor.
+    ///
+    /// Extents are read in chunks bounded by `configured` on admitted blocking threads, emitting
+    /// `(offset, len)` records only for data chunks (and omitting all-zero blocks when `zero_scan`
+    /// is [`SparseZeroScan::Blocks`]). Before writing the `(0, 0)` terminator, the sender confirms
+    /// the source was not truncated below `size` (including across trailing holes). All-hole files
+    /// allocate no payload buffer. On error, the source descriptor is dropped on an admitted
+    /// blocking thread. The caller must discard the stream on failure or cancellation.
+    #[instrument(level = "trace", skip(self, obj, file, admission))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_message_with_sparse_file<T: serde::Serialize>(
+        &mut self,
+        obj: &T,
+        mut file: std::fs::File,
+        size: u64,
+        configured: usize,
+        plan: SparseReadPlan,
+        zero_scan: SparseZeroScan,
+        admission: &throttle::OpenFileGuard,
+    ) -> anyhow::Result<()> {
+        if size != 0
+            && let SparseReadPlan::Extents { current } = &plan
+            && (current.start >= current.end || current.end > size)
+        {
+            drop_on_blocking(admission, file).await;
+            anyhow::bail!("invalid initial sparse extent {current:?} for declared size {size}");
+        }
+        if let Err(err) = self
+            .send_batch_message(obj)
+            .await
+            .context("failed to send source header")
+        {
+            drop_on_blocking(admission, file).await;
+            return Err(err);
+        }
+        let max_chunk = file_buffer_size(size, configured);
+        let mut buffer = Vec::new();
+        let mut state = if size == 0 {
+            SparseReadState::HoleOnly
+        } else {
+            match plan {
+                SparseReadPlan::HoleOnly => SparseReadState::HoleOnly,
+                SparseReadPlan::Extents { current } => {
+                    let pos = current.start;
+                    SparseReadState::Extents { current, pos }
+                }
+                SparseReadPlan::Dense => SparseReadState::Dense { pos: 0 },
+            }
+        };
+        loop {
+            let wanted = match &state {
+                SparseReadState::HoleOnly => 0,
+                SparseReadState::Extents { current, pos } => {
+                    file_buffer_size(current.end - *pos, max_chunk)
+                }
+                SparseReadState::Dense { pos } => file_buffer_size(size - *pos, max_chunk),
+            };
+            if wanted > buffer.len() {
+                if wanted <= self.payload_buffer_retention_limit
+                    && self.payload_buffer.len() >= wanted
+                {
+                    buffer = std::mem::take(&mut self.payload_buffer);
+                } else if wanted <= self.payload_buffer_retention_limit {
+                    // release smaller buffers before replacing so two never coexist
+                    drop(buffer);
+                    self.payload_buffer = Vec::new();
+                    buffer = vec![0; wanted];
+                } else {
+                    if !buffer.is_empty()
+                        && buffer.capacity() <= self.payload_buffer_retention_limit
+                        && buffer.len() > self.payload_buffer.len()
+                    {
+                        self.payload_buffer = buffer;
+                    } else {
+                        drop(buffer);
+                    }
+                    buffer = vec![0; wanted];
+                }
+            }
+            let (step_result, returned_buffer) =
+                common::safedir::run_fd_admitted_blocking_with(admission, move || {
+                    let result = match state {
+                        SparseReadState::HoleOnly => {
+                            let end_result = common::copy_data::seek_end(&file);
+                            drop(file);
+                            match end_result {
+                                Ok(end) if end < size => Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "source payload truncated to {end} bytes; header promised {size}"
+                                    ),
+                                )),
+                                Ok(_) => Ok(SparseReadStep::Done),
+                                Err(err) => Err(err),
+                            }
+                        }
+                        SparseReadState::Extents { current, pos } => {
+                            match common::copy_data::read_at_retry(&file, &mut buffer[..wanted], pos)
+                            {
+                                Ok(0) => {
+                                    drop(file);
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        format!(
+                                            "source payload ended at offset {pos}; header promised {size}"
+                                        ),
+                                    ))
+                                }
+                                Ok(n) => {
+                                    let next_pos = pos + n as u64;
+                                    if next_pos == size {
+                                        drop(file);
+                                        Ok(SparseReadStep::Chunk {
+                                            offset: pos,
+                                            len: n,
+                                            next: None,
+                                        })
+                                    } else if next_pos < current.end {
+                                        Ok(SparseReadStep::Chunk {
+                                            offset: pos,
+                                            len: n,
+                                            next: Some((
+                                                file,
+                                                SparseReadState::Extents {
+                                                    current,
+                                                    pos: next_pos,
+                                                },
+                                            )),
+                                        })
+                                    } else {
+                                        match common::copy_data::next_sparse_extent(
+                                            &file, next_pos, size,
+                                        ) {
+                                            Ok(common::copy_data::SparseExtent::Data(next_range)) => {
+                                                let next_start = next_range.start;
+                                                Ok(SparseReadStep::Chunk {
+                                                    offset: pos,
+                                                    len: n,
+                                                    next: Some((
+                                                        file,
+                                                        SparseReadState::Extents {
+                                                            current: next_range,
+                                                            pos: next_start,
+                                                        },
+                                                    )),
+                                                })
+                                            }
+                                            Ok(common::copy_data::SparseExtent::DenseRemainder) => {
+                                                Ok(SparseReadStep::Chunk {
+                                                    offset: pos,
+                                                    len: n,
+                                                    next: Some((
+                                                        file,
+                                                        SparseReadState::Dense { pos: next_pos },
+                                                    )),
+                                                })
+                                            }
+                                            Ok(common::copy_data::SparseExtent::End) => {
+                                                let end_result =
+                                                    common::copy_data::seek_end(&file);
+                                                drop(file);
+                                                match end_result {
+                                                    Ok(end) if end < size => Err(std::io::Error::new(
+                                                        std::io::ErrorKind::UnexpectedEof,
+                                                        format!(
+                                                            "source payload truncated to {end} bytes; header promised {size}"
+                                                        ),
+                                                    )),
+                                                    Ok(_) => Ok(SparseReadStep::Chunk {
+                                                        offset: pos,
+                                                        len: n,
+                                                        next: None,
+                                                    }),
+                                                    Err(err) => Err(err),
+                                                }
+                                            }
+                                            Err(err) => {
+                                                drop(file);
+                                                Err(err)
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    drop(file);
+                                    Err(err)
+                                }
+                            }
+                        }
+                        SparseReadState::Dense { pos } => {
+                            match common::copy_data::read_at_retry(&file, &mut buffer[..wanted], pos)
+                            {
+                                Ok(0) => {
+                                    drop(file);
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        format!(
+                                            "source payload ended at offset {pos}; header promised {size}"
+                                        ),
+                                    ))
+                                }
+                                Ok(n) => {
+                                    let next_pos = pos + n as u64;
+                                    let next = if next_pos == size {
+                                        drop(file);
+                                        None
+                                    } else {
+                                        Some((file, SparseReadState::Dense { pos: next_pos }))
+                                    };
+                                    Ok(SparseReadStep::Chunk {
+                                        offset: pos,
+                                        len: n,
+                                        next,
+                                    })
+                                }
+                                Err(err) => {
+                                    drop(file);
+                                    Err(err)
+                                }
+                            }
+                        }
+                    };
+                    Ok((result, buffer))
+                })
+                .await
+                .context("failed to read sparse source payload")?;
+            buffer = returned_buffer;
+            match step_result.context("failed to read sparse source payload")? {
+                SparseReadStep::Done => break,
+                SparseReadStep::Chunk { offset, len, next } => {
+                    let write_result = match zero_scan {
+                        SparseZeroScan::Disabled => {
+                            write_sparse_extent(self.framed.get_mut(), offset, &buffer[..len]).await
+                        }
+                        SparseZeroScan::Blocks => {
+                            let mut res = Ok(());
+                            for (run_offset, run_bytes) in
+                                common::copy_data::split_nonzero_runs(offset, &buffer[..len])
+                            {
+                                if let Err(err) = write_sparse_extent(
+                                    self.framed.get_mut(),
+                                    run_offset,
+                                    run_bytes,
+                                )
+                                .await
+                                {
+                                    res = Err(err);
+                                    break;
+                                }
+                            }
+                            res
+                        }
+                    };
+                    if let Err(err) = write_result {
+                        if let Some((next_file, _)) = next {
+                            drop_on_blocking(admission, next_file).await;
+                        }
+                        return Err(err);
+                    }
+                    let Some((next_file, next_state)) = next else {
+                        break;
+                    };
+                    file = next_file;
+                    state = next_state;
+                }
+            }
+        }
+        let terminator = [0u8; SPARSE_EXTENT_HEADER_LEN];
+        self.framed
+            .get_mut()
+            .write_all(&terminator)
+            .await
+            .context("failed to write sparse extent terminator")?;
+        self.framed
+            .get_mut()
+            .flush()
+            .await
+            .context("failed to flush sparse source payload")?;
+        if !buffer.is_empty()
+            && buffer.capacity() <= self.payload_buffer_retention_limit
+            && buffer.len() >= self.payload_buffer.len()
+        {
+            self.payload_buffer = buffer;
+        }
+        Ok(())
     }
 
     pub async fn close(&mut self) -> anyhow::Result<()> {
@@ -525,6 +928,183 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
         Ok(writer)
     }
 
+    async fn read_exact_bytes(&mut self, dst: &mut [u8]) -> std::io::Result<()> {
+        let read_buffer = self.framed.read_buffer_mut();
+        let mut filled = read_buffer.len().min(dst.len());
+        dst[..filled].copy_from_slice(&read_buffer[..filled]);
+        read_buffer.advance(filled);
+        while filled < dst.len() {
+            let count = self.framed.get_mut().read(&mut dst[filled..]).await?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "unexpected EOF: expected {} bytes, got {}",
+                        dst.len(),
+                        filled
+                    ),
+                ));
+            }
+            filled += count;
+        }
+        Ok(())
+    }
+
+    async fn recv_sparse_extent_header(
+        &mut self,
+        prev_end: u64,
+        logical_size: u64,
+    ) -> anyhow::Result<WireSparseExtent> {
+        let mut header = [0u8; SPARSE_EXTENT_HEADER_LEN];
+        self.read_exact_bytes(&mut header)
+            .await
+            .context("failed to read sparse extent header")?;
+        let offset = u64::from_le_bytes(header[..8].try_into().expect("8-byte offset"));
+        let len = u64::from_le_bytes(header[8..].try_into().expect("8-byte length"));
+        if offset == 0 && len == 0 {
+            return Ok(WireSparseExtent::End);
+        }
+        if len == 0 {
+            anyhow::bail!("malformed sparse extent: zero length at non-zero offset {offset}");
+        }
+        if offset < prev_end {
+            anyhow::bail!(
+                "malformed sparse extent: offset {offset} overlaps previous end {prev_end}"
+            );
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            anyhow::anyhow!("malformed sparse extent: offset {offset} + len {len} overflows u64")
+        })?;
+        if end > logical_size {
+            anyhow::bail!(
+                "malformed sparse extent: extent [{offset}, {end}) exceeds declared size {logical_size}"
+            );
+        }
+        Ok(WireSparseExtent::Data { offset, len })
+    }
+
+    /// Receive a [`crate::protocol::FilePayloadMode::SparseExtents`] payload into an owned blocking
+    /// destination file using positioned writes, finishing with `ftruncate` to `logical_size` when
+    /// the file ends in a hole.
+    ///
+    /// Extents must be strictly non-empty, monotonically non-overlapping, and contained within
+    /// `logical_size`. All-hole files allocate no scratch buffer. On any mid-stream read,
+    /// validation, or write failure, the file descriptor is dropped on an admitted blocking thread
+    /// and the error does not carry [`PayloadConsumedOnWriteError`] (stream must be discarded).
+    /// Only an ordinary post-terminator `ftruncate` failure carries [`PayloadConsumedOnWriteError`],
+    /// leaving the stream at a clean frame boundary for the next file.
+    #[instrument(level = "trace", skip(self, file, admission))]
+    pub async fn copy_sparse_extents_to_blocking_file(
+        &mut self,
+        mut file: std::fs::File,
+        logical_size: u64,
+        buffer_size: usize,
+        admission: &throttle::OpenFileGuard,
+    ) -> anyhow::Result<std::fs::File> {
+        let max_chunk = file_buffer_size(logical_size, buffer_size);
+        let mut scratch: Box<[u8]> = Box::default();
+        let mut prev_end: u64 = 0;
+        loop {
+            let extent = match self.recv_sparse_extent_header(prev_end, logical_size).await {
+                Ok(extent) => extent,
+                Err(err) => {
+                    drop_on_blocking(admission, file).await;
+                    return Err(err);
+                }
+            };
+            let WireSparseExtent::Data { offset, len } = extent else {
+                break;
+            };
+            prev_end = offset + len;
+            let mut remaining = len;
+            let mut write_offset = offset;
+            while remaining > 0 {
+                let wanted = remaining.min(max_chunk as u64) as usize;
+                if scratch.len() < wanted {
+                    if wanted <= self.copy_buffer_retention_limit
+                        && self.copy_buffer.len() >= wanted
+                    {
+                        scratch = std::mem::take(&mut self.copy_buffer);
+                    } else if wanted <= self.copy_buffer_retention_limit {
+                        // release smaller buffers before replacing so two never coexist
+                        drop(scratch);
+                        self.copy_buffer = Box::default();
+                        scratch = vec![0; wanted].into_boxed_slice();
+                    } else {
+                        if !scratch.is_empty()
+                            && scratch.len() <= self.copy_buffer_retention_limit
+                            && scratch.len() > self.copy_buffer.len()
+                        {
+                            self.copy_buffer = scratch;
+                        } else {
+                            drop(scratch);
+                        }
+                        scratch = vec![0; wanted].into_boxed_slice();
+                    }
+                }
+                if let Err(err) = self.read_exact_bytes(&mut scratch[..wanted]).await {
+                    drop_on_blocking(admission, file).await;
+                    return Err(err).context("failed to read sparse extent payload");
+                }
+                let (write_result, returned_scratch) =
+                    common::safedir::run_fd_admitted_blocking_with(admission, move || {
+                        let result = common::copy_data::write_all_at(
+                            &file,
+                            write_offset,
+                            &scratch[..wanted],
+                        )
+                        .map(|()| file);
+                        Ok((result, scratch))
+                    })
+                    .await
+                    .context("failed to write sparse destination payload")?;
+                scratch = returned_scratch;
+                // the (0, 0) terminator has not been read yet, so any write error leaves
+                // unconsumed bytes on the wire and corrupts stream framing
+                file = write_result.context("failed to write sparse destination payload")?;
+                write_offset += wanted as u64;
+                remaining -= wanted as u64;
+            }
+        }
+        if prev_end != logical_size {
+            let truncate_result =
+                common::safedir::run_fd_admitted_blocking_with(admission, move || {
+                    let result = common::copy_data::set_len_fd(&file, logical_size).map(|()| file);
+                    Ok(result)
+                })
+                .await
+                .context("failed to set sparse destination file length")?;
+            // the (0, 0) terminator was already consumed, so an ordinary ftruncate error leaves
+            // the stream at a clean boundary for the next file header
+            file = truncate_result.context(PayloadConsumedOnWriteError)?;
+        }
+        if !scratch.is_empty()
+            && scratch.len() <= self.copy_buffer_retention_limit
+            && scratch.len() >= self.copy_buffer.len()
+        {
+            self.copy_buffer = scratch;
+        }
+        Ok(file)
+    }
+
+    /// Consume and discard a [`crate::protocol::FilePayloadMode::SparseExtents`] payload up to its
+    /// `(0, 0)` terminator, validating extent framing along the way.
+    #[instrument(level = "trace", skip(self))]
+    pub async fn drain_sparse_extents(&mut self, logical_size: u64) -> anyhow::Result<()> {
+        let mut prev_end: u64 = 0;
+        let mut sink = tokio::io::sink();
+        loop {
+            let WireSparseExtent::Data { offset, len } = self
+                .recv_sparse_extent_header(prev_end, logical_size)
+                .await?
+            else {
+                return Ok(());
+            };
+            prev_end = offset + len;
+            self.copy_exact_to_buffered(&mut sink, len, 8192).await?;
+        }
+    }
+
     pub async fn close(&mut self) {
         // for TCP, we just let the stream drop - no special cleanup needed
     }
@@ -541,3 +1121,6 @@ mod file_copy_tests;
 
 #[cfg(test)]
 mod owned_source_tests;
+
+#[cfg(test)]
+mod sparse_tests;

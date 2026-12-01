@@ -355,10 +355,11 @@ operation is unsupported, it falls back automatically to the userspace read/writ
 
 `--reflink=never` bypasses `copy_file_range` and goes directly to that userspace path. This is
 useful for benchmarks that must exclude all `copy_file_range` acceleration, including non-reflink
-kernel copies and NFS offload. The fallback preserves sparse regions by walking
-`SEEK_DATA`/`SEEK_HOLE` when the filesystem supports them, and otherwise performs a dense read/write
-copy. Thus `never` still may produce a sparse destination: the option controls the data path, not
-physical disk usage, and reported bytes are logical file bytes rather than allocated disk bytes.
+kernel copies and NFS offload. By default (`--sparse=auto`, and always in `rlink --update`), the
+fallback preserves sparse regions by walking `SEEK_DATA`/`SEEK_HOLE` when the filesystem supports
+them, and otherwise performs a dense read/write copy. Thus `--reflink=never` still may produce a
+sparse destination: `--reflink` controls the data path, not physical disk usage, and reported bytes
+are logical file bytes rather than allocated disk bytes.
 
 Copies between different filesystems usually take the userspace path as well: current kernels allow
 `copy_file_range` across filesystems only where a filesystem implements that itself, as NFS does.
@@ -380,6 +381,23 @@ It can be revisited when a concrete requirement exists.
 
 Remote transfers already stream file bytes between `rcpd` processes, so `auto` and `never` have the
 same effect for remote copies. The option does not change the remote wire protocol.
+
+### Sparse files (`--sparse`)
+
+`--sparse=auto|always|never` controls sparse hole detection and preservation in `rcp`, for both
+remote and local userspace copies, and defaults to `auto`:
+
+- **`auto` (default)**: Preserves holes detected in sparse source files (without sending hole bytes
+  over the network) while transferring dense files normally.
+- **`always`**: Preserves kernel holes and also scans data in 4 KiB blocks so runs of allocated
+  zeros become holes on the destination (matching GNU `cp --sparse=always`), even on filesystems
+  without `SEEK_DATA`/`SEEK_HOLE` support.
+- **`never`**: Transfers and writes files densely without skipping holes.
+
+For local copies with the default `--reflink=auto`, in-kernel `copy_file_range` (including reflinks)
+still takes precedence when supported by the filesystem; pass `--reflink=never` alongside
+`--sparse=always` or `--sparse=never` to force userspace sparse handling locally. Reported
+`bytes_copied` counters always measure logical file size rather than allocated disk blocks.
 
 ### Local copy scheduling (`--local-copy-handoff`)
 

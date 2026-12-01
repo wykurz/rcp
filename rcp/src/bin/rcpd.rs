@@ -83,6 +83,16 @@ struct Args {
     #[arg(short = 'L', long, help_heading = "Copy options")]
     dereference: bool,
 
+    /// Control detection and preservation of sparse file holes
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "WHEN",
+        help_heading = "Copy options"
+    )]
+    sparse: common::copy_data::SparseMode,
+
     /// Mirror of master's --require-toctou-safe flag
     ///
     /// Arms strict operand resolution on this rcpd instance: the operand
@@ -361,6 +371,7 @@ impl Args {
     ) -> common::copy::Settings {
         common::copy::Settings {
             reflink: Default::default(),
+            sparse: self.sparse,
             local_copy_handoff: Default::default(),
             local_copy_buffer_retention_limit: Default::default(),
             dereference: self.dereference,

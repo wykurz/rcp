@@ -954,6 +954,7 @@ mod cmp_tests {
             &test_path.join("bar"),
             &copy::Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,

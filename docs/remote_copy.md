@@ -627,6 +627,7 @@ CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu ./scripts/cargo-host.sh build --rele
 | `--max-files-in-flight=LIMIT`               | Positive `N` or `unlimited`; automatic `F = max(source CPUs, 4)`                                  |
 | `--max-connections=N`                       | Maximum concurrent data connections (default: 100)                                                |
 | `--pending-writes-multiplier=N`             | Pending-task capacity multiplier (default: 4)                                                     |
+| `--sparse=WHEN`                             | Sparse hole policy: `auto` (default), `always` (also punch zero blocks), or `never` (dense)       |
 | `--network-profile=PROFILE`                 | Buffer sizing: `datacenter` (default, 16 MiB) or `internet` (2 MiB)                               |
 | `--remote-copy-buffer-size=SIZE`            | Maximum transfer buffer/file I/O request size (default: the profile's buffer size)                |
 | `--remote-copy-buffer-retention-limit=SIZE` | Buffer each side keeps per connection between files (default: profile buffer size; zero disables) |

@@ -119,6 +119,8 @@ impl std::fmt::Display for LocalCopyHandoff {
 pub struct Settings {
     /// Reflink policy for local file data copies.
     pub reflink: crate::copy_data::ReflinkMode,
+    /// Sparse hole detection and preservation policy for local userspace and remote file copies.
+    pub sparse: crate::copy_data::SparseMode,
     /// Scheduling policy for local regular-file creation and data copying.
     pub local_copy_handoff: LocalCopyHandoff,
     /// The largest read/write buffer a copying thread keeps between local files; defaults to
@@ -1757,6 +1759,7 @@ fn copy_file_payload(
     destination: std::fs::File,
     len: u64,
     reflink: crate::copy_data::ReflinkMode,
+    sparse: crate::copy_data::SparseMode,
     retention: crate::copy_data::BufferRetentionLimit,
     #[cfg(test)] data_gate_path: &std::path::Path,
 ) -> FileDataOutput {
@@ -1768,7 +1771,7 @@ fn copy_file_payload(
             destination.as_fd().as_raw_fd(),
         )
     };
-    let result = match copy_file_data(&source, &destination, len, reflink, retention) {
+    let result = match copy_file_data(&source, &destination, len, reflink, sparse, retention) {
         Ok(copied) => Ok((copied, destination)),
         Err(err) => {
             // close the failed destination on the blocking thread so NFS/FUSE close(2) cannot
@@ -1849,6 +1852,7 @@ async fn copy_current_regular(
         settings.local_copy_handoff == LocalCopyHandoff::Fresh && matches!(&plan, FilePlan::Vacant);
     let len = src_meta.size();
     let reflink = settings.reflink;
+    let sparse = settings.sparse;
     let retention = settings.local_copy_buffer_retention_limit;
     #[cfg(test)]
     let data_gate_path = dst_path.to_path_buf();
@@ -1876,6 +1880,7 @@ async fn copy_current_regular(
                     destination,
                     len,
                     reflink,
+                    sparse,
                     retention,
                     #[cfg(test)]
                     &data_gate_path,
@@ -1974,6 +1979,7 @@ async fn copy_current_regular(
                     dst_file,
                     len,
                     reflink,
+                    sparse,
                     retention,
                     #[cfg(test)]
                     &data_gate_path,
@@ -2861,6 +2867,7 @@ mod copy_tests {
     fn settings_with_delete(delete: Option<DeleteSettings>) -> Settings {
         Settings {
             reflink: Default::default(),
+            sparse: Default::default(),
             local_copy_handoff: Default::default(),
             local_copy_buffer_retention_limit: Default::default(),
             dereference: false,
@@ -4416,6 +4423,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4470,6 +4478,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4555,6 +4564,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4628,6 +4638,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4681,6 +4692,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true, // <- important!
@@ -4782,6 +4794,7 @@ mod copy_tests {
             &["-r"],
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4814,6 +4827,7 @@ mod copy_tests {
             &["-r", "-p"],
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4846,6 +4860,7 @@ mod copy_tests {
             &["-r", "-L"],
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true,
@@ -4878,6 +4893,7 @@ mod copy_tests {
             &["-r", "-p", "-L"],
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true,
@@ -4912,6 +4928,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -4989,6 +5006,7 @@ mod copy_tests {
             output_path,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -5078,6 +5096,7 @@ mod copy_tests {
             output_path,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -5166,6 +5185,7 @@ mod copy_tests {
             output_path,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -5257,6 +5277,7 @@ mod copy_tests {
             output_path,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -5309,6 +5330,7 @@ mod copy_tests {
             &test_path.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -5361,6 +5383,7 @@ mod copy_tests {
             output_path,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -5435,6 +5458,7 @@ mod copy_tests {
             &test_path.join("dst_with_deref"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true, // <- important!
@@ -5511,6 +5535,7 @@ mod copy_tests {
             &test_path.join("copied_dir"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true, // <- important!
@@ -5580,6 +5605,7 @@ mod copy_tests {
             &test_path.join("copied_file1.txt"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true, // <- important!
@@ -5605,6 +5631,7 @@ mod copy_tests {
             &test_path.join("copied_file2.txt"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true,
@@ -5662,6 +5689,7 @@ mod copy_tests {
             &tmp_dir.join("bar"),
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: true, // <- important!
@@ -5724,6 +5752,7 @@ mod copy_tests {
                 &tmp_dir.join("dest.txt"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -5772,6 +5801,7 @@ mod copy_tests {
                 &tmp_dir.join("dest"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -5826,6 +5856,7 @@ mod copy_tests {
                 &readonly_parent.join("copy"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -5881,6 +5912,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6027,6 +6059,7 @@ mod copy_tests {
             &dst_dir,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -6092,6 +6125,7 @@ mod copy_tests {
             &dst_dir,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -6157,6 +6191,7 @@ mod copy_tests {
             &dst_dir,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -6218,6 +6253,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6320,6 +6356,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6384,6 +6421,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6425,6 +6463,7 @@ mod copy_tests {
                 &test_path.join("dst.txt"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6472,6 +6511,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6854,6 +6894,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6905,6 +6946,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -6967,6 +7009,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7030,6 +7073,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7099,6 +7143,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7165,6 +7210,7 @@ mod copy_tests {
                 &test_path.join("dst"),
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7231,6 +7277,7 @@ mod copy_tests {
                 &dst_path,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7299,6 +7346,7 @@ mod copy_tests {
                 &dst_path,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7350,6 +7398,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7399,6 +7448,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7453,6 +7503,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7526,6 +7577,7 @@ mod copy_tests {
                 &sealed,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7584,6 +7636,7 @@ mod copy_tests {
                 &dst_path,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -7637,6 +7690,7 @@ mod copy_tests {
                 &dst_path,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -8086,6 +8140,7 @@ mod copy_tests {
                         &dst,
                         &Settings {
                             reflink: Default::default(),
+                            sparse: Default::default(),
                             local_copy_handoff: Default::default(),
                             local_copy_buffer_retention_limit: Default::default(),
                             dereference: false,
@@ -8152,6 +8207,7 @@ mod copy_tests {
                         &dst,
                         &Settings {
                             reflink: Default::default(),
+                            sparse: Default::default(),
                             local_copy_handoff: Default::default(),
                             local_copy_buffer_retention_limit: Default::default(),
                             dereference: false,
@@ -8231,6 +8287,7 @@ mod copy_tests {
                         &dst,
                         &Settings {
                             reflink: Default::default(),
+                            sparse: Default::default(),
                             local_copy_handoff: Default::default(),
                             local_copy_buffer_retention_limit: Default::default(),
                             dereference: false,
@@ -8287,6 +8344,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -8333,6 +8391,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -8375,6 +8434,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -8418,6 +8478,7 @@ mod copy_tests {
                 &dst,
                 &Settings {
                     reflink: Default::default(),
+                    sparse: Default::default(),
                     local_copy_handoff: Default::default(),
                     local_copy_buffer_retention_limit: Default::default(),
                     dereference: false,
@@ -8668,6 +8729,7 @@ mod copy_tests {
             &dst_file,
             &Settings {
                 reflink: Default::default(),
+                sparse: Default::default(),
                 local_copy_handoff: Default::default(),
                 local_copy_buffer_retention_limit: Default::default(),
                 dereference: false,
@@ -9108,6 +9170,7 @@ mod copy_tests {
     fn toctou_settings() -> Settings {
         Settings {
             reflink: Default::default(),
+            sparse: Default::default(),
             local_copy_handoff: Default::default(),
             local_copy_buffer_retention_limit: Default::default(),
             dereference: false,

@@ -233,7 +233,7 @@ holds for every data connection of the session.
    source addresses.
 6. Destination rcpd connects to source's control port.
 7. Destination opens a pool of connections to source's data port; files are streamed over these
-   pooled connections (the `size` field in each header delimits file boundaries).
+   pooled connections (the `size` and `payload_mode` fields in each header delimit file boundaries).
 
 ### 1.4 Security Model
 
@@ -478,15 +478,27 @@ so a source waiting on Ready or admission wakes.
 
 **`File`** (Source → Destination, on data connections)
 
-- **Purpose**: File header followed by raw file data
-- **Fields**: `src`, `dst`, `size`, `metadata`, `is_root`
-- **Format**: Length-delimited serialized header, then raw bytes (exactly `size` bytes)
-- **Connection model**: Connections are pooled and reused for multiple files. The `size` field
-  delimits file boundaries within a connection. Destination reads headers in a loop until EOF.
+- **Purpose**: File header followed by the file's payload bytes
+- **Fields**: `src`, `dst`, `size`, `metadata`, `is_root`, `payload_mode`
+- **Payload modes (`FilePayloadMode`)**:
+  - `Raw`: Exactly `size` contiguous raw payload bytes follow the header.
+  - `SparseExtents`: A self-delimited sequence of extent records, each a 16-byte little-endian
+    `(offset: u64, len: u64)` header followed by `len` raw payload bytes, terminated by a 16-byte
+    all-zero `(0, 0)` record. Every non-terminator record must satisfy `len > 0`,
+    `offset >= prev_end` (monotonically non-decreasing, non-overlapping), and
+    `offset + len <= size`. Unsent gaps remain holes, and the destination sets the file's logical
+    length to `size` after consuming `(0, 0)`.
+- **Connection model**: Connections are pooled and reused for multiple files. The header's `size`
+  and `payload_mode` delimit each file's payload within a connection. Destination reads headers in a
+  loop until EOF.
 
-Remote file data is always streamed as bytes between `rcpd` processes. Consequently,
-`--reflink=auto` and `--reflink=never` have the same remote behavior, and the option adds no field
-or other change to the wire protocol.
+`--sparse=auto|always|never` is propagated to `rcpd` via its spawn arguments and governs whether the
+source emits `Raw` or `SparseExtents` (and whether all-zero blocks are omitted under `always`).
+Remote `bytes_copied` accounting continues to report the logical `size`.
+
+Remote file data is always streamed between `rcpd` processes. Consequently, `--reflink=auto` and
+`--reflink=never` have the same remote behavior, and the option adds no field or other change to the
+wire protocol.
 
 ### 2.5 Entry Metadata and POSIX ACLs
 
@@ -828,8 +840,8 @@ teardown never replaces a known cause.
 - **Model**: Destination opens pool of connections to source's data port; source accepts and sends
   multiple files per connection
 - **Lifetime**: Entire copy operation (reused for multiple files)
-- **Usage**: Length-prefixed file headers + raw data (size from header determines bytes to read per
-  file)
+- **Usage**: Length-prefixed file headers + file payload (`Raw` `size` bytes or self-delimited
+  `SparseExtents` records)
 - **Pool size**: Effective streams are `min(--max-files-in-flight, --max-connections)`.
   `--max-connections` remains a separately configurable ceiling with a default of 100.
 
@@ -935,14 +947,17 @@ Data connections are pooled for efficiency:
 - Destination opens connections to source's data port up to pool size
 - Source accepts connections into a shared pool of available send streams; each file-send task
   borrows the next free connection and returns it for reuse (RAII)
-- `size` field in headers delimits file boundaries within a connection
+- `size` and `payload_mode` in headers delimit file boundaries within a connection
 - Avoids connection creation overhead per file
 
-A file's bytes are delimited by the size in its header and by nothing else. The source sends exactly
-that many bytes of the file it opened: growth beyond the size is ignored, and a file that ends
-before it fails the transfer (§7.6). A connection is reused for the next file only after one file
-was sent completely. The size is a snapshot of the opened file, not a consistent snapshot of its
-contents.
+A file's wire boundary is determined solely by its header (`size` raw bytes for `Raw`, or validated
+extent records through the `(0, 0)` terminator for `SparseExtents`). For `Raw`, the source sends
+exactly `size` bytes of the file it opened: growth beyond `size` is ignored, and a file that ends
+early fails the transfer (§7.6). For `SparseExtents`, the source sends only non-hole extents within
+`[0, size)` and verifies that the file was not truncated below `size` (including across trailing
+holes) before writing the `(0, 0)` terminator; truncation aborts the send without emitting `(0, 0)`.
+A connection is reused for the next file only after one file was sent completely. The size is a
+snapshot of the opened file, not a consistent snapshot of its contents.
 
 Each side reads and writes a file in chunks of at most `--remote-copy-buffer-size` and keeps one
 buffer per connection between files, up to `--remote-copy-buffer-retention-limit`. Both bound memory
@@ -952,8 +967,8 @@ defaults and what they cost in memory.
 **Connection lifecycle:**
 
 1. Destination opens N connections to source's data port
-2. Each connection handles multiple files (loop reading headers + data)
-3. Source sends file header (length-prefixed) + raw data (`size` bytes)
+2. Each connection handles multiple files (loop reading headers + payloads)
+3. Source sends file header (length-prefixed) + payload (`Raw` or `SparseExtents`)
 4. After all files sent, source closes connections (destination sees EOF)
 
 **Trade-offs:**
@@ -967,20 +982,21 @@ defaults and what they cost in memory.
 When processing a file fails, the destination must determine if the connection can continue
 receiving more files:
 
-| State            | Cause                                                                                                 | Recovery                                               |
-| ---------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| **NeedsDrain**   | Error before reading data (e.g., can't create file)                                                   | Drain `size` bytes, continue with next file            |
-| **DataConsumed** | Ordinary final-chunk write error after consuming all payload, metadata failure, or `close(2)` failure | Next frame intact; collect the file error and continue |
-| **Corrupted**    | Incomplete payload, read error, nonfinal write error, or blocking-worker failure                      | Discard the stream and abort the session               |
+| State            | Cause                                                                                                                                | Recovery                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| **NeedsDrain**   | Error before reading data (e.g., can't create file)                                                                                  | Drain payload (`size` bytes or sparse extents to `(0, 0)`), continue |
+| **DataConsumed** | Ordinary final-chunk write or post-terminator `ftruncate` error after consuming all payload, metadata failure, or `close(2)` failure | Next frame intact; collect the file error and continue               |
+| **Corrupted**    | Incomplete payload, malformed sparse extent, read error, nonfinal/pre-terminator write error, or blocking-worker failure             | Discard the stream and abort the session                             |
 
-**After the payload.** A file whose last write fails has still consumed its whole payload
-(`DataConsumed`): the file fails, gets no metadata and is not counted as copied, and what was
-written of it stays in its private creation mode. A metadata-only failure whose descriptor still
-closes cleanly is `DataConsumed` as well, and its bytes stay counted. A `close(2)` failure (whether
-alone or paired with a metadata failure) is `DataConsumed` and is **not** counted as copied, because
-network or FUSE filesystems can deliver delayed writeback failures (`ENOSPC`, `EDQUOT`, `EIO`) only
-at `close(2)`. A completed file means that the kernel accepted the writes and closed the descriptor
-cleanly. It does not mean that they are durable: there is no `fsync`.
+**After the payload.** A `Raw` file whose last write fails — or a `SparseExtents` file whose
+post-terminator `ftruncate` fails — has still consumed its whole payload (`DataConsumed`): the file
+fails, gets no metadata and is not counted as copied, and what was written of it stays in its
+private creation mode. A metadata-only failure whose descriptor still closes cleanly is
+`DataConsumed` as well, and its bytes stay counted. A `close(2)` failure (whether alone or paired
+with a metadata failure) is `DataConsumed` and is **not** counted as copied, because network or FUSE
+filesystems can deliver delayed writeback failures (`ENOSPC`, `EDQUOT`, `EIO`) only at `close(2)`. A
+completed file means that the kernel accepted the writes and closed the descriptor cleanly. It does
+not mean that they are durable: there is no `fsync`.
 
 Recoverable file errors are collected while other files continue, unless `--fail-early` is set. With
 `--fail-early` the destination returns the first file failure at once, without reading the rest of
