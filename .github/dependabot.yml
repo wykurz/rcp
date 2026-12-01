@@ -1,11 +1,24 @@
 version: 2
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.depot/workflows"
+      - "/.depot/actions/*"
     schedule:
       interval: "monthly"
     groups:
-      all-actions:
+      # First match wins. These actions have reviewed pins in the release tests, Pages tests,
+      # or the AWS benchmark trust documentation.
+      reviewed-actions:
+        patterns:
+          - "actions/checkout"
+          - "actions/create-github-app-token"
+          - "actions/deploy-pages"
+          - "actions/download-artifact"
+          - "actions/upload-artifact"
+          - "softprops/action-gh-release"
+      routine-actions:
         patterns:
           - "*"
 

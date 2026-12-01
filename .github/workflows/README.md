@@ -41,6 +41,18 @@ security-sensitive change:
 - **Release tags trigger publishing.** Only repository admins may create `v*` tags (enforced by the
   tag ruleset — see repo settings).
 
+## Monthly action updates
+
+Dependabot updates matching action pins across GitHub workflows, Depot workflows, and Depot
+composite actions in one change. Actions with independent review records go into a separate monthly
+PR so routine updates can pass on their own.
+
+For a reviewed action, inspect the upstream change before recording the new SHA. The release tests
+check draft, target, and artifact handling in `scripts/test-release-refs.py`. The Pages tests check
+source checkouts, artifact selection, and deployment in `benchmarks/test_workflow.py`. For the App
+token action, verify token scope and revocation and update the pinned source link in
+`infra/aws_benchmark/TRUST.md`.
+
 ## Workflows
 
 ### benchmark-pages.yml
