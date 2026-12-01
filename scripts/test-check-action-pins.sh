@@ -96,4 +96,45 @@ rm -rf "$ROOT"
 write_fixtures "$PIN" "$PIN" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 expect_failure 'uses inconsistent pins'
 
+# check that the monthly groups can update both copies of an action in one PR
+python3 - "$SCRIPT_DIR/.." <<'PYTHON'
+from fnmatch import fnmatchcase
+from pathlib import Path
+import sys
+import yaml
+
+repo = Path(sys.argv[1]).resolve()
+sources = {repo / ".github/workflows", repo / ".depot/workflows"}
+sources.update(p.parent for p in (repo / ".depot/actions").glob("*/action.y*ml"))
+updates = yaml.safe_load((repo / ".github/dependabot.yml").read_text())["updates"]
+
+def version_group(update, action):
+    for name, group in update.get("groups", {}).items():
+        if group.get("applies-to", "version-updates") != "version-updates":
+            continue
+        if any(fnmatchcase(action, p) for p in group.get("patterns", ["*"])) and not any(
+            fnmatchcase(action, p) for p in group.get("exclude-patterns", [])
+        ):
+            return name
+    return None
+
+for update in updates:
+    if update["package-ecosystem"] != "github-actions":
+        continue
+    covered = set()
+    for pattern in update.get("directories", [update.get("directory", "/")]):
+        if pattern == "/":
+            covered.add(repo / ".github/workflows")
+        else:
+            covered.update(repo.glob(pattern.lstrip("/")))
+    if not sources <= covered:
+        continue
+    reviewed = version_group(update, "softprops/action-gh-release")
+    routine = version_group(update, "taiki-e/install-action")
+    if reviewed and routine and reviewed != routine:
+        break
+else:
+    sys.exit("Dependabot must group reviewed and routine actions separately across GitHub and Depot")
+PYTHON
+
 printf 'Action pin tests passed\n'
