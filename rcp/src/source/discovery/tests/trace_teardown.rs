@@ -250,6 +250,10 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
         SendStream::new(&mut stream)
             .send_control_message(&header)
             .await?;
+        tla_rec.record_data_event(tla_trace::DataWireEvent::FileHeader {
+            dst: header.dst.clone(),
+            is_root: header.is_root,
+        });
         // Recover the writer after the flushed header, then deliver only the first two bytes.
         stream.write_all(&payload[..2]).await?;
         trace.record("DataPrefix");
@@ -628,6 +632,10 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
             SendStream::new(&mut stream)
                 .send_control_message(&header)
                 .await?;
+            tla_for_data.record_data_event(tla_trace::DataWireEvent::FileHeader {
+                dst: header.dst.clone(),
+                is_root: header.is_root,
+            });
             stream.write_all(&payload[..2]).await?;
             trace_for_data.record("DataPrefix");
             b_waiting_for_source.notified().await;
