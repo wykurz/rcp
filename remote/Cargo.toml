@@ -35,7 +35,7 @@ required-features = ["extended-tests"]
 anyhow = "1.0"
 async-channel = "2.5"
 bytesize = "2.7"
-async-recursion = "1.1"
+async-recursion = "1.2"
 base64 = "0.23"
 bitcode = { version = "0.6", features = ["serde"] }
 bytes = "1.12"
@@ -58,7 +58,7 @@ socket2 = { version = "0.6", features = ["all"] }
 strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 throttle = { workspace = true }
-tokio = { version = "1.53", features = ["full", "parking_lot", "tracing"] }
+tokio = { version = "1.54", features = ["full", "parking_lot", "tracing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"

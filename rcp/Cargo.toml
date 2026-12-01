@@ -93,13 +93,13 @@ tempfile = "3"
 # `test-util` (for `#[tokio::test(start_paused = true)]`) is NOT implied by `full`. Without it this
 # package's tests only build when a workspace-wide run unifies the feature in from another crate's
 # dev-dependency — `cargo test -p rcp-tools-rcp` and `nix build .#rcp` would fail on their own.
-tokio = { version = "1.53", features = ["full", "parking_lot", "tracing", "test-util"] }
+tokio = { version = "1.54", features = ["full", "parking_lot", "tracing", "test-util"] }
 turmoil = "0.7.2"
 
 [dependencies]
 anyhow = "1.0"
 async-channel = "2.5"
-async-recursion = "1.1"
+async-recursion = "1.2"
 bytes = "1.12"
 bytesize = "2.7"
 clap = { version = "4", features = ["derive"] }
@@ -116,7 +116,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 throttle = { workspace = true }
-tokio = { version = "1.53", features = ["full", "parking_lot", "tracing"] }
+tokio = { version = "1.54", features = ["full", "parking_lot", "tracing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"

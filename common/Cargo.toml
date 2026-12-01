@@ -33,7 +33,7 @@ required-features = ["extended-tests"]
 
 [dependencies]
 anyhow = "1.0"
-async-recursion = "1.1"
+async-recursion = "1.2"
 bytes = "1.12"
 bytesize = "2.7"
 clap = { version = "4", features = ["derive"] }
@@ -50,14 +50,14 @@ hdrhistogram = { version = "7.6", default-features = false, features = ["seriali
 humantime = "2.4"
 indicatif = "0.18"
 libc = "0.2"
-nix = { version = "0.31", features = ["fs", "hostname", "user", "zerocopy"] }
+nix = { version = "0.32", features = ["fs", "hostname", "user", "zerocopy"] }
 pin-project-lite = "0.2"
 procfs = "0.18"
 rand = "0.10"
 rustix = { version = "1", features = ["fs", "time"] }
 thiserror = "2.0"
 throttle = { workspace = true }
-tokio = { version = "1.53", features = ["full", "parking_lot", "tracing"] }
+tokio = { version = "1.54", features = ["full", "parking_lot", "tracing"] }
 tracing = "0.1"
 tracing-chrome = "0.7"
 tracing-flame = "0.2"
