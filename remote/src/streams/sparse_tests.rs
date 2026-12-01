@@ -148,7 +148,7 @@ async fn zero_block_scan_makes_dense_zero_file_sparse_over_the_wire() -> anyhow:
                 logical as u64,
                 64 * 1024,
                 plan,
-                SparseZeroScan::Blocks,
+                SparseZeroScan::Blocks(common::copy_data::SparseZeroBlockSize::default()),
                 &admission,
             )
             .await?;
@@ -170,6 +170,81 @@ async fn zero_block_scan_makes_dense_zero_file_sparse_over_the_wire() -> anyhow:
             "destination must become sparse when source zeros are scanned"
         );
         assert_eq!(std::fs::read(tmp.path().join("dst_scanned"))?, data);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_block_scan_granularity_controls_wire_extent_fragmentation() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let admission = throttle::open_file_permit().await;
+    // 80 KiB file: [0..4K) data, [4K..8K) zero gap, [8K..12K) data, [12K..76K) 64 KiB zeros,
+    // [76K..80K) data. Sent with one 128 KiB I/O chunk so only zero-scan granularity varies.
+    let logical: usize = 80 * 1024;
+    let mut data = vec![0u8; logical];
+    data[..4096].fill(0x11);
+    data[8 * 1024..12 * 1024].fill(0x22);
+    data[76 * 1024..80 * 1024].fill(0x33);
+    let mut src = make_rw_file(tmp.path(), "src_interspersed");
+    src.write_all(&data)?;
+    src.sync_all()?;
+    let parse_extents = |wire: &[u8]| -> anyhow::Result<Vec<(u64, u64)>> {
+        // skip the 4-byte length-delimited header frame carrying `logical`
+        let frame_len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let mut rest = &wire[4 + frame_len..];
+        let mut extents = Vec::new();
+        loop {
+            let offset = u64::from_le_bytes(rest[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(rest[8..16].try_into().unwrap());
+            rest = &rest[16..];
+            if offset == 0 && len == 0 {
+                assert!(rest.is_empty(), "terminator must end wire payload");
+                break;
+            }
+            extents.push((offset, len));
+            rest = &rest[len as usize..];
+        }
+        Ok(extents)
+    };
+    for (block_size, expected_extents) in [
+        (
+            4096usize,
+            vec![(0, 4096), (8 * 1024, 4096), (76 * 1024, 4096)],
+        ),
+        (16 * 1024, vec![(0, 16 * 1024), (64 * 1024, 16 * 1024)]),
+        (64 * 1024, vec![(0, 80 * 1024)]),
+    ] {
+        let src_handle = std::fs::File::open(tmp.path().join("src_interspersed"))?;
+        let mut wire = Vec::new();
+        {
+            let mut send = SendStream::new(&mut wire);
+            send.send_message_with_sparse_file(
+                &(logical as u64),
+                src_handle,
+                logical as u64,
+                128 * 1024,
+                SparseReadPlan::Dense,
+                SparseZeroScan::Blocks(
+                    common::copy_data::SparseZeroBlockSize::new(block_size).unwrap(),
+                ),
+                &admission,
+            )
+            .await?;
+        }
+        assert_eq!(
+            parse_extents(&wire)?,
+            expected_extents,
+            "block_size={block_size}"
+        );
+        let mut recv = recv_stream(wire.as_slice());
+        let declared = recv.recv_object::<u64>().await?.unwrap();
+        let dst_name = format!("dst_{block_size}");
+        let dst = make_rw_file(tmp.path(), &dst_name);
+        let dst = recv
+            .copy_sparse_extents_to_blocking_file(dst, declared, 64 * 1024, &admission)
+            .await?;
+        assert_eq!(dst.metadata()?.len(), logical as u64);
+        assert_eq!(std::fs::read(tmp.path().join(&dst_name))?, data);
     }
     Ok(())
 }

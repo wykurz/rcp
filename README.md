@@ -389,10 +389,16 @@ remote and local userspace copies, and defaults to `auto`:
 
 - **`auto` (default)**: Preserves holes detected in sparse source files (without sending hole bytes
   over the network) while transferring dense files normally.
-- **`always`**: Preserves kernel holes and also scans data in 4 KiB blocks so runs of allocated
-  zeros become holes on the destination (matching GNU `cp --sparse=always`), even on filesystems
-  without `SEEK_DATA`/`SEEK_HOLE` support.
+- **`always`**: Preserves kernel holes and also scans read chunks for all-zero blocks so runs of
+  allocated zeros become holes on the destination (matching GNU `cp --sparse=always`), even on
+  filesystems without `SEEK_DATA`/`SEEK_HOLE` support.
 - **`never`**: Transfers and writes files densely without skipping holes.
+
+`--sparse-zero-block-size=SIZE` (default `4KiB`) sets the zero-scan granularity used by
+`--sparse=always`, independently of I/O chunk size, for both local userspace and remote copies.
+Larger sizes reduce scan work, wire extent-header overhead, and destination write fragmentation at
+the cost of coarser hole detection; smaller sizes detect smaller zero runs. Accepts byte sizes like
+`4KiB`, `64KiB`, `1MiB`, or plain numbers in bytes (must be greater than zero).
 
 For local copies with the default `--reflink=auto`, in-kernel `copy_file_range` (including reflinks)
 still takes precedence when supported by the filesystem; pass `--reflink=never` alongside

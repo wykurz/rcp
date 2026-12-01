@@ -329,6 +329,32 @@ fn sparse_cli_policies_control_local_userspace_allocation() {
         .success();
     assert_eq!(std::fs::read(&dst_always).unwrap(), dense_zeros);
     assert!(std::fs::metadata(&dst_always).unwrap().blocks() * 512 < 6 * 1024 * 1024);
+    // --sparse-zero-block-size overrides the zero-scan granularity independently of I/O chunking
+    let dst_always_64k = tmp.path().join("dst_always_64k");
+    let output = Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "-vv",
+            "--reflink=never",
+            "--sparse=always",
+            "--sparse-zero-block-size=64KiB",
+        ])
+        .arg(&dense_zeros_src)
+        .arg(&dst_always_64k)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let settings = stdout
+        .lines()
+        .find(|line| line.contains("copy settings: Settings {"))
+        .expect("the copy settings must be logged at debug level");
+    assert!(
+        settings.contains("sparse: Always(SparseZeroBlockSize(65536))"),
+        "expected configured zero-scan block size in settings: {settings}"
+    );
+    assert_eq!(std::fs::read(&dst_always_64k).unwrap(), dense_zeros);
+    assert!(std::fs::metadata(&dst_always_64k).unwrap().blocks() * 512 < 6 * 1024 * 1024);
 }
 
 #[test]
@@ -348,4 +374,23 @@ fn rejects_unsupported_sparse_policy_before_copying() {
             "possible values: auto, always, never",
         ));
     assert!(!dst.exists());
+}
+
+#[test]
+fn rejects_invalid_sparse_zero_block_size_before_copying() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::write(&src, b"hello").unwrap();
+    for bad in ["0", "0KiB", "plenty"] {
+        Command::cargo_bin("rcp")
+            .unwrap()
+            .arg(format!("--sparse-zero-block-size={bad}"))
+            .arg(&src)
+            .arg(&dst)
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains("--sparse-zero-block-size"));
+        assert!(!dst.exists(), "invalid value {bad:?} must not copy");
+    }
 }

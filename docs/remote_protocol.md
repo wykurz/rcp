@@ -492,9 +492,10 @@ so a source waiting on Ready or admission wakes.
   and `payload_mode` delimit each file's payload within a connection. Destination reads headers in a
   loop until EOF.
 
-`--sparse=auto|always|never` is propagated to `rcpd` via its spawn arguments and governs whether the
-source emits `Raw` or `SparseExtents` (and whether all-zero blocks are omitted under `always`).
-Remote `bytes_copied` accounting continues to report the logical `size`.
+`--sparse=auto|always|never` (and `--sparse-zero-block-size` when `always`) are propagated to `rcpd`
+via its spawn arguments and govern whether the source emits `Raw` or `SparseExtents` (and the block
+granularity used to omit all-zero runs under `always`). Remote `bytes_copied` accounting continues
+to report the logical `size`.
 
 Remote file data is always streamed between `rcpd` processes. Consequently, `--reflink=auto` and
 `--reflink=never` have the same remote behavior, and the option adds no field or other change to the

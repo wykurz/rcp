@@ -14187,6 +14187,33 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             * 512
             < sparse_limit
     );
+    // case C2: --sparse=always with explicit --sparse-zero-block-size propagates to rcpd
+    let dst_always_64k = dst_dir.path().join("always_64k");
+    let dst_always_64k_spec = format!("localhost:{}", dst_always_64k.to_str().unwrap());
+    let out = run_rcp_with_args(&[
+        "--sparse=always",
+        "--sparse-zero-block-size=64KiB",
+        &src_spec,
+        &dst_always_64k_spec,
+    ]);
+    assert!(
+        out.status.success(),
+        "remote --sparse=always --sparse-zero-block-size=64KiB failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dst_always_64k.join("dense_zeros.bin")).unwrap(),
+        zeros_buf
+    );
+    assert!(
+        std::fs::metadata(dst_always_64k.join("dense_zeros.bin"))
+            .unwrap()
+            .blocks()
+            * 512
+            < sparse_limit,
+        "remote --sparse=always --sparse-zero-block-size=64KiB must preserve sparseness"
+    );
     // case D: single pooled connection with pre-existing destination file + manifest disabled
     // forces destination NeedsDrain of a sparse file followed by healthy sparse files
     let dst_drain = dst_dir.path().join("drain");

@@ -93,6 +93,15 @@ struct Args {
     )]
     sparse: common::copy_data::SparseMode,
 
+    /// Block size scanned for all-zero runs under --sparse=always
+    #[arg(
+        long,
+        default_value_t,
+        value_name = "SIZE",
+        help_heading = "Copy options"
+    )]
+    sparse_zero_block_size: common::copy_data::SparseZeroBlockSize,
+
     /// Mirror of master's --require-toctou-safe flag
     ///
     /// Arms strict operand resolution on this rcpd instance: the operand
@@ -371,7 +380,9 @@ impl Args {
     ) -> common::copy::Settings {
         common::copy::Settings {
             reflink: Default::default(),
-            sparse: self.sparse,
+            sparse: self
+                .sparse
+                .with_zero_block_size(self.sparse_zero_block_size),
             local_copy_handoff: Default::default(),
             local_copy_buffer_retention_limit: Default::default(),
             dereference: self.dereference,
@@ -839,5 +850,66 @@ mod tests {
             .common
             .throttle_config(files_in_flight, args.chunk_size);
         assert_eq!(throttle.deprecated_max_open_files_warning(), None);
+    }
+
+    #[test]
+    fn daemon_resolves_sparse_policy_and_zero_block_size() {
+        for (extra, expected) in [
+            (vec![], common::copy_data::SparsePolicy::Auto),
+            (vec!["--sparse=auto"], common::copy_data::SparsePolicy::Auto),
+            (
+                vec!["--sparse=never"],
+                common::copy_data::SparsePolicy::Never,
+            ),
+            (
+                vec!["--sparse=always"],
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::default(),
+                ),
+            ),
+            (
+                vec!["--sparse=always", "--sparse-zero-block-size=65536"],
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::new(65536).unwrap(),
+                ),
+            ),
+            (
+                vec!["--sparse=always", "--sparse-zero-block-size=64KiB"],
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::new(65536).unwrap(),
+                ),
+            ),
+            (
+                vec!["--sparse=always", "--sparse-zero-block-size=4097"],
+                common::copy_data::SparsePolicy::Always(
+                    common::copy_data::SparseZeroBlockSize::new(4097).unwrap(),
+                ),
+            ),
+        ] {
+            let args = daemon_args(&extra);
+            let tcp = args.to_tcp_config();
+            let overwrite_compare =
+                common::parse_metadata_cmp_settings(&args.overwrite_compare).unwrap();
+            assert_eq!(
+                args.to_copy_settings_base(overwrite_compare, &tcp).sparse,
+                expected,
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_rejects_invalid_sparse_zero_block_sizes() {
+        let too_large = (usize::MAX as u128 + 1).to_string();
+        for value in ["0", "-1", "nonsense", too_large.as_str()] {
+            let error = Args::try_parse_from([
+                "rcpd",
+                "--role=source",
+                &format!("--sparse-zero-block-size={value}"),
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("--sparse-zero-block-size"));
+        }
     }
 }

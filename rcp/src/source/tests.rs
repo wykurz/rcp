@@ -995,7 +995,7 @@ async fn send_file_tcp_respects_sparse_auto_always_and_never() -> anyhow::Result
         let (writer, mut reader) = tokio::io::duplex(256 * 1024);
         let p = pool(Box::new(writer));
         let mut s = settings(dereference);
-        s.sparse = common::copy_data::SparseMode::Auto;
+        s.sparse = common::copy_data::SparsePolicy::Auto;
         s.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &sparse_path, &s);
         let read_fut = async {
@@ -1054,7 +1054,7 @@ async fn send_file_tcp_respects_sparse_auto_always_and_never() -> anyhow::Result
         let (writer, mut reader) = tokio::io::duplex(64 * 1024);
         let p = pool(Box::new(writer));
         let mut s_never = settings(dereference);
-        s_never.sparse = common::copy_data::SparseMode::Never;
+        s_never.sparse = common::copy_data::SparsePolicy::Never;
         s_never.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &sparse_path, &s_never);
         let (_, wire) = tokio::try_join!(
@@ -1078,7 +1078,9 @@ async fn send_file_tcp_respects_sparse_auto_always_and_never() -> anyhow::Result
         let (writer, mut reader) = tokio::io::duplex(64 * 1024);
         let p = pool(Box::new(writer));
         let mut s_always = settings(dereference);
-        s_always.sparse = common::copy_data::SparseMode::Always;
+        s_always.sparse = common::copy_data::SparsePolicy::Always(
+            common::copy_data::SparseZeroBlockSize::default(),
+        );
         s_always.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &zeros_path, &s_always);
         let (_, wire) = tokio::try_join!(
