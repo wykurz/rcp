@@ -796,6 +796,9 @@ compare actual tracker state with the model during publication, concurrent final
 cancellation and metadata failure. `nix develop` provides `tlc` on `PATH`. See
 [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for invariants, design decisions, and non-Nix usage.
 
+Register a required copy scenario in `COPY_WORKLOADS` in `rcp/spec/check.py` and include its test in
+`just tla-traces`.
+
 ## Chaos Testing
 
 Chaos tests verify rcp's behavior under adverse conditions. They run in Docker containers with

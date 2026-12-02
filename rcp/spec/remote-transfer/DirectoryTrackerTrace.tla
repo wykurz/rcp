@@ -2,8 +2,10 @@
 (*
  * Replay the destination tracker's mutex-visible transitions. An event names
  * an operation and contains the actual Rust state sampled immediately after
- * it. Advance the model from the operation alone; compare the sample in a
- * separate invariant so an incorrect counter cannot validate itself.
+ * it. Advance the model from the operation alone. TrackerSnapshotMatches
+ * then compares the phase, counts, acknowledgement and completion/error flags
+ * with that observation. At a mismatch, Trace[pc] is the actual sample and
+ * tracker is the predicted post-state.
  *)
 EXTENDS DirectoryLifecycle, Sequences, Naturals
 
