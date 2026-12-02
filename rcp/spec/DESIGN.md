@@ -65,9 +65,10 @@ Two specifications split the protocol along its natural architectural seam:
    - Directory creation, announcement and finalization. A child can be admitted while its parent
      prepares. Publishing the parent's held descriptor permits child creation and manifests even
      before the parent's `DirectoryReady`. A published directory cannot subsequently reject.
-   - A finalizer claims an announced, sealed directory whose child count is exact. Its commit pays
-     the parent slot. Metadata failure can be collected and committed. Fatal failure or cancellation
-     of the claim leaves its slot outstanding. Other directories can progress during metadata work.
+   - A finalizer claims an announced, sealed directory whose child count is exact. Its commit
+     settles the parent slot. Metadata failure can be collected and committed. Fatal failure or
+     cancellation of the claim leaves its slot outstanding. Other directories can progress during
+     metadata work.
    - Leaf outcomes (`File`, `Symlink`, `FileSkipped`, `FileUnchanged`), collect-errors vs.
      `--fail-early`, dry-run preview (`DryRunReady -> DiscoveryComplete -> DestinationDone`), and
      fatal short-data teardown closing control without `DestinationDone`.
@@ -115,8 +116,8 @@ specific protocol dimension:
   and parent settlement via `FileSkipped`.
 - `ReserveLaneMC.cfg` — tight credits (`NormalLimit = 2`, `ReserveLimit = 2`) on a 4-level chain
   (`root -> d1 -> d1a -> d1b`) forcing multi-depth reserve-lane entry.
-- `ReserveBranchMC.cfg` — two siblings under a reserved parent at `ReserveLimit = 3`. The search
-  distinguishes the end of each scan from the later release of its credit.
+- `ReserveBranchMC.cfg` — reserved siblings scan in sequence while their credit lifetimes can
+  overlap.
 - `SiblingTeardownMC.cfg` — sibling directories with files and fatal short-data teardown.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
@@ -131,11 +132,11 @@ stream taps (`rcp/tests/support/tla_trace.rs`) wrap the simulated transport stre
 
 - `rcp/tests/turmoil_three_host.rs` — emits `RemoteSession` JSON traces across 3-host scenarios
   (bootstrap faults, auto-fallback cancellations, watchdogs, and multi-edge chaos sweeps).
-- `rcp/tests/turmoil_protocol.rs` — emits `RemoteTransfer` JSON traces across full-tree copy, a
-  gated pair of reserved siblings with two normal and three reserve credits, overwrite manifests and
-  `FileUnchanged`, rejected directory subtrees, reserve-depth exhaustion in collect-errors and
-  `--fail-early` modes, dry-run preview, mid-transfer partition, a drained payload with a local
-  write failure, and short-data teardown.
+- `rcp/tests/turmoil_protocol.rs` — emits `RemoteTransfer` JSON traces across full-tree copy,
+  depth-first reserve scans with overlapping lifetimes, overwrite manifests and `FileUnchanged`,
+  rejected directory subtrees, reserve-depth exhaustion in collect-errors and `--fail-early` modes,
+  dry-run preview, mid-transfer partition, a drained payload with a local write failure, and
+  short-data teardown.
 - `rcp/src/source/discovery/tests/trace_teardown.rs` — emits `RemoteTransfer` JSON traces for both
   the gated loopback and Turmoil short-data teardown conformance tests.
 
@@ -145,12 +146,8 @@ the wire and write JSON traces, which `rcp/spec/check.py validate-traces` checks
 invariant enabled. Any illegal wire ordering, credit overflow, premature release, leaked tunnel, or
 incomplete termination deadlocks TLC and fails CI.
 
-The Rust `DirectoryTracker` tests also sample state under the tracker mutex after admission,
-publication, claim, settlement and shutdown. `DirectoryTrackerTrace.tla` advances from each
-operation using the same lifecycle guards as `RemoteTransfer`, then compares the predicted phase,
-child and parent counts, pending reply, discovery, error and completion flags with the Rust sample.
-The affected child's phase and its parent's counter distinguish a claimed finalizer from a committed
-or abandoned one. CI requires each named copy workload to emit a passing trace.
+Tracker replay requires the destination's internal transitions to agree with the model independently
+of its wire replies. Each required copy workload must produce a passing trace.
 
 Some facts require observations at different boundaries:
 
@@ -227,8 +224,6 @@ ending at the failing state:
   printed state:
   - If `pc < Len(Trace)`, inspect `Trace[pc + 1]`. Its operation or a prerequisite could not run.
   - If `pc = Len(Trace)`, all events ran and the trace ended before the required terminal state.
-- **Tracker snapshot mismatch:** at `pc`, compare `Trace[pc]` with `tracker` in TLC's last state.
-  The operation ran and the observed Rust state disagrees with its predicted result.
 
 ## Running Locally and in CI
 
@@ -269,6 +264,5 @@ When modifying the remote protocol:
    design-level promise changes.
 2. Update the matching `.tla` model (and `*Trace.tla` / `tla_trace.rs` if a new wire message or
    outcome is added) in the same PR.
-3. For internal transitions, update the tracker snapshots and their replay together. Register new
-   required copy scenarios in `COPY_WORKLOADS` and include their generators in `just tla-traces`.
+3. Update the tracker workloads and their replay together when an internal transition changes.
 4. Run `just tla` to verify exhaustive models, trace regressions and the Rust workloads.

@@ -1,5 +1,9 @@
 //! Records the destination tracker's state at its actual transitions for TLA+ replay.
 //!
+//! Each observation reads [`DirectoryTracker`] under its mutex after the operation. It records the
+//! affected directory's phase, its own and its parent's child counts, and the pending acknowledgement.
+//! Discovery, root completion, close, collected errors and tracker completion are sampled together.
+//!
 //! Rejection and commit retire a child and can immediately claim its parent under the same lock.
 //! Their snapshot is taken after the real child count advances, while the parent's pending record
 //! still holds the count. The subsequent claim has its own snapshot.
