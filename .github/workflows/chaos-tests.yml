@@ -11,7 +11,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: --cfg tokio_unstable
+  RUSTFLAGS: --cfg tokio_unstable -C force-frame-pointers=yes
 
 # Least-privilege: chaos tests only check out and run tests.
 permissions:

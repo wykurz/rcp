@@ -473,7 +473,7 @@ struct Args {
     #[arg(long, value_name = "PREFIX", help_heading = "Profiling")]
     flamegraph: Option<String>,
 
-    /// Log level for profiling (chrome-trace, flamegraph)
+    /// Log level for profiling (chrome-trace, flamegraph, dial9 tracing scope)
     ///
     /// Controls which spans are captured. Only spans from rcp crates are recorded.
     /// Values: trace, debug, info, warn, error (default: trace)
@@ -765,6 +765,7 @@ fn build_master_remote_request(
         profile_level: Some(args.profile_level.clone()),
         tokio_console: args.tokio_console,
         tokio_console_port: args.tokio_console_port,
+        dial9: args.common.dial9_config(),
         encryption: daemons_need_tls_certs(args.no_encryption, args.remote_transport),
         ssh_tunnels: 0,
     };
@@ -1420,16 +1421,12 @@ fn main() -> Result<(), anyhow::Error> {
         throttle.histogram_enabled = false;
     }
     let tracing = common::TracingConfig {
-        remote_layer: None,
-        debug_log_file: None,
         chrome_trace_prefix: args.chrome_trace.clone(),
-        timings_prefix: args.common.timings.clone(),
-        timings_detail: args.common.timings_detail,
         flamegraph_prefix: args.flamegraph.clone(),
-        trace_identifier: "rcp-master".to_string(),
         profile_level: Some(args.profile_level.clone()),
         tokio_console: args.tokio_console,
         tokio_console_port: args.tokio_console_port,
+        ..args.common.tracing_config("rcp-master")
     };
     let progress = if !is_dry_run && args.common.progress_requested() {
         Some(common::ProgressSettings {

@@ -302,7 +302,7 @@ struct Args {
     #[arg(long, value_name = "PREFIX", help_heading = "Profiling")]
     flamegraph: Option<String>,
 
-    /// Log level for profiling (chrome-trace, flamegraph)
+    /// Log level for profiling (chrome-trace, flamegraph, dial9 tracing scope)
     ///
     /// Controls which spans are captured. Only spans from rcp crates are recorded.
     #[arg(
@@ -610,13 +610,11 @@ fn main() -> Result<(), anyhow::Error> {
         remote_layer: Some(tracing_layer),
         debug_log_file,
         chrome_trace_prefix: args.chrome_trace.clone(),
-        timings_prefix: args.common.timings.clone(),
-        timings_detail: args.common.timings_detail,
         flamegraph_prefix: args.flamegraph.clone(),
-        trace_identifier: format!("rcpd-{}", args.role),
         profile_level: Some(args.profile_level.clone()),
         tokio_console: args.tokio_console,
         tokio_console_port: args.tokio_console_port,
+        ..args.common.tracing_config(&format!("rcpd-{}", args.role))
     };
     // rcpd's progress is always Remote (streamed to master), regardless of
     // --progress-type — that flag is ignored on this binary. The master
@@ -943,5 +941,66 @@ mod tests {
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             assert!(error.to_string().contains("--sparse-min-size"));
         }
+    }
+
+    #[test]
+    fn daemon_round_trips_dial9_flags_from_rcpd_config() {
+        let mut dial9 = common::Dial9Config::with_defaults("/tmp/dial9 with spaces");
+        dial9.scopes.process = true;
+        dial9.scopes.tracing = true;
+        dial9.max_total_size = 32 * 1024 * 1024;
+        dial9.segment_size = Some(8 * 1024 * 1024);
+        dial9.cpu_frequency_hz = 199;
+        let config = remote::protocol::RcpdConfig {
+            verbose: 0,
+            fail_early: false,
+            preview_only: false,
+            max_workers: 0,
+            max_blocking_threads: 0,
+            files_in_flight: remote::protocol::RcpdFilesInFlight::Automatic,
+            ops_throttle: 0,
+            iops_throttle: 0,
+            chunk_size: 0,
+            auto_meta: None,
+            auto_meta_histogram: false,
+            auto_meta_histogram_log: None,
+            auto_meta_histogram_interval: std::time::Duration::from_secs(1),
+            dereference: false,
+            require_toctou_safe: false,
+            overwrite: false,
+            overwrite_compare: "size,mtime".to_string(),
+            overwrite_filter: None,
+            overwrite_manifest_max_entries:
+                remote::protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
+            sparse: common::copy_data::SparsePolicy::default(),
+            ignore_existing: false,
+            skip_specials: false,
+            debug_log_prefix: None,
+            port_ranges: None,
+            progress: false,
+            progress_delay: None,
+            remote_copy_conn_timeout_sec: 30,
+            remote_keepalive_sec: remote::DEFAULT_REMOTE_KEEPALIVE_SEC,
+            network_profile: remote::NetworkProfile::default(),
+            buffer_size: None,
+            buffer_retention_limit: None,
+            max_connections: 4,
+            pending_writes_multiplier: 1,
+            chrome_trace_prefix: None,
+            timings_prefix: None,
+            timings_detail: false,
+            flamegraph_prefix: None,
+            profile_level: Some("info".to_string()),
+            tokio_console: false,
+            tokio_console_port: None,
+            dial9: Some(dial9.clone()),
+            encryption: true,
+            ssh_tunnels: 0,
+        };
+        let mut argv = vec!["rcpd".to_string(), "--role=source".to_string()];
+        argv.extend(config.to_args());
+        let parsed = Args::try_parse_from(&argv).expect("rcpd must parse RcpdConfig::to_args()");
+        assert_eq!(parsed.common.dial9_config(), Some(dial9));
+        assert_eq!(parsed.profile_level, "info");
     }
 }

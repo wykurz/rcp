@@ -218,3 +218,48 @@ fn json_summary_is_one_object_with_exact_counters_and_stats() {
     assert!(text.contains("directories removed: 1"), "{text}");
     assert!(text.contains("page faults : "), "{text}");
 }
+
+#[test]
+fn dial9_trace_writes_per_process_trace_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("tree");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.txt"), b"hello").unwrap();
+    let traces = tempfile::tempdir().unwrap();
+    let prefix = traces.path().join("rrm-d9");
+    let out = rrm()
+        .args([
+            "--dial9-trace",
+            prefix.to_str().unwrap(),
+            "--dial9-trace-scope=tokio",
+        ])
+        .arg(&root)
+        .assert()
+        .success();
+    assert!(!root.exists());
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(
+        stdout.contains("Dial9 trace will be written to:"),
+        "expected dial9 notice in rrm stdout: {stdout}"
+    );
+    let dirs: Vec<_> = std::fs::read_dir(traces.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(dirs.len(), 1, "expected one dial9 dir: {dirs:?}");
+    let segments: Vec<_> = std::fs::read_dir(&dirs[0])
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+        })
+        .collect();
+    assert!(
+        !segments.is_empty(),
+        "expected sealed dial9 segment in {}",
+        dirs[0].display()
+    );
+}

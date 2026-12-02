@@ -516,13 +516,15 @@ pub struct TracingConfig {
     pub flamegraph_prefix: Option<String>,
     /// Identifier for trace filenames (e.g., "rcp-master", "rcpd-source", "rcpd-destination")
     pub trace_identifier: String,
-    /// Log level for profiling layers (chrome trace, flamegraph)
+    /// Log level for profiling layers (chrome trace, flamegraph, dial9 `tracing` scope)
     /// Defaults to "trace" when profiling is enabled
     pub profile_level: Option<String>,
     /// Enable tokio-console for live async debugging
     pub tokio_console: bool,
     /// Port for tokio-console server (default: 6669)
     pub tokio_console_port: Option<u16>,
+    /// Optional `dial9` runtime telemetry configuration (enabled by `--dial9-trace`)
+    pub dial9: Option<crate::dial9_telemetry::Dial9Config>,
 }
 
 impl TracingConfig {
@@ -542,7 +544,16 @@ impl TracingConfig {
             profile_level: None,
             tokio_console: false,
             tokio_console_port: None,
+            dial9: None,
         }
+    }
+
+    /// Validate tracing configuration invariants before installing subscribers or runtimes.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(dial9) = &self.dial9 {
+            dial9.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -559,6 +570,7 @@ impl Default for TracingConfig {
             profile_level: None,
             tokio_console: false,
             tokio_console_port: None,
+            dial9: None,
         }
     }
 }

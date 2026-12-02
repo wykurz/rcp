@@ -580,11 +580,11 @@ the `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-musl` targets):
 ```toml
 [build]
 target = "x86_64-unknown-linux-musl"
-rustflags = ["--cfg", "tokio_unstable"]
+rustflags = ["--cfg", "tokio_unstable", "-C", "force-frame-pointers=yes"]
 
 [target.x86_64-unknown-linux-musl]
 linker = "x86_64-unknown-linux-musl-gcc"
-rustflags = ["--cfg", "tokio_unstable", "-C", "target-feature=+crt-static"]
+rustflags = ["--cfg", "tokio_unstable", "-C", "target-feature=+crt-static", "-C", "force-frame-pointers=yes"]
 ```
 
 ### Benefits

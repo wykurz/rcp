@@ -235,6 +235,7 @@ pub async fn run_remote_copy_with_options(
         profile_level: None,
         tokio_console: false,
         tokio_console_port: None,
+        dial9: None,
         encryption: true,
         ssh_tunnels: 0,
     };
