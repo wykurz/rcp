@@ -50,6 +50,52 @@ pub struct CommonArgs {
     /// Include file, metadata, and tracker scopes in timing summaries and elapsed-scope traces
     #[arg(long, help_heading = "Profiling")]
     pub timings_detail: bool,
+    /// Write dial9 runtime telemetry traces to a per-process directory
+    ///
+    /// The prefix is expanded with tool/role, hostname, PID and timestamp, creating a directory
+    /// of rotating binary segments (`trace.0.bin` / `trace.0.bin.gz`). Remote daemons write on
+    /// their own hosts. This also works with --quiet.
+    #[arg(long, value_name = "PREFIX", help_heading = "Profiling")]
+    pub dial9_trace: Option<String>,
+    /// Comma-separated dial9 telemetry scopes to record when --dial9-trace is set
+    ///
+    /// Valid values: tokio, cpu, sched, process, tracing, all. Default: tokio,cpu.
+    /// `sched` records Tokio worker context switches and requires `tokio`.
+    #[arg(
+        long,
+        value_name = "SCOPES",
+        value_delimiter = ',',
+        default_values_t = [crate::Dial9Scope::Tokio, crate::Dial9Scope::Cpu],
+        requires = "dial9_trace",
+        help_heading = "Profiling"
+    )]
+    pub dial9_trace_scope: Vec<crate::Dial9Scope>,
+    /// Total on-disk retention budget per process for dial9 trace segments (e.g. "100MiB", "16MiB")
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "100MiB",
+        requires = "dial9_trace",
+        help_heading = "Profiling"
+    )]
+    pub dial9_max_size: bytesize::ByteSize,
+    /// Maximum size per dial9 trace segment before rotating (default: min(20MiB, max-size / 4))
+    #[arg(
+        long,
+        value_name = "SIZE",
+        requires = "dial9_trace",
+        help_heading = "Profiling"
+    )]
+    pub dial9_segment_size: Option<bytesize::ByteSize>,
+    /// CPU sampling frequency in Hz for the dial9 `cpu` scope (1–10000)
+    #[arg(
+        long,
+        value_name = "HZ",
+        default_value_t = crate::dial9_telemetry::DEFAULT_DIAL9_CPU_FREQUENCY_HZ,
+        requires = "dial9_trace",
+        help_heading = "Profiling"
+    )]
+    pub dial9_cpu_frequency: u64,
     // Performance & throttling
     /// Throttle the number of operations per second (0 = no throttle)
     #[arg(
@@ -244,12 +290,25 @@ pub struct CommonArgs {
 }
 
 impl CommonArgs {
+    /// Build optional `dial9` telemetry settings when `--dial9-trace` is set.
+    #[must_use]
+    pub fn dial9_config(&self) -> Option<crate::Dial9Config> {
+        let prefix = self.dial9_trace.as_ref()?;
+        Some(crate::Dial9Config {
+            prefix: prefix.clone(),
+            scopes: crate::Dial9Scopes::from_items(&self.dial9_trace_scope),
+            max_total_size: self.dial9_max_size.as_u64(),
+            segment_size: self.dial9_segment_size.map(|size| size.as_u64()),
+            cpu_frequency_hz: self.dial9_cpu_frequency,
+        })
+    }
     /// Build the shared tracing configuration for a local tool.
     #[must_use]
     pub fn tracing_config(&self, identifier: &str) -> crate::TracingConfig {
         crate::TracingConfig {
             timings_prefix: self.timings.clone(),
             timings_detail: self.timings_detail,
+            dial9: self.dial9_config(),
             ..crate::TracingConfig::local(identifier)
         }
     }
@@ -551,5 +610,69 @@ mod implies_tests {
             !cli.common.progress_requested(),
             "--auto-meta-histogram-log alone should NOT imply progress",
         );
+    }
+
+    #[test]
+    fn dial9_defaults_disabled_until_trace_prefix_is_set() {
+        let cli = TestCli::parse_from(["test"]);
+        assert!(cli.common.dial9_config().is_none());
+        assert!(cli.common.tracing_config("tool").dial9.is_none());
+    }
+
+    #[test]
+    fn dial9_cli_flags_populate_config_and_defaults() {
+        let default_cli = TestCli::parse_from(["test", "--dial9-trace=/tmp/d9"]);
+        let default_cfg = default_cli.common.dial9_config().unwrap();
+        assert_eq!(default_cfg.prefix, "/tmp/d9");
+        assert_eq!(default_cfg.scopes, crate::Dial9Scopes::default());
+        assert_eq!(
+            default_cfg.max_total_size,
+            crate::dial9_telemetry::DEFAULT_DIAL9_MAX_SIZE
+        );
+        assert_eq!(default_cfg.segment_size, None);
+        assert_eq!(
+            default_cfg.cpu_frequency_hz,
+            crate::dial9_telemetry::DEFAULT_DIAL9_CPU_FREQUENCY_HZ
+        );
+        assert!(default_cfg.validate().is_ok());
+        let custom_cli = TestCli::parse_from([
+            "test",
+            "--dial9-trace=/var/tmp/my trace",
+            "--dial9-trace-scope=tokio,cpu,process,tracing",
+            "--dial9-max-size=16MiB",
+            "--dial9-segment-size=4MiB",
+            "--dial9-cpu-frequency=250",
+        ]);
+        let custom_cfg = custom_cli.common.dial9_config().unwrap();
+        assert_eq!(custom_cfg.prefix, "/var/tmp/my trace");
+        assert_eq!(
+            custom_cfg.scopes,
+            crate::Dial9Scopes {
+                tokio: true,
+                cpu: true,
+                sched: false,
+                process: true,
+                tracing: true,
+            }
+        );
+        assert_eq!(custom_cfg.max_total_size, 16 * 1024 * 1024);
+        assert_eq!(custom_cfg.segment_size, Some(4 * 1024 * 1024));
+        assert_eq!(custom_cfg.cpu_frequency_hz, 250);
+        assert!(custom_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dial9_tuning_flags_require_dial9_trace() {
+        for flag in [
+            "--dial9-trace-scope=all",
+            "--dial9-max-size=16MiB",
+            "--dial9-segment-size=4MiB",
+            "--dial9-cpu-frequency=50",
+        ] {
+            let err = TestCli::try_parse_from(["test", flag])
+                .expect_err(&format!("{flag} without --dial9-trace must fail"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(err.to_string().contains("--dial9-trace"), "{err}");
+        }
     }
 }

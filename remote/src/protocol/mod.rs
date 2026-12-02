@@ -511,6 +511,8 @@ pub struct RcpdConfig {
     pub tokio_console: bool,
     /// Port for tokio-console server
     pub tokio_console_port: Option<u16>,
+    /// Optional `dial9` telemetry configuration, local to each daemon host.
+    pub dial9: Option<common::Dial9Config>,
     /// Enable TLS encryption for source↔destination connections (default: true)
     pub encryption: bool,
     /// Number of destination-owned direct SSH tunnel processes requested for 3-host SSH/auto
@@ -622,9 +624,13 @@ impl RcpdConfig {
             "--pending-writes-multiplier={}",
             self.pending_writes_multiplier
         ));
-        // profiling options (only add --profile-level when profiling is enabled)
-        let profiling_enabled =
-            self.chrome_trace_prefix.is_some() || self.flamegraph_prefix.is_some();
+        // profiling options (only add --profile-level when a tracing-based profile layer is enabled)
+        let profiling_enabled = self.chrome_trace_prefix.is_some()
+            || self.flamegraph_prefix.is_some()
+            || self
+                .dial9
+                .as_ref()
+                .is_some_and(|dial9| dial9.scopes.tracing);
         if let Some(ref prefix) = self.chrome_trace_prefix {
             args.push(format!("--chrome-trace={prefix}"));
         }
@@ -636,6 +642,15 @@ impl RcpdConfig {
         }
         if let Some(ref prefix) = self.flamegraph_prefix {
             args.push(format!("--flamegraph={prefix}"));
+        }
+        if let Some(ref dial9) = self.dial9 {
+            args.push(format!("--dial9-trace={}", dial9.prefix));
+            args.push(format!("--dial9-trace-scope={}", dial9.scopes));
+            args.push(format!("--dial9-max-size={}", dial9.max_total_size));
+            if let Some(segment_size) = dial9.segment_size {
+                args.push(format!("--dial9-segment-size={segment_size}"));
+            }
+            args.push(format!("--dial9-cpu-frequency={}", dial9.cpu_frequency_hz));
         }
         if profiling_enabled && let Some(level) = &self.profile_level {
             args.push(format!("--profile-level={level}"));
@@ -1422,6 +1437,7 @@ mod tests {
             profile_level: None,
             tokio_console: false,
             tokio_console_port: None,
+            dial9: None,
             encryption: true,
             ssh_tunnels: 0,
             overwrite_manifest_max_entries: DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
@@ -1448,6 +1464,59 @@ mod tests {
         );
         assert!(args.iter().any(|arg| arg == "--timings-detail"));
         assert!(!args.iter().any(|arg| arg.starts_with("--profile-level=")));
+    }
+
+    #[test]
+    fn to_args_propagates_dial9_options_and_profile_level_only_for_tracing_scope() {
+        let mut config = minimal_rcpd_config();
+        config.profile_level = Some("info".to_string());
+        config.dial9 = Some(common::Dial9Config::with_defaults("/tmp/dial9 with spaces"));
+        let args = config.to_args();
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--dial9-trace=/tmp/dial9 with spaces")
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--dial9-trace-scope=tokio,cpu")
+        );
+        assert!(args.iter().any(|arg| arg == "--dial9-max-size=104857600"));
+        assert!(args.iter().any(|arg| arg == "--dial9-cpu-frequency=99"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("--dial9-segment-size="))
+        );
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--profile-level=")),
+            "tokio,cpu dial9 without tracing scope must not forward --profile-level"
+        );
+        let dial9 = config.dial9.as_mut().unwrap();
+        dial9.scopes.tracing = true;
+        dial9.scopes.process = true;
+        dial9.segment_size = Some(4 * 1024 * 1024);
+        dial9.cpu_frequency_hz = 199;
+        let args_with_tracing = config.to_args();
+        assert!(
+            args_with_tracing
+                .iter()
+                .any(|arg| arg == "--dial9-trace-scope=tokio,cpu,process,tracing")
+        );
+        assert!(
+            args_with_tracing
+                .iter()
+                .any(|arg| arg == "--dial9-segment-size=4194304")
+        );
+        assert!(
+            args_with_tracing
+                .iter()
+                .any(|arg| arg == "--dial9-cpu-frequency=199")
+        );
+        assert!(
+            args_with_tracing
+                .iter()
+                .any(|arg| arg == "--profile-level=info")
+        );
     }
 
     #[test]

@@ -559,6 +559,31 @@ fn test_remote_direct_rcpd_invalid_profile_level_uses_stderr_startup_record() {
     );
 }
 
+#[test]
+fn test_remote_direct_rcpd_dial9_target_failure_uses_stderr_startup_record() {
+    let target = tempfile::tempdir().unwrap();
+    let blocker = target.path().join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    let prefix = blocker.join("dial9");
+    assert_direct_rcpd_tracing_target_failure(
+        &[&format!("--dial9-trace={}", prefix.display())],
+        "failed to initialize dial9 trace directory",
+    );
+}
+
+#[test]
+fn test_remote_direct_rcpd_dial9_invalid_scope_uses_stderr_startup_record() {
+    let target = tempfile::tempdir().unwrap();
+    let prefix = target.path().join("dial9");
+    assert_direct_rcpd_tracing_target_failure(
+        &[
+            &format!("--dial9-trace={}", prefix.display()),
+            "--dial9-trace-scope=sched",
+        ],
+        "requires 'tokio'",
+    );
+}
+
 fn assert_direct_rcpd_readiness_first(extra: &[String]) -> std::process::Output {
     use std::io::BufRead;
 
@@ -621,6 +646,16 @@ fn test_remote_direct_rcpd_tokio_console_leaves_connection_record_on_stderr() {
     assert_direct_rcpd_readiness_first(&[
         "--tokio-console".to_string(),
         "--tokio-console-port=0".to_string(),
+    ]);
+}
+
+#[test]
+fn test_remote_direct_rcpd_dial9_leaves_connection_record_on_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path().join("dial9");
+    assert_direct_rcpd_readiness_first(&[
+        format!("--dial9-trace={}", prefix.display()),
+        "--dial9-trace-scope=tokio,cpu".to_string(),
     ]);
 }
 

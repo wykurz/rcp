@@ -58,7 +58,9 @@ pub struct ProtocolVersion {
 /// via 1-RTT loopback mutual HMAC-SHA256 instead of double-encrypting with TLS.
 /// Revision 16 adds sparse-extent file payload framing (`FilePayloadMode` on `File`) and the
 /// `--sparse` rcpd spawn argument.
-pub const WIRE_REVISION: u32 = 16;
+/// Revision 17 adds the `--dial9-trace`, `--dial9-trace-scope`, `--dial9-max-size`,
+/// `--dial9-segment-size`, and `--dial9-cpu-frequency` rcpd spawn arguments.
+pub const WIRE_REVISION: u32 = 17;
 
 impl ProtocolVersion {
     /// Get the current protocol version

@@ -279,10 +279,11 @@ The following command will install all the tools on your system:
 
 All tools are available on [crates.io](https://crates.io/search?q=rcp-tools). To install `rcp` and
 `rcpd` from crates.io, pass the `tokio_unstable` compiler configuration explicitly because Cargo
-does not load the repository's local configuration for a registry install:
+does not load the repository's local configuration for a registry install (include
+`-C force-frame-pointers=yes` if you plan to use `--dial9-trace` CPU stack sampling):
 
 ```bash
-RUSTFLAGS='--cfg tokio_unstable' cargo install --locked rcp-tools-rcp
+RUSTFLAGS='--cfg tokio_unstable -C force-frame-pointers=yes' cargo install --locked rcp-tools-rcp
 ```
 
 ## debian / rhel
@@ -1355,10 +1356,61 @@ Output files are named: `{prefix}-{identifier}-{hostname}-{pid}-{timestamp}.fold
 stacks. Render each process file separately: concatenating files does not create a synchronized
 cross-process timeline.
 
+## Dial9 Flight Recorder
+
+Record low-overhead runtime telemetry with [dial9](https://github.com/dial9-rs/dial9) across any
+tool (`rcp`, `rcpd`, `rcmp`, `rlink`, `rrm`, `rchm`, `filegen`). When `--dial9-trace` is omitted, no
+recorder or runtime hooks are installed.
+
+```bash
+# Record default scopes (tokio,cpu) for a local copy
+rcp --dial9-trace=/var/tmp/d9 /source /dest
+
+# Record a remote copy (each host writes its own per-process directory)
+rcp --dial9-trace=/var/tmp/d9 host1:/path host2:/path
+
+# Cap disk usage (e.g. for CI or benchmark bundles) and include tracing spans + process rusage
+rcp --dial9-trace=/var/tmp/d9 \
+    --dial9-trace-scope=tokio,cpu,process,tracing \
+    --dial9-max-size=32MiB \
+    --dial9-segment-size=8MiB \
+    --dial9-cpu-frequency=99 \
+    /source /dest
+```
+
+Each process creates a directory named `{prefix}-{identifier}-{hostname}-{pid}-{timestamp}`
+containing rotating binary trace segments (`trace.0.bin` or symbolized `trace.0.bin.gz`). Explicit
+`--dial9-trace` collection also works with `--quiet`. In remote mode, each daemon writes to its own
+host and its trace location notice is printed on the master unless `--quiet` is set.
+
+Options:
+
+- `--dial9-trace=PREFIX` — enable recording into a per-process trace directory
+- `--dial9-trace-scope=SCOPES` — comma-separated list of scopes (default: `tokio,cpu`):
+  - `tokio` — Tokio poll spans, task lifecycle, worker park/unpark, queue depths, and schedule
+    latency
+  - `cpu` — periodic frame-pointer CPU stack sampling (`perf_event_open`, falling back automatically
+    to per-thread `ctimer` when restricted) with offline symbolization and gzip compression
+  - `sched` — per-worker Linux context-switch stack sampling (`perf_event_open`; requires `tokio`)
+  - `process` — periodic `getrusage` process resource snapshots
+  - `tracing` — bridge `rcp` `tracing` spans onto the `dial9` timeline (filtered by
+    `--profile-level` on `rcp`/`rcpd`)
+  - `all` — enable all scopes above
+- `--dial9-max-size=SIZE` — total on-disk retention budget per process (default: `100MiB`)
+- `--dial9-segment-size=SIZE` — per-segment rotation threshold (default: `min(20MiB, max-size / 4)`)
+- `--dial9-cpu-frequency=HZ` — CPU sampling frequency in Hz when `cpu` is enabled (1–10000, default:
+  `99`)
+
+View recorded traces with the `dial9` CLI viewer (`cargo install --locked dial9 --features cli`):
+
+```bash
+dial9 serve --local-dir /var/tmp/d9-rcp-master-myhost-12345-2026-12-02T14-30-00Z
+```
+
 ## Profile Level
 
-Control which spans are captured in the Chrome poll trace and folded flamegraph output with
-`--profile-level` (default: `trace`):
+Control which spans are captured in the Chrome poll trace, folded flamegraph output, and `dial9`
+`tracing` scope with `--profile-level` (default: `trace`):
 
 ```bash
 # Capture only info-level and above spans

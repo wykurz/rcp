@@ -90,6 +90,7 @@ required-features = ["extended-tests"]
 
 [dev-dependencies]
 assert_cmd = "2"
+dial9 = { version = "0.5", features = ["analysis"] }
 filetime = "0.2"
 predicates = "3"
 serde_json = "1"

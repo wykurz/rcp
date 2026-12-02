@@ -2622,6 +2622,18 @@ pub async fn get_remote_home_for_session_with_timeout(
 }
 
 const EXEC_LOG_READ_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+const RCPD_EXIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Extra slack beyond `DIAL9_SHUTDOWN_TIMEOUT` so `rcpd` finishes runtime teardown plus
+/// offline `dial9` symbolization/compression before the master times out waiting for exit.
+const RCPD_DIAL9_EXIT_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn rcpd_exit_wait_timeout(rcpd_config: &protocol::RcpdConfig) -> std::time::Duration {
+    if rcpd_config.dial9.is_some() {
+        RCPD_EXIT_WAIT_TIMEOUT + common::DIAL9_SHUTDOWN_TIMEOUT + RCPD_DIAL9_EXIT_WAIT_MARGIN
+    } else {
+        RCPD_EXIT_WAIT_TIMEOUT
+    }
+}
 
 #[instrument(skip(process))]
 pub async fn wait_for_rcpd_process(mut process: RcpdProcess) -> anyhow::Result<()> {
@@ -2643,10 +2655,11 @@ pub async fn wait_for_rcpd_process(mut process: RcpdProcess) -> anyhow::Result<(
         .stderr_drain
         .take()
         .expect("an owned rcpd process retains its stderr collector until wait");
+    let exit_wait_timeout = process.exit_wait_timeout;
     tracing::info!("Waiting on rcpd server on: {:?}", child);
     // closing the child's stdin is the daemon watchdog signal. Always join the stderr collector,
     // even when waiting fails, so teardown neither detaches tasks nor loses bounded diagnostics.
-    let wait = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
+    let wait = tokio::time::timeout(exit_wait_timeout, child.wait()).await;
     let stderr = finish_rcpd_output_drain(stderr_drain, "stderr").await;
     let status = match wait {
         Ok(Ok(status)) => status,
@@ -3465,6 +3478,8 @@ pub struct RcpdProcess {
     pub readiness: RcpdReadiness,
     /// Handle for the bounded stderr collector.
     stderr_drain: Option<AbortOnDropTask<CapturedOutput>>,
+    /// Bounded wait for the remote `rcpd` process to exit after closing stdin.
+    exit_wait_timeout: std::time::Duration,
 }
 
 impl RcpdProcess {
@@ -4172,6 +4187,7 @@ impl PreparedRcpd {
             child: Some(child),
             readiness,
             stderr_drain: Some(stderr_drain),
+            exit_wait_timeout: rcpd_exit_wait_timeout(rcpd_config),
         })
     }
 }
@@ -5053,6 +5069,7 @@ mod tests {
                 profile_level: None,
                 tokio_console: false,
                 tokio_console_port: None,
+                dial9: None,
                 encryption: false,
                 ssh_tunnels: 0,
             }

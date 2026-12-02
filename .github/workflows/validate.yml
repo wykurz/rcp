@@ -11,7 +11,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: --cfg tokio_unstable
+  RUSTFLAGS: --cfg tokio_unstable -C force-frame-pointers=yes
 
 # Least-privilege GITHUB_TOKEN: every job here only checks out and builds/tests
 # the repo, so read access to contents is all that's needed.

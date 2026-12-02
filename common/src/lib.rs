@@ -120,6 +120,7 @@ pub mod config;
 pub mod copy;
 pub mod copy_data;
 pub mod delete;
+mod dial9_telemetry;
 pub mod dry_run;
 pub mod error;
 pub mod error_collector;
@@ -157,6 +158,7 @@ pub use config::{
 // `common::Side::Destination` to `walk::next_entry_probed` and friends
 // without taking a direct dependency on `congestion`.
 pub use congestion::{MetadataOp, Side};
+pub use dial9_telemetry::{DIAL9_SHUTDOWN_TIMEOUT, Dial9Config, Dial9Scope, Dial9Scopes};
 pub use progress::{RcpdProgressPrinter, SerializableProgress};
 // Re-export the runtime-stat / trace-filename helpers that moved into
 // `runtime_setup` so downstream binaries keep reaching them as
@@ -726,9 +728,9 @@ pub fn run<Fut, Summary, Error>(
 ) -> Option<Summary>
 // we return an Option rather than a Result to indicate that callers of this function should NOT print the error
 where
-    Summary: std::fmt::Display + serde::Serialize,
-    Error: std::fmt::Display + std::fmt::Debug,
-    Fut: std::future::Future<Output = Result<Summary, Error>>,
+    Summary: std::fmt::Display + serde::Serialize + Send + 'static,
+    Error: std::fmt::Display + std::fmt::Debug + Send + 'static,
+    Fut: std::future::Future<Output = Result<Summary, Error>> + Send + 'static,
 {
     // force initialization of PROGRESS to set start_time at the beginning of the run
     // (for remote master operations, PROGRESS is otherwise only accessed at the end in
@@ -746,9 +748,14 @@ where
         print_startup_configuration_error(startup_error_prefix, &error);
         return None;
     }
+    if let Err(error) = tracing_config.validate() {
+        print_startup_configuration_error(startup_error_prefix, &error);
+        return None;
+    }
     // tracing guards must outlive the runtime so chrome/flame traces flush
-    // extract trace_identifier before install_tracing_subscriber consumes tracing_config
+    // extract trace_identifier and dial9 config before install_tracing_subscriber consumes tracing_config
     let trace_identifier = tracing_config.trace_identifier.clone();
+    let dial9_config = tracing_config.dial9.clone();
     if let Err(error) =
         runtime_setup::validate_histogram_log_target(&throttle_config, &trace_identifier)
     {
@@ -767,15 +774,24 @@ where
         tracing::warn!(target: NOTICE_TARGET, "{warning}");
     }
     let (res, json_summary) = {
-        let (runtime, admission) =
-            match runtime_setup::build_tokio_runtime(&runtime_config, &throttle_config) {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    print_startup_configuration_error(startup_error_prefix, &error);
-                    return None;
-                }
-            };
-        runtime_setup::spawn_throttle_replenishers(&runtime, &throttle_config, &trace_identifier);
+        let built = match runtime_setup::build_tokio_runtime(
+            &runtime_config,
+            &throttle_config,
+            dial9_config.as_ref(),
+            &trace_identifier,
+        ) {
+            Ok(built) => built,
+            Err(error) => {
+                print_startup_configuration_error(startup_error_prefix, &error);
+                return None;
+            }
+        };
+        let admission = built.admission();
+        runtime_setup::spawn_throttle_replenishers(
+            built.runtime(),
+            &throttle_config,
+            &trace_identifier,
+        );
         let res = {
             let _progress_tracker = progress.map(|settings| {
                 tracing::debug!("Requesting progress updates {settings:?}");
@@ -786,7 +802,7 @@ where
                 ProgressTracker::new(settings.progress_type, delay)
             });
             let scope = timing_scope!("operation");
-            let result = runtime.block_on(func(admission));
+            let result = built.block_on(func(admission));
             scope.finish();
             result
         };
@@ -835,7 +851,7 @@ where
         if let Some(handle) = take_logger_handle() {
             // Bound the wait so a stuck logger can't hang shutdown — 1s is
             // generous: the logger only does a snapshot+flush on cancel.
-            let _ = runtime.block_on(async {
+            let _ = built.runtime().block_on(async {
                 tokio::time::timeout(std::time::Duration::from_secs(1), handle).await
             });
         }
@@ -845,8 +861,9 @@ where
         // process alive indefinitely after the operation itself already failed and reported.
         // Async tasks are still dropped normally — destructors (reused-directory ACL rollbacks
         // included) run before the wait begins; only stuck blocking threads are abandoned to
-        // process exit once the deadline passes.
-        runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+        // process exit once the deadline passes. Any active dial9 session flushes and seals
+        // right after the runtime stops.
+        built.shutdown_timeout(std::time::Duration::from_secs(10));
         (res, json_summary)
     };
     // Clear process-wide state so a second `run()` in the same process

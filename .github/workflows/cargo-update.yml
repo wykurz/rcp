@@ -164,7 +164,7 @@ jobs:
     - name: Lint the updated dependencies with the CI toolchain
       if: steps.diff.outputs.has-changes == 'true'
       env:
-        RUSTFLAGS: --cfg tokio_unstable
+        RUSTFLAGS: --cfg tokio_unstable -C force-frame-pointers=yes
       run: >-
         nix develop --no-update-lock-file --command
         ./scripts/cargo-host.sh clippy --workspace --all-targets --all-features --locked -- -D warnings

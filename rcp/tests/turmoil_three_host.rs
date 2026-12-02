@@ -1899,6 +1899,7 @@ impl PlanBuilder {
             profile_level: None,
             tokio_console: false,
             tokio_console_port: None,
+            dial9: None,
             encryption,
             ssh_tunnels: 0,
         };

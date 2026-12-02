@@ -1168,6 +1168,103 @@ fn test_remote_chrome_trace_dry_run_forwards_daemon_artifact_notices() {
 }
 
 #[test]
+fn test_remote_dial9_trace_copies_and_forwards_daemon_notices() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_file = src_dir.path().join("dial9_remote.txt");
+    let dst_file = dst_dir.path().join("dial9_remote.txt");
+    create_test_file(&src_file, "remote dial9 payload", 0o644);
+    let src_remote = format!("localhost:{}", src_file.display());
+    let dst_remote = format!("localhost:{}", dst_file.display());
+    let traces = tempfile::tempdir().unwrap();
+    let trace_prefix = traces.path().join("remote dial9");
+    let trace_arg = format!("--dial9-trace={}", trace_prefix.display());
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        &trace_arg,
+        "--dial9-trace-scope=tokio,cpu",
+        "--dial9-max-size=32MiB",
+        "--dial9-segment-size=8MiB",
+        "--dial9-cpu-frequency=99",
+        &src_remote,
+        &dst_remote,
+    ]);
+    print_command_output(&output);
+    assert!(output.status.success(), "remote dial9 copy failed");
+    assert_eq!(get_file_content(&dst_file), "remote dial9 payload");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("Dial9 trace will be written to:").count(),
+        3,
+        "master must surface its own and both daemon dial9 artifact notices: {stdout}"
+    );
+    assert!(stdout.contains("rcp-master"), "stdout: {stdout}");
+    assert!(stdout.contains("rcpd-source"), "stdout: {stdout}");
+    assert!(stdout.contains("rcpd-destination"), "stdout: {stdout}");
+    let trace_dirs: Vec<_> = std::fs::read_dir(traces.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(
+        trace_dirs.len(),
+        3,
+        "master, source rcpd, and destination rcpd must each write a separate trace dir: {trace_dirs:?}"
+    );
+    for expected_role in ["rcp-master", "rcpd-source", "rcpd-destination"] {
+        let dir = trace_dirs
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(expected_role))
+            })
+            .unwrap_or_else(|| {
+                panic!("missing dial9 trace dir for {expected_role} in {trace_dirs:?}")
+            });
+        let segments: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+            })
+            .collect();
+        assert!(
+            !segments.is_empty(),
+            "expected sealed dial9 segments in {}",
+            dir.display()
+        );
+        let mut saw_poll = false;
+        let mut saw_identifier = false;
+        for segment in &segments {
+            let reader = dial9::analysis::TraceReader::new(segment.to_str().unwrap())
+                .unwrap_or_else(|err| panic!("failed to decode {}: {err}", segment.display()));
+            if reader
+                .segment_metadata
+                .get("rcp.identifier")
+                .map(String::as_str)
+                == Some(expected_role)
+            {
+                saw_identifier = true;
+            }
+            if reader.all_events.iter().any(|event| {
+                matches!(
+                    event,
+                    dial9::analysis::analysis_events::Dial9Event::PollStartEvent(_)
+                )
+            }) {
+                saw_poll = true;
+            }
+        }
+        assert!(saw_identifier, "missing rcp.identifier for {expected_role}");
+        assert!(saw_poll, "missing PollStartEvent for {expected_role}");
+    }
+}
+
+#[test]
 fn test_remote_destination_startup_failure_drains_source_tracing_notices() {
     require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();

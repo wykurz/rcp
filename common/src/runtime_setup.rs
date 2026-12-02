@@ -300,15 +300,23 @@ pub fn generate_debug_log_filename(prefix: &str) -> String {
     format!("{prefix}-{timestamp}-{process_id}")
 }
 
+/// Generate the shared `{prefix}-{identifier}-{hostname}-{pid}-{timestamp}` base
+/// used for per-process trace files and `dial9` trace directories.
+#[must_use]
+pub(crate) fn generate_trace_base(prefix: &str, identifier: &str) -> String {
+    let hostname = crate::host::current().name_or_unknown();
+    let pid = std::process::id();
+    let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
+    format!("{prefix}-{identifier}-{hostname}-{pid}-{timestamp}")
+}
+
 /// Generate a trace filename with identifier, hostname, PID, and timestamp.
 ///
 /// `identifier` should be "rcp", "rcpd-source", or "rcpd-destination"
 #[must_use]
 pub fn generate_trace_filename(prefix: &str, identifier: &str, extension: &str) -> String {
-    let hostname = crate::host::current().name_or_unknown();
-    let pid = std::process::id();
-    let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
-    format!("{prefix}-{identifier}-{hostname}-{pid}-{timestamp}.{extension}")
+    let base = generate_trace_base(prefix, identifier);
+    format!("{base}.{extension}")
 }
 
 /// The tracing target for rcp's own user-facing NOTICES: advice about the invocation that a user
@@ -330,7 +338,8 @@ pub fn generate_trace_filename(prefix: &str, identifier: &str, extension: &str) 
 /// Three things hold, deliberately:
 ///
 /// - `--quiet` suppresses it, along with ordinary logs. Only an explicitly requested timing
-///   summary installs a subscriber in quiet mode, and that subscriber has no notice/log layer.
+///   summary or `dial9` `tracing` span scope installs a subscriber in quiet mode, and neither
+///   installs a notice/log layer.
 /// - `RUST_LOG` does NOT suppress it. The directive is added after `EnvFilter::from_default_env`
 ///   and replaces any directive for the same target, exactly as the `tokio` / `quinn` / `rustls` /
 ///   `h2` directives and the verbosity level itself already do. `RUST_LOG` still raises verbosity
@@ -377,8 +386,10 @@ fn build_profile_filter_str(profile_level: Option<&str>) -> anyhow::Result<Strin
             "Invalid --profile-level '{level_str}'. Valid values: trace, debug, info, warn, error, off"
         );
     }
+    // list explicit dial9 internal targets rather than bare `dial9=off`, which in EnvFilter
+    // prefix-matches any target starting with "dial9" (such as test binaries like `dial9_e2e`)
     Ok(format!(
-        "tokio=off,quinn=off,h2=off,hyper=off,rustls=off,rcp::timing=off,{level_str}"
+        "tokio=off,quinn=off,h2=off,hyper=off,rustls=off,rcp::timing=off,dial9_core=off,dial9_tokio_telemetry=off,dial9_perf_self_profile=off,dial9_worker=off,dial9_telemetry=off,dial9_utils=off,dial9_offline_symbolizer=off,{level_str}"
     ))
 }
 
@@ -416,35 +427,52 @@ fn open_timing_output(
 /// Caller must hold the returned [`TracingGuards`] until the run finishes so
 /// that chrome/flame traces are flushed before the file handles close.
 ///
-/// Quiet mode installs only explicitly requested timing summaries; ordinary logs stay disabled.
+/// Quiet mode installs only explicitly requested timing summaries and `dial9`
+/// tracing span bridging; ordinary logs stay disabled.
 pub(crate) fn install_tracing_subscriber(
     quiet: bool,
     verbose: u8,
     tracing_config: TracingConfig,
 ) -> anyhow::Result<TracingGuards> {
+    let dial9_tracing_enabled = tracing_config
+        .dial9
+        .as_ref()
+        .is_some_and(|dial9| dial9.scopes.tracing);
     if quiet {
         assert!(
             verbose == 0,
             "Quiet mode and verbose mode are mutually exclusive"
         );
-        let timing = if let Some(prefix) = &tracing_config.timings_prefix {
+        let dial9_layer = if dial9_tracing_enabled {
+            let filter_str = build_profile_filter_str(tracing_config.profile_level.as_deref())?;
+            Some(
+                dial9_utils::tracing_layer::Dial9TracingLayer::new()
+                    .with_filter(tracing_subscriber::EnvFilter::new(filter_str)),
+            )
+        } else {
+            None
+        };
+        let mut timing_guard = None;
+        let timing_layer = if let Some(prefix) = &tracing_config.timings_prefix {
             let (file, _) =
                 open_timing_output(prefix, &tracing_config.trace_identifier, "timings.json")?;
             let (layer, guard) =
                 crate::timing::TimingLayer::new(tracing_config.trace_identifier, Some(file), None);
-            tracing_subscriber::registry()
-                .with(
-                    layer.with_filter(crate::timing::timing_filter(tracing_config.timings_detail)),
-                )
-                .init();
-            Some(guard)
+            timing_guard = Some(guard);
+            Some(layer.with_filter(crate::timing::timing_filter(tracing_config.timings_detail)))
         } else {
             None
         };
+        if timing_layer.is_some() || dial9_layer.is_some() {
+            tracing_subscriber::registry()
+                .with(timing_layer)
+                .with(dial9_layer)
+                .init();
+        }
         return Ok(TracingGuards {
             chrome: None,
             flame: None,
-            timing,
+            timing: timing_guard,
         });
     }
     let TracingConfig {
@@ -458,6 +486,7 @@ pub(crate) fn install_tracing_subscriber(
         profile_level,
         tokio_console,
         tokio_console_port,
+        dial9: _,
     } = tracing_config;
     let file_layer = debug_log_file
         .map(|log_file_path| {
@@ -543,13 +572,17 @@ pub(crate) fn install_tracing_subscriber(
             .server_addr(([127, 0, 0, 1], console_port))
             .spawn()
     });
-    // chrome/flame share a profile filter; build the string once and re-parse
-    // per layer (EnvFilter isn't Clone).
-    let profile_filter_str = (chrome_trace_prefix.is_some() || flamegraph_prefix.is_some())
-        .then(|| build_profile_filter_str(profile_level.as_deref()))
-        .transpose()?;
+    // chrome/flame/dial9 tracing layers share a profile filter; build the string
+    // once and re-parse per layer (EnvFilter isn't Clone).
+    let profile_filter_str =
+        (chrome_trace_prefix.is_some() || flamegraph_prefix.is_some() || dial9_tracing_enabled)
+            .then(|| build_profile_filter_str(profile_level.as_deref()))
+            .transpose()?;
     let make_profile_filter =
         || tracing_subscriber::EnvFilter::new(profile_filter_str.as_ref().unwrap());
+    let dial9_layer = dial9_tracing_enabled.then(|| {
+        dial9_utils::tracing_layer::Dial9TracingLayer::new().with_filter(make_profile_filter())
+    });
     let mut chrome_guard = None;
     let chrome_layer = chrome_trace_prefix
         .as_ref()
@@ -588,6 +621,7 @@ pub(crate) fn install_tracing_subscriber(
         .with(console_layer)
         .with(chrome_layer)
         .with(flame_layer)
+        .with(dial9_layer)
         .with(timing_layer)
         .init();
     for notice in startup_notices {
@@ -990,13 +1024,73 @@ fn configure_file_admission(
     Ok(admission)
 }
 
-/// Build a multi-threaded tokio runtime configured per `runtime`, and apply the
-/// file-like work and descriptor-safe admission limits from `throttle`.
+/// Owns the Tokio runtime and optional `dial9` recording session together so
+/// runtime-before-recorder teardown holds by construction on every exit path.
+///
+/// Rust drops struct fields in declaration order, so declaring `runtime` before
+/// `dial9_session` guarantees Tokio worker threads finish and drain their
+/// thread-local buffers before [`crate::dial9_telemetry::Dial9RuntimeSession`]
+/// flushes and seals the final trace segment, even on early returns.
+pub(crate) struct BuiltRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+    dial9_session: Option<crate::dial9_telemetry::Dial9RuntimeSession>,
+    admission: EndpointAdmission,
+}
+
+impl BuiltRuntime {
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime
+            .as_ref()
+            .expect("Tokio runtime is live until shutdown")
+    }
+
+    pub(crate) fn admission(&self) -> EndpointAdmission {
+        self.admission
+    }
+
+    pub(crate) fn block_on<F>(&self, future: F) -> F::Output
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let runtime = self.runtime();
+        match &self.dial9_session {
+            Some(session) => session.block_on(runtime, future),
+            None => runtime.block_on(future),
+        }
+    }
+
+    /// Shut down the Tokio runtime with a bounded timeout, then flush and seal
+    /// any active `dial9` recording session.
+    pub(crate) fn shutdown_timeout(mut self, timeout: std::time::Duration) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(timeout);
+        }
+        if let Some(session) = self.dial9_session.take() {
+            session.shutdown();
+        }
+    }
+}
+
+/// Build a multi-threaded tokio runtime configured per `runtime`, apply the
+/// file-like work and descriptor-safe admission limits from `throttle`, and
+/// start an optional `dial9` recording session.
+///
+/// File admission is validated before starting `dial9` so refused startups
+/// (such as insufficient `RLIMIT_NOFILE`) leave no trace directory, startup
+/// notice, or profiler signal handlers behind.
 pub(crate) fn build_tokio_runtime(
     runtime: &RuntimeConfig,
     throttle: &ThrottleConfig,
-) -> anyhow::Result<(tokio::runtime::Runtime, EndpointAdmission)> {
+    dial9: Option<&crate::dial9_telemetry::Dial9Config>,
+    trace_identifier: &str,
+) -> anyhow::Result<BuiltRuntime> {
     let soft_limit = raise_open_file_limit();
+    let admission =
+        configure_file_admission(throttle, || soft_limit, configure_leaf_admission_limit)?;
+    let dial9_session = dial9
+        .map(|config| crate::dial9_telemetry::Dial9RuntimeSession::start(config, trace_identifier))
+        .transpose()?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if runtime.max_workers > 0 {
@@ -1005,10 +1099,15 @@ pub(crate) fn build_tokio_runtime(
     if runtime.max_blocking_threads > 0 {
         builder.max_blocking_threads(runtime.max_blocking_threads);
     }
-    let runtime = builder.build().context("failed to create Tokio runtime")?;
-    let admission =
-        configure_file_admission(throttle, || soft_limit, configure_leaf_admission_limit)?;
-    Ok((runtime, admission))
+    let runtime = match &dial9_session {
+        Some(session) => session.attach_runtime(builder, trace_identifier)?,
+        None => builder.build().context("failed to create Tokio runtime")?,
+    };
+    Ok(BuiltRuntime {
+        runtime: Some(runtime),
+        dial9_session,
+        admission,
+    })
 }
 
 #[cfg(test)]
@@ -1517,9 +1616,9 @@ mod default_leaf_operation_limit_tests {
             ),
             ..ThrottleConfig::default()
         };
-        let (admission_runtime, _) =
-            build_tokio_runtime(&runtime, &old_limit).expect("runtime setup must succeed");
-        let (old_open_file, old_pending_meta) = admission_runtime.block_on(async {
+        let admission_runtime = build_tokio_runtime(&runtime, &old_limit, None, "")
+            .expect("runtime setup must succeed");
+        let (old_open_file, old_pending_meta) = admission_runtime.runtime().block_on(async {
             tokio::join!(
                 throttle::open_file_permit(),
                 throttle::pending_meta_permit()
@@ -1530,10 +1629,10 @@ mod default_leaf_operation_limit_tests {
             ..ThrottleConfig::default()
         };
         drop(
-            build_tokio_runtime(&runtime, &unlimited_file_ceiling)
+            build_tokio_runtime(&runtime, &unlimited_file_ceiling, None, "")
                 .expect("runtime setup must succeed"),
         );
-        let (new_open_file, new_pending_meta) = admission_runtime.block_on(async {
+        let (new_open_file, new_pending_meta) = admission_runtime.runtime().block_on(async {
             let open_file = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
                 throttle::open_file_permit(),
@@ -1638,8 +1737,10 @@ mod default_leaf_operation_limit_tests {
                 admission_policy,
                 ..ThrottleConfig::default()
             };
-            let (runtime, admission) =
-                build_tokio_runtime(&runtime, &throttle).expect("runtime setup must succeed");
+            let built = build_tokio_runtime(&runtime, &throttle, None, "")
+                .expect("runtime setup must succeed");
+            let admission = built.admission();
+            let runtime = built.runtime();
             let after = nofile_limit();
             assert_eq!(
                 after.rlim_cur, TARGET_HARD_LIMIT,

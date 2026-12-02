@@ -926,6 +926,221 @@ fn test_invalid_profile_level_gives_error() {
     .stderr(predicates::str::contains("Invalid --profile-level"));
 }
 
+fn read_dial9_trace_dir(
+    directory: &std::path::Path,
+    expected_prefix: &str,
+) -> Vec<dial9::analysis::TraceReader> {
+    let subdirs: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(expected_prefix))
+        })
+        .collect();
+    assert_eq!(
+        subdirs.len(),
+        1,
+        "expected one dial9 trace dir matching '{expected_prefix}' in {:?}, got {subdirs:?}",
+        directory
+    );
+    let mut segments: Vec<_> = std::fs::read_dir(&subdirs[0])
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+        })
+        .collect();
+    segments.sort();
+    assert!(
+        !segments.is_empty(),
+        "expected at least one sealed dial9 segment in {:?}",
+        subdirs[0]
+    );
+    segments
+        .iter()
+        .map(|path| {
+            dial9::analysis::TraceReader::new(path.to_str().unwrap())
+                .unwrap_or_else(|err| panic!("failed to decode {}: {err}", path.display()))
+        })
+        .collect()
+}
+
+#[test]
+fn test_dial9_trace_local_copy_output() {
+    let (src_dir, dst_dir) = setup_test_env();
+    let trace_dir = tempfile::tempdir().unwrap();
+    let trace_prefix = trace_dir.path().join("d9");
+    for i in 0..20 {
+        create_test_file(
+            &src_dir.path().join(format!("file{i}.txt")),
+            "dial9 local copy payload",
+            0o644,
+        );
+    }
+    let output = assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--dial9-trace",
+            trace_prefix.to_str().unwrap(),
+            "--summary",
+            "--output-format=json",
+            src_dir.path().to_str().unwrap(),
+            dst_dir.path().join("copied").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "rcp --dial9-trace failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Dial9 trace will be written to:"),
+        "expected dial9 startup notice in stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("scopes: tokio,cpu"),
+        "expected default scopes in notice: {stdout}"
+    );
+    // JSON summary must still be the final stdout line after dial9 startup/shutdown
+    let last_line = stdout.lines().last().expect("expected JSON summary line");
+    let summary: serde_json::Value = serde_json::from_str(last_line)
+        .unwrap_or_else(|err| panic!("final stdout line must be JSON ({err}): {last_line}"));
+    assert_eq!(summary["files_copied"], 20);
+    let readers = read_dial9_trace_dir(trace_dir.path(), "d9-rcp-master-");
+    assert!(readers.iter().any(|reader| {
+        reader
+            .segment_metadata
+            .get("rcp.identifier")
+            .map(String::as_str)
+            == Some("rcp-master")
+    }));
+    assert!(readers.iter().any(|reader| {
+        reader.all_events.iter().any(|event| {
+            matches!(
+                event,
+                dial9::analysis::analysis_events::Dial9Event::PollStartEvent(_)
+            )
+        })
+    }));
+}
+
+#[test]
+fn test_dial9_trace_quiet_mode_and_custom_scopes() {
+    let (src_dir, dst_dir) = setup_test_env();
+    let trace_dir = tempfile::tempdir().unwrap();
+    let trace_prefix = trace_dir.path().join("d9quiet");
+    for i in 0..5 {
+        create_test_file(
+            &src_dir.path().join(format!("f{i}.txt")),
+            "quiet payload",
+            0o644,
+        );
+    }
+    let output = assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--quiet",
+            "--dial9-trace",
+            trace_prefix.to_str().unwrap(),
+            "--dial9-trace-scope=tokio,process,tracing",
+            "--dial9-max-size=16MiB",
+            "--dial9-segment-size=4MiB",
+            "--profile-level=trace",
+            src_dir.path().to_str().unwrap(),
+            dst_dir.path().join("copied").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "quiet mode must not print notices to stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let readers = read_dial9_trace_dir(trace_dir.path(), "d9quiet-rcp-master-");
+    assert!(readers.iter().any(|reader| {
+        reader.all_events.iter().any(|event| {
+            matches!(
+                event,
+                dial9::analysis::analysis_events::Dial9Event::PollStartEvent(_)
+            )
+        })
+    }));
+}
+
+#[test]
+fn test_dial9_trace_validation_errors_fail_fast() {
+    let (src_dir, dst_dir) = setup_test_env();
+    create_test_file(&src_dir.path().join("file.txt"), "content", 0o644);
+    let trace_dir = tempfile::tempdir().unwrap();
+    let prefix = trace_dir.path().join("d9");
+    let dst = dst_dir.path().join("copied");
+    assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--dial9-trace",
+            prefix.to_str().unwrap(),
+            "--dial9-trace-scope=sched",
+            src_dir.path().to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("requires 'tokio'"));
+    assert!(!dst.exists(), "failed validation must not run the copy");
+    assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--dial9-trace",
+            prefix.to_str().unwrap(),
+            "--dial9-max-size=8MiB",
+            "--dial9-segment-size=16MiB",
+            src_dir.path().to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("must not exceed"));
+    assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--dial9-trace",
+            prefix.to_str().unwrap(),
+            "--dial9-cpu-frequency=0",
+            src_dir.path().to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--dial9-cpu-frequency"));
+    // parent path is a regular file so directory creation fails at startup
+    let blocker = trace_dir.path().join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    let blocked_prefix = blocker.join("d9");
+    assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--dial9-trace",
+            blocked_prefix.to_str().unwrap(),
+            src_dir.path().to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("dial9 trace directory"));
+    assert!(!dst.exists());
+}
+
 // Tests for localhost: prefix handling and --force-remote flag
 
 #[test]
