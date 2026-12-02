@@ -786,15 +786,21 @@ Two formal TLA+ specifications cover `rcp`'s remote protocol:
 - `rcp/spec/remote-transfer/RemoteTransfer.tla` — `source` + `destination` split-credit directory
   lifetimes, depth-first reserve scans, secured parent creation, finalizer claims and commits, exact
   child accounting, and file settlement before `DestinationDone`. The model also covers rejected
-  subtrees, error collection, dry-run preview and short-data teardown.
+  subtrees, error collection, dry-run preview, short-data teardown and source jobs still running
+  when the destination finishes.
 
 `just tla` runs exhaustive TLC model checking (`just tla-models`), positive/negative trace-checker
 unit tests (`just tla-unit-test`), and replay of named Rust workloads (`just tla-traces`). Turmoil
 and loopback capture the wire protocol. Destination failures include a fully drained file that hits
 a write limit and a symlink that collides with an existing file. Gated `DirectoryTracker` tests
 compare actual tracker state with the model during publication, concurrent finalization,
-cancellation and metadata failure. `nix develop` provides `tlc` on `PATH`. See
-[rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for invariants, design decisions, and non-Nix usage.
+cancellation and metadata failure. Source-side Turmoil workloads hold the final sender flush after
+the destination has received the payload. They release two jobs separately after the source receives
+`DestinationDone`, fail a root file's flush, or fail one of two jobs while its sibling is still
+blocked. They check the returned error, sibling cancellation, destination success and copied bytes.
+Replay requires each workload's jobs to reach those outcomes after Done. `nix develop` provides
+`tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for invariants, design decisions,
+and non-Nix usage.
 
 Register a required copy scenario in `COPY_WORKLOADS` in `rcp/spec/check.py` and include its test in
 `just tla-traces`.

@@ -10,8 +10,8 @@
  * Models:
  *   - Negotiated DirectoryLimits { normal, reserve } and split-credit lifetime
  *     accounting across both endpoints (Ready/Skipped do NOT release lifetime
- *     credit; source reuses credit only after DirectoryEnd, local file-job
- *     completion, and DirectoryReleased; destination retires a lifetime only
+ *     credit; source reuses credit after DirectoryEnd, local descriptor
+ *     release, and DirectoryReleased; destination retires a lifetime only
  *     after both DirectoryEnd and flushed DirectoryReleased)
  *   - Single pipelined reserve lane exclusivity (no Normal directory under an
  *     active reserved subtree; unended reserve scans follow one depth-first
@@ -23,6 +23,9 @@
  *   - File/symlink/skip/unchanged outcomes, recoverable errors vs --fail-early,
  *     --ignore-existing non-error directory skips, and fatal short-data /
  *     transport teardown closing control without DestinationDone
+ *   - Source regular-file queue admission and local job results, independent
+ *     of destination settlement. After Done, normal shutdown waits for every
+ *     admitted job. A late payload sender failure still tears down the source.
  *   - Dry-run preview mode (DryRunReady -> DiscoveryComplete(FALSE) -> Done)
  *)
 EXTENDS DirectoryLifecycle, FiniteSets, Naturals, Sequences
@@ -64,6 +67,7 @@ VARIABLES
   srcDirReadySeen,     \* [Dirs -> BOOLEAN]
   srcDirSkippedSeen,   \* [Dirs -> BOOLEAN]
   srcDirReleaseRecv,   \* [Dirs -> BOOLEAN]
+  srcJobs,             \* regular-file jobs from queue admission through local return or cancellation
   srcFileState,        \* [Files -> "unseen" | "sent_file" | "sent_symlink" | "sent_skipped" | "sent_unchanged"]
 
   \* Destination-side directory tracker state
@@ -93,18 +97,24 @@ VARIABLES
   srcOutcome,          \* "running" | "ok" | "err"
   dstOutcome           \* "running" | "ok" | "err"
 
-vars == <<
+sourceLeaves == <<srcFileState, srcJobs>>
+
+(* State preserved when a source job is admitted, returns, or triggers
+   shutdown. Its slot and the source endpoint's status can change together. *)
+protocolVars == <<
   limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
   discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
-  ctrlSrcClosed, ctrlDstClosed,
+  ctrlDstClosed,
   srcDirState, srcDirClass, srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
   srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
   dstDirState, dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
   dstDirExpected, dstDirCompleted, dstDirSettledParent,
   dstFileOutcome, dstRootTerminal,
   dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased, dstReservedRoot,
-  srcCollectedErr, dstCollectedErr, srcFatal, dstFatal, srcOutcome, dstOutcome
+  srcCollectedErr, dstCollectedErr, dstFatal, dstOutcome
 >>
+
+vars == <<protocolVars, srcJobs, srcFatal, ctrlSrcClosed, srcOutcome>>
 
 -----------------------------------------------------------------------------
 \* Tree and accounting helpers
@@ -146,14 +156,17 @@ ScanChain(scans, classes) ==
   /\ \A d \in scans :
        d # RootDir /\ classes[Parent[d]] = "Reserve" => Parent[d] \in scans
 
+AdmittedLeaves(d) == {e \in ChildFiles(d) : srcFileState[e] # "unseen" \/ srcJobs[e] # "none"}
+
 (* Direct children admitted when d seals discovery:
    - If d is not known skipped: every child directory (including any
      depth_skipped child settled by FileSkipped) and every child leaf counts.
-   - If d is already known skipped: only already-dispatched children count. *)
+   - If d is already known skipped: only already-admitted children count,
+     including queued jobs that will return on rejection without a leaf. *)
 SrcSealedCount(d) ==
   IF srcDirSkippedSeen[d]
   THEN Cardinality({ c \in ChildDirs(d) : srcDirState[c] \in {"scanning", "ended", "depth_skipped"} })
-       + Cardinality({ e \in ChildFiles(d) : srcFileState[e] # "unseen" })
+       + Cardinality(AdmittedLeaves(d))
   ELSE Cardinality(ChildDirs(d)) + Cardinality(ChildFiles(d))
 
 SrcStructuralChildrenDispatched(d) ==
@@ -163,6 +176,13 @@ SrcStructuralChildrenDispatched(d) ==
 
 SrcNoPendingRegFilesIn(d) ==
   \A e \in ChildRegFiles(d) : srcFileState[e] # "unseen"
+
+ActiveSourceJobs == {e \in Files : srcJobs[e] = "active"}
+
+(* A scan submits each regular file before End, unless it handled the file
+   inline (e.g. an already-known unchanged entry) or observed rejection. *)
+FilesSubmitted(d) ==
+  \A e \in ChildRegFiles(d) : srcJobs[e] # "none" \/ srcFileState[e] # "unseen"
 
 RetireActive(active, ended, released, d) ==
   IF ended[d] /\ released[d] THEN active \ {d} ELSE active
@@ -222,6 +242,7 @@ Init ==
   /\ srcDirSkippedSeen = [d \in Dirs |-> FALSE]
   /\ srcDirReleaseRecv = [d \in Dirs |-> FALSE]
   /\ srcFileState = [e \in Files |-> "unseen"]
+  /\ srcJobs = [e \in Files |-> "none"]
   /\ dstDirState = [d \in Dirs |-> "absent"]
   /\ dstDirManifest = [d \in Dirs |-> FALSE]
   /\ dstManifestOpen = "NONE"
@@ -257,7 +278,7 @@ DestSendLimits ==
                  discoveryRecv, hasRootItem, doneSent, doneRecv, ctrlSrcClosed,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -274,7 +295,7 @@ SourceRecvLimits ==
                  discoveryRecv, hasRootItem, doneSent, doneRecv, ctrlSrcClosed,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -290,7 +311,7 @@ SourceSendDryRunReady ==
                  discoveryRecv, hasRootItem, doneSent, doneRecv, ctrlSrcClosed,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -307,7 +328,7 @@ DestRecvDryRunReady ==
                  discoveryRecv, hasRootItem, doneSent, doneRecv, ctrlSrcClosed,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -342,7 +363,7 @@ SourceBeginDir(d, class) ==
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirEndCount, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirManifest, dstManifestOpen, dstDirReply,
                  dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
@@ -377,7 +398,7 @@ SourceReservedDepthExhausted(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlDstClosed, srcDirClass, srcDirEndCount, srcDirCreditHeld,
                  srcDirReadySeen, srcDirSkippedSeen, srcDirReleaseRecv,
-                 srcFileState, dstDirState, dstDirManifest, dstManifestOpen,
+                 sourceLeaves, dstDirState, dstDirManifest, dstManifestOpen,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -389,6 +410,8 @@ SourceEndDirCount(d, count) ==
   /\ ~srcFatal
   /\ ~discoverySent
   /\ srcDirState[d] = "scanning"
+  /\ (srcDirSkippedSeen[d] \/ FilesSubmitted(d))
+  /\ Cardinality(AdmittedLeaves(d)) <= count
   /\ (srcDirClass[d] = "Reserve" => MayEndScan(SrcReserveScans, d))
   /\ srcDirState' = [srcDirState EXCEPT ![d] = "ended"]
   /\ srcDirEndCount' = [srcDirEndCount EXCEPT ![d] = count]
@@ -396,7 +419,7 @@ SourceEndDirCount(d, count) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirClass, srcDirCreditHeld,
                  srcDirReadySeen, srcDirSkippedSeen, srcDirReleaseRecv,
-                 srcFileState, dstDirState, dstDirManifest, dstManifestOpen,
+                 sourceLeaves, dstDirState, dstDirManifest, dstManifestOpen,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -414,7 +437,9 @@ SourceEndDir(d) ==
 (* Source returns its directory lifetime credit ONLY when:
    1. Source finished scanning and sent DirectoryEnd(d) (and FIFO guarantees
       destination processed DirectoryEnd(d) before any reused-credit Begin),
-   2. All local file-job aliases under d have finished (or d was skipped), AND
+   2. The last locally held descriptor alias is released. Dispatch or skip
+      makes this abstract release eligible. Dereferenced jobs use paths and a
+      returned worker can drop its descriptor before the supervisor joins it.
    3. DirectoryReleased(d) has arrived from destination. *)
 SourceReleaseCredit(d) ==
   /\ ~srcFatal
@@ -430,7 +455,7 @@ SourceReleaseCredit(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -447,6 +472,7 @@ SourceSendSymlink(e) ==
   /\ (FileParent[e] # "NONE" =>
         srcDirState[FileParent[e]] = "scanning" /\ ~srcDirSkippedSeen[FileParent[e]])
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_symlink"]
+  /\ UNCHANGED srcJobs
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
@@ -459,6 +485,17 @@ SourceSendSymlink(e) ==
                  srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
                  srcOutcome, dstOutcome>>
 
+(* submit_file publishes a queued job before discovery can seal. The active
+   interval includes waiting for Ready, a stream and the local sender result.
+   A counted submission waiting for a permit can publish after its parent
+   observes rejection; that job will wake and return without a wire leaf. *)
+SourceJobAdmit(e) ==
+  /\ ~DryRun /\ limitsRecv /\ ~srcFatal /\ ~discoverySent
+  /\ FileKind[e] = "file" /\ srcFileState[e] = "unseen" /\ srcJobs[e] = "none"
+  /\ (FileParent[e] # "NONE" => srcDirState[FileParent[e]] = "scanning")
+  /\ srcJobs' = [srcJobs EXCEPT ![e] = "active"]
+  /\ UNCHANGED <<protocolVars, srcFatal, ctrlSrcClosed, srcOutcome>>
+
 (* File transfers wait for their parent's DirectoryReady; they may run while
    the parent is scanning, after DirectoryEnd, or after DiscoveryComplete. *)
 SourceSendFile(e) ==
@@ -468,6 +505,7 @@ SourceSendFile(e) ==
   /\ ~doneRecv
   /\ srcOutcome = "running"
   /\ FileKind[e] = "file"
+  /\ srcJobs[e] = "active"
   /\ srcFileState[e] = "unseen"
   /\ IF FileParent[e] = "NONE"
      THEN TRUE
@@ -475,6 +513,7 @@ SourceSendFile(e) ==
           /\ srcDirReadySeen[FileParent[e]]
           /\ ~srcDirSkippedSeen[FileParent[e]]
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_file"]
+  /\ UNCHANGED srcJobs
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
@@ -502,6 +541,7 @@ SourceSendFileUnchanged(e) ==
   /\ dstDirManifest[FileParent[e]]
   /\ ~srcDirSkippedSeen[FileParent[e]]
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_unchanged"]
+  /\ UNCHANGED srcJobs
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
@@ -525,8 +565,10 @@ SourceSendFileSkipped(e) ==
   /\ FileParent[e] # "NONE"
   /\ srcFileState[e] = "unseen"
   /\ srcDirState[FileParent[e]] \in {"scanning", "ended"}
+  /\ (srcJobs[e] = "active" => srcDirReadySeen[FileParent[e]])
   /\ ~srcDirSkippedSeen[FileParent[e]]
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_skipped"]
+  /\ UNCHANGED srcJobs
   /\ srcCollectedErr' = TRUE
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
@@ -552,14 +594,16 @@ SourceSendDiscoveryComplete ==
                        (d # RootDir /\ srcDirState[Parent[d]] = "ended"
                         /\ ~srcDirSkippedSeen[Parent[d]] /\ srcDirClass[Parent[d]] = "Normal")
                        => srcDirState[d] # "unseen"
-             ELSE \A e \in Files : FileKind[e] = "symlink" => srcFileState[e] = "sent_symlink"
+             ELSE \A e \in Files :
+                    IF FileKind[e] = "symlink" THEN srcFileState[e] = "sent_symlink"
+                    ELSE srcJobs[e] # "none"
   /\ discoverySent' = TRUE
   /\ hasRootItem' = IF DryRun THEN FALSE ELSE (RootDir # "NONE" \/ Files # {})
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoveryRecv, doneSent, doneRecv, ctrlSrcClosed, ctrlDstClosed,
                  srcDirState, srcDirClass, srcDirEndCount, srcDirCreditHeld,
                  srcDirReadySeen, srcDirSkippedSeen, srcDirReleaseRecv,
-                 srcFileState, dstDirState, dstDirManifest, dstManifestOpen,
+                 sourceLeaves, dstDirState, dstDirManifest, dstManifestOpen,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -597,7 +641,7 @@ DestRecvBegin(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
                  dstDirExpected, dstDirCompleted, dstDirSettledParent,
                  dstFileOutcome, dstRootTerminal, dstLifeEnded, dstLifeReleased,
@@ -616,7 +660,7 @@ DestPublishSecured(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
                  dstDirExpected, dstDirCompleted, dstDirSettledParent,
                  dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
@@ -639,7 +683,7 @@ DestSendManifestChunk(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -658,7 +702,7 @@ DestSendReady(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirManifest, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -693,7 +737,7 @@ DestRejectDir(d, isErr) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
                  dstDirExpected, dstFileOutcome, dstLifeActive, dstLifeClass,
                  dstLifeEnded, dstLifeReleased, dstReservedRoot,
@@ -709,7 +753,7 @@ DestSendSkipped(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirManifest, dstManifestOpen, dstDirEndRecv,
                  dstDirExpected, dstDirCompleted, dstDirSettledParent,
                  dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
@@ -736,7 +780,7 @@ DestRecvDepthSkipped(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirManifest, dstManifestOpen, dstDirReply,
                  dstDirEndRecv, dstDirExpected, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -754,7 +798,7 @@ SourceRecvReady(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -772,7 +816,7 @@ SourceRecvSkipped(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -802,7 +846,7 @@ DestRecvEnd(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirManifest, dstManifestOpen, dstDirReply,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeClass, dstLifeReleased,
@@ -837,7 +881,7 @@ DestProcessLeaf(e, outcome) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirManifest, dstManifestOpen, dstDirReply,
                  dstDirEndRecv, dstDirExpected, dstDirSettledParent,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -852,7 +896,7 @@ DestClaimFinalization(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
                  dstDirExpected, dstDirCompleted, dstDirSettledParent,
                  dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
@@ -880,7 +924,7 @@ DestCommitFinalization(d, metadataErr) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
                  dstDirExpected, dstFileOutcome, dstLifeActive, dstLifeClass,
                  dstLifeEnded, dstLifeReleased, dstReservedRoot,
@@ -903,7 +947,7 @@ DestSendRelease(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
                  dstDirState, dstDirManifest, dstManifestOpen, dstDirReply,
                  dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
@@ -921,7 +965,7 @@ SourceRecvRelease(d) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
                  srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-                 srcDirSkippedSeen, srcFileState, dstDirState, dstDirManifest,
+                 srcDirSkippedSeen, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -945,7 +989,7 @@ DestRecvDiscoveryComplete ==
                  discoverySent, hasRootItem, doneSent, doneRecv, ctrlSrcClosed,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -963,7 +1007,7 @@ DestSendDone ==
                  discoverySent, discoveryRecv, hasRootItem, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -983,17 +1027,37 @@ SourceRecvDone ==
        /\ (dstDirReply[d] = "skipped" => srcDirSkippedSeen[d])
        /\ (dstLifeReleased[d] => srcDirReleaseRecv[d])
   /\ doneRecv' = TRUE
-  /\ ctrlSrcClosed' = TRUE
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent,
-                 ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
+                 ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
                  dstLifeReleased, dstReservedRoot, srcCollectedErr,
                  dstCollectedErr, srcFatal, dstFatal, srcOutcome, dstOutcome>>
+
+(* A rejected parent wakes a waiting job without sending a leaf. A local
+   failure can precede the header or follow a published payload/skip/unchanged
+   frame whose flush still has to finish, even after the peer sent Done. *)
+SourceJobResult(e, ok) ==
+  /\ srcOutcome = "running"
+  /\ srcJobs[e] = "active"
+  /\ IF srcFileState[e] # "unseen" THEN TRUE
+     ELSE IF FileParent[e] = "NONE" THEN ~ok /\ ~doneRecv
+     ELSE IF ok THEN srcDirSkippedSeen[FileParent[e]]
+     ELSE ~doneRecv /\ srcDirReadySeen[FileParent[e]]
+  /\ srcJobs' = [srcJobs EXCEPT ![e] = IF ok THEN "ok" ELSE "failed"]
+  /\ srcFatal' = (srcFatal \/ ~ok)
+  /\ ctrlSrcClosed' = (ctrlSrcClosed \/ ~ok)
+  /\ UNCHANGED <<protocolVars, srcOutcome>>
+
+SourceCloseAfterDrain ==
+  /\ doneRecv /\ ~srcFatal /\ ~ctrlSrcClosed
+  /\ ActiveSourceJobs = {}
+  /\ ctrlSrcClosed' = TRUE
+  /\ UNCHANGED <<protocolVars, srcJobs, srcFatal, srcOutcome>>
 
 DestShortDataFault(e) ==
   /\ ~DryRun
@@ -1009,7 +1073,7 @@ DestShortDataFault(e) ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstRootTerminal, dstLifeActive,
                  dstLifeClass, dstLifeEnded, dstLifeReleased, dstReservedRoot,
@@ -1030,7 +1094,7 @@ DestFailEarlyAbort ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -1049,7 +1113,7 @@ DestAbort ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirManifest,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -1076,7 +1140,7 @@ SourceFatalAbort ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -1094,7 +1158,7 @@ SourceObserveControlEOF ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -1113,7 +1177,7 @@ DestObserveControlEOF ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
@@ -1123,18 +1187,12 @@ DestObserveControlEOF ==
 SourceFinish ==
   /\ srcOutcome = "running"
   /\ (doneRecv \/ srcFatal)
+  /\ ctrlSrcClosed
+  /\ (srcFatal \/ ActiveSourceJobs = {})
+  \* Fatal teardown aborts and joins remaining workers before reporting.
+  /\ srcJobs' = [e \in Files |-> IF e \in ActiveSourceJobs THEN "cancelled" ELSE srcJobs[e]]
   /\ srcOutcome' = IF doneRecv /\ ~srcFatal /\ ~srcCollectedErr THEN "ok" ELSE "err"
-  /\ ctrlSrcClosed' = TRUE
-  /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
-                 discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
-                 ctrlDstClosed, srcDirState, srcDirClass, srcDirEndCount,
-                 srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
-                 dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
-                 dstDirCompleted, dstDirSettledParent, dstFileOutcome,
-                 dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
-                 dstLifeReleased, dstReservedRoot, srcCollectedErr,
-                 dstCollectedErr, srcFatal, dstFatal, dstOutcome>>
+  /\ UNCHANGED <<protocolVars, srcFatal, ctrlSrcClosed>>
 
 DestFinish ==
   /\ dstOutcome = "running"
@@ -1145,7 +1203,7 @@ DestFinish ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, sourceLeaves, dstDirState, dstDirManifest,
                  dstManifestOpen, dstDirReply, dstDirEndRecv, dstDirExpected,
                  dstDirCompleted, dstDirSettledParent, dstFileOutcome,
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
@@ -1165,7 +1223,9 @@ ProgressNext ==
   \/ \E d \in Dirs : SourceEndDir(d)
   \/ \E d \in Dirs : SourceReleaseCredit(d)
   \/ \E e \in Files : SourceSendSymlink(e)
+  \/ \E e \in Files : SourceJobAdmit(e)
   \/ \E e \in Files : SourceSendFile(e)
+  \/ \E e \in Files : SourceJobResult(e, TRUE)
   \/ \E e \in Files : SourceSendFileUnchanged(e)
   \/ \E e \in Files : SourceSendFileSkipped(e)
   \/ SourceSendDiscoveryComplete
@@ -1188,12 +1248,14 @@ ProgressNext ==
   \/ DestRecvDiscoveryComplete
   \/ DestSendDone
   \/ SourceRecvDone
+  \/ SourceCloseAfterDrain
   \/ SourceObserveControlEOF
   \/ DestObserveControlEOF
   \/ SourceFinish
   \/ DestFinish
 
 FaultNext ==
+  \/ \E e \in Files : SourceJobResult(e, FALSE)
   \/ \E e \in Files : DestShortDataFault(e)
   \/ \E d \in Dirs : DestCommitFinalization(d, TRUE)
   \/ \E d \in Dirs : DestAbortFinalization(d)
@@ -1226,6 +1288,7 @@ TypeOK ==
   /\ srcDirSkippedSeen \in [Dirs -> BOOLEAN]
   /\ srcDirReleaseRecv \in [Dirs -> BOOLEAN]
   /\ srcFileState \in [Files -> {"unseen", "sent_file", "sent_symlink", "sent_skipped", "sent_unchanged"}]
+  /\ srcJobs \in [Files -> {"none", "active", "ok", "failed", "cancelled"}]
   /\ dstDirState \in [Dirs -> {"absent", "preparing", "secured", "announced", "finalizing",
                                "abandoned", "finalized", "rejected"}]
   /\ dstDirManifest \in [Dirs -> BOOLEAN]
@@ -1331,6 +1394,16 @@ NoFalseSourceSuccess ==
   /\ (FailEarly => ~dstCollectedErr)
   /\ (srcOutcome = "ok" => doneSent /\ doneRecv /\ ~srcFatal /\ ~srcCollectedErr)
   /\ (dstOutcome = "ok" => doneSent /\ ~dstFatal /\ ~dstCollectedErr)
+
+SourceJobDrain ==
+  /\ (ctrlSrcClosed /\ ~srcFatal => doneRecv /\ ActiveSourceJobs = {})
+  /\ (srcOutcome # "running" => ActiveSourceJobs = {})
+  /\ \A d \in Dirs : srcDirState[d] = "ended" => Cardinality(AdmittedLeaves(d)) <= srcDirEndCount[d]
+  /\ \A e \in Files :
+       /\ (srcFileState[e] = "sent_file" => srcJobs[e] # "none")
+       /\ (srcJobs[e] # "none" => FileKind[e] = "file")
+       /\ (srcJobs[e] = "failed" => srcFatal /\ (doneRecv => srcFileState[e] # "unseen"))
+       /\ (srcJobs[e] = "cancelled" => srcFatal)
 
 EventualTermination == <>BothTerminated
 

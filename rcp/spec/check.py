@@ -32,6 +32,7 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "RemoteTransferMC", "ReserveDepthMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "ReserveLaneMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "SiblingTeardownMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "SourceJobsMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
@@ -57,13 +58,22 @@ TRANSFER_INVARIANTS = [
     "BoundedChildAccounting",
     "ReleaseOrdering",
     "DoneSoundness",
+    "SourceJobDrain",
     "NoFalseSourceSuccess",
     "TraceAccepted",
 ]
 
+# Per-workload counts of watched jobs pending at Done that succeed, fail or are cancelled.
+SOURCE_DRAIN_WORKLOADS = {
+    "RemoteTransfer:source_job_drains_after_done": (2, 0, 0),
+    "RemoteTransfer:source_job_fails_after_done": (0, 1, 0),
+    "RemoteTransfer:source_job_failure_cancels_sibling": (0, 1, 1),
+}
+
 # Required by the CI workload corpus. Additional seeds or repeats of another
 # scenario cannot replace the workload that exercises a specific transition.
 COPY_WORKLOADS = {
+    *SOURCE_DRAIN_WORKLOADS,
     "DirectoryTracker:blocked_sibling_commit",
     "DirectoryTracker:cancelled_finalizer",
     "DirectoryTracker:collected_metadata_error",
@@ -333,6 +343,14 @@ def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, s
     files: list[str] = list(cfg.get("files", []))
     file_parent: dict[str, str] = dict(cfg.get("file_parent", {}))
     file_kind: dict[str, str] = dict(cfg.get("file_kind", {}))
+    watched = cfg.get("observed_source_jobs", [])
+    if (
+        not isinstance(watched, list)
+        or not all(isinstance(path, str) for path in watched)
+        or len(watched) != len(set(watched))
+        or any(path not in files or file_kind.get(path) != "file" for path in watched)
+    ):
+        raise ValueError("observed_source_jobs must list distinct regular files in the trace")
     normal_limit: int = int(cfg["normal_limit"])
     reserve_limit: int = int(cfg["reserve_limit"])
     dry_run: bool = bool(cfg.get("dry_run", False))
@@ -359,6 +377,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, s
         f"RunFiles == {tla_set(files)}\n"
         f"RunFileParent == {tla_map(file_parent)}\n"
         f"RunFileKind == {tla_map(file_kind)}\n"
+        f"RunObservedSourceJobs == {tla_set(watched)}\n"
         f"RunRejected == {tla_set(rejected_in_trace)}\n"
         f"RunTrace == <<\n  {encoded_events}\n>>\n"
         "====\n"
@@ -374,6 +393,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, s
         "  Files <- RunFiles\n"
         "  FileParent <- RunFileParent\n"
         "  FileKind <- RunFileKind\n"
+        "  ObservedSourceJobs <- RunObservedSourceJobs\n"
         f"  NormalLimit = {normal_limit}\n"
         f"  ReserveLimit = {reserve_limit}\n"
         f"  DryRun = {tla_bool(dry_run)}\n"
@@ -416,8 +436,32 @@ def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
     return module, f"{module}.cfg"
 
 
+def require_source_drain_witness(data: dict, expected: tuple[int, int, int]) -> None:
+    """Keep a named workload from passing after its intended ordering disappears."""
+    watched = data["config"].get("observed_source_jobs", [])
+    pending = set()
+    at_done = set()
+    succeeded = set()
+    failed = set()
+    for event in data["events"]:
+        if event["op"] == "SourceRecvDone":
+            at_done = pending.copy()
+        elif event["op"] == "SourceJobAdmit" and event["file"] in watched:
+            pending.add(event["file"])
+        elif event["op"] == "SourceJobResult":
+            file = event["file"]
+            pending.discard(file)
+            if file in at_done:
+                (succeeded if event["ok"] else failed).add(file)
+    actual = len(succeeded), len(failed), len(at_done & pending)
+    if actual != expected:
+        raise ValueError(f"post-Done jobs (succeeded, failed, cancelled): expected {expected}, got {actual}")
+    if not any(ev["op"] == "DestOutcome" and ev["ok"] for ev in data["events"]):
+        raise ValueError("expected a successful destination in the source drain workload")
+
+
 def validate_one_trace(
-    tlc_cmd: list[str], trace_path: Path
+    tlc_cmd: list[str], trace_path: Path, *, required_scenarios: set[str] | None = None
 ) -> tuple[str, bool, float, str]:
     started = time.monotonic()
     label = trace_path.stem
@@ -428,6 +472,8 @@ def validate_one_trace(
         spec = data.get("spec")
         scenario = data.get("scenario", "<unnamed>")
         label = f"{spec}:{scenario}"
+        if required_scenarios and label in required_scenarios and label in SOURCE_DRAIN_WORKLOADS:
+            require_source_drain_witness(data, SOURCE_DRAIN_WORKLOADS[label])
         if spec == "RemoteSession":
             subdir = "remote-session"
             generator = generate_session_trace_module
@@ -491,7 +537,8 @@ def cmd_validate_traces(
     passed_scenarios = set()
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = {
-            pool.submit(validate_one_trace, tlc_cmd, path): path for path in trace_files
+            pool.submit(validate_one_trace, tlc_cmd, path, required_scenarios=required_scenarios): path
+            for path in trace_files
         }
         for future in as_completed(futures):
             scenario, ok, elapsed, detail = future.result()

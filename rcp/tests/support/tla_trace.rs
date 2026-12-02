@@ -6,6 +6,7 @@
 //!
 //! Symlink messages, regular file headers, complete payloads and truncations are wire observations.
 //! The destination result can additionally identify a final-chunk write failure on a single root file.
+//! Source jobs selected by a fixture also have local admission, result and Done-receipt observations.
 
 #![allow(dead_code)]
 
@@ -23,7 +24,7 @@ use futures::FutureExt as _;
 use remote::protocol::{
     DestinationMessage, DirectoryClass, DirectoryLimits, File, FilePayloadMode, SourceMessage,
 };
-use remote::streams::{RecvStream, SPARSE_EXTENT_HEADER_LEN};
+use remote::streams::{BoxedRead, BoxedWrite, RecvStream, SPARSE_EXTENT_HEADER_LEN};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -462,6 +463,7 @@ struct TransferTraceState {
     allow_manifests: bool,
     normal_limit: usize,
     reserve_limit: usize,
+    observed_source_jobs: BTreeSet<String>,
     dirs: BTreeSet<String>,
     root_dir: String,
     parent: BTreeMap<String, String>,
@@ -478,6 +480,15 @@ struct TransferTraceState {
     events: Vec<Value>,
 }
 
+impl TransferTraceState {
+    fn register_leaf(&mut self, id: &str, dst: &Path, is_root: bool, kind: &str) {
+        let parent = TransferTraceRecorder::parent_id(&self.dst_root, dst, is_root);
+        self.files.insert(id.to_owned());
+        self.file_parent.insert(id.to_owned(), parent);
+        self.file_kind.insert(id.to_owned(), kind.to_owned());
+    }
+}
+
 impl TransferTraceRecorder {
     pub fn new(dst_root: PathBuf, dry_run: bool, fail_early: bool, allow_manifests: bool) -> Self {
         Self {
@@ -488,6 +499,7 @@ impl TransferTraceRecorder {
                 allow_manifests,
                 normal_limit: 2,
                 reserve_limit: 1,
+                observed_source_jobs: BTreeSet::new(),
                 dirs: BTreeSet::new(),
                 root_dir: "NONE".to_owned(),
                 parent: BTreeMap::new(),
@@ -525,6 +537,106 @@ impl TransferTraceRecorder {
             Some(p) => Self::rel_id(dst_root, p),
             None => "NONE".to_owned(),
         }
+    }
+
+    pub fn tap_destination_control(
+        &self,
+        read_half: BoxedRead,
+        write_half: BoxedWrite,
+        dry_run: bool,
+    ) -> (BoxedRead, BoxedWrite) {
+        let mut src_decoder = FrameDecoder::default();
+        let read_rec = self.clone();
+        let eof_rec = self.clone();
+        let tapped_read = TapStream::new(
+            read_half,
+            Some(Box::new(move |bytes: &[u8]| {
+                src_decoder.push(bytes);
+                loop {
+                    match src_decoder.next_object::<SourceMessage>() {
+                        Ok(Some(msg)) => read_rec.record_source_message(&msg),
+                        Ok(None) => break,
+                        Err(err) => {
+                            panic!("control source wire tap decode failed: {err:#}")
+                        }
+                    }
+                }
+            })),
+            Some(Box::new(move |_is_err: bool| {
+                eof_rec.record_control_src_eof();
+            })),
+            None,
+            None,
+            ShutdownTrigger::PollShutdownOnly,
+        );
+        let mut dst_decoder = FrameDecoder::default();
+        let mut limits_seen = dry_run;
+        let write_rec = self.clone();
+        let close_rec = self.clone();
+        let tapped_write = TapStream::new(
+            write_half,
+            None,
+            None,
+            Some(Box::new(move |bytes: &[u8]| {
+                dst_decoder.push(bytes);
+                loop {
+                    if !limits_seen {
+                        match dst_decoder.next_object::<DirectoryLimits>() {
+                            Ok(Some(limits)) => {
+                                limits_seen = true;
+                                write_rec.record_limits(&limits);
+                                continue;
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                panic!("control limits wire tap decode failed: {err:#}")
+                            }
+                        }
+                    }
+                    match dst_decoder.next_object::<DestinationMessage>() {
+                        Ok(Some(msg)) => write_rec.record_destination_message(&msg),
+                        Ok(None) => break,
+                        Err(err) => {
+                            panic!("control destination wire tap decode failed: {err:#}")
+                        }
+                    }
+                }
+            })),
+            Some(Box::new(move || {
+                close_rec.record_control_dst_eof();
+            })),
+            ShutdownTrigger::PollShutdownOrDrop,
+        );
+        (
+            Box::new(tapped_read) as BoxedRead,
+            Box::new(tapped_write) as BoxedWrite,
+        )
+    }
+
+    pub fn tap_destination_data(&self, base_read: BoxedRead) -> BoxedRead {
+        let decoder = Arc::new(Mutex::new(DataStreamDecoder::default()));
+        let dec_read = Arc::clone(&decoder);
+        let dec_eof = decoder;
+        let read_rec = self.clone();
+        let eof_rec = self.clone();
+        let tapped_read = TapStream::new(
+            base_read,
+            Some(Box::new(move |bytes: &[u8]| {
+                let events = dec_read.lock().unwrap().push(bytes);
+                for ev in events {
+                    read_rec.record_data_event(ev);
+                }
+            })),
+            Some(Box::new(move |_is_err: bool| {
+                if let Some(ev) = dec_eof.lock().unwrap().on_eof() {
+                    eof_rec.record_data_event(ev);
+                }
+            })),
+            None,
+            None,
+            ShutdownTrigger::PollShutdownOnly,
+        );
+        Box::new(tapped_read)
     }
 
     pub fn record_limits(&self, limits: &DirectoryLimits) {
@@ -580,10 +692,7 @@ impl TransferTraceRecorder {
             }
             SourceMessage::Symlink { dst, is_root, .. } => {
                 let id = Self::rel_id(&dst_root, dst);
-                let parent = Self::parent_id(&dst_root, dst, *is_root);
-                s.files.insert(id.clone());
-                s.file_parent.insert(id.clone(), parent);
-                s.file_kind.insert(id.clone(), "symlink".to_owned());
+                s.register_leaf(&id, dst, *is_root, "symlink");
                 s.events.push(json!({
                     "op": "DestRecvSymlink",
                     "file": id,
@@ -591,10 +700,7 @@ impl TransferTraceRecorder {
             }
             SourceMessage::FileSkipped { dst, .. } => {
                 let id = Self::rel_id(&dst_root, dst);
-                let parent = Self::parent_id(&dst_root, dst, false);
-                s.files.insert(id.clone());
-                s.file_parent.insert(id.clone(), parent);
-                s.file_kind.insert(id.clone(), "file".to_owned());
+                s.register_leaf(&id, dst, false, "file");
                 s.events.push(json!({
                     "op": "DestProcessLeaf",
                     "file": id,
@@ -603,10 +709,7 @@ impl TransferTraceRecorder {
             }
             SourceMessage::FileUnchanged { dst, .. } => {
                 let id = Self::rel_id(&dst_root, dst);
-                let parent = Self::parent_id(&dst_root, dst, false);
-                s.files.insert(id.clone());
-                s.file_parent.insert(id.clone(), parent);
-                s.file_kind.insert(id.clone(), "file".to_owned());
+                s.register_leaf(&id, dst, false, "file");
                 s.events.push(json!({
                     "op": "DestProcessLeaf",
                     "file": id,
@@ -701,10 +804,7 @@ impl TransferTraceRecorder {
                 payload_mode,
             } => {
                 let id = Self::rel_id(&dst_root, &dst);
-                let parent = Self::parent_id(&dst_root, &dst, is_root);
-                s.files.insert(id.clone());
-                s.file_parent.insert(id.clone(), parent);
-                s.file_kind.insert(id.clone(), "file".to_owned());
+                s.register_leaf(&id, &dst, is_root, "file");
                 s.file_payload_modes.insert(id.clone(), payload_mode);
                 s.events.push(json!({
                     "op": "SourceSendFile",
@@ -783,6 +883,39 @@ impl TransferTraceRecorder {
         })
     }
 
+    /// Select the source jobs whose local admission and result this fixture observes.
+    pub fn observe_source_jobs(&self, files: &[&str]) {
+        self.inner.lock().unwrap().observed_source_jobs =
+            files.iter().map(|file| (*file).to_owned()).collect();
+    }
+
+    pub fn record_source_job_admit(&self, dst: &Path) {
+        let mut s = self.inner.lock().unwrap();
+        let file = Self::rel_id(&s.dst_root, dst);
+        if s.observed_source_jobs.contains(&file) {
+            s.register_leaf(&file, dst, false, "file");
+            s.events
+                .push(json!({ "op": "SourceJobAdmit", "file": file }));
+        }
+    }
+
+    pub fn record_source_job_result(&self, dst: &Path, ok: bool) {
+        let mut s = self.inner.lock().unwrap();
+        let file = Self::rel_id(&s.dst_root, dst);
+        if s.observed_source_jobs.contains(&file) {
+            s.events
+                .push(json!({ "op": "SourceJobResult", "file": file, "ok": ok }));
+        }
+    }
+
+    pub fn record_source_recv_done(&self) {
+        self.inner
+            .lock()
+            .unwrap()
+            .events
+            .push(json!({ "op": "SourceRecvDone" }));
+    }
+
     pub fn record_source_outcome(&self, ok: bool) {
         let mut s = self.inner.lock().unwrap();
         s.events.push(json!({ "op": "SourceOutcome", "ok": ok }));
@@ -819,12 +952,9 @@ impl TransferTraceRecorder {
         self.record_dest_outcome(result.is_ok());
     }
 
-    pub fn write_if_enabled(&self, scenario: &str) {
-        if trace_output_dir().is_none() {
-            return;
-        }
+    pub fn snapshot(&self, scenario: &str) -> Value {
         let s = self.inner.lock().unwrap();
-        let payload = json!({
+        json!({
             "spec": "RemoteTransfer",
             "scenario": scenario,
             "config": {
@@ -834,6 +964,7 @@ impl TransferTraceRecorder {
                 "files": s.files.iter().cloned().collect::<Vec<_>>(),
                 "file_parent": s.file_parent,
                 "file_kind": s.file_kind,
+                "observed_source_jobs": s.observed_source_jobs,
                 "normal_limit": s.normal_limit,
                 "reserve_limit": s.reserve_limit,
                 "dry_run": s.dry_run,
@@ -841,7 +972,12 @@ impl TransferTraceRecorder {
                 "allow_manifests": s.allow_manifests,
             },
             "events": s.events,
-        });
-        write_trace_if_enabled("transfer", scenario, &payload);
+        })
+    }
+
+    pub fn write_if_enabled(&self, scenario: &str) {
+        if trace_output_dir().is_some() {
+            write_trace_if_enabled("transfer", scenario, &self.snapshot(scenario));
+        }
     }
 }

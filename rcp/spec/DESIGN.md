@@ -56,9 +56,10 @@ Two specifications split the protocol along its natural architectural seam:
    `rcp/src/source/discovery/resources.rs`, `rcp/src/destination.rs`,
    `rcp/src/destination/resources.rs`, and `rcp/src/directory_tracker.rs`):
    - Negotiated `DirectoryLimits { normal, reserve }` and split-credit lifetime accounting across
-     both endpoints (`DirectoryReady`/`DirectorySkipped` do not free credits; source reuses credit
-     only after `DirectoryEnd`, local file-job completion, and `DirectoryReleased`; destination
-     retires a lifetime only after both `DirectoryEnd` and flushed `DirectoryReleased`).
+     both endpoints. Source credit reuse requires `DirectoryEnd`, `DirectoryReleased` and closure of
+     the last local directory descriptor. The model abstracts that closure once child files have
+     been dispatched or the directory skipped. The destination retires a lifetime after both
+     `DirectoryEnd` and flushed `DirectoryReleased`.
    - Depth-first scanning within the reserve lane. A reserved directory finishes scanning its
      children before its own `DirectoryEnd`. An ended sibling can still hold credit while the next
      sibling starts.
@@ -72,6 +73,9 @@ Two specifications split the protocol along its natural architectural seam:
    - Leaf outcomes (`File`, `Symlink`, `FileSkipped`, `FileUnchanged`), collect-errors vs.
      `--fail-early`, dry-run preview (`DryRunReady -> DiscoveryComplete -> DestinationDone`), and
      fatal short-data teardown closing control without `DestinationDone`.
+   - The source can receive `DestinationDone` while admitted file jobs are still running. Normal
+     shutdown waits for every job. A late sender failure survives teardown and the destination can
+     still succeed.
 
 Low-level mechanics — TLS cryptography, OS socket options, filesystem TOCTOU hardening (see
 [docs/tocttou.md](../../docs/tocttou.md)), and in-process semaphore lock ordering — are
@@ -119,6 +123,8 @@ specific protocol dimension:
 - `ReserveBranchMC.cfg` — reserved siblings scan in sequence while their credit lifetimes can
   overlap.
 - `SiblingTeardownMC.cfg` — sibling directories with files and fatal short-data teardown.
+- `SourceJobsMC.cfg` — two regular files in one directory, including a late failure while a sibling
+  is still running.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
@@ -206,6 +212,7 @@ settlement after discovery and child publication before the parent's Ready.
 | `BoundedChildAccounting`  | An accepted parent's counter equals the number of distinct settled direct children, including completed leaves and committed or rejected directories.           |
 | `ReleaseOrdering`         | `DirectoryReleased` is sent only after an accepted directory is finalized or a rejected directory has sent `DirectorySkipped`.                                  |
 | `DoneSoundness`           | Done requires discovery, a terminal root, retired lifetimes, and a terminal receiver outcome for each observed regular-file header. Fatal faults preclude Done. |
+| `SourceJobDrain`          | Normal source close requires Done and every job to return. A job failure is fatal. A terminal source has drained or cancelled all admitted jobs.                |
 | `NoFalseSourceSuccess`    | Source reports `ok` only after receiving `DestinationDone` with no fatal abort or collected errors.                                                             |
 | `EventualTermination`     | Under weak fairness of `ProgressNext`, both endpoints always reach terminal outcomes.                                                                           |
 
