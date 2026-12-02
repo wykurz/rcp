@@ -507,7 +507,7 @@ struct SimCopyOutcome {
 fn default_copy_settings() -> common::copy::Settings {
     common::copy::Settings {
         reflink: common::copy_data::ReflinkMode::Auto,
-        sparse: common::copy_data::SparsePolicy::Auto,
+        sparse: common::copy_data::SparsePolicy::default(),
         local_copy_handoff: common::copy::LocalCopyHandoff::default(),
         local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,

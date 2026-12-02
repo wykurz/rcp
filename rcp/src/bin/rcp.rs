@@ -69,7 +69,8 @@ struct Args {
 
     /// Control detection and preservation of sparse file holes
     ///
-    /// In auto mode (default), preserve holes detected in sparse source files. In always mode,
+    /// In auto mode (default), preserve holes detected in sparse source files of at least
+    /// --sparse-min-size (default 128 KiB) whose st_blocks * 512 < size. In always mode,
     /// preserve holes and also punch holes for all-zero blocks (controlled by
     /// --sparse-zero-block-size, default 4 KiB). In never mode, transfer and write files densely
     /// without skipping holes. For local copies, --reflink=auto still uses in-kernel
@@ -83,6 +84,21 @@ struct Args {
         help_heading = "Copy options"
     )]
     sparse: common::copy_data::SparseMode,
+
+    /// Minimum logical file size eligible for --sparse=auto hole probing
+    ///
+    /// Only used with --sparse=auto, for both local userspace and remote copies. Files smaller
+    /// than this threshold skip SEEK_DATA/SEEK_HOLE probing and copy densely, avoiding per-file
+    /// extent-tree syscalls on compressed or inline-data filesystems that report reduced st_blocks
+    /// (e.g. ZFS, F2FS compression, or inline-data filesystems). Set to 0 to disable the
+    /// minimum-size floor. Accepts sizes like "0", "128KiB", "1MiB", or plain numbers in bytes.
+    #[arg(
+        long,
+        default_value_t,
+        value_name = "SIZE",
+        help_heading = "Copy options"
+    )]
+    sparse_min_size: common::copy_data::SparseMinSize,
 
     /// Block size scanned for all-zero runs under --sparse=always
     ///
@@ -718,7 +734,7 @@ fn build_master_remote_request(
         auto_meta_histogram_interval: args.common.auto_meta_histogram_interval.into(),
         sparse: args
             .sparse
-            .with_zero_block_size(args.sparse_zero_block_size),
+            .resolve(args.sparse_min_size, args.sparse_zero_block_size),
         dereference: args.dereference,
         require_toctou_safe: args.require_toctou_safe,
         overwrite: args.overwrite,
@@ -1168,7 +1184,7 @@ async fn async_main(
         reflink: args.reflink,
         sparse: args
             .sparse
-            .with_zero_block_size(args.sparse_zero_block_size),
+            .resolve(args.sparse_min_size, args.sparse_zero_block_size),
         local_copy_handoff: args.local_copy_handoff,
         local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
         dereference: args.dereference,
@@ -2099,32 +2115,55 @@ mod tests {
     }
 
     #[test]
-    fn master_propagates_sparse_policy_and_zero_block_size_to_both_roles() {
+    fn master_propagates_sparse_policy_and_tuning_flags_to_both_roles() {
         let files =
             common::ResolvedFilesInFlight::explicit(std::num::NonZeroUsize::new(4).unwrap());
-        for (options, expected_sparse, expected_block_arg) in [
-            (vec![], "--sparse=auto", None),
+        for (options, expected_sparse, expected_min_size_arg, expected_block_arg) in [
             (
-                vec!["--sparse=auto", "--sparse-zero-block-size=64KiB"],
+                vec![],
                 "--sparse=auto",
+                Some("--sparse-min-size=131072"),
+                None,
+            ),
+            (
+                vec!["--sparse=auto", "--sparse-min-size=0"],
+                "--sparse=auto",
+                Some("--sparse-min-size=0"),
+                None,
+            ),
+            (
+                vec![
+                    "--sparse=auto",
+                    "--sparse-min-size=1MiB",
+                    "--sparse-zero-block-size=64KiB",
+                ],
+                "--sparse=auto",
+                Some("--sparse-min-size=1048576"),
                 None,
             ),
             (
                 vec!["--sparse=always"],
                 "--sparse=always",
+                None,
                 Some("--sparse-zero-block-size=4096"),
             ),
             (
-                vec!["--sparse=always", "--sparse-zero-block-size=64KiB"],
+                vec![
+                    "--sparse=always",
+                    "--sparse-min-size=1MiB",
+                    "--sparse-zero-block-size=64KiB",
+                ],
                 "--sparse=always",
+                None,
                 Some("--sparse-zero-block-size=65536"),
             ),
             (
                 vec!["--sparse=always", "--sparse-zero-block-size=4097"],
                 "--sparse=always",
+                None,
                 Some("--sparse-zero-block-size=4097"),
             ),
-            (vec!["--sparse=never"], "--sparse=never", None),
+            (vec!["--sparse=never"], "--sparse=never", None, None),
         ] {
             let args = master_args(&options);
             let request = build_master_remote_request(&args, files).unwrap();
@@ -2136,6 +2175,16 @@ mod tests {
                 assert!(
                     spawn_args.iter().any(|arg| arg == expected_sparse),
                     "{options:?}: expected {expected_sparse} in {spawn_args:?}"
+                );
+                let min_size_args: Vec<_> = spawn_args
+                    .iter()
+                    .filter(|arg| arg.starts_with("--sparse-min-size="))
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(
+                    min_size_args,
+                    expected_min_size_arg.into_iter().collect::<Vec<_>>(),
+                    "{options:?}: {spawn_args:?}"
                 );
                 let block_args: Vec<_> = spawn_args
                     .iter()
@@ -2152,7 +2201,7 @@ mod tests {
     }
 
     #[test]
-    fn master_rejects_invalid_sparse_zero_block_sizes() {
+    fn master_rejects_invalid_sparse_tuning_sizes() {
         for value in ["0", "0KiB", "-1", "nonsense"] {
             let error = Args::try_parse_from([
                 "rcp",
@@ -2163,6 +2212,17 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             assert!(error.to_string().contains("--sparse-zero-block-size"));
+        }
+        for value in ["-1", "nonsense", "1 mile"] {
+            let error = Args::try_parse_from([
+                "rcp",
+                &format!("--sparse-min-size={value}"),
+                "localhost:/src",
+                "/dst",
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("--sparse-min-size"));
         }
     }
 }

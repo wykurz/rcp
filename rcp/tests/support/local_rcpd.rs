@@ -148,7 +148,7 @@ impl Default for RemoteCopyOptions {
             overwrite: false,
             ignore_existing: false,
             preserve: preserve::preserve_none(),
-            sparse: common::copy_data::SparsePolicy::Auto,
+            sparse: common::copy_data::SparsePolicy::default(),
             max_connections: 4,
         }
     }

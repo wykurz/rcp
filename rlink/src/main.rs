@@ -75,7 +75,7 @@ struct Args {
 
     /// Control reflink-capable acceleration for files copied during --update
     ///
-    /// In auto mode, use filesystem acceleration when available. In never mode, use sparse-aware
+    /// In auto mode, use filesystem acceleration when available. In never mode, use userspace
     /// read/write copying, bypassing all copy_file_range acceleration (including non-reflink
     /// kernel and server-side copying). This does not change which files are hard-linked.
     #[arg(
@@ -86,6 +86,53 @@ struct Args {
         help_heading = "Linking options"
     )]
     reflink: common::copy_data::ReflinkMode,
+
+    /// Control detection and preservation of sparse file holes for files copied during --update
+    ///
+    /// In auto mode (default), preserve holes detected in sparse source files of at least
+    /// --sparse-min-size (default 128 KiB) whose st_blocks * 512 < size. In always mode,
+    /// preserve holes and also punch holes for all-zero blocks (controlled by
+    /// --sparse-zero-block-size, default 4 KiB). In never mode, write copied files densely
+    /// without skipping holes. With --reflink=auto, in-kernel copy_file_range still takes
+    /// precedence when available; pass --reflink=never to force userspace sparse handling. This
+    /// does not change which files are hard-linked.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "WHEN",
+        help_heading = "Linking options"
+    )]
+    sparse: common::copy_data::SparseMode,
+
+    /// Minimum logical file size eligible for --sparse=auto hole probing during --update
+    ///
+    /// Only used with --sparse=auto for files copied during --update. Files smaller than this
+    /// threshold skip SEEK_DATA/SEEK_HOLE probing and copy densely, avoiding per-file extent-tree
+    /// syscalls on compressed or inline-data filesystems that report reduced st_blocks (e.g. ZFS,
+    /// F2FS compression, or inline-data filesystems). Set to 0 to disable the minimum-size floor.
+    /// Accepts sizes like "0", "128KiB", "1MiB", or plain numbers in bytes.
+    #[arg(
+        long,
+        default_value_t,
+        value_name = "SIZE",
+        help_heading = "Linking options"
+    )]
+    sparse_min_size: common::copy_data::SparseMinSize,
+
+    /// Block size scanned for all-zero runs under --sparse=always during --update
+    ///
+    /// Only used with --sparse=always for files copied during --update. Each read chunk is scanned
+    /// in blocks of this size (capped by the chunk length); all-zero blocks are omitted as holes.
+    /// Independent of I/O chunk size. Must be greater than zero. Accepts sizes like "4KiB",
+    /// "64KiB", "1MiB", or plain numbers in bytes.
+    #[arg(
+        long,
+        default_value_t,
+        value_name = "SIZE",
+        help_heading = "Linking options"
+    )]
+    sparse_zero_block_size: common::copy_data::SparseZeroBlockSize,
 
     /// Control worker reuse for files copied during --update
     #[arg(
@@ -319,7 +366,9 @@ async fn async_main(args: Args) -> Result<common::link::Summary> {
     let settings = common::link::Settings {
         copy_settings: common::copy::Settings {
             reflink: args.reflink,
-            sparse: Default::default(),
+            sparse: args
+                .sparse
+                .resolve(args.sparse_min_size, args.sparse_zero_block_size),
             local_copy_handoff: args.local_copy_handoff,
             local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
             dereference: false, // currently not supported

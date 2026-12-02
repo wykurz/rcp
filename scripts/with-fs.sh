@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 usage: with-fs.sh PROFILE [--] COMMAND [ARG ...]
-profiles: btrfs, btrfs-noacl, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42
+profiles: btrfs, btrfs-noacl, btrfs-compress, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42
 EOF
 }
 
@@ -26,7 +26,7 @@ if [[ "$#" -eq 0 ]]; then
 fi
 
 case "$profile" in
-    btrfs | btrfs-noacl | xfs | ext4 | tmpfs | overlayfs | fuse | nfs3 | nfs42) ;;
+    btrfs | btrfs-noacl | btrfs-compress | xfs | ext4 | tmpfs | overlayfs | fuse | nfs3 | nfs42) ;;
     *)
         echo "with-fs: unknown profile '$profile'" >&2
         usage
@@ -62,7 +62,7 @@ case "$profile" in
             require_cmd "$tool"
         done
         ;;
-    btrfs-noacl)
+    btrfs-noacl | btrfs-compress)
         for tool in mkfs.btrfs sudo truncate; do
             require_cmd "$tool"
         done
@@ -309,6 +309,21 @@ case "$profile" in
         fi
         if ! mountinfo_has_option "$mount_dir" "btrfs" "noacl"; then
             echo "with-fs: btrfs mount does not report noacl option" >&2
+            exit 1
+        fi
+        sudo -n chown "$uid:$gid" "$mount_dir"
+        ;;
+    btrfs-compress)
+        truncate -s 2G "$fixture/image"
+        mkfs.btrfs -q "$fixture/image"
+        sudo -n mount -t btrfs -o loop,compress-force=zstd:3 "$fixture/image" "$mount_dir"
+        if [[ "$(stat -f -c %T "$mount_dir")" != "btrfs" ]]; then
+            echo "with-fs: temporary filesystem is not btrfs" >&2
+            exit 1
+        fi
+        if ! mountinfo_has_option "$mount_dir" "btrfs" "compress-force=zstd:3" \
+            && ! mountinfo_has_option "$mount_dir" "btrfs" "compress-force=zstd"; then
+            echo "with-fs: btrfs mount does not report compress-force=zstd option" >&2
             exit 1
         fi
         sudo -n chown "$uid:$gid" "$mount_dir"

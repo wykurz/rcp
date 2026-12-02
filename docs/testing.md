@@ -234,16 +234,18 @@ Local file operation tests in each tool's `tests/` directory:
 (`rcp/tests/filesystem_semantics.rs`, directory/cursor regressions, tool CLI tests, and multi-batch
 remote copy tests) across disposable mounted POSIX filesystems: `btrfs` (including a second
 subvolume), `btrfs-noacl` (mounted `-o noacl` to exercise local block-filesystem ACL fail-closed
-behavior), `xfs` (with reflinks), `ext4`, `tmpfs`, `overlayfs` (with a pre-populated lower layer),
-`fuse` (a zero-dependency `/dev/fuse` passthrough server in `common/examples/rcp_test_fuse.rs`
-enforcing `FOPEN_NONSEEKABLE`, `DT_UNKNOWN`, `EOPNOTSUPP` on `SEEK_DATA`, and no xattrs), `nfs3`,
-and `nfs42`. GitHub's musl debug job runs all nine profiles after its ordinary tests, reusing
-compiled artifacts. To run one or all profiles locally:
+behavior), `btrfs-compress` (mounted `-o compress-force=zstd:3` to exercise compressed Btrfs
+extents, reflinks, and dense vs. sparse hole handling), `xfs` (with reflinks), `ext4`, `tmpfs`,
+`overlayfs` (with a pre-populated lower layer), `fuse` (a zero-dependency `/dev/fuse` passthrough
+server in `common/examples/rcp_test_fuse.rs` enforcing `FOPEN_NONSEEKABLE`, `DT_UNKNOWN`,
+`EOPNOTSUPP` on `SEEK_DATA`, and no xattrs), `nfs3`, and `nfs42`. GitHub's musl debug job runs all
+ten profiles after its ordinary tests, reusing compiled artifacts. To run one or all profiles
+locally:
 
 ```bash
 just test-fs btrfs      # same as `just test-btrfs`
 just test-fs fuse       # runs unprivileged via fusermount3
-just test-fs-all        # all nine profiles
+just test-fs-all        # all ten profiles
 ```
 
 Run as an ordinary non-root user so permission tests remain meaningful. The `fuse` profile uses
@@ -665,12 +667,12 @@ silently skipping validation.
 
 Full validation adds Rust formatting, Clippy and rustdoc, x86_64-musl debug/release tests and
 doctests, sudo-gated tests, regular multi-host Docker tests, and MSRV, glibc release, and Nix
-checks. The debug job also runs the multi-filesystem POSIX matrix (`btrfs`, `btrfs-noacl`, `xfs`,
-`ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`). Pinned source calls skip workflow lint,
-the Git build-metadata regression, and the multi-filesystem helper/matrix steps because older
-sources may predate those helpers; Nix cache preparation is skipped, not Nix validation. See the
-[workflow README](../.github/workflows/README.md#rustyml) for exact eligibility and workflow
-details.
+checks. The debug job also runs the multi-filesystem POSIX matrix (`btrfs`, `btrfs-noacl`,
+`btrfs-compress`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`). Pinned source
+calls skip workflow lint, the Git build-metadata regression, and the multi-filesystem helper/matrix
+steps because older sources may predate those helpers; Nix cache preparation is skipped, not Nix
+validation. See the [workflow README](../.github/workflows/README.md#rustyml) for exact eligibility
+and workflow details.
 
 **Docker job details**:
 
@@ -705,9 +707,9 @@ before opening or updating a PR, even when GitHub will select lightweight valida
 are close proxies for the full hosted matrix; a few CI steps live outside them:
 
 - **Multi-filesystem POSIX matrix.** The debug job runs `just test-fs <profile>` across `btrfs`,
-  `btrfs-noacl`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42` mounts. All nine
-  profiles are opt-in locally (`just test-fs <profile>` or `just test-fs-all`, with `fuse` runnable
-  unprivileged via `fusermount3`) and live outside `just ci` and `just depot-ci`.
+  `btrfs-noacl`, `btrfs-compress`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`
+  mounts. All ten profiles are opt-in locally (`just test-fs <profile>` or `just test-fs-all`, with
+  `fuse` runnable unprivileged via `fusermount3`) and live outside `just ci` and `just depot-ci`.
 
 - **Programmable FUSE fault injection.** The debug job runs `just test-fuse-faults` right after the
   `fuse` profile. It runs unprivileged via `fusermount3` and lives outside `just ci` and

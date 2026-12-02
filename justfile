@@ -113,7 +113,7 @@ test *ARGS:
 test-fs PROFILE *ARGS:
     ./scripts/run-fs-tests.sh "$@"
 
-# Run the full multi-filesystem POSIX matrix (btrfs, btrfs-noacl, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42)
+# Run the full multi-filesystem POSIX matrix (btrfs, btrfs-noacl, btrfs-compress, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42)
 test-fs-all *ARGS:
     ./scripts/run-fs-tests.sh --all "$@"
 

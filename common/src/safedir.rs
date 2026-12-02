@@ -1171,20 +1171,39 @@ impl Dir {
         let side = self.side;
         let name = name.to_owned();
         run_metadata_probed_blocking(side, congestion::MetadataOp::Stat, move || {
-            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-            let fd =
-                openat(dir.as_fd(), name.as_bytes(), flags, Mode::empty()).map_err(nix_to_io)?;
-            // fstat the open fd to confirm the entry is a regular file; this is the
-            // safety check — O_NOFOLLOW does not catch FIFOs or other special files.
-            let st = fstat(&fd).map_err(nix_to_io)?;
-            if kind_from_stat(&st) != EntryKind::File {
-                // fd is dropped here, closing it
-                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-            }
-            let meta = FileMeta::from_stat(&st);
-            let file = std::fs::File::from(fd);
-            Ok((file, meta))
+            open_file_read_blocking(dir.as_fd(), &name)
         })
+        .await
+    }
+
+    /// Open a regular file child for reading and, when opening succeeds, run `continuation` on
+    /// the same blocking thread after the `Stat` congestion probe and operation permit complete.
+    ///
+    /// Shares the exact `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` + `S_ISREG`
+    /// contract of [`Self::open_file_read`], while avoiding an extra blocking-pool hop for
+    /// immediate fd-local follow-up work (such as sparse-extent probing) without folding that work
+    /// into `MetadataOp::Stat` latency statistics. If opening fails, `continuation` is not invoked.
+    pub async fn open_file_read_and_then<C, T>(
+        &self,
+        name: &OsStr,
+        continuation: C,
+    ) -> std::io::Result<T>
+    where
+        C: FnOnce(std::fs::File, FileMeta) -> std::io::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        if !is_single_component(name) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let dir = self.fd.clone();
+        let side = self.side;
+        let name = name.to_owned();
+        run_metadata_probed_blocking_and_then(
+            side,
+            congestion::MetadataOp::Stat,
+            move || open_file_read_blocking(dir.as_fd(), &name),
+            move |(file, meta)| continuation(file, meta),
+        )
         .await
     }
 
@@ -4604,6 +4623,66 @@ where
     .map(|output| output.expect("continuation disappeared while its waiter was alive"))
 }
 
+/// Blocking helper shared by [`Dir::open_file_read`] and [`Dir::open_file_read_and_then`].
+fn open_file_read_blocking(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+) -> std::io::Result<(std::fs::File, FileMeta)> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let fd = openat(dir, name.as_bytes(), flags, Mode::empty()).map_err(nix_to_io)?;
+    // fstat the open fd to confirm the entry is a regular file; this is the
+    // safety check — O_NOFOLLOW does not catch FIFOs or other special files.
+    let st = fstat(&fd).map_err(nix_to_io)?;
+    if kind_from_stat(&st) != EntryKind::File {
+        // fd is dropped here, closing it
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let meta = FileMeta::from_stat(&st);
+    let file = std::fs::File::from(fd);
+    Ok((file, meta))
+}
+
+/// Run a metadata-probed blocking operation and, when it succeeds, immediately run `continuation`
+/// on the same blocking thread after the metadata latency probe and operation permit complete.
+///
+/// Keeps metadata congestion statistics scoped strictly to `op` while avoiding a second
+/// blocking-pool hop for immediate fd-local follow-up work (such as sparse-extent probing).
+/// If the waiter is cancelled before `continuation` is claimed, `continuation` is dropped
+/// immediately on cancellation and any value produced by `operation` is dropped on the blocking
+/// thread while descriptor admission is still held.
+pub async fn run_metadata_probed_blocking_and_then<F, T, C, U>(
+    side: congestion::Side,
+    op: congestion::MetadataOp,
+    operation: F,
+    continuation: C,
+) -> std::io::Result<U>
+where
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    T: Send + 'static,
+    C: FnOnce(T) -> std::io::Result<U> + Send + 'static,
+    U: Send + 'static,
+{
+    let operation = prepare_metadata_operation(side, op, operation)
+        .await
+        .into_blocking();
+    let pending = Arc::new(std::sync::Mutex::new(Some(continuation)));
+    let mut worker_continuation = PendingContinuation(Some(Arc::clone(&pending)));
+    let future = run_fd_admitted_blocking(move || {
+        let value = operation()?;
+        // the operation's probe, permit, and execution timing have all finished before this claim
+        match worker_continuation.claim() {
+            Some(continuation) => continuation(value).map(Some),
+            None => Ok(None),
+        }
+    });
+    ContinuationWaiter {
+        continuation: PendingContinuation(Some(pending)),
+        future,
+    }
+    .await
+    .map(|output| output.expect("continuation disappeared while its waiter was alive"))
+}
+
 /// Run a blocking metadata syscall closure on the blocking pool, gated by the
 /// congestion controller for the given side and operation kind.
 ///
@@ -6223,6 +6302,138 @@ mod tests {
             )
             .await?;
             drop(permit);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn open_file_read_and_then_runs_continuation_in_one_job_after_stat_probe()
+        -> anyhow::Result<()> {
+            let tmp = tempfile::tempdir()?;
+            std::fs::write(tmp.path().join("payload.bin"), b"hello-sparse")?;
+            let root = Dir::open_root_dir(tmp.path(), false, congestion::Side::Source).await?;
+            let limits = testutils::AdmissionLimit::new().await;
+            let resource =
+                throttle::Resource::meta(throttle::Side::Source, throttle::MetadataOp::Stat);
+            limits.set_max_ops_in_flight(resource, 1);
+            let samples = Arc::new(congestion::testing::CollectingSink::new());
+            congestion::install_sample_sink(samples.clone());
+            let submissions = testutils::BlockingSubmissions::start();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let samples_in_cont = Arc::clone(&samples);
+            let mut work = Box::pin(root.open_file_read_and_then(
+                OsStr::new("payload.bin"),
+                move |file, meta| {
+                    let stat_samples_before_release = samples_in_cont.metadata_count();
+                    let _ = entered_tx.send(stat_samples_before_release);
+                    let _ = release_rx.recv();
+                    Ok((file, meta))
+                },
+            ));
+            let pending = futures::poll!(work.as_mut()).is_pending();
+            let entered = tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx).await;
+            let permit_released_before_continuation = throttle::ops_in_flight_permit(resource)
+                .now_or_never()
+                .is_some();
+            // always release and await the worker before asserting so the blocking thread is
+            // quiesced prior to dropping AdmissionLimit
+            drop(release_tx);
+            let (_file, meta) = work.await?;
+            assert!(pending);
+            // the Stat latency probe and ops-in-flight permit must both have finished before
+            // the continuation began executing on the same blocking thread
+            assert_eq!(entered??, 1);
+            assert!(
+                permit_released_before_continuation,
+                "Stat ops-in-flight permit must be released before continuation runs"
+            );
+            assert_eq!(meta.size(), 12);
+            assert_eq!(
+                submissions.count(),
+                1,
+                "open_file_read_and_then must use a single blocking submission"
+            );
+            // open failure skips the continuation, discards the Stat probe, and propagates the error
+            let samples_before_missing = samples.metadata_count();
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let called_clone = Arc::clone(&called);
+            let err = root
+                .open_file_read_and_then(OsStr::new("missing.bin"), move |_, _| {
+                    called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(samples.metadata_count(), samples_before_missing);
+            // continuation failure propagates its own error after recording the successful open Stat
+            let cont_err = root
+                .open_file_read_and_then(OsStr::new("payload.bin"), |_, _| -> std::io::Result<()> {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(cont_err.raw_os_error(), Some(libc::EIO));
+            assert_eq!(samples.metadata_count(), samples_before_missing + 1);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn cancelled_metadata_probed_and_then_closes_opened_file_before_admission()
+        -> anyhow::Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("payload.bin");
+            std::fs::write(&path, b"cancel-me")?;
+            let limits = testutils::AdmissionLimit::new().await;
+            limits.set_files_in_flight(1);
+            let guard = throttle::open_file_permit().await;
+            let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let called_in_cont = Arc::clone(&called);
+            let op_path = path.clone();
+            let mut work = Box::pin(with_fd_admission(guard.admission(), async move {
+                run_metadata_probed_blocking_and_then(
+                    congestion::Side::Source,
+                    congestion::MetadataOp::Stat,
+                    move || {
+                        let file = std::fs::File::open(&op_path)?;
+                        let probe = testutils::FdIdentityProbe::capture(file.as_raw_fd())?;
+                        let _ = opened_tx.send(probe);
+                        let _ = release_rx.recv();
+                        Ok(file)
+                    },
+                    move |file| {
+                        called_in_cont.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(file)
+                    },
+                )
+                .await
+            }));
+            let pending = futures::poll!(work.as_mut()).is_pending();
+            drop(guard);
+            let probe =
+                tokio::time::timeout(std::time::Duration::from_secs(5), opened_rx).await??;
+            let open_before_cancel = !probe.original_is_closed()?;
+            // cancel waiter while operation is blocked: continuation must never run and admission
+            // must remain held until the blocking thread closes the opened File
+            drop(work);
+            let admission_retained_while_blocked =
+                throttle::open_file_permit().now_or_never().is_none();
+            drop(release_tx);
+            let permit = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                throttle::open_file_permit(),
+            )
+            .await?;
+            let closed_after_admission_returned = probe.original_is_closed()?;
+            drop(permit);
+            assert!(pending);
+            assert!(open_before_cancel);
+            assert!(admission_retained_while_blocked);
+            assert!(closed_after_admission_returned);
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
             Ok(())
         }
 

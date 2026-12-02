@@ -1754,13 +1754,19 @@ enum FileCopyStart {
     },
 }
 
-fn copy_file_payload(
-    source: std::fs::File,
-    destination: std::fs::File,
+#[derive(Clone, Copy)]
+struct CopyPayloadOptions {
     len: u64,
+    src_blocks: u64,
     reflink: crate::copy_data::ReflinkMode,
     sparse: crate::copy_data::SparsePolicy,
     retention: crate::copy_data::BufferRetentionLimit,
+}
+
+fn copy_file_payload(
+    source: std::fs::File,
+    destination: std::fs::File,
+    options: CopyPayloadOptions,
     #[cfg(test)] data_gate_path: &std::path::Path,
 ) -> FileDataOutput {
     #[cfg(test)]
@@ -1771,7 +1777,15 @@ fn copy_file_payload(
             destination.as_fd().as_raw_fd(),
         )
     };
-    let result = match copy_file_data(&source, &destination, len, reflink, sparse, retention) {
+    let result = match copy_file_data(
+        &source,
+        &destination,
+        options.len,
+        options.src_blocks,
+        options.reflink,
+        options.sparse,
+        options.retention,
+    ) {
         Ok(copied) => Ok((copied, destination)),
         Err(err) => {
             // close the failed destination on the blocking thread so NFS/FUSE close(2) cannot
@@ -1850,10 +1864,13 @@ async fn copy_current_regular(
     // cannot escape that directory.
     let combine_create_and_copy =
         settings.local_copy_handoff == LocalCopyHandoff::Fresh && matches!(&plan, FilePlan::Vacant);
-    let len = src_meta.size();
-    let reflink = settings.reflink;
-    let sparse = settings.sparse;
-    let retention = settings.local_copy_buffer_retention_limit;
+    let payload_options = CopyPayloadOptions {
+        len: src_meta.size(),
+        src_blocks: src_meta.blocks(),
+        reflink: settings.reflink,
+        sparse: settings.sparse,
+        retention: settings.local_copy_buffer_retention_limit,
+    };
     #[cfg(test)]
     let data_gate_path = dst_path.to_path_buf();
     execute_dst_plan(
@@ -1878,10 +1895,7 @@ async fn copy_current_regular(
                 Ok(destination) => FileCopyStart::CreatedAndCopied(copy_file_payload(
                     src_file,
                     destination,
-                    len,
-                    reflink,
-                    sparse,
-                    retention,
+                    payload_options,
                     #[cfg(test)]
                     &data_gate_path,
                 )),
@@ -1977,10 +1991,7 @@ async fn copy_current_regular(
                 Ok(copy_file_payload(
                     source,
                     dst_file,
-                    len,
-                    reflink,
-                    sparse,
-                    retention,
+                    payload_options,
                     #[cfg(test)]
                     &data_gate_path,
                 ))

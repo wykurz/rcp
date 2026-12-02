@@ -20,6 +20,8 @@ pub enum FaultAction {
     Errno { errno: i32 },
     /// Cap a `read` or `write` operation to at most `max_bytes` bytes (short I/O).
     ShortIo { max_bytes: u32 },
+    /// Record the matching FUSE call in the fault log without failing or modifying it.
+    Observe,
 }
 
 /// Declarative fault rule serialized to `rcp_test_fuse --faults-file`.
@@ -73,6 +75,22 @@ impl FaultRule {
             skip: 0,
             count: None,
             action: FaultAction::ShortIo { max_bytes },
+        }
+    }
+
+    /// Observe matching calls in the fault log without injecting an error or short I/O.
+    pub fn observe(op: impl Into<String>) -> Self {
+        Self {
+            op: op.into(),
+            path: None,
+            path_suffix: None,
+            path_prefix: None,
+            writable_only: false,
+            min_offset: None,
+            setattr_kind: None,
+            skip: 0,
+            count: None,
+            action: FaultAction::Observe,
         }
     }
 
@@ -146,6 +164,7 @@ pub struct FaultFuseBuilder {
     no_seek_data: bool,
     no_xattr: bool,
     dt_unknown: bool,
+    compressed_blocks: bool,
 }
 
 impl Default for FaultFuseBuilder {
@@ -158,6 +177,7 @@ impl Default for FaultFuseBuilder {
             no_seek_data: false,
             no_xattr: false,
             dt_unknown: false,
+            compressed_blocks: false,
         }
     }
 }
@@ -196,6 +216,12 @@ impl FaultFuseBuilder {
     /// Force `DT_UNKNOWN` in `readdir` (`--dt-unknown`).
     pub fn dt_unknown(mut self, enabled: bool) -> Self {
         self.dt_unknown = enabled;
+        self
+    }
+
+    /// Report compressed `st_blocks` (`< size / 512`) on regular files (`--compressed-blocks`).
+    pub fn compressed_blocks(mut self, enabled: bool) -> Self {
+        self.compressed_blocks = enabled;
         self
     }
 
@@ -252,6 +278,9 @@ impl FaultFuseBuilder {
         }
         if self.dt_unknown {
             cmd.arg("--dt-unknown");
+        }
+        if self.compressed_blocks {
+            cmd.arg("--compressed-blocks");
         }
         let child = cmd
             .stdin(Stdio::null())
@@ -344,6 +373,25 @@ impl FaultFuseMount {
             hits.iter()
                 .any(|hit| hit.op == op && hit.short_io.is_some()),
             "expected FUSE short-IO hit on op={op:?}, observed hits: {hits:?}"
+        );
+    }
+
+    /// Assert that `op` was observed on `path` at least once.
+    pub fn assert_observed(&self, op: &str, path: &str) {
+        let hits = self.fault_hits();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.op == op && hit.path == path && hit.errno.is_none()),
+            "expected FUSE observe hit op={op:?} path={path:?}, observed hits: {hits:?}"
+        );
+    }
+
+    /// Assert that `op` was never observed on `path`.
+    pub fn assert_not_observed(&self, op: &str, path: &str) {
+        let hits = self.fault_hits();
+        assert!(
+            !hits.iter().any(|hit| hit.op == op && hit.path == path),
+            "expected zero FUSE hits for op={op:?} path={path:?}, observed hits: {hits:?}"
         );
     }
 

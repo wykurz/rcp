@@ -14120,6 +14120,14 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             < sparse_limit,
         "remote --sparse=auto must preserve all-hole sparseness"
     );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_auto.join("all_hole.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
     assert_eq!(
         std::fs::read(dst_auto.join("mixed.bin")).unwrap(),
         expected_mixed
@@ -14132,9 +14140,26 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             < sparse_limit,
         "remote --sparse=auto must preserve mixed sparse holes"
     );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_auto.join("mixed.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
     assert_eq!(
         std::fs::read(dst_auto.join("dense_zeros.bin")).unwrap(),
         zeros_buf
+    );
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_auto.join("dense_zeros.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Dense,
+        "remote --sparse=auto must keep dense zero files dense (including on compressed filesystems)"
     );
     // case B: --sparse=never transfers and allocates holes densely
     let dst_never = dst_dir.path().join("never");
@@ -14180,6 +14205,14 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             < sparse_limit,
         "remote --sparse=always must turn dense zeros into sparse holes"
     );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_always.join("dense_zeros.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
     assert!(
         std::fs::metadata(dst_always.join("mixed.bin"))
             .unwrap()
@@ -14187,6 +14220,14 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             * 512
             < sparse_limit
     );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_always.join("mixed.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
     // case C2: --sparse=always with explicit --sparse-zero-block-size propagates to rcpd
     let dst_always_64k = dst_dir.path().join("always_64k");
     let dst_always_64k_spec = format!("localhost:{}", dst_always_64k.to_str().unwrap());
@@ -14214,6 +14255,14 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             < sparse_limit,
         "remote --sparse=always --sparse-zero-block-size=64KiB must preserve sparseness"
     );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_always_64k.join("dense_zeros.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
     // case D: single pooled connection with pre-existing destination file + manifest disabled
     // forces destination NeedsDrain of a sparse file followed by healthy sparse files
     let dst_drain = dst_dir.path().join("drain");
@@ -14250,6 +14299,14 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
             < sparse_limit,
         "sparse file following drained sparse file on same connection must stay sparse"
     );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_drain.join("mixed.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
     // case E: single root sparse file copy (is_root = true)
     let dst_root = dst_dir.path().join("root_sparse.bin");
     let src_root_spec = format!("localhost:{}", mixed.to_str().unwrap());
@@ -14268,5 +14325,111 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
     assert!(
         std::fs::metadata(&dst_root).unwrap().blocks() * 512 < sparse_limit,
         "remote root sparse file must preserve holes"
+    );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(&dst_root).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
+}
+
+#[test]
+fn test_remote_sparse_compressed_dense_and_min_size() {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_tree = src_dir.path().join("src_tree");
+    std::fs::create_dir_all(&src_tree).unwrap();
+    // 4 MiB dense compressible non-zero payload: written as compressed extents on btrfs-compress
+    let dense_len: u64 = 4 * 1024 * 1024;
+    let dense_data = vec![b'A'; dense_len as usize];
+    let dense_src = src_tree.join("compressed_dense.bin");
+    {
+        let mut file = std::fs::File::create(&dense_src).unwrap();
+        file.write_all(&dense_data).unwrap();
+        file.sync_all().unwrap();
+    }
+    // 8 MiB sparse file leaving 2 MiB-aligned holes even on THP tmpfs
+    let sparse_len: u64 = 8 * 1024 * 1024;
+    let sparse_src = src_tree.join("sparse.bin");
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&sparse_src)
+            .unwrap();
+        file.set_len(sparse_len).unwrap();
+        file.write_all_at(b"HEAD", 0).unwrap();
+        file.write_all_at(b"TAIL", 4 * 1024 * 1024).unwrap();
+        file.sync_all().unwrap();
+    }
+    let sparse_expected = std::fs::read(&sparse_src).unwrap();
+    let src_spec = format!("localhost:{}", src_tree.to_str().unwrap());
+    // default --sparse=auto (128 KiB threshold): dense compressed file stays dense and intact,
+    // genuine 8 MiB sparse file preserves holes
+    let dst_auto = dst_dir.path().join("auto");
+    let dst_auto_spec = format!("localhost:{}", dst_auto.to_str().unwrap());
+    let out = run_rcp_with_args(&["--sparse=auto", &src_spec, &dst_auto_spec]);
+    assert!(
+        out.status.success(),
+        "remote --sparse=auto failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dst_auto.join("compressed_dense.bin")).unwrap(),
+        dense_data
+    );
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_auto.join("compressed_dense.bin")).unwrap(),
+            dense_len
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Dense
+    );
+    assert_eq!(
+        std::fs::read(dst_auto.join("sparse.bin")).unwrap(),
+        sparse_expected
+    );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_auto.join("sparse.bin")).unwrap(),
+            sparse_len
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
+    // --sparse-min-size=16MiB propagates to rcpd and skips sparse probing for the 8 MiB file
+    let dst_min_size = dst_dir.path().join("min_size");
+    let dst_min_size_spec = format!("localhost:{}", dst_min_size.to_str().unwrap());
+    let out = run_rcp_with_args(&[
+        "--sparse=auto",
+        "--sparse-min-size=16MiB",
+        &src_spec,
+        &dst_min_size_spec,
+    ]);
+    assert!(
+        out.status.success(),
+        "remote --sparse=auto --sparse-min-size=16MiB failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dst_min_size.join("sparse.bin")).unwrap(),
+        sparse_expected
+    );
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_min_size.join("sparse.bin")).unwrap(),
+            sparse_len
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Dense
     );
 }

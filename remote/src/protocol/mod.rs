@@ -533,8 +533,9 @@ impl RcpdConfig {
             ),
         ];
         match self.sparse {
-            common::copy_data::SparsePolicy::Auto => {
+            common::copy_data::SparsePolicy::Auto(min_size) => {
                 args.push("--sparse=auto".to_string());
+                args.push(format!("--sparse-min-size={}", min_size.get()));
             }
             common::copy_data::SparsePolicy::Always(block_size) => {
                 args.push("--sparse=always".to_string());
@@ -1395,7 +1396,7 @@ mod tests {
             auto_meta_histogram: false,
             auto_meta_histogram_log: None,
             auto_meta_histogram_interval: std::time::Duration::from_secs(1),
-            sparse: common::copy_data::SparsePolicy::Auto,
+            sparse: common::copy_data::SparsePolicy::default(),
             dereference: false,
             require_toctou_safe: false,
             overwrite: false,
@@ -1463,13 +1464,33 @@ mod tests {
 
     #[test]
     fn to_args_propagates_sparse_mode() {
-        for (policy, expected_sparse, expected_block_size) in [
-            (common::copy_data::SparsePolicy::Auto, "--sparse=auto", None),
+        for (policy, expected_sparse, expected_min_size, expected_block_size) in [
+            (
+                common::copy_data::SparsePolicy::default(),
+                "--sparse=auto",
+                Some("--sparse-min-size=131072"),
+                None,
+            ),
+            (
+                common::copy_data::SparsePolicy::Auto(common::copy_data::SparseMinSize::new(0)),
+                "--sparse=auto",
+                Some("--sparse-min-size=0"),
+                None,
+            ),
+            (
+                common::copy_data::SparsePolicy::Auto(common::copy_data::SparseMinSize::new(
+                    1024 * 1024,
+                )),
+                "--sparse=auto",
+                Some("--sparse-min-size=1048576"),
+                None,
+            ),
             (
                 common::copy_data::SparsePolicy::Always(
                     common::copy_data::SparseZeroBlockSize::default(),
                 ),
                 "--sparse=always",
+                None,
                 Some("--sparse-zero-block-size=4096"),
             ),
             (
@@ -1477,6 +1498,7 @@ mod tests {
                     common::copy_data::SparseZeroBlockSize::new(64 * 1024).unwrap(),
                 ),
                 "--sparse=always",
+                None,
                 Some("--sparse-zero-block-size=65536"),
             ),
             (
@@ -1484,11 +1506,13 @@ mod tests {
                     common::copy_data::SparseZeroBlockSize::new(4097).unwrap(),
                 ),
                 "--sparse=always",
+                None,
                 Some("--sparse-zero-block-size=4097"),
             ),
             (
                 common::copy_data::SparsePolicy::Never,
                 "--sparse=never",
+                None,
                 None,
             ),
         ] {
@@ -1498,6 +1522,16 @@ mod tests {
             assert!(
                 args.iter().any(|arg| arg == expected_sparse),
                 "expected {expected_sparse} in {args:?}"
+            );
+            let min_size_args: Vec<_> = args
+                .iter()
+                .filter(|arg| arg.starts_with("--sparse-min-size="))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                min_size_args,
+                expected_min_size.into_iter().collect::<Vec<_>>(),
+                "unexpected min-size args for {policy:?}: {args:?}"
             );
             let block_args: Vec<_> = args
                 .iter()

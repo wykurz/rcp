@@ -48,7 +48,7 @@ fn default_compare_settings() -> filecmp::MetadataCmpSettings {
 fn default_copy_settings() -> copy::Settings {
     copy::Settings {
         reflink: copy_data::ReflinkMode::Auto,
-        sparse: copy_data::SparsePolicy::Auto,
+        sparse: copy_data::SparsePolicy::default(),
         local_copy_handoff: Default::default(),
         local_copy_buffer_retention_limit: Default::default(),
         dereference: false,
@@ -1359,17 +1359,27 @@ fn rchm_setattr_mode_and_readdir_faults_honor_fail_early() -> anyhow::Result<()>
 #[test]
 #[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
 fn lseek_seek_data_eio_local_copy_propagates_error_instead_of_masking() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt as _;
     build_runtime()?.block_on(async {
         let dst_dir = tempfile::tempdir()?;
         let fuse = FaultFuseMount::builder()
             .rule(FaultRule::errno("lseek", libc::EIO).path("src/sparse.bin"))
             .mount()?;
         std::fs::create_dir(fuse.backing().join("src"))?;
-        write_mode_file(
-            &fuse.backing().join("src/sparse.bin"),
-            &patterned_bytes(64 * 1024),
-            0o644,
-        )?;
+        // sparse file >= 128 KiB so --sparse=auto enters SEEK_DATA probing locally
+        let sparse_path = fuse.backing().join("src/sparse.bin");
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&sparse_path)?;
+            file.set_len(8 * 1024 * 1024)?;
+            file.write_all_at(b"HEAD", 0)?;
+            file.write_all_at(b"TAIL", 4 * 1024 * 1024)?;
+            file.sync_all()?;
+        }
+        std::fs::set_permissions(&sparse_path, std::fs::Permissions::from_mode(0o644))?;
         let mut settings = default_copy_settings();
         // bypass copy_file_range so copy_data exercises the SEEK_DATA probe directly
         settings.reflink = copy_data::ReflinkMode::Never;
@@ -1543,7 +1553,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             &fuse_src.path().join("src"),
             &dst_auto_dir.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto,
+                sparse: copy_data::SparsePolicy::default(),
                 ..Default::default()
             },
         )
@@ -1595,7 +1605,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             &fuse_no_seek.path().join("src"),
             &dst_noseek_auto.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto,
+                sparse: copy_data::SparsePolicy::default(),
                 ..Default::default()
             },
         )
@@ -1654,7 +1664,7 @@ fn remote_sparse_lseek_eio_skips_failed_file_and_copies_sibling() -> anyhow::Res
             &fuse_src.path().join("src"),
             &dst_dir.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto,
+                sparse: copy_data::SparsePolicy::default(),
                 max_connections: 1,
                 ..Default::default()
             },
@@ -1677,7 +1687,7 @@ fn remote_sparse_lseek_eio_skips_failed_file_and_copies_sibling() -> anyhow::Res
             &fuse_src.path().join("src/bad_sparse.bin"),
             &root_dst_dir.path().join("bad_root.bin"),
             RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto,
+                sparse: copy_data::SparsePolicy::default(),
                 max_connections: 1,
                 ..Default::default()
             },
@@ -1724,7 +1734,7 @@ fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<
             &fuse_src.path().join("src"),
             &fuse_dst.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto,
+                sparse: copy_data::SparsePolicy::default(),
                 ..Default::default()
             },
         )
@@ -1765,7 +1775,7 @@ fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<
             src_dir.path(),
             &fuse_trunc.path().join("dst"),
             RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto,
+                sparse: copy_data::SparsePolicy::default(),
                 preserve: preserve::preserve_all(),
                 max_connections: 1,
                 ..Default::default()
@@ -1792,6 +1802,170 @@ fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<
         let dst_sibling = fuse_trunc.backing().join("dst/b_good_sibling.bin");
         assert_eq!(std::fs::read(&dst_sibling)?, expected_sibling);
         assert!(std::fs::metadata(&dst_sibling)?.blocks() * 512 < sparse_limit);
+        anyhow::Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
+fn compressed_blocks_auto_min_size_and_dense_fallback_local_and_remote() -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    build_runtime()?.block_on(async {
+        let small_len: u64 = 64 * 1024;
+        let large_len: u64 = 512 * 1024;
+        let sparse_len: u64 = 8 * 1024 * 1024;
+        let sparse_limit: u64 = 6 * 1024 * 1024;
+        let small_bytes = patterned_bytes(small_len as usize);
+        let large_bytes = patterned_bytes(large_len as usize);
+        let setup_tree = |backing: &Path| -> anyhow::Result<Vec<u8>> {
+            let src_dir = backing.join("src");
+            std::fs::create_dir(&src_dir)?;
+            for (name, bytes) in [
+                ("small_compressed.bin", &small_bytes),
+                ("large_compressed.bin", &large_bytes),
+            ] {
+                let mut f = std::fs::File::create(src_dir.join(name))?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+            }
+            let sparse_path = src_dir.join("sparse.bin");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&sparse_path)?;
+            file.set_len(sparse_len)?;
+            file.write_all_at(b"HEAD", 0)?;
+            file.write_all_at(b"TAIL", 4 * 1024 * 1024)?;
+            file.sync_all()?;
+            Ok(std::fs::read(&sparse_path)?)
+        };
+        // 1. default --sparse=auto (128 KiB): on a filesystem reporting compressed st_blocks
+        // (< size / 512, like ZFS), small_compressed.bin (< 128 KiB) must incur ZERO SEEK_DATA/
+        // SEEK_HOLE calls, large_compressed.bin (>= 128 KiB) probes and falls back cleanly to
+        // Dense/Raw, and sparse.bin preserves holes — verified for both local userspace and remote.
+        for is_remote in [false, true] {
+            let fuse = FaultFuseMount::builder()
+                .compressed_blocks(true)
+                .rule(FaultRule::observe("lseek"))
+                .mount()?;
+            let sparse_expected = setup_tree(fuse.backing())?;
+            // confirm the mounted FUSE reports compressed st_blocks < size for both dense files
+            for (name, len) in [
+                ("small_compressed.bin", small_len),
+                ("large_compressed.bin", large_len),
+            ] {
+                let blocks = std::fs::metadata(fuse.path().join("src").join(name))?.blocks();
+                assert!(
+                    blocks * 512 < len,
+                    "expected compressed st_blocks on {name}: {} >= {len}",
+                    blocks * 512
+                );
+            }
+            let dst_dir = tempfile::tempdir()?;
+            let dst_root = dst_dir.path().join("dst");
+            if is_remote {
+                run_remote_copy_with_options(
+                    &fuse.path().join("src"),
+                    &dst_root,
+                    RemoteCopyOptions {
+                        sparse: copy_data::SparsePolicy::default(),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .result?;
+            } else {
+                let mut settings = default_copy_settings();
+                settings.reflink = copy_data::ReflinkMode::Never;
+                settings.sparse = copy_data::SparsePolicy::default();
+                copy::copy(
+                    &PROGRESS,
+                    &fuse.path().join("src"),
+                    &dst_root,
+                    &settings,
+                    &preserve::preserve_none(),
+                    false,
+                )
+                .await?;
+            }
+            fuse.assert_not_observed("lseek", "src/small_compressed.bin");
+            fuse.assert_observed("lseek", "src/large_compressed.bin");
+            fuse.assert_observed("lseek", "src/sparse.bin");
+            assert_eq!(
+                std::fs::read(dst_root.join("small_compressed.bin"))?,
+                small_bytes
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("large_compressed.bin"))?,
+                large_bytes
+            );
+            assert_eq!(
+                copy_data::probe_initial_sparse_extent(
+                    &std::fs::File::open(dst_root.join("large_compressed.bin"))?,
+                    large_len
+                )?,
+                copy_data::InitialSparseProbe::Dense
+            );
+            assert_eq!(std::fs::read(dst_root.join("sparse.bin"))?, sparse_expected);
+            assert!(std::fs::metadata(dst_root.join("sparse.bin"))?.blocks() * 512 < sparse_limit);
+            assert!(matches!(
+                copy_data::probe_initial_sparse_extent(
+                    &std::fs::File::open(dst_root.join("sparse.bin"))?,
+                    sparse_len
+                )?,
+                copy_data::InitialSparseProbe::Sparse(_)
+            ));
+        }
+        // 2. --sparse=auto with --sparse-min-size=0 DOES probe small_compressed.bin and still
+        // falls back cleanly to Dense/Raw, while --sparse=never issues ZERO lseek calls at all.
+        let fuse_zero = FaultFuseMount::builder()
+            .compressed_blocks(true)
+            .rule(FaultRule::observe("lseek"))
+            .mount()?;
+        let _ = setup_tree(fuse_zero.backing())?;
+        let dst_zero = tempfile::tempdir()?;
+        run_remote_copy_with_options(
+            &fuse_zero.path().join("src"),
+            &dst_zero.path().join("dst"),
+            RemoteCopyOptions {
+                sparse: copy_data::SparsePolicy::Auto(copy_data::SparseMinSize::new(0)),
+                ..Default::default()
+            },
+        )
+        .await?
+        .result?;
+        fuse_zero.assert_observed("lseek", "src/small_compressed.bin");
+        assert_eq!(
+            std::fs::read(dst_zero.path().join("dst/small_compressed.bin"))?,
+            small_bytes
+        );
+        let fuse_never = FaultFuseMount::builder()
+            .compressed_blocks(true)
+            .rule(FaultRule::observe("lseek"))
+            .mount()?;
+        let _ = setup_tree(fuse_never.backing())?;
+        let dst_never = tempfile::tempdir()?;
+        let mut never_settings = default_copy_settings();
+        never_settings.reflink = copy_data::ReflinkMode::Never;
+        never_settings.sparse = copy_data::SparsePolicy::Never;
+        copy::copy(
+            &PROGRESS,
+            &fuse_never.path().join("src"),
+            &dst_never.path().join("dst"),
+            &never_settings,
+            &preserve::preserve_none(),
+            false,
+        )
+        .await?;
+        for name in [
+            "src/small_compressed.bin",
+            "src/large_compressed.bin",
+            "src/sparse.bin",
+        ] {
+            fuse_never.assert_not_observed("lseek", name);
+        }
         anyhow::Ok(())
     })
 }

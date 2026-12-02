@@ -1003,7 +1003,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         let (writer, mut reader) = tokio::io::duplex(256 * 1024);
         let p = pool(Box::new(writer));
         let mut s = settings(dereference);
-        s.sparse = common::copy_data::SparsePolicy::Auto;
+        s.sparse = common::copy_data::SparsePolicy::default();
         s.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &sparse_path, &s);
         let read_fut = async {
@@ -1111,6 +1111,76 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         let mut recv = remote::streams::RecvStream::new(wire.as_slice());
         let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
         assert_eq!(header.size, zeros_len);
+        assert_eq!(
+            header.payload_mode,
+            remote::protocol::FilePayloadMode::SparseExtents
+        );
+        recv.drain_sparse_extents(header.size).await?;
+        assert!(
+            recv.recv_object::<remote::protocol::File>()
+                .await?
+                .is_none()
+        );
+        // 5. sparse file below Auto min_size sends Raw (with full content) while exact boundary
+        // min_size == sparse_len still sends SparseExtents
+        let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let p = pool(Box::new(writer));
+        let mut s_above = settings(dereference);
+        s_above.sparse = common::copy_data::SparsePolicy::Auto(
+            common::copy_data::SparseMinSize::new(sparse_len + 1),
+        );
+        s_above.remote_copy_buffer_size = 64 * 1024;
+        let send_fut = send(p.clone(), &sparse_path, &s_above);
+        let (_, wire) = tokio::try_join!(
+            async {
+                send_fut.await?;
+                let _ = p.recv.recv().await;
+                anyhow::Ok(())
+            },
+            async {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).await?;
+                anyhow::Ok(buf)
+            }
+        )?;
+        assert!(wire.len() > sparse_len as usize);
+        let mut recv = remote::streams::RecvStream::new(wire.as_slice());
+        let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
+        assert_eq!(header.size, sparse_len);
+        assert_eq!(header.payload_mode, remote::protocol::FilePayloadMode::Raw);
+        let mut raw_body = Vec::new();
+        recv.copy_exact_to_buffered(&mut raw_body, header.size, 64 * 1024)
+            .await?;
+        assert_eq!(raw_body, std::fs::read(&sparse_path)?);
+        assert!(
+            recv.recv_object::<remote::protocol::File>()
+                .await?
+                .is_none()
+        );
+        let (writer, mut reader) = tokio::io::duplex(256 * 1024);
+        let p = pool(Box::new(writer));
+        let mut s_exact = settings(dereference);
+        s_exact.sparse = common::copy_data::SparsePolicy::Auto(
+            common::copy_data::SparseMinSize::new(sparse_len),
+        );
+        s_exact.remote_copy_buffer_size = 64 * 1024;
+        let send_fut = send(p.clone(), &sparse_path, &s_exact);
+        let (_, wire) = tokio::try_join!(
+            async {
+                send_fut.await?;
+                let _ = p.recv.recv().await;
+                anyhow::Ok(())
+            },
+            async {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).await?;
+                anyhow::Ok(buf)
+            }
+        )?;
+        assert!(wire.len() < 128 * 1024);
+        let mut recv = remote::streams::RecvStream::new(wire.as_slice());
+        let header = recv.recv_object::<remote::protocol::File>().await?.unwrap();
+        assert_eq!(header.size, sparse_len);
         assert_eq!(
             header.payload_mode,
             remote::protocol::FilePayloadMode::SparseExtents

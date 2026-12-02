@@ -34,7 +34,7 @@ async fn open_root_parent(src: &std::path::Path) -> anyhow::Result<(Arc<Dir>, st
 
 /// Selects the held parent or explicit dereferencing adapter for a file data open.
 enum FileRead {
-    /// Open fd-relative from the directory's held fd via `open_file_read(name)`
+    /// Open fd-relative from the directory's held fd via `open_file_read_and_then(name, ...)`
     /// (TOCTOU-safe: `O_NOFOLLOW` + `S_ISREG`, no path re-resolution).
     Hardened(Arc<Dir>, std::ffi::OsString),
     /// Path-based `File::open(src)`: the `-L`/`--dereference` walk (follows symlinks by design).
@@ -47,6 +47,62 @@ enum SourcePayloadPlan {
         plan: remote::streams::SparseReadPlan,
         zero_scan: remote::streams::SparseZeroScan,
     },
+}
+
+/// Probe initial sparse extents from an already-open source fd on the same blocking thread that
+/// opened it, before any `File` wire header is emitted.
+///
+/// Under `Auto`, files smaller than `min_size` or with `st_blocks * 512 >= size` return `Raw`
+/// with zero extra syscalls; candidates on compressed filesystems that turn out dense rewind
+/// their cursor to 0 and fall back to `Raw`. Under `Always`, `SEEK_DATA`/`SEEK_HOLE` skips any
+/// existing holes while zero-block scanning runs across data chunks.
+fn probe_source_payload_plan(
+    file: &std::fs::File,
+    size: u64,
+    blocks: u64,
+    sparse: common::copy_data::SparsePolicy,
+) -> std::io::Result<SourcePayloadPlan> {
+    if size == 0 {
+        return Ok(SourcePayloadPlan::Raw);
+    }
+    match sparse {
+        common::copy_data::SparsePolicy::Never => Ok(SourcePayloadPlan::Raw),
+        common::copy_data::SparsePolicy::Auto(min_size) => {
+            if !common::copy_data::is_likely_sparse(size, blocks, min_size) {
+                return Ok(SourcePayloadPlan::Raw);
+            }
+            match common::copy_data::probe_initial_sparse_extent(file, size)? {
+                common::copy_data::InitialSparseProbe::Dense => Ok(SourcePayloadPlan::Raw),
+                common::copy_data::InitialSparseProbe::Sparse(None) => {
+                    Ok(SourcePayloadPlan::Sparse {
+                        plan: remote::streams::SparseReadPlan::HoleOnly,
+                        zero_scan: remote::streams::SparseZeroScan::Disabled,
+                    })
+                }
+                common::copy_data::InitialSparseProbe::Sparse(Some(current)) => {
+                    Ok(SourcePayloadPlan::Sparse {
+                        plan: remote::streams::SparseReadPlan::Extents { current },
+                        zero_scan: remote::streams::SparseZeroScan::Disabled,
+                    })
+                }
+            }
+        }
+        common::copy_data::SparsePolicy::Always(zero_block_size) => {
+            let plan = match common::copy_data::next_sparse_extent(file, 0, size)? {
+                common::copy_data::SparseExtent::End => remote::streams::SparseReadPlan::HoleOnly,
+                common::copy_data::SparseExtent::Data(current) => {
+                    remote::streams::SparseReadPlan::Extents { current }
+                }
+                common::copy_data::SparseExtent::DenseRemainder => {
+                    remote::streams::SparseReadPlan::Dense
+                }
+            };
+            Ok(SourcePayloadPlan::Sparse {
+                plan,
+                zero_scan: remote::streams::SparseZeroScan::Blocks(zero_block_size),
+            })
+        }
+    }
 }
 
 #[instrument(skip(error_collector, control_send_stream, stream_pool, file_read, fatal))]
@@ -96,23 +152,27 @@ async fn send_file_tcp(
         // open fd-relative (O_NOFOLLOW + S_ISREG, no path re-resolution) so a concurrent
         // symlink swap can't redirect the read; the path-based open is only for the
         // `-L`/`--dereference` walk (which follows symlinks by design).
+        // initial sparse probing runs as an inline continuation on the SAME blocking thread
+        // immediately after the `Stat` congestion probe finishes, eliminating an extra
+        // blocking-pool handoff on compressed or sparse files while keeping `Stat` latency
+        // statistics clean and keeping pre-header `SEEK_DATA`/`SEEK_HOLE` I/O errors on the
+        // accounted `FileSkipped` path.
+        let sparse = settings.sparse;
         let file_open = common::timing_scope!(trace, "source.file.open");
         let open_result = match &file_read {
-            FileRead::Hardened(dir, name) => dir
-                .open_file_read(name)
+            FileRead::Hardened(dir, name) => {
+                dir.open_file_read_and_then(name, move |file, meta| {
+                    let size = meta.size();
+                    let blocks = meta.blocks();
+                    let plan = probe_source_payload_plan(&file, size, blocks, sparse)?;
+                    Ok((file, size, remote::protocol::Metadata::from(&meta), plan))
+                })
                 .instrument(tracing::trace_span!("file_open"))
                 .await
-                .map(|(file, meta)| {
-                    (
-                        file,
-                        meta.size(),
-                        meta.blocks(),
-                        remote::protocol::Metadata::from(&meta),
-                    )
-                }),
+            }
             FileRead::Path => {
                 let src = src.to_owned();
-                common::safedir::run_metadata_probed_blocking(
+                common::safedir::run_metadata_probed_blocking_and_then(
                     common::Side::Source,
                     common::MetadataOp::Stat,
                     move || {
@@ -125,17 +185,15 @@ async fn send_file_tcp(
                         }
                         Ok((file, metadata))
                     },
+                    move |(file, meta)| {
+                        let size = meta.len();
+                        let blocks = std::os::unix::fs::MetadataExt::blocks(&meta);
+                        let plan = probe_source_payload_plan(&file, size, blocks, sparse)?;
+                        Ok((file, size, remote::protocol::Metadata::from(&meta), plan))
+                    },
                 )
                 .instrument(tracing::trace_span!("file_open"))
                 .await
-                .map(|(file, meta)| {
-                    (
-                        file,
-                        meta.len(),
-                        std::os::unix::fs::MetadataExt::blocks(&meta),
-                        remote::protocol::Metadata::from(&meta),
-                    )
-                })
             }
         };
         file_open.finish();
@@ -147,82 +205,12 @@ async fn send_file_tcp(
         // Folded into `open_result` so a failure takes the same accounted path as a failed open: the
         // header has not been sent, so the destination is still owed exactly one entry for this file.
         let open_result = match open_result {
-            Ok((file, size, blocks, meta)) if capture.file_acl => {
+            Ok((file, size, meta, payload_plan)) if capture.file_acl => {
                 common::safedir::read_acls_fd(file.as_fd(), common::Side::Source, false)
                     .await
-                    .map(|acls| (file, size, blocks, meta, Some(acls)))
+                    .map(|acls| (file, size, meta, Some(acls), payload_plan))
             }
-            Ok((file, size, blocks, meta)) => Ok((file, size, blocks, meta, None)),
-            Err(e) => Err(e),
-        };
-        // probe sparse extents from the same held fd BEFORE emitting the File header so dense
-        // files pay zero extra syscalls under `auto`, Btrfs compressed files fall back to `Raw`,
-        // and genuine `SEEK_DATA`/`SEEK_HOLE` I/O errors take the pre-header `FileSkipped` path
-        // without corrupting the pooled data stream.
-        let sparse = settings.sparse;
-        let open_result = match open_result {
-            Ok((file, size, blocks, meta, src_acls)) => {
-                let should_probe = size > 0
-                    && match sparse {
-                        common::copy_data::SparsePolicy::Never => false,
-                        common::copy_data::SparsePolicy::Auto => {
-                            common::copy_data::is_likely_sparse(size, blocks)
-                        }
-                        common::copy_data::SparsePolicy::Always(_) => true,
-                    };
-                if !should_probe {
-                    Ok((file, size, meta, src_acls, SourcePayloadPlan::Raw))
-                } else {
-                    common::safedir::run_fd_admitted_blocking_with(&file_guard, move || {
-                        let plan = match sparse {
-                            common::copy_data::SparsePolicy::Auto => {
-                                match common::copy_data::probe_initial_sparse_extent(&file, size)? {
-                                    common::copy_data::InitialSparseProbe::Dense => {
-                                        SourcePayloadPlan::Raw
-                                    }
-                                    common::copy_data::InitialSparseProbe::Sparse(None) => {
-                                        SourcePayloadPlan::Sparse {
-                                            plan: remote::streams::SparseReadPlan::HoleOnly,
-                                            zero_scan: remote::streams::SparseZeroScan::Disabled,
-                                        }
-                                    }
-                                    common::copy_data::InitialSparseProbe::Sparse(Some(
-                                        current,
-                                    )) => SourcePayloadPlan::Sparse {
-                                        plan: remote::streams::SparseReadPlan::Extents { current },
-                                        zero_scan: remote::streams::SparseZeroScan::Disabled,
-                                    },
-                                }
-                            }
-                            common::copy_data::SparsePolicy::Always(zero_block_size) => {
-                                let plan =
-                                    match common::copy_data::next_sparse_extent(&file, 0, size)? {
-                                        common::copy_data::SparseExtent::End => {
-                                            remote::streams::SparseReadPlan::HoleOnly
-                                        }
-                                        common::copy_data::SparseExtent::Data(current) => {
-                                            remote::streams::SparseReadPlan::Extents { current }
-                                        }
-                                        common::copy_data::SparseExtent::DenseRemainder => {
-                                            remote::streams::SparseReadPlan::Dense
-                                        }
-                                    };
-                                SourcePayloadPlan::Sparse {
-                                    plan,
-                                    zero_scan: remote::streams::SparseZeroScan::Blocks(
-                                        zero_block_size,
-                                    ),
-                                }
-                            }
-                            common::copy_data::SparsePolicy::Never => unreachable!(),
-                        };
-                        Ok((file, plan))
-                    })
-                    .instrument(tracing::trace_span!("sparse_probe"))
-                    .await
-                    .map(|(file, plan)| (file, size, meta, src_acls, plan))
-                }
-            }
+            Ok((file, size, meta, payload_plan)) => Ok((file, size, meta, None, payload_plan)),
             Err(e) => Err(e),
         };
         let (file, size, metadata, src_acls, payload_plan) = match open_result {

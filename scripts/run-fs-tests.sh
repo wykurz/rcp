@@ -7,13 +7,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CARGO_HOST="$SCRIPT_DIR/cargo-host.sh"
 WITH_FS="$SCRIPT_DIR/with-fs.sh"
-ALL_PROFILES=(btrfs btrfs-noacl xfs ext4 tmpfs overlayfs fuse nfs3 nfs42)
+ALL_PROFILES=(btrfs btrfs-noacl btrfs-compress xfs ext4 tmpfs overlayfs fuse nfs3 nfs42)
 
 usage() {
     cat >&2 <<'EOF'
 usage: run-fs-tests.sh PROFILE [NEXTEST_ARG ...]
        run-fs-tests.sh --all [NEXTEST_ARG ...]
-profiles: btrfs, btrfs-noacl, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42
+profiles: btrfs, btrfs-noacl, btrfs-compress, xfs, ext4, tmpfs, overlayfs, fuse, nfs3, nfs42
 EOF
 }
 
@@ -70,6 +70,14 @@ run_profile_inner() {
             run_nextest -p rcp-tools-rcmp --test tests "$@"
             run_nextest -p rcp-tools-rcp --test remote_tests \
                 -E 'test(test_remote_filesystem_multi_batch_cursor_and_dereference)' "$@"
+            ;;
+        btrfs-compress)
+            run_nextest -p rcp-tools-rcp --test filesystem_semantics "$@"
+            run_nextest -p rcp-tools-rcp --test cli \
+                -E 'test(/^reflink::/) | test(/^delete::/)' "$@"
+            run_nextest -p rcp-tools-rlink --test reflink "$@"
+            run_nextest -p rcp-tools-rcp --test remote_tests \
+                -E 'test(test_remote_sparse_)' "$@"
             ;;
         ext4)
             run_nextest -p rcp-tools-rcp --test filesystem_semantics "$@"
@@ -144,7 +152,7 @@ if [[ "$1" == "--all" ]]; then
 fi
 
 case "$1" in
-    btrfs | btrfs-noacl | xfs | ext4 | tmpfs | overlayfs | fuse | nfs3 | nfs42)
+    btrfs | btrfs-noacl | btrfs-compress | xfs | ext4 | tmpfs | overlayfs | fuse | nfs3 | nfs42)
         run_profile "$@"
         ;;
     *)

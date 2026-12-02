@@ -450,6 +450,7 @@ struct Config {
     no_seek_data: bool,
     no_xattr: bool,
     direct_io: bool,
+    compressed_blocks: bool,
     faults_file: Option<PathBuf>,
     fault_log: Option<PathBuf>,
 }
@@ -466,6 +467,7 @@ impl Config {
         let mut no_seek_data = false;
         let mut no_xattr = false;
         let mut direct_io = false;
+        let mut compressed_blocks = false;
         let mut faults_file = None;
         let mut fault_log = None;
         let mut args = std::env::args_os().skip(1);
@@ -503,6 +505,7 @@ impl Config {
                 Some("--no-seek-data") => no_seek_data = true,
                 Some("--no-xattr") => no_xattr = true,
                 Some("--direct-io") => direct_io = true,
+                Some("--compressed-blocks") => compressed_blocks = true,
                 Some("--faults-file") => {
                     faults_file = Some(PathBuf::from(
                         args.next().ok_or("missing --faults-file value")?,
@@ -527,6 +530,7 @@ impl Config {
             no_seek_data,
             no_xattr,
             direct_io,
+            compressed_blocks,
             faults_file,
             fault_log,
         })
@@ -538,6 +542,7 @@ impl Config {
 enum FaultAction {
     Errno { errno: i32 },
     ShortIo { max_bytes: u32 },
+    Observe,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -758,6 +763,12 @@ impl FaultEngine {
                         "path": ctx.path,
                         "offset": ctx.offset,
                         "short_io": max_bytes,
+                    }),
+                    FaultAction::Observe => serde_json::json!({
+                        "rule_index": rule_index,
+                        "op": ctx.op,
+                        "path": ctx.path,
+                        "offset": ctx.offset,
                     }),
                 };
                 // serialize the complete JSON line first so a single O_APPEND write(2) is atomic
@@ -1011,13 +1022,24 @@ fn fstat_empty_path(fd: RawFd) -> Result<libc::stat, i32> {
     Ok(st)
 }
 
-fn stat_to_fuse_attr(st: &libc::stat) -> FuseAttr {
+fn stat_to_fuse_attr(st: &libc::stat, compressed_blocks: bool) -> FuseAttr {
     #[allow(clippy::unnecessary_cast)] // nlink_t is u64 on x86_64 and u32 on aarch64
     let nlink = st.st_nlink as u32;
+    let mut blocks = st.st_blocks as u64;
+    if compressed_blocks
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_size >= 1024
+        && blocks > 0
+    {
+        // simulate a transparently compressed filesystem (e.g. ZFS / F2FS) whose st_blocks * 512
+        // reports compressed on-disk blocks (< logical size) even for dense regular files
+        let logical_blocks = (st.st_size as u64) / 512;
+        blocks = (blocks / 4).min(logical_blocks.saturating_sub(1)).max(1);
+    }
     FuseAttr {
         ino: st.st_ino,
         size: st.st_size as u64,
-        blocks: st.st_blocks as u64,
+        blocks,
         atime: st.st_atime as u64,
         mtime: st.st_mtime as u64,
         ctime: st.st_ctime as u64,
@@ -1206,7 +1228,7 @@ impl Server {
             attr_valid: 0,
             entry_valid_nsec: 0,
             attr_valid_nsec: 0,
-            attr: stat_to_fuse_attr(&st),
+            attr: stat_to_fuse_attr(&st, self.config.compressed_blocks),
         })
     }
     fn send_reply(&self, unique: u64, error: i32, payload: &[u8]) {
@@ -1377,7 +1399,7 @@ impl Server {
             attr_valid: 0,
             attr_valid_nsec: 0,
             dummy: 0,
-            attr: stat_to_fuse_attr(&st),
+            attr: stat_to_fuse_attr(&st, self.config.compressed_blocks),
         })
     }
     fn op_setattr(&self, nodeid: u64, body: &[u8]) -> Result<FuseAttrOut, i32> {
@@ -1520,7 +1542,7 @@ impl Server {
             attr_valid: 0,
             attr_valid_nsec: 0,
             dummy: 0,
-            attr: stat_to_fuse_attr(&st),
+            attr: stat_to_fuse_attr(&st, self.config.compressed_blocks),
         })
     }
     fn op_readlink(&self, nodeid: u64) -> Result<Vec<u8>, i32> {
@@ -1811,6 +1833,7 @@ impl Server {
                 FaultAction::ShortIo { max_bytes } => {
                     read_len = read_len.min(max_bytes as usize);
                 }
+                FaultAction::Observe => {}
             }
         }
         if read_len == 0 {
@@ -1851,6 +1874,7 @@ impl Server {
                     let cap = to_write.len().min(max_bytes as usize);
                     to_write = &to_write[..cap];
                 }
+                FaultAction::Observe => {}
             }
         }
         if to_write.is_empty() {

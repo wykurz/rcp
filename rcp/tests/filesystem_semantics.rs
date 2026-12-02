@@ -1,10 +1,10 @@
 //! POSIX filesystem-semantics integration tests across real mounted filesystems.
 //!
 //! Runs on the host's default filesystem during ordinary `just test` and under each profile of
-//! `scripts/with-fs.sh` (`btrfs`, `btrfs-noacl`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`,
-//! `nfs3`, `nfs42`). Tests never silently skip when a filesystem lacks a capability: each
-//! [`FsProfile`] declares its expected kernel contract and positively asserts either preservation
-//! or fail-closed error behavior.
+//! `scripts/with-fs.sh` (`btrfs`, `btrfs-noacl`, `btrfs-compress`, `xfs`, `ext4`, `tmpfs`,
+//! `overlayfs`, `fuse`, `nfs3`, `nfs42`). Tests never silently skip when a filesystem lacks a
+//! capability: each [`FsProfile`] declares its expected kernel contract and positively asserts
+//! either preservation or fail-closed error behavior.
 
 #[path = "support/acl.rs"]
 mod acl;
@@ -24,6 +24,7 @@ static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
 const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
 const FIEMAP_FLAG_SYNC: u32 = 0x0000_0001;
 const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
 const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
 const FIEMAP_MAX_EXTENTS: usize = 32;
 
@@ -65,6 +66,7 @@ enum FsProfile {
     Default,
     Btrfs,
     BtrfsNoAcl,
+    BtrfsCompress,
     Xfs,
     Ext4,
     Tmpfs,
@@ -80,6 +82,7 @@ impl FsProfile {
             None | Some("") => Self::Default,
             Some("btrfs") => Self::Btrfs,
             Some("btrfs-noacl") => Self::BtrfsNoAcl,
+            Some("btrfs-compress") => Self::BtrfsCompress,
             Some("xfs") => Self::Xfs,
             Some("ext4") => Self::Ext4,
             Some("tmpfs") => Self::Tmpfs,
@@ -95,6 +98,7 @@ impl FsProfile {
             self,
             Self::Default
                 | Self::Btrfs
+                | Self::BtrfsCompress
                 | Self::Xfs
                 | Self::Ext4
                 | Self::Tmpfs
@@ -103,12 +107,18 @@ impl FsProfile {
         )
     }
     fn supports_reflink(self) -> bool {
-        matches!(self, Self::Btrfs | Self::BtrfsNoAcl | Self::Xfs)
+        matches!(
+            self,
+            Self::Btrfs | Self::BtrfsNoAcl | Self::BtrfsCompress | Self::Xfs
+        )
     }
     fn supports_sparse_blocks(self) -> bool {
         // FUSE test profile rejects SEEK_DATA with EOPNOTSUPP; NFSv3 lacks the SEEK RPC (added in
         // NFSv4.2) so generic_file_llseek reports the whole file as one data extent
         !matches!(self, Self::Fuse | Self::Nfs3)
+    }
+    fn is_compressed(self) -> bool {
+        matches!(self, Self::BtrfsCompress)
     }
 }
 
@@ -606,13 +616,46 @@ fn preserves_or_fails_closed_on_posix_acls_per_filesystem() {
 
 #[test]
 fn reflink_and_sparse_copy_match_filesystem_capabilities() {
+    use std::io::{Read as _, Write as _};
     let profile = FsProfile::from_env();
     let tmp = tempfile::tempdir().expect("creating tempdir failed");
     let dense_src = tmp.path().join("dense.bin");
     let dense_data: Vec<u8> = (0..(2 * 1024 * 1024))
         .map(|i| ((i * 29 + 11) & 0xff) as u8)
         .collect();
-    std::fs::write(&dense_src, &dense_data).expect("writing dense file failed");
+    {
+        let mut f = std::fs::File::create(&dense_src).expect("creating dense file failed");
+        f.write_all(&dense_data).expect("writing dense file failed");
+        f.sync_all().expect("syncing dense file failed");
+    }
+    if profile.is_compressed() {
+        // prove the Btrfs mount actually wrote zstd-compressed (FIEMAP_EXTENT_ENCODED) extents,
+        // and verify probe_initial_sparse_extent classifies compressed dense data as Dense and
+        // rewinds the cursor back to 0 (note: Btrfs reports uncompressed logical bytes in
+        // st_blocks, unlike ZFS; reduced-st_blocks probing is covered by fuse_fault_injection)
+        let dense_len = dense_data.len() as u64;
+        let encoded_extents = read_fiemap_extents(&dense_src);
+        assert!(
+            encoded_extents
+                .iter()
+                .any(|e| (e.fe_flags & FIEMAP_EXTENT_ENCODED) != 0),
+            "expected FIEMAP_EXTENT_ENCODED compressed extents on {profile:?}, got {} extents",
+            encoded_extents.len()
+        );
+        let mut f = std::fs::File::open(&dense_src).expect("opening compressed dense file failed");
+        assert_eq!(
+            common::copy_data::probe_initial_sparse_extent(&f, dense_len).unwrap(),
+            common::copy_data::InitialSparseProbe::Dense,
+            "compressed dense file on {profile:?} must probe as Dense"
+        );
+        let mut read_back = Vec::new();
+        f.read_to_end(&mut read_back)
+            .expect("reading compressed dense file after probe failed");
+        assert_eq!(
+            read_back, dense_data,
+            "probe_initial_sparse_extent returning Dense must rewind cursor to 0 on {profile:?}"
+        );
+    }
     let sparse_src = tmp.path().join("sparse.bin");
     let sparse_expected = write_sparse_pattern(&sparse_src);
     if profile == FsProfile::Fuse {
@@ -701,6 +744,7 @@ fn reflink_and_sparse_copy_match_filesystem_capabilities() {
         );
     }
     if profile.supports_sparse_blocks() {
+        let sparse_len = sparse_expected.len() as u64;
         let src_blocks = std::fs::metadata(&sparse_src).unwrap().blocks();
         let never_meta = std::fs::metadata(&sparse_never).unwrap();
         // logical size is 8 MiB with 2 MiB of data and two 2 MiB-aligned holes; even under 2 MiB
@@ -715,6 +759,47 @@ fn reflink_and_sparse_copy_match_filesystem_capabilities() {
             never_meta.blocks() * 512 < sparse_ceiling,
             "--reflink=never did not preserve sparse holes on {profile:?} ({} bytes allocated)",
             never_meta.blocks() * 512
+        );
+        assert!(
+            matches!(
+                common::copy_data::probe_initial_sparse_extent(
+                    &std::fs::File::open(&sparse_never).unwrap(),
+                    sparse_len
+                )
+                .unwrap(),
+                common::copy_data::InitialSparseProbe::Sparse(_)
+            ),
+            "--reflink=never destination has no kernel holes on {profile:?}"
+        );
+        if profile.is_compressed() {
+            assert_eq!(
+                common::copy_data::probe_initial_sparse_extent(
+                    &std::fs::File::open(&dense_never).unwrap(),
+                    dense_data.len() as u64
+                )
+                .unwrap(),
+                common::copy_data::InitialSparseProbe::Dense,
+                "--reflink=never copy of compressed dense file must stay Dense on {profile:?}"
+            );
+        }
+        // --sparse-min-size above the file size skips SEEK_DATA/SEEK_HOLE and copies densely
+        let sparse_min_size = tmp.path().join("sparse-min-size.bin");
+        run_rcp_ok(&[
+            "--reflink=never",
+            "--sparse=auto",
+            "--sparse-min-size=16MiB",
+            sparse_src.to_str().unwrap(),
+            sparse_min_size.to_str().unwrap(),
+        ]);
+        assert_eq!(std::fs::read(&sparse_min_size).unwrap(), sparse_expected);
+        assert_eq!(
+            common::copy_data::probe_initial_sparse_extent(
+                &std::fs::File::open(&sparse_min_size).unwrap(),
+                sparse_len
+            )
+            .unwrap(),
+            common::copy_data::InitialSparseProbe::Dense,
+            "--sparse-min-size=16MiB should copy 8 MiB sparse file densely on {profile:?}"
         );
         if profile.supports_reflink() {
             let auto_meta = std::fs::metadata(&sparse_auto).unwrap();
