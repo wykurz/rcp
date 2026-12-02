@@ -26,6 +26,7 @@ SPEC_ROOT = Path(__file__).resolve().parent
 
 MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-session", "RemoteSession", "RemoteSession.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "ReserveBranchMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "DryRunMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "RootRejectMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "ReserveDepthMC.cfg"),
@@ -59,6 +60,32 @@ TRANSFER_INVARIANTS = [
     "NoFalseSourceSuccess",
     "TraceAccepted",
 ]
+
+# Required by the CI workload corpus. Additional seeds or repeats of another
+# scenario cannot replace the workload that exercises a specific transition.
+COPY_WORKLOADS = {
+    "DirectoryTracker:blocked_sibling_commit",
+    "DirectoryTracker:cancelled_finalizer",
+    "DirectoryTracker:collected_metadata_error",
+    "DirectoryTracker:fatal_metadata_error",
+    "DirectoryTracker:rejected_acknowledgement",
+    "DirectoryTracker:secured_after_discovery",
+    "RemoteTransfer:destination_write_failure_collect_errors",
+    "RemoteTransfer:directory_write_failure_collect_errors",
+    "RemoteTransfer:dry_run_preview",
+    "RemoteTransfer:full_tree_happy",
+    "RemoteTransfer:mid_transfer_partition",
+    "RemoteTransfer:overwrite_manifest_unchanged",
+    "RemoteTransfer:rejected_subtree_collect_errors",
+    "RemoteTransfer:reserve_depth_collect_errors",
+    "RemoteTransfer:reserve_depth_fail_early",
+    "RemoteTransfer:short_data_teardown",
+    "RemoteTransfer:sparse_then_raw_reused_stream",
+    "RemoteTransfer:symlink_creation_failure_collect_errors",
+    "RemoteTransfer:tight_credit_reserve_lane",
+    "RemoteTransfer:trace_teardown_loopback",
+    "RemoteTransfer:trace_teardown_turmoil",
+}
 
 
 VALID_SESSION_MODES = {"direct", "master_ssh", "auto_master"}
@@ -142,6 +169,12 @@ def tla_record(fields: dict[str, object]) -> str:
             encoded = str(value)
         elif isinstance(value, str):
             encoded = tla_str(value)
+        elif key in {"processed", "parent_processed"} and value is None:
+            encoded = '"none"'
+        elif key == "recoverable_files" and isinstance(value, list):
+            if not all(isinstance(path, str) for path in value) or len(value) != len(set(value)):
+                raise ValueError("recoverable_files must contain distinct file paths")
+            encoded = tla_set(value)
         else:
             raise ValueError(f"unsupported TLA+ trace value for {key}: {value!r}")
         parts.append(f"{key} |-> {encoded}")
@@ -357,24 +390,53 @@ def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, s
     return "RunTransferTrace", "RunTransferTrace.cfg"
 
 
+def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
+    events = data["events"]
+    if not isinstance(events, list) or not events:
+        raise ValueError("DirectoryTracker trace must contain a non-empty events list")
+    encoded = ",\n  ".join(tla_record(event) for event in events)
+    module = "RunDirectoryTrackerTrace"
+    (work / f"{module}.tla").write_text(
+        f"---- MODULE {module} ----\n"
+        "EXTENDS DirectoryTrackerTrace\n"
+        f"RunDirs == {tla_set(data['dirs'])}\n"
+        f"RunRoot == {tla_str(data['root'])}\n"
+        f"RunParent == {tla_map(data['parent'])}\n"
+        f"RunTrace == <<\n  {encoded}\n>>\n"
+        "====\n",
+        encoding="utf-8",
+    )
+    (work / f"{module}.cfg").write_text(
+        "INIT TraceInit\nNEXT TraceNext\nCHECK_DEADLOCK TRUE\n"
+        "CONSTANTS\n  Dirs <- RunDirs\n  Root <- RunRoot\n  Parent <- RunParent\n"
+        f"  FailEarly = {tla_bool(data['fail_early'])}\n  Trace <- RunTrace\n"
+        "INVARIANT TrackerSnapshotMatches\n",
+        encoding="utf-8",
+    )
+    return module, f"{module}.cfg"
+
+
 def validate_one_trace(
     tlc_cmd: list[str], trace_path: Path
 ) -> tuple[str, bool, float, str]:
     started = time.monotonic()
-    label = str(trace_path.name)
+    label = trace_path.stem
     try:
         data = json.loads(trace_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"trace root must be a JSON object, got {type(data).__name__}")
         spec = data.get("spec")
-        scenario = data.get("scenario", trace_path.stem)
-        label = f"{spec}:{scenario} ({trace_path.name})"
+        scenario = data.get("scenario", "<unnamed>")
+        label = f"{spec}:{scenario}"
         if spec == "RemoteSession":
             subdir = "remote-session"
             generator = generate_session_trace_module
         elif spec == "RemoteTransfer":
             subdir = "remote-transfer"
             generator = generate_transfer_trace_module
+        elif spec == "DirectoryTracker":
+            subdir = "remote-transfer"
+            generator = generate_tracker_trace_module
         else:
             return label, False, time.monotonic() - started, f"unknown spec {spec!r} in {trace_path}"
 
@@ -414,7 +476,7 @@ def collect_trace_files(paths: list[Path]) -> list[Path]:
 
 
 def cmd_validate_traces(
-    tlc_cmd: list[str], paths: list[Path], jobs: int, min_traces: int
+    tlc_cmd: list[str], paths: list[Path], jobs: int, min_traces: int, required_scenarios: set[str]
 ) -> int:
     trace_files = collect_trace_files(paths)
     if len(trace_files) < min_traces:
@@ -426,12 +488,16 @@ def cmd_validate_traces(
 
     started_all = time.monotonic()
     results: list[tuple[str, bool, float, str]] = []
+    passed_scenarios = set()
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = {
             pool.submit(validate_one_trace, tlc_cmd, path): path for path in trace_files
         }
         for future in as_completed(futures):
-            results.append(future.result())
+            scenario, ok, elapsed, detail = future.result()
+            if ok:
+                passed_scenarios.add(scenario)
+            results.append((f"{scenario} ({futures[future].name})", ok, elapsed, detail))
 
     results.sort(key=lambda item: item[0])
     all_ok = True
@@ -442,6 +508,10 @@ def cmd_validate_traces(
             all_ok = False
             print(f"  FAIL {label} ({elapsed:.2f}s)", file=sys.stderr)
             print(detail, file=sys.stderr)
+    missing = required_scenarios - passed_scenarios
+    if missing:
+        all_ok = False
+        print("Missing passing workload traces: " + ", ".join(sorted(missing)), file=sys.stderr)
     total = time.monotonic() - started_all
     if all_ok:
         print(f"All {len(results)} TLA+ traces validated in {total:.2f}s.")
@@ -496,13 +566,19 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="Minimum number of trace files required (default: 1)",
     )
+    p_traces.add_argument(
+        "--require-copy-workloads",
+        action="store_true",
+        help="Require the named copy protocol and DirectoryTracker workloads used by CI",
+    )
 
     args = parser.parse_args(argv)
     try:
         tlc_cmd = resolve_tlc_cmd(args.tlc_jar, args.tlc_bin)
         if args.command == "check-models":
             return cmd_check_models(tlc_cmd, args.only, args.workers)
-        return cmd_validate_traces(tlc_cmd, args.paths, args.jobs, args.min_traces)
+        required = COPY_WORKLOADS if args.require_copy_workloads else set()
+        return cmd_validate_traces(tlc_cmd, args.paths, args.jobs, args.min_traces, required)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

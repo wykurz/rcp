@@ -14,20 +14,18 @@
  *     completion, and DirectoryReleased; destination retires a lifetime only
  *     after both DirectoryEnd and flushed DirectoryReleased)
  *   - Single pipelined reserve lane exclusivity (no Normal directory under an
- *     active reserved subtree; reserved children require an active unended
- *     reserved parent; reserved root identity persists until all reserved
- *     lifetimes retire)
- *   - Directory completion gate (manifest chunks contiguous before Ready;
- *     End can precede Ready and file transfers; finalization requires Ready
- *     flushed, End sealed, and completed == expected; rejected subtrees settle
- *     their accepted parent once and still require End; under-counted End or
- *     late children under finalized parents are forbidden)
+ *     active reserved subtree; unended reserve scans follow one depth-first
+ *     chain while ended siblings may still hold credits)
+ *   - Secured parent creation permits child preparation independently of Ready.
+ *     Manifest chunks stay contiguous before Ready. A directory claims
+ *     finalization after Ready, End and exact child settlement. Only a commit
+ *     settles its parent; a failed or cancelled finalizer latches teardown.
  *   - File/symlink/skip/unchanged outcomes, recoverable errors vs --fail-early,
  *     --ignore-existing non-error directory skips, and fatal short-data /
  *     transport teardown closing control without DestinationDone
  *   - Dry-run preview mode (DryRunReady -> DiscoveryComplete(FALSE) -> Done)
  *)
-EXTENDS FiniteSets, Naturals, Sequences
+EXTENDS DirectoryLifecycle, FiniteSets, Naturals, Sequences
 
 CONSTANTS
   Dirs,           \* Finite set of directory identifiers (empty for dry-run / root leaf)
@@ -69,7 +67,7 @@ VARIABLES
   srcFileState,        \* [Files -> "unseen" | "sent_file" | "sent_symlink" | "sent_skipped" | "sent_unchanged"]
 
   \* Destination-side directory tracker state
-  dstDirState,         \* [Dirs -> "absent" | "preparing" | "announced" | "rejected" | "finalized"]
+  dstDirState,         \* absent, preparing (admitted), secured, announced, finalizing, abandoned, finalized or rejected
   dstDirManifest,      \* [Dirs -> BOOLEAN]
   dstManifestOpen,     \* Dirs \cup {"NONE"}: directory currently holding control_send for manifest+Ready burst
   dstDirReply,         \* [Dirs -> "none" | "ready" | "skipped"]
@@ -134,6 +132,20 @@ SrcReserveHeld == Cardinality({ d \in Dirs : srcDirCreditHeld[d] /\ srcDirClass[
 DstNormalCount == Cardinality({ d \in dstLifeActive : dstLifeClass[d] = "Normal" })
 DstReserveCount == Cardinality({ d \in dstLifeActive : dstLifeClass[d] = "Reserve" })
 
+(* A scan and a lifetime end at different times. End releases the inline
+   caller to visit the next sibling while the ended directory may retain
+   descriptors and credit. Only the deepest unended scan can descend or end. *)
+SrcReserveScans == {d \in Dirs : srcDirClass[d] = "Reserve" /\ srcDirState[d] = "scanning"}
+DstReserveScans == {d \in dstLifeActive : dstLifeClass[d] = "Reserve" /\ ~dstLifeEnded[d]}
+
+MayDescend(scans, d) == \A a \in scans : IsAncestor(a, d)
+MayEndScan(scans, d) == \A a \in scans : IsAncestor(d, a) => a = d
+
+ScanChain(scans, classes) ==
+  /\ \A a, b \in scans : IsAncestor(a, b) \/ IsAncestor(b, a)
+  /\ \A d \in scans :
+       d # RootDir /\ classes[Parent[d]] = "Reserve" => Parent[d] \in scans
+
 (* Direct children admitted when d seals discovery:
    - If d is not known skipped: every child directory (including any
      depth_skipped child settled by FileSkipped) and every child leaf counts.
@@ -160,6 +172,12 @@ NextReservedRoot(newActive, classes, curRoot) ==
   THEN "NONE"
   ELSE curRoot
 
+RegularFilesSettled ==
+  \A e \in Files : srcFileState[e] = "sent_file" => dstFileOutcome[e] \in {"ok", "recoverable_err"}
+
+CanSettleIn(d) ==
+  CanRecordChild(dstDirState[d], dstDirEndRecv[d], dstDirCompleted[d], dstDirExpected[d])
+
 ReadyForDestinationDone ==
   /\ ~dstFatal
   /\ ~doneSent
@@ -167,6 +185,7 @@ ReadyForDestinationDone ==
   /\ dstManifestOpen = "NONE"
   /\ discoveryRecv
   /\ dstRootTerminal
+  /\ RegularFilesSettled
   /\ IF DryRun THEN dryRunReadyRecv ELSE TRUE
   /\ \A d \in Dirs :
        dstDirState[d] # "absent" =>
@@ -304,19 +323,19 @@ SourceBeginDir(d, class) ==
   /\ ~srcFatal
   /\ ~discoverySent
   /\ srcDirState[d] = "unseen"
-  /\ IF d = RootDir
-     THEN TRUE
-     ELSE /\ IF class = "Reserve" /\ SrcReserveHeld > 0
-             THEN srcDirState[Parent[d]] = "scanning"
-             ELSE srcDirState[Parent[d]] \in {"scanning", "ended"}
-          /\ ~srcDirSkippedSeen[Parent[d]]
+  /\ (d = RootDir => class = "Normal")
+  /\ (d # RootDir =>
+        /\ srcDirState[Parent[d]] \in {"scanning", "ended"}
+        /\ ~srcDirSkippedSeen[Parent[d]])
   /\ IF class = "Normal"
      THEN /\ SrcNormalHeld < NormalLimit
           /\ (d # RootDir => srcDirClass[Parent[d]] # "Reserve")
      ELSE /\ class = "Reserve"
           /\ SrcReserveHeld < ReserveLimit
-          /\ \/ (SrcReserveHeld = 0 /\ (StrictReserveEntry => SrcNormalHeld = NormalLimit))
-             \/ (d # RootDir /\ srcDirClass[Parent[d]] = "Reserve" /\ srcDirState[Parent[d]] = "scanning")
+          /\ MayDescend(SrcReserveScans, d)
+          /\ IF d # RootDir /\ srcDirClass[Parent[d]] = "Reserve"
+             THEN Parent[d] \in SrcReserveScans
+             ELSE SrcReserveHeld = 0 /\ (StrictReserveEntry => SrcNormalHeld = NormalLimit)
   /\ srcDirState' = [srcDirState EXCEPT ![d] = "scanning"]
   /\ srcDirClass' = [srcDirClass EXCEPT ![d] = class]
   /\ srcDirCreditHeld' = [srcDirCreditHeld EXCEPT ![d] = TRUE]
@@ -345,6 +364,7 @@ SourceReservedDepthExhausted(d) ==
   /\ srcDirState[Parent[d]] = "scanning"
   /\ ~srcDirSkippedSeen[Parent[d]]
   /\ srcDirClass[Parent[d]] = "Reserve"
+  /\ MayDescend(SrcReserveScans, d)
   /\ ReserveDepth(d) >= ReserveLimit
   /\ IF FailEarly
      THEN /\ srcFatal' = TRUE
@@ -369,6 +389,7 @@ SourceEndDirCount(d, count) ==
   /\ ~srcFatal
   /\ ~discoverySent
   /\ srcDirState[d] = "scanning"
+  /\ (srcDirClass[d] = "Reserve" => MayEndScan(SrcReserveScans, d))
   /\ srcDirState' = [srcDirState EXCEPT ![d] = "ended"]
   /\ srcDirEndCount' = [srcDirEndCount EXCEPT ![d] = count]
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
@@ -555,7 +576,7 @@ DestRecvBegin(d) ==
   /\ ~discoveryRecv
   /\ srcDirState[d] \in {"scanning", "ended"}
   /\ dstDirState[d] = "absent"
-  /\ (d # RootDir => dstDirState[Parent[d]] \in {"preparing", "announced", "rejected"})
+  /\ (d # RootDir => IsPending(dstDirState[Parent[d]]) \/ dstDirState[Parent[d]] = "rejected")
   /\ d \notin dstLifeActive
   /\ LET cls == srcDirClass[d] IN
      /\ IF cls = "Normal"
@@ -563,11 +584,10 @@ DestRecvBegin(d) ==
              /\ (dstReservedRoot # "NONE" => ~IsAncestor(dstReservedRoot, d))
         ELSE /\ cls = "Reserve"
              /\ DstReserveCount < ReserveLimit
-             /\ (DstReserveCount > 0 =>
-                   /\ d # RootDir
-                   /\ Parent[d] \in dstLifeActive
-                   /\ dstLifeClass[Parent[d]] = "Reserve"
-                   /\ ~dstLifeEnded[Parent[d]])
+             /\ MayDescend(DstReserveScans, d)
+             /\ IF d # RootDir /\ dstLifeClass[Parent[d]] = "Reserve"
+                THEN Parent[d] \in DstReserveScans
+                ELSE DstReserveCount = 0
      /\ dstDirState' = [dstDirState EXCEPT ![d] = "preparing"]
      /\ dstLifeActive' = dstLifeActive \cup {d}
      /\ dstLifeClass' = [dstLifeClass EXCEPT ![d] = cls]
@@ -584,17 +604,35 @@ DestRecvBegin(d) ==
                  srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
                  srcOutcome, dstOutcome>>
 
-(* Manifest chunks for a reused directory must be sent contiguously before its
-   DirectoryReady (control_send.lock() prevents interleaving another reply).
-   A child wakes on parent Secured creation, so parent may still be preparing. *)
+(* An admitted job can wait in "preparing" across End or DiscoveryComplete.
+   Its filesystem preparation and publication of the secured descriptor run
+   only after its parent has published. Publication is irrevocable. *)
+DestPublishSecured(d) ==
+  /\ ~dstFatal
+  /\ dstDirState[d] = "preparing"
+  /\ (d # RootDir => CanPrepareChild(dstDirState[Parent[d]]))
+  /\ dstDirState' = [dstDirState EXCEPT ![d] = "secured"]
+  /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
+                 discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
+                 ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
+                 srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
+                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
+                 dstDirExpected, dstDirCompleted, dstDirSettledParent,
+                 dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
+                 dstLifeEnded, dstLifeReleased, dstReservedRoot,
+                 srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
+                 srcOutcome, dstOutcome>>
+
+(* The send lock keeps a reused directory's manifest contiguous with Ready.
+   The parent may be secured and still waiting to send its own Ready. *)
 DestSendManifestChunk(d) ==
   /\ AllowManifests
   /\ ~dstFatal
   /\ dstManifestOpen \in {"NONE", d}
-  /\ dstDirState[d] = "preparing"
+  /\ dstDirState[d] = "secured"
   /\ dstDirReply[d] = "none"
   /\ ~dstDirManifest[d]
-  /\ (d # RootDir => dstDirState[Parent[d]] \in {"preparing", "announced"})
   /\ dstDirManifest' = [dstDirManifest EXCEPT ![d] = TRUE]
   /\ dstManifestOpen' = d
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
@@ -611,9 +649,8 @@ DestSendManifestChunk(d) ==
 DestSendReady(d) ==
   /\ ~dstFatal
   /\ dstManifestOpen \in {"NONE", d}
-  /\ dstDirState[d] = "preparing"
+  /\ dstDirState[d] = "secured"
   /\ dstDirReply[d] = "none"
-  /\ (d # RootDir => dstDirState[Parent[d]] \in {"preparing", "announced"})
   /\ dstDirState' = [dstDirState EXCEPT ![d] = "announced"]
   /\ dstDirReply' = [dstDirReply EXCEPT ![d] = "ready"]
   /\ dstManifestOpen' = "NONE"
@@ -630,25 +667,23 @@ DestSendReady(d) ==
 
 (* Reject a directory on destination creation failure (isErr = TRUE, requires
    ~FailEarly) or --ignore-existing non-directory skip (isErr = FALSE), or
-   cascade from an already-rejected parent. Once any child left "preparing" the
-   parent was already Secured and cannot reject. *)
+   cascade from an already-rejected parent. An admitted child waits for a
+   creation decision even when its own filesystem preparation will fail. *)
 DestRejectDir(d, isErr) ==
   /\ ~dstFatal
   /\ (isErr => ~FailEarly)
   /\ dstDirState[d] = "preparing"
   /\ dstDirReply[d] = "none"
   /\ ~dstDirManifest[d]
-  /\ \A c \in ChildDirs(d) : dstDirState[c] \in {"absent", "preparing"}
-  /\ (d # RootDir => dstDirState[Parent[d]] \in {"preparing", "announced", "rejected"})
+  /\ (d # RootDir => CanPrepareChild(dstDirState[Parent[d]]) \/ dstDirState[Parent[d]] = "rejected")
   /\ (d \in RejectableDirs \/ (d # RootDir /\ dstDirState[Parent[d]] = "rejected"))
   /\ dstDirState' = [dstDirState EXCEPT ![d] = "rejected"]
   /\ IF d = RootDir
      THEN /\ dstRootTerminal' = TRUE
           /\ UNCHANGED <<dstDirCompleted, dstDirSettledParent>>
-     ELSE IF dstDirState[Parent[d]] \in {"preparing", "announced"}
+     ELSE IF dstDirState[Parent[d]] # "rejected"
           THEN /\ ~dstDirSettledParent[d]
-               /\ (dstDirEndRecv[Parent[d]] =>
-                     dstDirCompleted[Parent[d]] < dstDirExpected[Parent[d]])
+               /\ CanSettleIn(Parent[d])
                /\ dstDirCompleted' = [dstDirCompleted EXCEPT ![Parent[d]] = @ + 1]
                /\ dstDirSettledParent' = [dstDirSettledParent EXCEPT ![d] = TRUE]
                /\ UNCHANGED dstRootTerminal
@@ -691,11 +726,10 @@ DestRecvDepthSkipped(d) ==
   /\ srcDirState[d] = "depth_skipped"
   /\ dstDirState[d] = "absent"
   /\ ~dstDirSettledParent[d]
-  /\ dstDirState[Parent[d]] \in {"preparing", "announced", "rejected"}
+  /\ (IsPending(dstDirState[Parent[d]]) \/ dstDirState[Parent[d]] = "rejected")
   /\ dstDirSettledParent' = [dstDirSettledParent EXCEPT ![d] = TRUE]
-  /\ IF dstDirState[Parent[d]] \in {"preparing", "announced"}
-     THEN /\ (dstDirEndRecv[Parent[d]] =>
-                dstDirCompleted[Parent[d]] < dstDirExpected[Parent[d]])
+  /\ IF dstDirState[Parent[d]] # "rejected"
+     THEN /\ CanSettleIn(Parent[d])
           /\ dstDirCompleted' = [dstDirCompleted EXCEPT ![Parent[d]] = @ + 1]
      ELSE UNCHANGED dstDirCompleted
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
@@ -752,12 +786,13 @@ DestRecvEnd(d) ==
   /\ dstDirState[d] # "absent"
   /\ ~dstDirEndRecv[d]
   /\ (srcDirClass[d] = "Reserve" =>
-        \A c \in ChildDirs(d) : srcDirState[c] \in {"scanning", "ended"} => dstDirState[c] # "absent")
+        /\ MayEndScan(DstReserveScans, d)
+        /\ \A c \in ChildDirs(d) : srcDirState[c] = "ended" => dstDirEndRecv[c])
   /\ LET count == srcDirEndCount[d]
          newEnded == [dstLifeEnded EXCEPT ![d] = TRUE]
          newActive == RetireActive(dstLifeActive, newEnded, dstLifeReleased, d)
      IN
-     /\ (dstDirState[d] \in {"preparing", "announced"} => dstDirCompleted[d] <= count)
+     /\ (IsPending(dstDirState[d]) => dstDirCompleted[d] <= count)
      /\ dstDirEndRecv' = [dstDirEndRecv EXCEPT ![d] = TRUE]
      /\ dstDirExpected' = [dstDirExpected EXCEPT ![d] = count]
      /\ dstLifeEnded' = newEnded
@@ -777,20 +812,22 @@ DestRecvEnd(d) ==
 DestProcessLeaf(e, outcome) ==
   /\ ~dstFatal
   /\ dstFileOutcome[e] = "none"
-  /\ \/ (srcFileState[e] = "sent_file" /\ outcome \in {"ok", "recoverable_err"}
-         /\ (outcome = "recoverable_err" => ~FailEarly))
-     \/ (srcFileState[e] = "sent_symlink" /\ outcome = "symlink_ok" /\ ~discoveryRecv)
+  /\ (outcome = "recoverable_err" => ~FailEarly)
+  /\ \/ (srcFileState[e] = "sent_file" /\ outcome \in {"ok", "recoverable_err"})
+     \/ (srcFileState[e] = "sent_symlink" /\ outcome \in {"symlink_ok", "recoverable_err"} /\ ~discoveryRecv)
      \/ (srcFileState[e] = "sent_skipped" /\ outcome = "skipped")
      \/ (srcFileState[e] = "sent_unchanged" /\ outcome = "unchanged")
   /\ IF FileParent[e] = "NONE"
      THEN /\ dstRootTerminal' = TRUE
           /\ UNCHANGED dstDirCompleted
-     ELSE /\ IF outcome \in {"symlink_ok", "skipped"}
-             THEN dstDirState[FileParent[e]] \in {"preparing", "announced", "rejected"}
-             ELSE dstDirState[FileParent[e]] = "announced"
-          /\ IF dstDirState[FileParent[e]] \in {"preparing", "announced"}
-             THEN /\ (dstDirEndRecv[FileParent[e]] =>
-                        dstDirCompleted[FileParent[e]] < dstDirExpected[FileParent[e]])
+     ELSE /\ CASE outcome = "skipped" ->
+                    IsPending(dstDirState[FileParent[e]]) \/ dstDirState[FileParent[e]] = "rejected"
+               [] srcFileState[e] = "sent_symlink" ->
+                    CanPrepareChild(dstDirState[FileParent[e]])
+                    \/ (dstDirState[FileParent[e]] = "rejected" /\ outcome = "symlink_ok")
+               [] OTHER -> dstDirState[FileParent[e]] = "announced"
+          /\ IF dstDirState[FileParent[e]] # "rejected"
+             THEN /\ CanSettleIn(FileParent[e])
                   /\ dstDirCompleted' = [dstDirCompleted EXCEPT ![FileParent[e]] = @ + 1]
              ELSE UNCHANGED dstDirCompleted
           /\ UNCHANGED dstRootTerminal
@@ -807,20 +844,35 @@ DestProcessLeaf(e, outcome) ==
                  dstReservedRoot, srcCollectedErr, srcFatal, dstFatal,
                  srcOutcome, dstOutcome>>
 
-DestFinalizeDir(d) ==
+DestClaimFinalization(d) ==
   /\ ~dstFatal
-  /\ dstDirState[d] = "announced"
-  /\ dstDirReply[d] = "ready"
-  /\ dstDirEndRecv[d]
-  /\ dstDirCompleted[d] = dstDirExpected[d]
+  /\ CanClaimFinalization(dstDirState[d], dstDirEndRecv[d], dstDirCompleted[d], dstDirExpected[d])
+  /\ dstDirState' = [dstDirState EXCEPT ![d] = "finalizing"]
+  /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
+                 discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
+                 ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
+                 srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
+                 srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+                 dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
+                 dstDirExpected, dstDirCompleted, dstDirSettledParent,
+                 dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
+                 dstLifeEnded, dstLifeReleased, dstReservedRoot,
+                 srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
+                 srcOutcome, dstOutcome>>
+
+(* Metadata/pruning I/O runs outside the tracker lock. Siblings and discovery
+   can progress while an outstanding claim retains its parent's obligation. *)
+DestCommitFinalization(d, metadataErr) ==
+  /\ ~dstFatal
+  /\ dstDirState[d] = "finalizing"
+  /\ (metadataErr => ~FailEarly)
   /\ dstDirState' = [dstDirState EXCEPT ![d] = "finalized"]
+  /\ dstCollectedErr' = (dstCollectedErr \/ metadataErr)
   /\ IF d = RootDir
      THEN /\ dstRootTerminal' = TRUE
           /\ UNCHANGED <<dstDirCompleted, dstDirSettledParent>>
-     ELSE /\ dstDirState[Parent[d]] \in {"preparing", "announced"}
-          /\ ~dstDirSettledParent[d]
-          /\ (dstDirEndRecv[Parent[d]] =>
-                dstDirCompleted[Parent[d]] < dstDirExpected[Parent[d]])
+     ELSE /\ ~dstDirSettledParent[d]
+          /\ CanSettleIn(Parent[d])
           /\ dstDirCompleted' = [dstDirCompleted EXCEPT ![Parent[d]] = @ + 1]
           /\ dstDirSettledParent' = [dstDirSettledParent EXCEPT ![d] = TRUE]
           /\ UNCHANGED dstRootTerminal
@@ -832,7 +884,7 @@ DestFinalizeDir(d) ==
                  dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
                  dstDirExpected, dstFileOutcome, dstLifeActive, dstLifeClass,
                  dstLifeEnded, dstLifeReleased, dstReservedRoot,
-                 srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
+                 srcCollectedErr, srcFatal, dstFatal,
                  srcOutcome, dstOutcome>>
 
 DestSendRelease(d) ==
@@ -886,7 +938,7 @@ DestRecvDiscoveryComplete ==
           /\ \A d \in Dirs : srcDirState[d] = "depth_skipped" => dstDirSettledParent[d]
           /\ \A e \in Files :
                (FileKind[e] = "symlink" /\ srcFileState[e] = "sent_symlink") =>
-                 dstFileOutcome[e] = "symlink_ok"
+                 dstFileOutcome[e] \in {"symlink_ok", "recoverable_err"}
   /\ discoveryRecv' = TRUE
   /\ dstRootTerminal' = IF ~hasRootItem THEN TRUE ELSE dstRootTerminal
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
@@ -985,9 +1037,8 @@ DestFailEarlyAbort ==
                  dstReservedRoot, srcCollectedErr, dstCollectedErr, srcFatal,
                  srcOutcome, dstOutcome>>
 
-(* Destination-side fatal transport/disconnect abort (e.g. network partition or
-   keepalive timeout before completion): closes control without DestinationDone. *)
-DestTransportAbort ==
+(* The receiver latches teardown before closing control without Done. *)
+DestAbort ==
   /\ ~dstFatal
   /\ ~doneSent
   /\ dstOutcome = "running"
@@ -998,12 +1049,22 @@ DestTransportAbort ==
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, srcDirState, srcDirClass, srcDirEndCount,
                  srcDirCreditHeld, srcDirReadySeen, srcDirSkippedSeen,
-                 srcDirReleaseRecv, srcFileState, dstDirState, dstDirManifest,
+                 srcDirReleaseRecv, srcFileState, dstDirManifest,
                  dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
                  dstDirSettledParent, dstFileOutcome, dstRootTerminal,
                  dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
                  dstReservedRoot, srcCollectedErr, dstCollectedErr, srcFatal,
                  srcOutcome, dstOutcome>>
+
+DestTransportAbort == DestAbort /\ UNCHANGED dstDirState
+
+(* A dropped claim or fail-early metadata error leaves a Finalizing record
+   whose owner can never commit. A transport abort does not identify the
+   owner of a failed claim. *)
+DestAbortFinalization(d) ==
+  /\ dstDirState[d] = "finalizing"
+  /\ DestAbort
+  /\ dstDirState' = [dstDirState EXCEPT ![d] = "abandoned"]
 
 SourceFatalAbort ==
   /\ ~srcFatal
@@ -1109,6 +1170,7 @@ ProgressNext ==
   \/ \E e \in Files : SourceSendFileSkipped(e)
   \/ SourceSendDiscoveryComplete
   \/ \E d \in Dirs : DestRecvBegin(d)
+  \/ \E d \in Dirs : DestPublishSecured(d)
   \/ \E d \in Dirs : DestSendManifestChunk(d)
   \/ \E d \in Dirs : DestSendReady(d)
   \/ \E d \in Dirs : DestRejectDir(d, ~FailEarly)
@@ -1119,7 +1181,8 @@ ProgressNext ==
   \/ \E d \in Dirs : DestRecvEnd(d)
   \/ \E e \in Files, o \in {"ok", "recoverable_err", "skipped", "unchanged", "symlink_ok"} :
        DestProcessLeaf(e, o)
-  \/ \E d \in Dirs : DestFinalizeDir(d)
+  \/ \E d \in Dirs : DestClaimFinalization(d)
+  \/ \E d \in Dirs : DestCommitFinalization(d, FALSE)
   \/ \E d \in Dirs : DestSendRelease(d)
   \/ \E d \in Dirs : SourceRecvRelease(d)
   \/ DestRecvDiscoveryComplete
@@ -1132,6 +1195,8 @@ ProgressNext ==
 
 FaultNext ==
   \/ \E e \in Files : DestShortDataFault(e)
+  \/ \E d \in Dirs : DestCommitFinalization(d, TRUE)
+  \/ \E d \in Dirs : DestAbortFinalization(d)
   \/ DestFailEarlyAbort
   \/ DestTransportAbort
   \/ SourceFatalAbort
@@ -1161,7 +1226,8 @@ TypeOK ==
   /\ srcDirSkippedSeen \in [Dirs -> BOOLEAN]
   /\ srcDirReleaseRecv \in [Dirs -> BOOLEAN]
   /\ srcFileState \in [Files -> {"unseen", "sent_file", "sent_symlink", "sent_skipped", "sent_unchanged"}]
-  /\ dstDirState \in [Dirs -> {"absent", "preparing", "announced", "rejected", "finalized"}]
+  /\ dstDirState \in [Dirs -> {"absent", "preparing", "secured", "announced", "finalizing",
+                               "abandoned", "finalized", "rejected"}]
   /\ dstDirManifest \in [Dirs -> BOOLEAN]
   /\ dstManifestOpen \in Dirs \cup {"NONE"}
   /\ dstDirReply \in [Dirs -> {"none", "ready", "skipped"}]
@@ -1187,6 +1253,8 @@ CreditBounds ==
   /\ DstReserveCount <= ReserveLimit
 
 ReserveLaneExclusivity ==
+  /\ ScanChain(SrcReserveScans, srcDirClass)
+  /\ ScanChain(DstReserveScans, dstLifeClass)
   /\ (DstReserveCount > 0 => dstReservedRoot # "NONE")
   /\ (DstReserveCount = 0 => dstReservedRoot = "NONE")
   /\ (dstReservedRoot # "NONE" =>
@@ -1197,26 +1265,44 @@ ReserveLaneExclusivity ==
 
 ManifestPrecedesReady ==
   /\ \A d \in Dirs :
-       dstDirManifest[d] => dstDirState[d] # "rejected" /\ dstDirReply[d] # "skipped"
+       /\ (dstDirManifest[d] => IsSecured(dstDirState[d]) /\ dstDirReply[d] # "skipped")
+       /\ (d # RootDir /\ IsSecured(dstDirState[d]) => IsSecured(dstDirState[Parent[d]]))
   /\ dstManifestOpen # "NONE" =>
        /\ AllowManifests
-       /\ dstDirState[dstManifestOpen] = "preparing"
+       /\ dstDirState[dstManifestOpen] = "secured"
        /\ dstDirReply[dstManifestOpen] = "none"
        /\ dstDirManifest[dstManifestOpen]
 
 NoPrematureFinalization ==
   \A d \in Dirs :
-    dstDirState[d] = "finalized" =>
-      /\ dstDirReply[d] = "ready"
-      /\ dstDirEndRecv[d]
-      /\ dstDirCompleted[d] = dstDirExpected[d]
+    /\ (IsClaimed(dstDirState[d]) \/ dstDirState[d] = "finalized" =>
+          /\ dstDirReply[d] = "ready"
+          /\ dstDirEndRecv[d]
+          /\ dstDirCompleted[d] = dstDirExpected[d])
+    /\ (IsClaimed(dstDirState[d]) =>
+          /\ ~dstDirSettledParent[d]
+          /\ ~dstLifeReleased[d]
+          /\ (d = RootDir => ~dstRootTerminal))
+    /\ (dstDirState[d] = "abandoned" => dstFatal /\ ~doneSent)
+
+(* Recompute from distinct terminal children independently of the counter
+   updated by the actions. Rejected parents discard further child outcomes. *)
+SettledChildren(d) ==
+  Cardinality({c \in ChildDirs(d) :
+      dstDirState[c] \in {"rejected", "finalized"}
+      \/ (srcDirState[c] = "depth_skipped" /\ dstDirSettledParent[c])})
+  + Cardinality({e \in ChildFiles(d) : dstFileOutcome[e] \notin {"none", "short_data"}})
 
 BoundedChildAccounting ==
   \A d \in Dirs :
-    /\ (dstDirEndRecv[d] /\ dstDirState[d] \in {"preparing", "announced", "finalized"} =>
-          dstDirCompleted[d] <= dstDirExpected[d])
+    /\ (dstDirState[d] # "rejected" =>
+          /\ dstDirCompleted[d] = SettledChildren(d)
+          /\ (dstDirEndRecv[d] => dstDirCompleted[d] <= dstDirExpected[d]))
     /\ (d # RootDir /\ dstDirSettledParent[d] /\ dstDirState[d] # "absent" =>
-          dstDirState[Parent[d]] \in {"preparing", "announced", "finalized"})
+          /\ dstDirState[d] \in {"rejected", "finalized"}
+          /\ IsSecured(dstDirState[Parent[d]]))
+    /\ (d # RootDir /\ dstDirState[d] \in {"rejected", "finalized"} =>
+          dstDirSettledParent[d] = (dstDirState[Parent[d]] # "rejected"))
 
 ReleaseOrdering ==
   \A d \in Dirs :
@@ -1232,6 +1318,7 @@ DoneSoundness ==
     /\ (DryRun => dryRunReadyRecv)
     /\ dstRootTerminal
     /\ dstLifeActive = {}
+    /\ RegularFilesSettled
     /\ \A e \in Files : dstFileOutcome[e] # "short_data"
     /\ \A d \in Dirs :
          dstDirState[d] # "absent" =>
@@ -1241,6 +1328,7 @@ DoneSoundness ==
            /\ dstLifeReleased[d]
 
 NoFalseSourceSuccess ==
+  /\ (FailEarly => ~dstCollectedErr)
   /\ (srcOutcome = "ok" => doneSent /\ doneRecv /\ ~srcFatal /\ ~srcCollectedErr)
   /\ (dstOutcome = "ok" => doneSent /\ ~dstFatal /\ ~dstCollectedErr)
 

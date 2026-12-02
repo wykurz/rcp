@@ -12,9 +12,13 @@ Verifies both directions:
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -95,6 +99,67 @@ def happy_transfer_trace() -> dict:
             {"op": "DestSendRelease", "dir": "d1"},
             {"op": "DestRecvEnd", "dir": "root", "count": 1},
             {"op": "DestSendRelease", "dir": "root"},
+            {"op": "DestRecvDiscoveryComplete", "has_root": True},
+            {"op": "DestSendDone"},
+            {"op": "SourceOutcome", "ok": True},
+            {"op": "DestOutcome", "ok": True},
+        ],
+    }
+
+
+def delayed_file_trace(outcome: str) -> dict:
+    return {
+        "spec": "RemoteTransfer",
+        "scenario": "file_settles_after_discovery",
+        "config": {
+            "dirs": ["root"],
+            "root_dir": "root",
+            "files": ["f"],
+            "file_parent": {"f": "root"},
+            "file_kind": {"f": "file"},
+            "normal_limit": 2,
+            "reserve_limit": 1,
+        },
+        "events": [
+            {"op": "DestSendLimits"},
+            {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+            {"op": "DestSendReady", "dir": "root"},
+            {"op": "SourceSendFile", "file": "f"},
+            {"op": "DestRecvEnd", "dir": "root", "count": 1},
+            {"op": "DestRecvDiscoveryComplete", "has_root": True},
+            {"op": "DestProcessLeaf", "file": "f", "outcome": outcome},
+            {"op": "DestSendRelease", "dir": "root"},
+            {"op": "DestSendDone"},
+            {"op": "SourceOutcome", "ok": True},
+            {"op": "DestOutcome", "ok": outcome == "ok"},
+        ],
+    }
+
+
+def reserved_siblings_trace() -> dict:
+    parent = {"d": "root", "a": "d", "b": "a", "c": "a"}
+    events = [{"op": "DestSendLimits"}]
+    for directory in ["root", "d", "a", "b", "c"]:
+        credit = "Normal" if directory in {"root", "d"} else "Reserve"
+        events.append({"op": "DestRecvBegin", "dir": directory, "class": credit})
+        events.append({"op": "DestSendReady", "dir": directory})
+        if directory in {"b", "c"}:
+            events.append({"op": "DestRecvEnd", "dir": directory, "count": 0})
+    for d in ["a", "d", "root"]:
+        events.append({"op": "DestRecvEnd", "dir": d, "count": list(parent.values()).count(d)})
+    for d in ["c", "b", "a", "d", "root"]:
+        events.append({"op": "DestSendRelease", "dir": d})
+    return {
+        "spec": "RemoteTransfer",
+        "scenario": "reserved_siblings_hold_credit_after_end",
+        "config": {
+            "dirs": ["root", *parent],
+            "root_dir": "root",
+            "parent": parent,
+            "normal_limit": 2,
+            "reserve_limit": 3,
+        },
+        "events": events + [
             {"op": "DestRecvDiscoveryComplete", "has_root": True},
             {"op": "DestSendDone"},
             {"op": "SourceOutcome", "ok": True},
@@ -275,6 +340,121 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
 
     def test_accepts_happy_transfer_with_reserve_lane_and_manifest(self) -> None:
         self.assertAccepted(happy_transfer_trace())
+
+    def test_secured_parent_allows_child_manifest_before_parent_ready(self) -> None:
+        trace = happy_transfer_trace()
+        events = trace["events"]
+        parent_ready = {"op": "DestSendReady", "dir": "root"}
+        events.remove(parent_ready)
+        events.insert(events.index({"op": "DestSendReady", "dir": "d1"}) + 1, parent_ready)
+        self.assertAccepted(trace)
+
+    def test_done_requires_a_terminal_outcome_for_every_regular_header(self) -> None:
+        trace = delayed_file_trace("ok")
+        trace["events"] = [ev for ev in trace["events"] if ev["op"] != "DestProcessLeaf"]
+        next(ev for ev in trace["events"] if ev["op"] == "DestRecvEnd")["count"] = 0
+        self.assertRejected(trace)
+
+    def test_file_may_settle_after_end_and_discovery(self) -> None:
+        for outcome in ("ok", "recoverable_err"):
+            with self.subTest(outcome=outcome):
+                self.assertAccepted(delayed_file_trace(outcome))
+
+    def test_root_begin_always_has_normal_credit(self) -> None:
+        trace = delayed_file_trace("ok")
+        trace["events"][1]["class"] = "Reserve"
+        self.assertRejected(trace)
+
+    def test_directory_metadata_error_can_surface_after_done(self) -> None:
+        trace = delayed_file_trace("ok")
+        trace["config"].update(files=[], file_kind={}, file_parent={})
+        trace["events"] = [
+            ev for ev in trace["events"] if ev["op"] not in {"SourceSendFile", "DestProcessLeaf"}
+        ]
+        next(ev for ev in trace["events"] if ev["op"] == "DestRecvEnd")["count"] = 0
+        trace["events"][-1]["ok"] = False
+        self.assertAccepted(trace)
+
+    def test_empty_preview_cannot_infer_a_local_write_failure(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "config": {"dry_run": True, "normal_limit": 2, "reserve_limit": 1},
+            "events": [
+                {"op": "DestRecvDryRunReady"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": False},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+        trace["events"][-1]["ok"] = False
+        self.assertRejected(trace)
+
+    def test_drained_payload_with_local_failure_settles_exactly_one_file(self) -> None:
+        trace = delayed_file_trace("recoverable_err")
+        trace["events"][6] = {"op": "DestRecvFilePayload", "file": "f"}
+        trace["events"][-1]["recoverable_files"] = ["f"]
+        self.assertAccepted(trace)
+        trace["events"][4]["count"] = 0
+        self.assertRejected(trace)
+
+    def test_local_error_witness_must_match_a_delivered_file(self) -> None:
+        trace = delayed_file_trace("ok")
+        trace["events"][6] = {"op": "DestRecvFilePayload", "file": "f"}
+        trace["events"][-1] = {"op": "DestOutcome", "ok": False, "recoverable_files": ["unknown"]}
+        self.assertRejected(trace)
+
+    def test_unattributed_error_cannot_override_an_observed_root_file_success(self) -> None:
+        trace = delayed_file_trace("ok")
+        trace["config"].update(dirs=[], root_dir="NONE", file_parent={"f": "NONE"})
+        trace["events"] = [
+            ev for ev in trace["events"] if "dir" not in ev
+        ]
+        self.assertAccepted(trace)
+        trace["events"][-1]["ok"] = False
+        self.assertRejected(trace)
+
+    def test_root_symlink_frame_can_settle_with_a_collected_creation_error(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "config": {
+                "files": ["link"], "file_parent": {"link": "NONE"},
+                "file_kind": {"link": "symlink"}, "normal_limit": 2, "reserve_limit": 1,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvSymlink", "file": "link"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+        trace["events"][-1]["ok"] = False
+        self.assertAccepted(trace)
+        trace["events"][1] = {"op": "DestProcessLeaf", "file": "link", "outcome": "symlink_ok"}
+        self.assertRejected(trace)
+
+    def test_ended_reserve_siblings_may_still_hold_credit(self) -> None:
+        self.assertAccepted(reserved_siblings_trace())
+
+    def test_reserve_parent_cannot_end_before_its_active_child(self) -> None:
+        trace = reserved_siblings_trace()
+        events = trace["events"]
+        parent_end = {"op": "DestRecvEnd", "dir": "a", "count": 2}
+        events.remove(parent_end)
+        events.insert(events.index({"op": "DestRecvEnd", "dir": "c", "count": 0}), parent_end)
+        self.assertRejected(trace)
+
+    def test_reserve_cannot_begin_sibling_while_prior_scan_is_active(self) -> None:
+        trace = reserved_siblings_trace()
+        events = trace["events"]
+        first_end = {"op": "DestRecvEnd", "dir": "b", "count": 0}
+        events.remove(first_end)
+        events.insert(events.index({"op": "DestSendReady", "dir": "c"}), first_end)
+        self.assertRejected(trace)
 
     def test_accepts_short_data_teardown_without_done(self) -> None:
         trace = {
@@ -710,7 +890,162 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
         self.assertAccepted(trace)
 
 
+def tracker_trace() -> dict:
+    def sample(
+        op, directory, phase, processed, parent=None, *,
+        ack=False, root_done=False, discovered=False, done=False, **fields,
+    ):
+        return {
+            "op": op, "dir": directory, "phase": phase,
+            "processed": processed, "parent_processed": parent,
+            "root_complete": root_done, "ack_pending": ack, "done": done,
+            "discovered": discovered, "closing": False, "collected": False, **fields,
+        }
+
+    return {
+        "spec": "DirectoryTracker",
+        "scenario": "child_commits_before_parent_ready",
+        "root": "r",
+        "dirs": ["r", "c"],
+        "parent": {"r": "r", "c": "r"},
+        "fail_early": False,
+        "events": [
+            sample("Admit", "r", "preparing", 0, ack=True),
+            sample("Admit", "c", "preparing", 0, 0, ack=True),
+            sample("Secure", "r", "secured", 0, ack=True),
+            sample("Secure", "c", "secured", 0, 0, ack=True),
+            sample("Ready", "c", "announced", 0, 0),
+            sample("End", "c", "announced", 0, 0, count=0),
+            sample("Claim", "c", "finalizing", None, 0),
+            sample("Commit", "c", "absent", None, 1),
+            sample("End", "r", "secured", 1, count=1, ack=True),
+            sample("Discover", "r", "secured", 1, ack=True, discovered=True),
+            sample("Ready", "r", "announced", 1, discovered=True),
+            sample("Claim", "r", "finalizing", None, discovered=True),
+            sample("Commit", "r", "absent", None, root_done=True, discovered=True, done=True),
+        ],
+    }
+
+
+class TestDirectoryTrackerTrace(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tlc_cmd = find_tlc_cmd()
+
+    def test_accepts_child_commit_before_parent_ready(self) -> None:
+        ok, detail = validate_payload(self.tlc_cmd, tracker_trace())
+        self.assertTrue(ok, detail)
+
+    def test_claim_leaves_parent_outstanding(self) -> None:
+        trace = tracker_trace()
+        claim = next(ev for ev in trace["events"] if ev["op"] == "Claim")
+        claim["parent_processed"] = 1
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertFalse(ok)
+        self.assertIn("Invariant TrackerSnapshotMatches is violated", detail)
+
+    def test_exhaustive_transfer_reaches_an_abandoned_child_with_parent_outstanding(self) -> None:
+        # An invariant alone can pass if the fault action becomes unreachable.
+        # Check the model produces this distinct witness on its own transitions.
+        source = tla_check.SPEC_ROOT / "remote-transfer"
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-witness-") as tmp:
+            work = Path(tmp)
+            for module in source.glob("*.tla"):
+                shutil.copyfile(module, work / module.name)
+            (work / "ClaimWitness.tla").write_text(
+                "---- MODULE ClaimWitness ----\nEXTENDS RemoteTransferMC\n"
+                "NoLostClaim == ~(\\E d \\in Dirs : d # RootDir /\\ dstDirState[d] = \"abandoned\"\n"
+                "  /\\ dstFatal /\\ ~dstDirSettledParent[d] /\\ ~dstLifeReleased[d]\n"
+                "  /\\ dstDirCompleted[Parent[d]] = 0)\n====\n",
+                encoding="utf-8",
+            )
+            (work / "Witness.cfg").write_text(
+                (source / "RootRejectMC.cfg").read_text() + "\nINVARIANT NoLostClaim\n",
+                encoding="utf-8",
+            )
+            rc, output = tla_check.run_tlc(self.tlc_cmd, work, "Witness.cfg", "ClaimWitness", "1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Invariant NoLostClaim is violated", output)
+
+    def test_child_cannot_secure_before_parent_publication(self) -> None:
+        trace = tracker_trace()
+        events = trace["events"]
+        events[2], events[3] = events[3], events[2]
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertFalse(ok)
+        self.assertIn("Deadlock reached", detail)
+
+    def test_published_parent_cannot_later_reject(self) -> None:
+        trace = tracker_trace()
+        events = trace["events"]
+        events[3] = dict(
+            events[2], op="Reject", phase="rejected", processed=None, root_complete=True
+        )
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertFalse(ok)
+        self.assertIn("Deadlock reached", detail)
+
+    def test_dropped_finalizer_cannot_commit(self) -> None:
+        trace = tracker_trace()
+        events = trace["events"]
+        cancelled = dict(events[6], op="Cancel", closing=True)
+        trace["events"] = [*events[:7], cancelled]
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertTrue(ok, detail)
+        trace["events"].append(dict(events[7], closing=True))
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertFalse(ok)
+        self.assertIn("Deadlock reached", detail)
+
+    def test_same_child_cannot_commit_twice(self) -> None:
+        trace = tracker_trace()
+        events = trace["events"]
+        child_commit = next(ev for ev in events if ev["op"] == "Commit")
+        events.insert(events.index(child_commit) + 1, child_commit.copy())
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertFalse(ok)
+        self.assertIn("Deadlock reached", detail)
+
+    def test_unfinished_internal_trace_is_rejected(self) -> None:
+        trace = tracker_trace()
+        trace["events"].pop()
+        ok, detail = validate_payload(self.tlc_cmd, trace)
+        self.assertFalse(ok)
+        self.assertIn("Deadlock reached", detail)
+
+
 class TestCheckCliHelpers(unittest.TestCase):
+    def test_replay_checks_the_safety_invariants_in_every_exhaustive_config(self) -> None:
+        configs = {tla_check.SPEC_ROOT / subdir / cfg for subdir, _, cfg in tla_check.MODEL_CONFIGS}
+        self.assertEqual(configs, set(tla_check.SPEC_ROOT.glob("remote-*/*.cfg")))
+        for path in sorted(configs):
+            with self.subTest(config=path.name):
+                replay = (
+                    tla_check.SESSION_INVARIANTS
+                    if path.parent.name == "remote-session"
+                    else tla_check.TRANSFER_INVARIANTS
+                )
+                exhaustive = re.findall(r"^INVARIANT\s+(\w+)$", path.read_text(), re.MULTILINE)
+                self.assertEqual(set(exhaustive), set(replay) - {"TraceAccepted"})
+
+    def test_duplicate_workload_cannot_replace_missing_named_scenario(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-corpus-") as tmp:
+            root = Path(tmp)
+            for name in ("one", "two"):
+                (root / f"{name}.json").write_text(json.dumps(happy_session_trace()))
+            stderr = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(stderr):
+                result = tla_check.cmd_validate_traces(
+                    find_tlc_cmd(), [root], jobs=2, min_traces=2,
+                    required_scenarios={
+                        "RemoteSession:happy_direct",
+                        "DirectoryTracker:cancelled_finalizer",
+                    },
+                )
+            self.assertNotEqual(result, 0)
+            self.assertIn("DirectoryTracker:cancelled_finalizer", stderr.getvalue())
+            self.assertNotIn("RemoteSession:happy_direct", stderr.getvalue())
+
     def test_verify_tlc_success_rejects_vacuous_zero_state_run(self) -> None:
         output = (
             "Model checking completed. No error has been found.\n"

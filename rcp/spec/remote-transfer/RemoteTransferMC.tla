@@ -2,8 +2,8 @@
 (*
  * Exhaustive model-checking instantiations for RemoteTransfer.tla.
  *
- * Seven focused configurations cover every protocol mechanism while keeping
- * exhaustive TLC model checking + temporal liveness fast:
+ * Focused configurations keep exhaustive TLC model checking and temporal
+ * liveness checks small:
  *
  *   1. ReserveLaneMC.cfg:
  *      4-level chain (root -> d1 -> d1a -> d1b) with NormalLimit=2,
@@ -33,11 +33,16 @@
  *
  *   6. RootRejectMC.cfg:
  *      Root rejection (RejectableDirs={"root"}) with child d1 and file d1/f1.
- *      Verifies cascading subtree rejection and FIFO ordering before Done.
+ *      Either level can send a reused-directory manifest once secured.
  *
  *   7. DryRunMC.cfg:
  *      --dry-run=TRUE with empty tree. Verifies DryRunReady ->
  *      DiscoveryComplete(FALSE) -> DestinationDone and fatal aborts.
+ *
+ *   8. ReserveBranchMC.cfg:
+ *      Two normal ancestors lead into a reserve subtree with two siblings.
+ *      Three reserve credits leave room for an illegal fork if the scan
+ *      ordering guard is lost, and a legal overlap after the first child End.
  *)
 EXTENDS RemoteTransfer
 
@@ -106,5 +111,35 @@ DryDirs == {}
 DryRoot == "NONE"
 DryFiles == {}
 EmptyMap == [x \in {} |-> "NONE"]
+
+BranchDirs == {"root", "normal", "lane", "first", "second"}
+BranchParent == [d \in BranchDirs \ {"root"} |->
+                   CASE d = "normal" -> "root"
+                     [] d = "lane" -> "normal"
+                     [] OTHER -> "lane"]
+
+(* Exercise every ordering of source scans, delivery of Begin/End, and both
+   endpoints' credit returns. The other configurations interleave finalization
+   and faults in full; here eager setup and announcement keep this extra
+   five-directory topology small. *)
+BranchBookkeeping ==
+  \/ DestSendLimits \/ SourceRecvLimits
+  \/ \E d \in Dirs :
+       \/ DestPublishSecured(d) \/ DestSendReady(d) \/ SourceRecvReady(d)
+       \/ DestClaimFinalization(d) \/ DestCommitFinalization(d, FALSE)
+       \/ SourceRecvRelease(d)
+  \/ SourceSendDiscoveryComplete \/ DestRecvDiscoveryComplete
+  \/ DestSendDone \/ SourceRecvDone \/ DestFinish \/ SourceFinish
+
+BranchProgress ==
+  IF ENABLED BranchBookkeeping THEN BranchBookkeeping
+  ELSE \E d \in Dirs :
+         \/ SourceBeginDir(d, IF IsAncestor("lane", d) THEN "Reserve" ELSE "Normal")
+         \/ DestRecvBegin(d)
+         \/ SourceEndDir(d) \/ DestRecvEnd(d)
+         \/ DestSendRelease(d) \/ SourceReleaseCredit(d)
+
+BranchNext == BranchProgress \/ (BothTerminated /\ UNCHANGED vars)
+BranchSpec == Init /\ [][BranchNext]_vars /\ WF_vars(BranchProgress)
 
 =============================================================================

@@ -189,6 +189,10 @@ mod receiver_shutdown;
 pub mod source;
 
 #[cfg(test)]
+#[path = "../tests/support/tla_trace.rs"]
+mod tla_trace;
+
+#[cfg(test)]
 mod test_process {
     const CHILD_TEST: &str = "RCP_ISOLATED_LIBRARY_TEST";
     pub(super) fn run_in_child(test_name: &str) -> bool {

@@ -27,6 +27,7 @@ use remote::protocol::{
 use remote::streams::{BoxedRead, BoxedWrite, RecvStream, SendStream};
 use remote::tls::generate_self_signed_cert;
 use remote::transport::{BoxedTransportStream, Transport, TransportListener, TransportStream};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +36,7 @@ use turmoil::net::{TcpListener, TcpStream};
 type EndpointResult = anyhow::Result<(String, common::copy::Summary)>;
 type EndpointOutcome = Arc<Mutex<Option<EndpointResult>>>;
 type HookFn = Arc<dyn Fn() + Send + Sync>;
+type DataAcceptHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 type ByteHookFn = Arc<dyn Fn(usize) + Send + Sync>;
 type FinishHookFn = Arc<dyn Fn(&EndpointResult) + Send + Sync>;
 
@@ -251,7 +253,7 @@ struct TurmoilListener {
     peer_ip_override: Option<std::net::IpAddr>,
     link_health: Arc<TurmoilLinkHealth>,
     on_accept_control: Option<HookFn>,
-    on_accept_data: Option<HookFn>,
+    on_accept_data: Option<DataAcceptHook>,
     on_control_write_bytes: Option<ByteHookFn>,
     on_data_write_bytes: Option<ByteHookFn>,
 }
@@ -299,7 +301,7 @@ impl TransportListener for TurmoilListener {
         Box::pin(async move {
             let (stream, addr) = self.inner.accept().await?;
             if let Some(hook) = &self.on_accept_data {
-                hook();
+                hook().await;
             }
             let idle_timeout =
                 (keepalive_sec > 0).then(|| Duration::from_secs(keepalive_sec.saturating_mul(2)));
@@ -322,7 +324,7 @@ struct TurmoilTransport {
     peer_ip_override: Option<std::net::IpAddr>,
     link_health: Arc<TurmoilLinkHealth>,
     on_accept_control: Option<HookFn>,
-    on_accept_data: Option<HookFn>,
+    on_accept_data: Option<DataAcceptHook>,
     on_control_write_bytes: Option<ByteHookFn>,
     on_data_write_bytes: Option<ByteHookFn>,
 }
@@ -359,7 +361,7 @@ impl TurmoilTransport {
         host_name: &'static str,
         link_health: Arc<TurmoilLinkHealth>,
         on_accept_control: Option<HookFn>,
-        on_accept_data: Option<HookFn>,
+        on_accept_data: Option<DataAcceptHook>,
         on_control_write_bytes: Option<ByteHookFn>,
         on_data_write_bytes: Option<ByteHookFn>,
     ) -> Arc<Self> {
@@ -1178,11 +1180,12 @@ fn simulated_stalled_control_and_data_handshakes_time_out_in_virtual_time() -> t
         let health_hook = Arc::clone(&health);
         let held = Arc::new(AtomicBool::new(false));
         let held_hook = Arc::clone(&held);
-        let on_data_accept: HookFn = Arc::new(move || {
+        let on_data_accept: DataAcceptHook = Arc::new(move || {
             if !held_hook.swap(true, Ordering::AcqRel) {
                 health_hook.set_impaired(true);
                 turmoil::hold("destination", "source");
             }
+            Box::pin(std::future::ready(()))
         });
         let sim = turmoil::Builder::new()
             .simulation_duration(Duration::from_secs(60))
@@ -1861,7 +1864,6 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
             fd_budget: None,
         },
     )?;
-    tla_recorder.write_if_enabled("short_data_teardown");
     let dst_err = outcome
         .destination_result
         .expect_err("truncated data stream must fail destination");
@@ -1878,6 +1880,21 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
     );
     let recorded = trace.lock().unwrap().clone();
     assert_matches_teardown_order(&recorded);
+    let mut headers = ["a/file.bin", "b/file.bin"]
+        .into_iter()
+        .filter(|file| tla_recorder.file_payload_mode(file).is_some());
+    let file = headers
+        .next()
+        .expect("the truncated stream had a File header");
+    assert!(
+        headers.next().is_none(),
+        "truncation must stop the first file"
+    );
+    let header = tla_recorder.event_position(json!({"op": "SourceSendFile", "file": file}));
+    let short = tla_recorder.event_position(json!({"op": "DestShortData", "file": file}));
+    let failed = tla_recorder.event_position(json!({"op": "DestOutcome", "ok": false}));
+    assert!(header < short && short < failed);
+    tla_recorder.write_if_enabled("short_data_teardown");
     Ok(())
 }
 
@@ -2487,13 +2504,187 @@ fn run_traced_transfer_case(
                 rec_src.record_source_outcome(res.is_ok());
             })),
             on_destination_finish: Some(Arc::new(move |res| {
-                rec_dst.record_dest_outcome(res.is_ok());
+                rec_dst.record_dest_result(res);
             })),
             fd_budget,
         },
     )?;
     recorder.write_if_enabled(scenario);
     Ok((outcome, recorder))
+}
+
+#[test]
+fn simulated_tla_destination_write_failure() -> turmoil::Result {
+    const FIXTURE: &str = "RCP_TLA_FILE_SIZE_LIMIT_FIXTURE";
+    const FILE_LIMIT: usize = 8 * 1024;
+    const SMALL: &[u8] = b"complete sibling";
+    let Some(fixture) = std::env::var_os(FIXTURE) else {
+        // setrlimit and SIGXFSZ are process-wide. Create the sources before the child installs
+        // its limit and inspect both partial files after its real destination writes.
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join("src"), vec![0xab; FILE_LIMIT + 1])?;
+        let tree = tmp.path().join("src-tree");
+        std::fs::create_dir(&tree)?;
+        std::fs::write(tree.join("small"), SMALL)?;
+        std::fs::write(tree.join("large"), vec![0xcd; FILE_LIMIT + 1])?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "simulated_tla_destination_write_failure",
+                "--nocapture",
+            ])
+            .env(FIXTURE, tmp.path())
+            .output()?;
+        assert!(
+            child.status.success(),
+            "isolated copy failed\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("dst"))?,
+            vec![0xab; FILE_LIMIT]
+        );
+        let copied = tmp.path().join("dst-tree");
+        assert_eq!(std::fs::read(copied.join("small"))?, SMALL);
+        assert_eq!(std::fs::read(copied.join("large"))?, vec![0xcd; FILE_LIMIT]);
+        return Ok(());
+    };
+    let limit = libc::rlimit {
+        rlim_cur: FILE_LIMIT as libc::rlim_t,
+        rlim_max: FILE_LIMIT as libc::rlim_t,
+    };
+    // SAFETY: this child runs only this test and owns its file-size limit and signal disposition.
+    unsafe {
+        assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit), 0);
+    }
+    let root = Path::new(&fixture);
+    let copy = |scenario, src: &str, dst: &str, seed| -> turmoil::Result<_> {
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            scenario,
+            root.join(src),
+            root.join(dst),
+            default_copy_settings(),
+            1,
+            None,
+            seed,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        outcome.source_result?;
+        let error = outcome
+            .destination_result
+            .unwrap_err()
+            .downcast::<common::copy::Error>()?;
+        assert!(
+            error
+                .source
+                .is::<remote::streams::PayloadConsumedOnWriteError>()
+        );
+        assert_eq!(
+            error
+                .source
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EFBIG)
+        );
+        let done = rec.event_position(json!({"op": "DestSendDone"}));
+        let succeeded = rec.event_position(json!({"op": "SourceOutcome", "ok": true}));
+        assert!(done < succeeded);
+        Ok((error.summary, rec, done))
+    };
+    let (summary, rec, done) = copy(
+        "destination_write_failure_collect_errors",
+        "src",
+        "dst",
+        2010,
+    )?;
+    assert_eq!((summary.files_copied, summary.bytes_copied), (0, 0));
+    let header = rec.event_position(json!({"op": "SourceSendFile", "file": "."}));
+    let payload = rec.event_position(json!({"op": "DestRecvFilePayload", "file": "."}));
+    let failed = rec.event_position(json!({
+        "op": "DestOutcome", "ok": false, "recoverable_files": ["."]
+    }));
+    assert!(header < payload && payload < done && done < failed);
+
+    let (summary, rec, done) = copy(
+        "directory_write_failure_collect_errors",
+        "src-tree",
+        "dst-tree",
+        2011,
+    )?;
+    assert_eq!(
+        (summary.files_copied, summary.bytes_copied),
+        (1, SMALL.len() as u64)
+    );
+    assert_eq!(summary.directories_created, 1);
+    let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "."}));
+    let release = rec.event_position(json!({"op": "DestSendRelease", "dir": "."}));
+    for file in ["large", "small"] {
+        let header = rec.event_position(json!({"op": "SourceSendFile", "file": file}));
+        let payload = rec.event_position(json!({"op": "DestRecvFilePayload", "file": file}));
+        assert!(
+            ready < header && header < payload && payload < release,
+            "{file}"
+        );
+    }
+    // the directory's error carries no file path. Both complete payloads were visible on the wire.
+    let failed = rec.event_position(json!({"op": "DestOutcome", "ok": false}));
+    assert!(release < done && done < failed);
+    Ok(())
+}
+
+#[test]
+fn simulated_tla_symlink_creation_failure() -> turmoil::Result {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::os::unix::fs::symlink("target", &src)?;
+    std::fs::write(&dst, b"existing file")?;
+    let health = TurmoilLinkHealth::healthy();
+    let (outcome, rec) = run_traced_transfer_case(
+        "symlink_creation_failure_collect_errors",
+        src,
+        dst.clone(),
+        default_copy_settings(),
+        1,
+        None,
+        2012,
+        Arc::clone(&health),
+        TurmoilTransport::direct("source", health),
+    )?;
+    outcome.source_result?;
+    let error = outcome
+        .destination_result
+        .unwrap_err()
+        .downcast::<common::copy::Error>()?;
+    assert!(format!("{:#}", error.source).contains(&format!("failed creating symlink {dst:?}")));
+    assert_eq!(
+        error
+            .source
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    assert_eq!(
+        (
+            error.summary.symlinks_created,
+            error.summary.symlinks_unchanged
+        ),
+        (0, 0)
+    );
+    assert!(std::fs::symlink_metadata(&dst)?.is_file());
+    assert_eq!(std::fs::read(&dst)?, b"existing file");
+    let link = rec.event_position(json!({"op": "DestRecvSymlink", "file": "."}));
+    let done = rec.event_position(json!({"op": "DestSendDone"}));
+    let failed = rec.event_position(json!({"op": "DestOutcome", "ok": false}));
+    let succeeded = rec.event_position(json!({"op": "SourceOutcome", "ok": true}));
+    assert!(link < done && done < failed && done < succeeded);
+    Ok(())
 }
 
 #[test]
@@ -2525,21 +2716,38 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         );
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
         assert!(rec.saw_op("DestSendLimits"));
-        assert!(rec.saw_op("DestSendDone"));
-        assert!(rec.saw_leaf_outcome("symlink_ok"));
+        let done = rec.event_position(json!({"op": "DestSendDone"}));
+        for file in ["alpha/file_00.bin", "zero.bin"] {
+            let header = rec.event_position(json!({"op": "SourceSendFile", "file": file}));
+            let bytes = rec.event_position(json!({"op": "DestRecvFilePayload", "file": file}));
+            assert!(header < bytes && bytes < done, "{file}");
+        }
+        let link =
+            rec.event_position(json!({"op": "DestRecvSymlink", "file": "alpha/link_to_first"}));
+        assert!(link < done);
+        assert_eq!(outcome.destination_progress.symlinks_created.get(), 1);
     }
-    // 2. tight FD budget (S=45, F=1, E=1 => N=2, R=2) forcing real DirectoryClass::Reserve
+    // 2. two normal ancestors force a reserve scan with two siblings and overlapping lifetimes
     {
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
-        std::fs::create_dir_all(src.join("d1/d2/d3")).unwrap();
-        std::fs::create_dir_all(src.join("s1")).unwrap();
-        std::fs::create_dir_all(src.join("s2")).unwrap();
-        std::fs::write(src.join("d1/d2/d3/leaf.bin"), b"deep-leaf").unwrap();
-        std::fs::write(src.join("d1/d2/mid.bin"), b"mid-file").unwrap();
-        std::fs::write(src.join("s1/f1.bin"), b"sib-1").unwrap();
-        std::fs::write(src.join("s2/f2.bin"), b"sib-2").unwrap();
+        let mut siblings = ["d1/d2/left", "d1/d2/right"];
+        for dir in siblings {
+            std::fs::create_dir_all(src.join(dir))?;
+            std::fs::write(src.join(dir).join("payload"), dir)?;
+        }
+        // hold the only data stream until both directories exist. The first child's outstanding
+        // payload keeps its lifetime after End while discovery starts its sibling.
+        let destinations = siblings.map(|dir| dst.join(dir));
+        let before_data: DataAcceptHook = Arc::new(move || {
+            let destinations = destinations.clone();
+            Box::pin(async move {
+                while !destinations.iter().all(|dir| dir.is_dir()) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        });
         let health = TurmoilLinkHealth::healthy();
         let (outcome, rec) = run_traced_transfer_case(
             "tight_credit_reserve_lane",
@@ -2547,10 +2755,10 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             dst.clone(),
             default_copy_settings(),
             1,
-            Some(45),
+            Some(47),
             2002,
             Arc::clone(&health),
-            TurmoilTransport::direct("source", health),
+            TurmoilTransport::with_hooks("source", health, None, Some(before_data), None, None),
         )?;
         assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
         assert!(
@@ -2559,11 +2767,24 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             outcome.destination_result
         );
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
-        assert_eq!(rec.limits(), (2, 2));
-        assert!(
-            rec.saw_reserve_begin(),
-            "tight credit scenario must genuinely exercise DirectoryClass::Reserve on the wire"
-        );
+        assert_eq!(rec.limits(), (2, 3));
+        let begin = |dir, class| {
+            rec.event_position(json!({"op": "DestRecvBegin", "dir": dir, "class": class}))
+        };
+        let end = |dir, count| {
+            rec.event_position(json!({"op": "DestRecvEnd", "dir": dir, "count": count}))
+        };
+        assert!(begin(".", "Normal") < begin("d1", "Normal"));
+        assert!(begin("d1", "Normal") < begin("d1/d2", "Reserve"));
+        siblings.sort_by_key(|dir| begin(dir, "Reserve"));
+        let [first, second] = siblings;
+        assert!(begin("d1/d2", "Reserve") < begin(first, "Reserve"));
+        assert!(begin(first, "Reserve") < end(first, 1));
+        assert!(end(first, 1) < begin(second, "Reserve"));
+        assert!(begin(second, "Reserve") < end(second, 1));
+        assert!(end(second, 1) < end("d1/d2", 2));
+        let release = rec.event_position(json!({"op": "DestSendRelease", "dir": first}));
+        assert!(begin(second, "Reserve") < release);
     }
     // 3. overwrite mode emitting DirectoryManifestChunk before DirectoryReady and FileUnchanged
     {
@@ -2608,14 +2829,12 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             outcome.destination_result
         );
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
-        assert!(
-            rec.saw_op("DestSendManifestChunk"),
-            "overwrite scenario must emit DirectoryManifestChunk"
-        );
-        assert!(
-            rec.saw_leaf_outcome("unchanged"),
-            "overwrite scenario must emit SourceMessage::FileUnchanged"
-        );
+        let manifest = rec.event_position(json!({"op": "DestSendManifestChunk", "dir": "dir"}));
+        let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "dir"}));
+        let unchanged = rec.event_position(json!({
+            "op": "DestProcessLeaf", "file": "dir/same.bin", "outcome": "unchanged"
+        }));
+        assert!(manifest < ready && ready < unchanged);
     }
     // 4. rejected directory subtree (regular file collides with directory on destination)
     {
@@ -2649,11 +2868,17 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             std::fs::read(dst.join("ok_dir/good.bin")).unwrap(),
             b"copied-good"
         );
-        assert!(
-            rec.saw_op("DestSendSkipped"),
-            "rejected directory scenario must emit DirectorySkipped"
+        assert_eq!(
+            std::fs::read(dst.join("blocked"))?,
+            b"existing-file-blocks-dir"
         );
-        assert!(rec.saw_op("DestSendDone"));
+        let skipped = rec.event_position(json!({"op": "DestSendSkipped", "dir": "blocked"}));
+        let release = rec.event_position(json!({"op": "DestSendRelease", "dir": "blocked"}));
+        let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "ok_dir"}));
+        let header = rec.event_position(json!({"op": "SourceSendFile", "file": "ok_dir/good.bin"}));
+        let done = rec.event_position(json!({"op": "DestSendDone"}));
+        assert!(skipped < release && release < done);
+        assert!(ready < header && header < done);
     }
     // 5. reserve depth exhaustion in collect-errors mode -> FileSkipped + DestinationDone
     {
@@ -2874,7 +3099,7 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             rec.file_payload_mode("sub/dense.bin"),
             Some(remote::protocol::FilePayloadMode::Raw)
         );
-        let completed = rec.completed_files();
+        let completed = rec.received_payloads();
         let sparse_pos = completed
             .iter()
             .position(|f| f == "sparse.bin")

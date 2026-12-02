@@ -1,7 +1,5 @@
 //! Protocol conformance at the real copy endpoints, with a gated loopback relay.
-#[path = "../../../../tests/support/tla_trace.rs"]
-mod tla_trace;
-
+use crate::tla_trace;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 

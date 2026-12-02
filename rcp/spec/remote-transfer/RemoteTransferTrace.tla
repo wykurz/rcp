@@ -9,12 +9,17 @@
  * Events are recorded at the Destination wire boundary (plus endpoint
  * SourceOutcome / DestOutcome), where every causal protocol dependency is
  * preserved. Regular file transfers emit `SourceSendFile` as soon as the `File`
- * header is decoded (checking parent `DirectoryReady` immediately) and
- * `DestProcessLeaf` / `DestShortData` when the payload completes or truncates.
+ * header is decoded and `DestRecvFilePayload` / `DestShortData` when the
+ * payload completes or truncates. Complete bytes can justify local settlement
+ * at Release/Done. A destination outcome can identify paths whose local write
+ * failed even though the payload drained. `DestRecvSymlink` records its
+ * incoming control frame. The destination handles it before reading the next
+ * source control message. Synthetic traces may supply an explicit local
+ * `DestProcessLeaf` result.
  *
- * Deterministically infers only unobserved peer-side or internal transitions
+ * Infers only unobserved peer-side or internal transitions
  * (e.g. SourceBeginDir before DestRecvBegin, SourceRecvReady before
- * SourceSendFile, DestFinalizeDir before DestSendRelease) without ever
+ * SourceSendFile, claim and commit before DestSendRelease) without ever
  * bypassing a credit limit, reserve-lane rule, manifest contiguity rule,
  * finalization precondition, or DoneSoundness guard.
  *
@@ -48,7 +53,59 @@ TraceInit ==
 DestFailedInTrace ==
   \E i \in 1..Len(Trace) : Trace[i].op = "DestOutcome" /\ ~Trace[i].ok
 
-RejectRecordsErr == DestFailedInTrace /\ ~FailEarly
+RecordedFileErrors ==
+  UNION {Trace[i].recoverable_files :
+           i \in {j \in 1..Len(Trace) : Trace[j].op = "DestOutcome"
+                                        /\ "recoverable_files" \in DOMAIN Trace[j]}}
+
+PayloadsThrough(n) ==
+  {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "DestRecvFilePayload"}}
+
+UnsettledPayloads == {e \in PayloadsThrough(pc) : dstFileOutcome[e] = "none"}
+
+SymlinksThrough(n) ==
+  {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "DestRecvSymlink"}}
+
+LocalLeafResults ==
+  {i \in 1..Len(Trace) :
+      Trace[i].op = "DestProcessLeaf" /\ Trace[i].outcome \in {"ok", "recoverable_err", "symlink_ok"}}
+
+ClassifiedLeaves == {Trace[i].file : i \in LocalLeafResults}
+
+(* A clean Done with a failed destination can report a collected error
+   without naming the path. At most one unobserved error suffices to explain
+   that aggregate bit. Replay each possible witness at its real transition,
+   and require the last eligible operation to fail if none has yet. An
+   explicit file result or attributed error never becomes another path's
+   evidence. Failed sessions that tore down without Done need no such witness. *)
+UnattributedError ==
+  /\ ~DryRun /\ ~FailEarly /\ DestFailedInTrace
+  /\ \E i \in 1..Len(Trace) : Trace[i].op = "DestSendDone"
+  /\ RecordedFileErrors = {}
+  /\ \A i \in LocalLeafResults : Trace[i].outcome # "recoverable_err"
+
+(* A symlink below a rejected parent is ignored without an independent
+   filesystem operation. It cannot explain the receiver's error. *)
+UnclassifiedLeaves ==
+  (PayloadsThrough(Len(Trace)) \cup
+    {e \in SymlinksThrough(Len(Trace)) :
+        FileParent[e] = "NONE" \/ \A a \in RejectedInTrace : ~IsAncestor(a, FileParent[e])})
+  \ ClassifiedLeaves
+ErrorEligibleDirs ==
+  {Trace[i].dir : i \in {j \in 1..Len(Trace) : Trace[j].op = "DestSendReady"}}
+  \cup {d \in RejectedInTrace : \A a \in RejectedInTrace \ {d} : ~IsAncestor(a, d)}
+
+ErrorChoices(eligible) ==
+  IF eligible /\ UnattributedError /\ ~dstCollectedErr THEN
+    LET remaining == Cardinality({e \in UnclassifiedLeaves : dstFileOutcome[e] = "none"})
+                     + Cardinality({d \in ErrorEligibleDirs : dstDirState[d] \notin {"rejected", "finalized"}})
+    IN IF remaining = 1 THEN {TRUE} ELSE BOOLEAN
+  ELSE {FALSE}
+
+SettleWireLeaf(e, success) ==
+  IF e \in RecordedFileErrors THEN DestProcessLeaf(e, "recoverable_err")
+  ELSE \E err \in ErrorChoices(e \in UnclassifiedLeaves) :
+         DestProcessLeaf(e, IF err THEN "recoverable_err" ELSE success)
 
 HasFutureChildBegin(d, idx) ==
   \E c \in ChildDirs(d) :
@@ -72,14 +129,22 @@ PendingReady == { d \in Dirs : dstDirReply[d] = "ready" /\ ~srcDirReadySeen[d] }
 PendingSkipped == { d \in Dirs : dstDirReply[d] = "skipped" /\ ~srcDirSkippedSeen[d] }
 PendingRelease == { d \in Dirs : dstLifeReleased[d] /\ ~srcDirReleaseRecv[d] }
 
-(* Strict ancestors of d that appear as DirectorySkipped in Trace and must
-   reject before cascaded child d can reject/flush DirectorySkipped. *)
-PendingRejectedAncestors(d) ==
-  { a \in Dirs :
-      /\ a # d
-      /\ IsAncestor(a, d)
-      /\ a \in RejectedInTrace
-      /\ dstDirState[a] = "preparing" }
+(* Ready, a manifest, or a child's own preparation proves earlier secured
+   publication up the path. A skipped descendant can instead have woken on
+   an ancestor's rejection, even before that ancestor flushed its reply. *)
+PreparingPath(d) == {a \in Dirs : IsAncestor(a, d) /\ dstDirState[a] = "preparing"}
+FirstAncestor(path) == CHOOSE a \in path : \A b \in path : IsAncestor(a, b)
+
+PublishFor(d) == DestPublishSecured(FirstAncestor(PreparingPath(d)))
+
+RejectFor(d) ==
+  LET r == FirstAncestor(PreparingPath(d) \cap (RejectedInTrace \cup {d}))
+  IN IF PreparingPath(r) \ {r} # {}
+     THEN PublishFor(r)
+     ELSE \E err \in ErrorChoices(r \in ErrorEligibleDirs) : DestRejectDir(r, err)
+
+ResolveSymlinkParent(p) ==
+  IF PreparingPath(p) \cap RejectedInTrace # {} THEN RejectFor(p) ELSE PublishFor(p)
 
 (* Strict descendants of d that appear as DirectorySkipped in Trace and may
    have settled d internally right before their own DirectorySkipped flushed. *)
@@ -97,10 +162,13 @@ FinalizableDescendants(d) ==
   { c \in Dirs :
       /\ c # d
       /\ IsAncestor(d, c)
-      /\ dstDirState[c] = "announced"
-      /\ dstDirReply[c] = "ready"
-      /\ dstDirEndRecv[c]
-      /\ dstDirCompleted[c] = dstDirExpected[c] }
+      /\ \/ dstDirState[c] = "finalizing"
+         \/ CanClaimFinalization(dstDirState[c], dstDirEndRecv[c], dstDirCompleted[c], dstDirExpected[c]) }
+
+FinishForWire(d) ==
+  IF dstDirState[d] = "finalizing" THEN
+    \E err \in ErrorChoices(d \in ErrorEligibleDirs) : DestCommitFinalization(d, err)
+  ELSE DestClaimFinalization(d)
 
 StepEvent(ev) ==
   CASE ev.op = "DestSendLimits" ->
@@ -129,26 +197,25 @@ StepEvent(ev) ==
            /\ pc' = pc + 1
 
     [] ev.op = "DestSendManifestChunk" ->
-         IF ~dstDirManifest[ev.dir] THEN
+         IF PreparingPath(ev.dir) # {} THEN
+           PublishFor(ev.dir) /\ UNCHANGED pc
+         ELSE IF ~dstDirManifest[ev.dir] THEN
            DestSendManifestChunk(ev.dir) /\ pc' = pc + 1
          ELSE IF AllowManifests /\ ~dstFatal /\ dstManifestOpen = ev.dir
-                 /\ dstDirState[ev.dir] = "preparing"
+                 /\ dstDirState[ev.dir] = "secured"
                  /\ dstDirReply[ev.dir] = "none" THEN
            \* Additional contiguous manifest chunk before DirectoryReady for the same directory
            UNCHANGED vars /\ pc' = pc + 1
          ELSE FALSE
 
     [] ev.op = "DestSendReady" ->
-         DestSendReady(ev.dir) /\ pc' = pc + 1
+         IF PreparingPath(ev.dir) # {} THEN
+           PublishFor(ev.dir) /\ UNCHANGED pc
+         ELSE DestSendReady(ev.dir) /\ pc' = pc + 1
 
     [] ev.op = "DestSendSkipped" ->
-         IF PendingRejectedAncestors(ev.dir) # {} THEN
-           LET a == CHOOSE x \in PendingRejectedAncestors(ev.dir) :
-                      \A y \in PendingRejectedAncestors(ev.dir) :
-                        IsAncestor(y, x) => y = x
-           IN DestRejectDir(a, RejectRecordsErr) /\ UNCHANGED pc
-         ELSE IF dstDirState[ev.dir] = "preparing" THEN
-           DestRejectDir(ev.dir, RejectRecordsErr) /\ UNCHANGED pc
+         IF dstDirState[ev.dir] = "preparing" THEN
+           RejectFor(ev.dir) /\ UNCHANGED pc
          ELSE
            DestSendSkipped(ev.dir) /\ pc' = pc + 1
 
@@ -172,9 +239,19 @@ StepEvent(ev) ==
          ELSE
            SourceSendFile(ev.file) /\ pc' = pc + 1
 
+    [] ev.op = "DestRecvFilePayload" ->
+         /\ ~dstFatal /\ ~doneSent
+         /\ srcFileState[ev.file] = "sent_file" /\ dstFileOutcome[ev.file] = "none"
+         /\ ev.file \notin PayloadsThrough(pc)
+         /\ UNCHANGED vars /\ pc' = pc + 1
+
+    [] ev.op = "DestRecvSymlink" ->
+         IF ~limitsRecv THEN SourceRecvLimits /\ UNCHANGED pc
+         ELSE SourceSendSymlink(ev.file) /\ pc' = pc + 1
+
     [] ev.op = "DestProcessLeaf" ->
          LET p == FileParent[ev.file] IN
-         IF ev.outcome \in {"ok", "recoverable_err"} THEN
+         IF FileKind[ev.file] = "file" /\ ev.outcome \in {"ok", "recoverable_err"} THEN
            DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
          ELSE IF ~limitsRecv THEN
            SourceRecvLimits /\ UNCHANGED pc
@@ -182,28 +259,34 @@ StepEvent(ev) ==
                  /\ p # "NONE" /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
            SourceRecvReady(p) /\ UNCHANGED pc
          ELSE IF srcFileState[ev.file] = "unseen" THEN
-           /\ CASE ev.outcome = "symlink_ok" -> SourceSendSymlink(ev.file)
+           /\ CASE FileKind[ev.file] = "symlink" /\ ev.outcome \in {"symlink_ok", "recoverable_err"} ->
+                       SourceSendSymlink(ev.file)
                 [] ev.outcome = "skipped"    -> SourceSendFileSkipped(ev.file)
                 [] ev.outcome = "unchanged"  -> SourceSendFileUnchanged(ev.file)
                 [] OTHER                     -> FALSE
            /\ UNCHANGED pc
+         ELSE IF FileKind[ev.file] = "symlink" /\ p # "NONE" /\ dstDirState[p] = "preparing" THEN
+           ResolveSymlinkParent(p) /\ UNCHANGED pc
          ELSE
            DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
 
     [] ev.op = "DestShortData" ->
-         DestShortDataFault(ev.file) /\ pc' = pc + 1
+         /\ ev.file \notin PayloadsThrough(pc)
+         /\ DestShortDataFault(ev.file) /\ pc' = pc + 1
 
     [] ev.op = "DestSendRelease" ->
-         IF PendingRejectedDescendants(ev.dir) # {} THEN
-           LET c == CHOOSE x \in PendingRejectedDescendants(ev.dir) :
-                      \A y \in PendingRejectedDescendants(ev.dir) :
-                        IsAncestor(y, x) => y = x
-           IN DestRejectDir(c, RejectRecordsErr) /\ UNCHANGED pc
+         LET payloads == {e \in UnsettledPayloads : FileParent[e] # "NONE" /\ IsAncestor(ev.dir, FileParent[e])}
+         IN IF dstDirState[ev.dir] = "rejected" THEN
+           DestSendRelease(ev.dir) /\ pc' = pc + 1
+         ELSE IF payloads # {} THEN
+           SettleWireLeaf(CHOOSE e \in payloads : TRUE, "ok") /\ UNCHANGED pc
+         ELSE IF PendingRejectedDescendants(ev.dir) # {} THEN
+           RejectFor(CHOOSE c \in PendingRejectedDescendants(ev.dir) : TRUE) /\ UNCHANGED pc
          ELSE IF FinalizableDescendants(ev.dir) # {} THEN
            LET c == CHOOSE x \in FinalizableDescendants(ev.dir) : TRUE IN
-           DestFinalizeDir(c) /\ UNCHANGED pc
-         ELSE IF dstDirState[ev.dir] = "announced" THEN
-           DestFinalizeDir(ev.dir) /\ UNCHANGED pc
+           FinishForWire(c) /\ UNCHANGED pc
+         ELSE IF dstDirState[ev.dir] \in {"announced", "finalizing"} THEN
+           FinishForWire(ev.dir) /\ UNCHANGED pc
          ELSE
            DestSendRelease(ev.dir) /\ pc' = pc + 1
 
@@ -218,7 +301,9 @@ StepEvent(ev) ==
            /\ pc' = pc + 1
 
     [] ev.op = "DestSendDone" ->
-         DestSendDone /\ pc' = pc + 1
+         IF UnsettledPayloads # {} THEN
+           SettleWireLeaf(CHOOSE e \in UnsettledPayloads : TRUE, "ok") /\ UNCHANGED pc
+         ELSE DestSendDone /\ pc' = pc + 1
 
     [] ev.op = "ControlDestEOF" ->
          IF dstFatal /\ ctrlDstClosed /\ ~doneSent THEN
@@ -260,19 +345,43 @@ StepEvent(ev) ==
            /\ pc' = pc + 1
 
     [] ev.op = "DestOutcome" ->
-         IF ctrlSrcClosed /\ ~doneSent /\ ~dstFatal THEN
-           DestObserveControlEOF /\ UNCHANGED pc
-         ELSE IF ~ev.ok /\ ~dstFatal /\ ~dstCollectedErr /\ ~doneSent THEN
-           DestTransportAbort /\ UNCHANGED pc
-         ELSE
-           /\ DestFinish
-           /\ dstOutcome' = IF ev.ok THEN "ok" ELSE "err"
-           /\ pc' = pc + 1
+         /\ ("recoverable_files" \in DOMAIN ev =>
+               /\ ~ev.ok /\ ~FailEarly
+               /\ ev.recoverable_files \subseteq
+                    {e \in Files : FileKind[e] = "file" /\ dstFileOutcome[e] = "recoverable_err"})
+         /\ IF ctrlSrcClosed /\ ~doneSent /\ ~dstFatal THEN
+              DestObserveControlEOF /\ UNCHANGED pc
+            ELSE IF ~ev.ok /\ ~dstFatal /\ ~dstCollectedErr /\ ~doneSent THEN
+              DestTransportAbort /\ UNCHANGED pc
+            ELSE
+              /\ DestFinish
+              /\ dstOutcome' = IF ev.ok THEN "ok" ELSE "err"
+              /\ pc' = pc + 1
 
     [] OTHER -> FALSE
 
+(* Destination control handles a symlink inline. Wire observation can still
+   see an independently driven Ready or a fatal EOF before its local result.
+   A later source control frame, containing-directory Release, or Done proves
+   settlement, unless an explicit local result is itself the next event. *)
+NeedsSymlinkBefore(e, ev) ==
+  CASE ev.op = "DestProcessLeaf" ->
+         ev.file # e /\ (FileKind[ev.file] = "symlink" \/ ev.outcome \in {"skipped", "unchanged"})
+    [] ev.op = "DestSendRelease" -> FileParent[e] # "NONE" /\ IsAncestor(ev.dir, FileParent[e])
+    [] OTHER -> ev.op \in {"DestRecvBegin", "DestRecvEnd", "DestRecvSymlink", "DestRecvDiscoveryComplete", "DestSendDone"}
+
+ReplayStep(ev) ==
+  LET pending == {e \in SymlinksThrough(pc) : dstFileOutcome[e] = "none" /\ NeedsSymlinkBefore(e, ev)}
+  IN IF pending = {} THEN StepEvent(ev)
+     ELSE LET e == CHOOSE x \in pending : TRUE
+              p == FileParent[e]
+          IN /\ e \notin ClassifiedLeaves
+             /\ IF p # "NONE" /\ dstDirState[p] = "preparing" THEN ResolveSymlinkParent(p)
+                ELSE SettleWireLeaf(e, "symlink_ok")
+             /\ UNCHANGED pc
+
 TraceNext ==
-  \/ (pc < Len(Trace) /\ StepEvent(Trace[pc + 1]))
+  \/ (pc < Len(Trace) /\ ReplayStep(Trace[pc + 1]))
   \/ (pc = Len(Trace) /\ BothTerminated /\ UNCHANGED traceVars)
 
 TraceAccepted == pc = Len(Trace) => BothTerminated
