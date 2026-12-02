@@ -784,14 +784,16 @@ Two formal TLA+ specifications cover `rcp`'s remote protocol:
   bootstrap, handshake ordering, SSH fallback tunnels, `peer_connected`-gated wait policy, post-copy
   exit status, and crash/partition watchdogs.
 - `rcp/spec/remote-transfer/RemoteTransfer.tla` — `source` + `destination` split-credit directory
-  lifetime admission, single reserve lane exclusivity, directory completion gate, manifests,
-  rejected subtrees, collect-errors vs `--fail-early`, dry-run preview, and fatal short-data
-  teardown.
+  lifetimes, depth-first reserve scans, secured parent creation, finalizer claims and commits, exact
+  child accounting, and file settlement before `DestinationDone`. The model also covers rejected
+  subtrees, error collection, dry-run preview and short-data teardown.
 
 `just tla` runs exhaustive TLC model checking (`just tla-models`), positive/negative trace-checker
-unit tests (`just tla-unit-test`), and trace validation (`just tla-traces`) over wire traces emitted
-by `turmoil_three_host`, `turmoil_protocol`, and `source::discovery::tests::trace_teardown`
-(loopback and Turmoil short-data teardown). `nix develop` provides `tlc` on `PATH`; see
+unit tests (`just tla-unit-test`), and replay of named Rust workloads (`just tla-traces`). Turmoil
+and loopback capture the wire protocol. Destination failures include a fully drained file that hits
+a write limit and a symlink that collides with an existing file. Gated `DirectoryTracker` tests
+compare actual tracker state with the model during publication, concurrent finalization,
+cancellation and metadata failure. `nix develop` provides `tlc` on `PATH`. See
 [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for invariants, design decisions, and non-Nix usage.
 
 ## Chaos Testing

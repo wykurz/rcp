@@ -4,17 +4,18 @@
 //! validates step-by-step against `RemoteSession.tla` or `RemoteTransfer.tla` via TLC. When the
 //! environment variable is unset, recording is lightweight in-memory and writes nothing to disk.
 //!
-//! Scope note: wire-only data tapping sees raw `File` frames and payload bytes, so it cannot
-//! distinguish a destination-local recoverable write failure that drains the remaining payload from
-//! a clean write; recoverable error traces therefore exercise wire-visible outcomes such as
-//! `DirectorySkipped` and `FileSkipped`.
+//! Symlink messages, regular file headers, complete payloads and truncations are wire observations.
+//! The destination result can additionally identify a final-chunk write failure on a single root file.
 
 #![allow(dead_code)]
 
+#[path = "tla_trace_output.rs"]
+pub(crate) mod output;
+
+use output::{trace_output_dir, write_trace_if_enabled};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -26,52 +27,6 @@ use remote::streams::{RecvStream, SPARSE_EXTENT_HEADER_LEN};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-
-static NEXT_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Return the output directory when `RCP_TLA_TRACE_DIR` is configured.
-pub fn trace_output_dir() -> Option<PathBuf> {
-    std::env::var_os("RCP_TLA_TRACE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-/// Write a serialized TLA+ trace JSON payload atomically into `RCP_TLA_TRACE_DIR` if enabled.
-pub fn write_trace_if_enabled(prefix: &str, scenario: &str, payload: &Value) {
-    let Some(dir) = trace_output_dir() else {
-        return;
-    };
-    std::fs::create_dir_all(&dir).unwrap_or_else(|err| {
-        panic!(
-            "failed creating RCP_TLA_TRACE_DIR {}: {err:#}",
-            dir.display()
-        )
-    });
-    let pid = std::process::id();
-    let seq = NEXT_TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let sanitized: String = scenario
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let final_path = dir.join(format!("{prefix}-{sanitized}-{pid}-{seq}.json"));
-    let tmp_path = dir.join(format!(".{prefix}-{sanitized}-{pid}-{seq}.tmp"));
-    let encoded = serde_json::to_string_pretty(payload).expect("serialize TLA+ trace JSON");
-    std::fs::write(&tmp_path, encoded)
-        .unwrap_or_else(|err| panic!("failed writing {}: {err:#}", tmp_path.display()));
-    std::fs::rename(&tmp_path, &final_path).unwrap_or_else(|err| {
-        panic!(
-            "failed renaming {} -> {}: {err:#}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    });
-}
 
 /// Incremental decoder for `remote::streams`' 4-byte big-endian length-delimited `bitcode` frames.
 #[derive(Default)]
@@ -514,7 +469,7 @@ struct TransferTraceState {
     file_parent: BTreeMap<String, String>,
     file_kind: BTreeMap<String, String>,
     file_payload_modes: BTreeMap<String, FilePayloadMode>,
-    completed_files: Vec<String>,
+    received_payloads: Vec<String>,
     data_streams_opened: usize,
     done_sent: bool,
     dst_fatal: bool,
@@ -540,7 +495,7 @@ impl TransferTraceRecorder {
                 file_parent: BTreeMap::new(),
                 file_kind: BTreeMap::new(),
                 file_payload_modes: BTreeMap::new(),
-                completed_files: Vec::new(),
+                received_payloads: Vec::new(),
                 data_streams_opened: 0,
                 done_sent: false,
                 dst_fatal: false,
@@ -630,9 +585,8 @@ impl TransferTraceRecorder {
                 s.file_parent.insert(id.clone(), parent);
                 s.file_kind.insert(id.clone(), "symlink".to_owned());
                 s.events.push(json!({
-                    "op": "DestProcessLeaf",
+                    "op": "DestRecvSymlink",
                     "file": id,
-                    "outcome": "symlink_ok",
                 }));
             }
             SourceMessage::FileSkipped { dst, .. } => {
@@ -730,8 +684,8 @@ impl TransferTraceRecorder {
             .copied()
     }
 
-    pub fn completed_files(&self) -> Vec<String> {
-        self.inner.lock().unwrap().completed_files.clone()
+    pub fn received_payloads(&self) -> Vec<String> {
+        self.inner.lock().unwrap().received_payloads.clone()
     }
 
     pub fn record_data_event(&self, event: DataWireEvent) {
@@ -757,25 +711,16 @@ impl TransferTraceRecorder {
                     "file": id,
                 }));
             }
-            DataWireEvent::FileComplete { dst, is_root } => {
+            DataWireEvent::FileComplete { dst, .. } => {
                 let id = Self::rel_id(&dst_root, &dst);
-                let parent = Self::parent_id(&dst_root, &dst, is_root);
-                s.files.insert(id.clone());
-                s.file_parent.insert(id.clone(), parent);
-                s.file_kind.insert(id.clone(), "file".to_owned());
-                s.completed_files.push(id.clone());
+                s.received_payloads.push(id.clone());
                 s.events.push(json!({
-                    "op": "DestProcessLeaf",
+                    "op": "DestRecvFilePayload",
                     "file": id,
-                    "outcome": "ok",
                 }));
             }
-            DataWireEvent::ShortData { dst, is_root } => {
+            DataWireEvent::ShortData { dst, .. } => {
                 let id = Self::rel_id(&dst_root, &dst);
-                let parent = Self::parent_id(&dst_root, &dst, is_root);
-                s.files.insert(id.clone());
-                s.file_parent.insert(id.clone(), parent);
-                s.file_kind.insert(id.clone(), "file".to_owned());
                 s.dst_fatal = true;
                 s.events.push(json!({
                     "op": "DestShortData",
@@ -814,6 +759,14 @@ impl TransferTraceRecorder {
             .any(|ev| ev.get("op").and_then(Value::as_str) == Some(op))
     }
 
+    pub fn event_position(&self, expected: Value) -> usize {
+        let s = self.inner.lock().unwrap();
+        s.events
+            .iter()
+            .position(|event| *event == expected)
+            .unwrap_or_else(|| panic!("missing {expected} in {:?}", s.events))
+    }
+
     pub fn saw_reserve_begin(&self) -> bool {
         let s = self.inner.lock().unwrap();
         s.events.iter().any(|ev| {
@@ -838,6 +791,32 @@ impl TransferTraceRecorder {
     pub fn record_dest_outcome(&self, ok: bool) {
         let mut s = self.inner.lock().unwrap();
         s.events.push(json!({ "op": "DestOutcome", "ok": ok }));
+    }
+
+    pub fn record_dest_result(&self, result: &anyhow::Result<(String, common::copy::Summary)>) {
+        if let Err(error) = result
+            && let Some(error) = error.downcast_ref::<common::copy::Error>()
+            && error
+                .source
+                .is::<remote::streams::PayloadConsumedOnWriteError>()
+        {
+            let mut s = self.inner.lock().unwrap();
+            // the flushed Done confirms settlement. A single root file identifies the failed payload.
+            if !s.fail_early
+                && s.done_sent
+                && s.dirs.is_empty()
+                && s.files.len() == 1
+                && s.received_payloads.as_slice() == ["."]
+            {
+                s.events.push(json!({
+                    "op": "DestOutcome",
+                    "ok": false,
+                    "recoverable_files": ["."],
+                }));
+                return;
+            }
+        }
+        self.record_dest_outcome(result.is_ok());
     }
 
     pub fn write_if_enabled(&self, scenario: &str) {

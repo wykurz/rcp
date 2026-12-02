@@ -21,7 +21,7 @@ If you have not read TLA+ before, every file here follows four simple ideas:
   specification (`Spec == Init /\ [][Next]_vars /\ WF_vars(ProgressNext)`) and a finite `.cfg`
   instantiation, TLC enumerates *every* reachable interleaving of messages, timeouts, and faults,
   checking every safety invariant on every state and every liveness property on every cycle.
-- **Module roles.** Each protocol uses three complementary modules:
+- **Module roles.** Each protocol has a model, finite configurations and a wire trace validator:
   - `*.tla` — the protocol specification itself (states, actions, invariants, liveness).
   - `*MC.tla` and `*MC.cfg` (or `RemoteSession.cfg`) — finite model-checking instances that bind
     `CONSTANT` parameters (directory trees, credit limits, modes) for exhaustive TLC exploration.
@@ -59,13 +59,15 @@ Two specifications split the protocol along its natural architectural seam:
      both endpoints (`DirectoryReady`/`DirectorySkipped` do not free credits; source reuses credit
      only after `DirectoryEnd`, local file-job completion, and `DirectoryReleased`; destination
      retires a lifetime only after both `DirectoryEnd` and flushed `DirectoryReleased`).
-   - Single pipelined reserve lane exclusivity (no `Normal` directory inside an active reserved
-     subtree; reserved children require an unended reserved parent; reserved root persists until
-     every reserved lifetime retires).
-   - Directory completion gate (manifest chunks contiguous before `DirectoryReady`, with no
-     interleaved destination replies; `DirectoryEnd` may precede `DirectoryReady` and file data;
-     finalization requires `DirectoryReady`, `DirectoryEnd`, and `completed == expected`; rejected
-     subtrees settle their accepted parent once and still require `DirectoryEnd`).
+   - Depth-first scanning within the reserve lane. A reserved directory finishes scanning its
+     children before its own `DirectoryEnd`. An ended sibling can still hold credit while the next
+     sibling starts.
+   - Directory creation, announcement and finalization. A child can be admitted while its parent
+     prepares. Publishing the parent's held descriptor permits child creation and manifests even
+     before the parent's `DirectoryReady`. A published directory cannot subsequently reject.
+   - A finalizer claims an announced, sealed directory whose child count is exact. Its commit pays
+     the parent slot. Metadata failure can be collected and committed. Fatal failure or cancellation
+     of the claim leaves its slot outstanding. Other directories can progress during metadata work.
    - Leaf outcomes (`File`, `Symlink`, `FileSkipped`, `FileUnchanged`), collect-errors vs.
      `--fail-early`, dry-run preview (`DryRunReady -> DiscoveryComplete -> DestinationDone`), and
      fatal short-data teardown closing control without `DestinationDone`.
@@ -107,19 +109,21 @@ Rather than running one large topology that overflows memory or requires random 
 specific protocol dimension:
 
 - `DryRunMC.cfg` — dry-run preview protocol (`DryRunReady -> DiscoveryComplete -> DestinationDone`).
-- `RootRejectMC.cfg` — root directory rejection and cascading subtree settlement.
+- `RootRejectMC.cfg` — root rejection, cascading subtree settlement and manifest publication in the
+  same search.
 - `ReserveDepthMC.cfg` — deep chain exceeding `ReserveLimit`, exercising `ReservedDepthExhausted`
   and parent settlement via `FileSkipped`.
 - `ReserveLaneMC.cfg` — tight credits (`NormalLimit = 2`, `ReserveLimit = 2`) on a 4-level chain
-  (`root -> d1 -> d1a -> d1b`) forcing multi-depth reserve-lane entry, FIFO child ordering, and
-  exclusivity across siblings and nested children.
+  (`root -> d1 -> d1a -> d1b`) forcing multi-depth reserve-lane entry.
+- `ReserveBranchMC.cfg` — two siblings under a reserved parent at `ReserveLimit = 3`. The search
+  distinguishes the end of each scan from the later release of its credit.
 - `SiblingTeardownMC.cfg` — sibling directories with files and fatal short-data teardown.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
   (`--ignore-existing`), and transport faults.
 
-### Wire-Boundary Trace Validation Without Production Code Changes
+### Replaying Rust Workloads
 
 Formal specifications go stale quickly if they are checked only in isolation from the code. To keep
 both specs coupled to `rcp` in CI without adding instrumentation to production binaries, test-only
@@ -127,10 +131,11 @@ stream taps (`rcp/tests/support/tla_trace.rs`) wrap the simulated transport stre
 
 - `rcp/tests/turmoil_three_host.rs` — emits `RemoteSession` JSON traces across 3-host scenarios
   (bootstrap faults, auto-fallback cancellations, watchdogs, and multi-edge chaos sweeps).
-- `rcp/tests/turmoil_protocol.rs` — emits `RemoteTransfer` JSON traces across full-tree copy,
-  tight-credit (`S=45, F=1, E=1 => N=2, R=2`) real reserve-lane admission, overwrite manifests and
+- `rcp/tests/turmoil_protocol.rs` — emits `RemoteTransfer` JSON traces across full-tree copy, a
+  gated pair of reserved siblings with two normal and three reserve credits, overwrite manifests and
   `FileUnchanged`, rejected directory subtrees, reserve-depth exhaustion in collect-errors and
-  `--fail-early` modes, dry-run preview, mid-transfer partition, and short-data teardown.
+  `--fail-early` modes, dry-run preview, mid-transfer partition, a drained payload with a local
+  write failure, and short-data teardown.
 - `rcp/src/source/discovery/tests/trace_teardown.rs` — emits `RemoteTransfer` JSON traces for both
   the gated loopback and Turmoil short-data teardown conformance tests.
 
@@ -140,10 +145,14 @@ the wire and write JSON traces, which `rcp/spec/check.py validate-traces` checks
 invariant enabled. Any illegal wire ordering, credit overflow, premature release, leaked tunnel, or
 incomplete termination deadlocks TLC and fails CI.
 
-Because trace validation observes the destination wire boundary (for `RemoteTransfer`) and the
-master/daemon stdio streams (for `RemoteSession`) rather than instrumenting internal Rust locks or
-encrypted payloads, three observation boundaries are covered by the exhaustive models rather than by
-wire traces alone:
+The Rust `DirectoryTracker` tests also sample state under the tracker mutex after admission,
+publication, claim, settlement and shutdown. `DirectoryTrackerTrace.tla` advances from each
+operation using the same lifecycle guards as `RemoteTransfer`, then compares the predicted phase,
+child and parent counts, pending reply, discovery, error and completion flags with the Rust sample.
+The affected child's phase and its parent's counter distinguish a claimed finalizer from a committed
+or abandoned one. CI requires each named copy workload to emit a passing trace.
+
+Some facts require observations at different boundaries:
 
 - Asynchronous wire delay between source and destination means a destination-side wire observer
   cannot enforce simultaneous normal-slot saturation at the instant source enters the reserve lane;
@@ -153,10 +162,12 @@ wire traces alone:
   stdio tap does not inspect `DestinationDone` directly on that wire;
   `SourceSuccessRequiresDestDone` is checked exhaustively in `RemoteSession` and directly on the
   plaintext transfer wire in `RemoteTransferTrace`.
-- Destination-local recoverable write errors after a full file stream is read do not carry a
-  separate wire error frame; `RemoteTransfer` models both collect-errors and `--fail-early` write
-  errors exhaustively, while wire traces observe recoverable errors through `DirectorySkipped`,
-  `FileSkipped`, and final endpoint outcomes.
+- A decoded regular-file header creates an obligation. Reading all its bytes is a separate event. A
+  symlink frame likewise records receipt before its local outcome is known. Replay can infer
+  settlement from the subsequent release or `DestinationDone`. A destination error can identify a
+  particular file or report only the aggregate result. In the latter case, replay checks whether the
+  observed operations permit a collected error. A path with an explicit successful outcome cannot
+  explain that error.
 
 ### Negative Trace Regression Tests (`test_check.py`)
 
@@ -166,8 +177,9 @@ reversed handshakes, premature grace cutoff, false master success after a non-ze
 normal credit overflow, a `Normal` directory inside a reserved subtree, file data before
 `DirectoryReady`, manifest chunks after `DirectoryReady`, interleaved replies during a manifest
 burst, release before `DirectoryEnd`, under-counted and over-counted `DirectoryEnd`, late children
-after parent finalization, `DestinationDone` after short data, and source success without
-`DestinationDone` — and asserts TLC rejects every corrupted trace.
+after parent finalization, `DestinationDone` after short data or with an unsettled file header,
+overlapping reserve scans, and parent counts advanced by a claim. Positive controls include file
+settlement after discovery and child publication before the parent's Ready.
 
 ## Checked Safety Invariants and Liveness Properties
 
@@ -187,18 +199,18 @@ after parent finalization, `DestinationDone` after short data, and source succes
 
 ### `RemoteTransfer`
 
-| Property                  | What it guarantees                                                                                                                                             |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TypeOK`                  | All state variables remain within their valid domains.                                                                                                         |
-| `CreditBounds`            | Held and active directory lifetimes never exceed `NormalLimit` or `ReserveLimit` on either endpoint.                                                           |
-| `ReserveLaneExclusivity`  | While any reserved lifetime is active, `dstReservedRoot` is set, no `Normal` directory lives under it, and every active `Reserve` directory descends from it.  |
-| `ManifestPrecedesReady`   | Manifest chunks never appear for a rejected or skipped directory, only before `DirectoryReady`, and stay contiguous until closed by `DirectoryReady`.          |
-| `NoPrematureFinalization` | No directory finalizes until `DirectoryReady`, `DirectoryEnd`, and `completed == expected` all hold.                                                           |
-| `BoundedChildAccounting`  | Completed children never exceed `DirectoryEnd`'s count, finalized parents accept no new children, and a child settles its parent only when accepted.           |
-| `ReleaseOrdering`         | `DirectoryReleased` is sent only after an accepted directory is finalized or a rejected directory has sent `DirectorySkipped`.                                 |
-| `DoneSoundness`           | `DestinationDone` is never sent after a fatal fault (including short data), before `DiscoveryComplete`, or while any lifetime or root item remains incomplete. |
-| `NoFalseSourceSuccess`    | Source reports `ok` only after receiving `DestinationDone` with no fatal abort or collected errors.                                                            |
-| `EventualTermination`     | Under weak fairness of `ProgressNext`, both endpoints always reach terminal outcomes.                                                                          |
+| Property                  | What it guarantees                                                                                                                                              |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TypeOK`                  | All state variables remain within their valid domains.                                                                                                          |
+| `CreditBounds`            | Held and active directory lifetimes never exceed `NormalLimit` or `ReserveLimit` on either endpoint.                                                            |
+| `ReserveLaneExclusivity`  | Active reserve scans form one ancestry chain. The reserved subtree contains every active reserved lifetime and excludes normal lifetimes.                       |
+| `ManifestPrecedesReady`   | A secured child has a secured parent. Manifest chunks follow publication and stay contiguous until Ready.                                                       |
+| `NoPrematureFinalization` | A claim requires Ready, End and exact counts. A claimed directory still owes its parent and retains its lifetime.                                               |
+| `BoundedChildAccounting`  | An accepted parent's counter equals the number of distinct settled direct children, including completed leaves and committed or rejected directories.           |
+| `ReleaseOrdering`         | `DirectoryReleased` is sent only after an accepted directory is finalized or a rejected directory has sent `DirectorySkipped`.                                  |
+| `DoneSoundness`           | Done requires discovery, a terminal root, retired lifetimes, and a terminal receiver outcome for each observed regular-file header. Fatal faults preclude Done. |
+| `NoFalseSourceSuccess`    | Source reports `ok` only after receiving `DestinationDone` with no fatal abort or collected errors.                                                             |
+| `EventualTermination`     | Under weak fairness of `ProgressNext`, both endpoints always reach terminal outcomes.                                                                           |
 
 ## Diagnosing a TLC Failure
 
@@ -213,12 +225,10 @@ ending at the failing state:
   `Terminated` was never reached despite `ProgressNext` staying enabled.
 - **Trace validation (`just tla-traces`) deadlock (`Deadlock reached`):** check `pc` in the last
   printed state:
-  - If `pc <= Len(Trace)`, the event `Trace[pc]` did not satisfy any enabled spec action (either a
-    real protocol regression in `rcp`, or a legitimate protocol change whose `.tla` model needs to
-    be updated alongside the code).
-  - If `pc = Len(Trace) + 1`, every recorded wire event was valid, but the run ended without
-    satisfying `Terminated` (for example, a missing daemon exit, unclosed tunnel, or incomplete
-    directory lifetime).
+  - If `pc < Len(Trace)`, inspect `Trace[pc + 1]`. Its operation or a prerequisite could not run.
+  - If `pc = Len(Trace)`, all events ran and the trace ended before the required terminal state.
+- **Tracker snapshot mismatch:** at `pc`, compare `Trace[pc]` with `tracker` in TLC's last state.
+  The operation ran and the observed Rust state disagrees with its predicted result.
 
 ## Running Locally and in CI
 
@@ -259,4 +269,6 @@ When modifying the remote protocol:
    design-level promise changes.
 2. Update the matching `.tla` model (and `*Trace.tla` / `tla_trace.rs` if a new wire message or
    outcome is added) in the same PR.
-3. Run `just tla` to verify exhaustive models, negative trace tests, and real Rust wire traces.
+3. For internal transitions, update the tracker snapshots and their replay together. Register new
+   required copy scenarios in `COPY_WORKLOADS` and include their generators in `just tla-traces`.
+4. Run `just tla` to verify exhaustive models, trace regressions and the Rust workloads.

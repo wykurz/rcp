@@ -23,6 +23,10 @@ use crate::receiver_shutdown::ReceiverShutdown;
 use anyhow::Context as _;
 use common::safedir::Dir;
 use std::sync::Arc;
+#[cfg(test)]
+mod tla_trace;
+#[cfg(test)]
+use tla_trace::Operation;
 
 /// An accepted directory, with resource ownership transferred out during finalization.
 #[derive(Debug)]
@@ -133,6 +137,8 @@ pub(super) struct DirectoryTracker {
     failed_subtrees: std::collections::HashSet<std::path::PathBuf>,
     #[cfg(test)]
     finalization_gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    tla_trace: Option<tla_trace::Trace>,
     root_observed: bool,
     /// Independent of rejected history, which DiscoveryComplete compacts before replies may flush.
     pending_acknowledgements: std::collections::HashSet<std::path::PathBuf>,
@@ -173,6 +179,8 @@ impl DirectoryTracker {
             failed_subtrees: std::collections::HashSet::new(),
             #[cfg(test)]
             finalization_gate: None,
+            #[cfg(test)]
+            tla_trace: None,
             root_observed: false,
             pending_acknowledgements: std::collections::HashSet::new(),
             root_parent_dir: None,
@@ -262,6 +270,8 @@ impl DirectoryTracker {
         // the fd and unique rollback owner are installed before dependent work can proceed
         publication.send_replace(DirectoryCreation::Created(dir));
         claim.armed = false;
+        #[cfg(test)]
+        self.record_trace(Operation::Secure, &dst);
         Ok(())
     }
     /// Reject structural messages after the discovery marker.
@@ -297,6 +307,8 @@ impl DirectoryTracker {
         if is_root {
             self.root_directory = Some(dst.to_path_buf());
         }
+        #[cfg(test)]
+        self.record_trace(Operation::Admit, dst);
         Ok(DirectoryAdmission {
             dst: dst.to_path_buf(),
             is_root,
@@ -402,6 +414,8 @@ impl DirectoryTracker {
         }
         publication.send_replace(DirectoryCreation::Rejected);
         claim.armed = false;
+        #[cfg(test)]
+        self.trace_settling(Operation::Reject, dst);
         if is_root {
             self.set_root_complete();
         } else if let Some(parent) = dst.parent() {
@@ -419,6 +433,8 @@ impl DirectoryTracker {
         if let Some(state) = self.rejected_directories.get_mut(dst) {
             anyhow::ensure!(!state.sealed, "duplicate DirectoryEnd for {dst:?}");
             state.sealed = true;
+            #[cfg(test)]
+            self.record_trace(Operation::End { count: expected }, dst);
             return Ok(None);
         }
         let state = self
@@ -437,7 +453,10 @@ impl DirectoryTracker {
             "DirectoryEnd count below completed children for {dst:?}"
         );
         state.discovery = DiscoveryState::Sealed { expected };
-        if state.ready_to_finalize() {
+        let ready = state.ready_to_finalize();
+        #[cfg(test)]
+        self.record_trace(Operation::End { count: expected }, dst);
+        if ready {
             return self.claim_finalization(dst);
         }
         Ok(None)
@@ -448,6 +467,8 @@ impl DirectoryTracker {
         dst: &std::path::Path,
     ) -> anyhow::Result<Option<DirectoryFinalization>> {
         if self.in_rejected_subtree(dst) {
+            #[cfg(test)]
+            self.trace_settled();
             return Ok(None);
         }
         let state = self
@@ -458,7 +479,12 @@ impl DirectoryTracker {
                 anyhow::anyhow!("child outcome for unknown or completed directory {dst:?}")
             })?;
         state.record_child()?;
-        if state.ready_to_finalize() {
+        let ready = state.ready_to_finalize();
+        #[cfg(test)]
+        if !self.trace_settled() {
+            self.record_trace(Operation::Leaf, dst);
+        }
+        if ready {
             self.claim_finalization(dst)
         } else {
             Ok(None)
@@ -493,7 +519,10 @@ impl DirectoryTracker {
         };
         state.phase = DirectoryPhase::Announced(registration);
         self.pending_acknowledgements.remove(dst);
-        if state.ready_to_finalize() {
+        let ready = state.ready_to_finalize();
+        #[cfg(test)]
+        self.record_trace(Operation::Ready, dst);
+        if ready {
             return self.claim_finalization(dst);
         }
         Ok(None)
@@ -542,9 +571,13 @@ impl DirectoryTracker {
         // finalizing records retain only identity. The creation receiver must release its
         // published descriptor alias along with the other pending bookkeeping.
         drop(state.creation);
+        #[cfg(test)]
+        self.record_trace(Operation::Claim, dst);
         Ok(Some(DirectoryFinalization {
             #[cfg(test)]
             gate: self.finalization_gate.clone(),
+            #[cfg(test)]
+            collected_metadata_error: false,
             claim: FinalizationClaim {
                 shutdown: self.shutdown.clone(),
                 armed: true,
@@ -571,6 +604,8 @@ impl DirectoryTracker {
             "directory finalization committed twice"
         );
         self.directories.remove(dst);
+        #[cfg(test)]
+        self.trace_settling(Operation::Commit, dst);
         if self.root_directory.as_deref() == Some(dst) {
             self.set_root_complete();
             Ok(None)
@@ -585,6 +620,8 @@ impl DirectoryTracker {
     pub fn set_root_complete(&mut self) {
         self.root_observed = true;
         self.root_complete = true;
+        #[cfg(test)]
+        self.trace_settled();
     }
     /// Validate discovery completion without waiting for Ready or file payloads.
     pub fn finish_discovery(&mut self, has_root_item: bool) -> anyhow::Result<()> {
@@ -617,6 +654,10 @@ impl DirectoryTracker {
         }
         if !has_root_item {
             self.root_complete = true;
+        }
+        #[cfg(test)]
+        if let Some(root) = self.root_directory.clone() {
+            self.record_trace(Operation::Discover, &root);
         }
         Ok(())
     }
@@ -691,6 +732,8 @@ struct DirectoryFinalization {
     claim: FinalizationClaim,
     #[cfg(test)]
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    collected_metadata_error: bool,
     dst: std::path::PathBuf,
     registration: DirectoryRegistration,
     parent_dir: Option<Arc<Dir>>,
@@ -795,6 +838,10 @@ impl DirectoryFinalization {
                     return Err(err);
                 }
                 self.error_collector.push(err);
+                #[cfg(test)]
+                {
+                    self.collected_metadata_error = true;
+                }
             }
         }
         Ok(())
@@ -896,7 +943,13 @@ impl SharedDirectoryTracker {
             .measure(async {
                 while let Some(mut job) = work {
                     job.execute().await?;
-                    work = self.with_state(|state| state.complete_finalization(&job.dst))?;
+                    work = self.with_state(|state| {
+                        #[cfg(test)]
+                        if job.collected_metadata_error {
+                            state.record_trace(Operation::Collect, &job.dst);
+                        }
+                        state.complete_finalization(&job.dst)
+                    })?;
                     job.claim.armed = false;
                 }
                 Ok(())
@@ -999,6 +1052,8 @@ impl SharedDirectoryTracker {
                 state.pending_acknowledgements.remove(dst),
                 "Skipped without unacknowledged Begin {dst:?}"
             );
+            #[cfg(test)]
+            state.record_trace(Operation::Skipped, dst);
             Ok(())
         })
     }
@@ -1133,11 +1188,21 @@ mod tests {
     async fn creation_after_discovery_preserves_early_child_counts() {
         let tmp = tempfile::tempdir().unwrap();
         let tracker = shared_tracker();
+        tracker.start_trace(tmp.path());
+        let child = tmp.path().join("child");
         let admission = tracker
             .with_state(|state| state.admit_directory(tmp.path(), true))
             .unwrap();
+        let child_admission = tracker
+            .with_state(|state| state.admit_directory(&child, false))
+            .unwrap();
+        let creation = tracker
+            .with_state(|state| state.parent_creation(&child))
+            .unwrap();
+        assert!(matches!(*creation.borrow(), DirectoryCreation::Pending));
         tracker.process_child_entry(tmp.path()).await.unwrap();
-        tracker.seal_directory(tmp.path(), 1).await.unwrap();
+        tracker.seal_directory(&child, 0).await.unwrap();
+        tracker.seal_directory(tmp.path(), 2).await.unwrap();
         tracker
             .with_state(|state| state.finish_discovery(true))
             .unwrap();
@@ -1152,12 +1217,36 @@ mod tests {
                 None,
             )
             .unwrap();
+        let DirectoryCreation::Created(parent_dir) = creation.borrow().clone() else {
+            panic!("secured parent must publish its descriptor before Ready");
+        };
+        let child_dir = parent_dir.make_dir("child".as_ref(), 0o700).await.unwrap();
+        tracker
+            .register_directory(
+                child_admission,
+                Arc::new(child_dir),
+                meta(),
+                true,
+                true,
+                None,
+            )
+            .unwrap();
+        tracker.mark_announced(&child).await.unwrap();
+        assert_eq!(
+            tracker.with_state(|state| state.directories[tmp.path()]
+                .pending()
+                .unwrap()
+                .entries_processed),
+            2
+        );
         assert!(!tracker.with_state(|state| state.is_done()));
         tracker.mark_announced(tmp.path()).await.unwrap();
         assert!(tracker.with_state(|state| state.is_done()));
+        tracker.write_trace("secured_after_discovery");
     }
     #[tokio::test]
     async fn rejected_acknowledgement_gates_done_after_discovery_compacts_history() {
+        let tmp = tempfile::tempdir().unwrap();
         let send = mock_stream();
         let tracker = SharedDirectoryTracker::new(
             send.clone(),
@@ -1165,17 +1254,22 @@ mod tests {
             false,
             Arc::new(common::error_collector::ErrorCollector::default()),
         );
-        let root = std::path::Path::new("/root");
+        let root = tmp.path();
+        let child = root.join("rejected");
+        tracker.start_trace(root);
+        register_shared(&tracker, root, true).await;
+        tracker.mark_announced(root).await.unwrap();
+        tracker.seal_directory(root, 1).await.unwrap();
         let admission = tracker
-            .with_state(|state| state.admit_directory(root, true))
+            .with_state(|state| state.admit_directory(&child, false))
             .unwrap();
         tracker.reject_directory(admission, None).await.unwrap();
-        tracker.seal_directory(root, 0).await.unwrap();
+        tracker.seal_directory(&child, 0).await.unwrap();
         tracker
             .with_state(|state| state.finish_discovery(true))
             .unwrap();
         let held = send.lock().await;
-        let mut reply = Box::pin(tracker.send_directory_skipped(root, root));
+        let mut reply = Box::pin(tracker.send_directory_skipped(&child, &child));
         assert!(reply.as_mut().now_or_never().is_none());
         assert!(
             !tracker.with_state(|state| state.is_done()),
@@ -1184,6 +1278,7 @@ mod tests {
         drop(held);
         reply.await.unwrap();
         assert!(tracker.send_destination_done().await.unwrap());
+        tracker.write_trace("rejected_acknowledgement");
     }
 
     #[derive(Clone, Default)]
@@ -1392,33 +1487,39 @@ mod tests {
     async fn collected_metadata_failure_commits_but_fail_early_retains_obligation() {
         for fail_early in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
+            let child = tmp.path().join("child");
+            std::fs::create_dir(&child).unwrap();
             let tracker = shared_tracker();
+            tracker.start_trace(tmp.path());
             tracker.with_state(|state| {
                 state.preserve.dir.user_and_time.time = true;
                 state.fail_early = fail_early;
             });
+            register_shared(&tracker, tmp.path(), true).await;
+            tracker.mark_announced(tmp.path()).await.unwrap();
+            tracker.seal_directory(tmp.path(), 1).await.unwrap();
             let admission = tracker
-                .with_state(|state| state.admit_directory(tmp.path(), true))
+                .with_state(|state| state.admit_directory(&child, false))
                 .unwrap();
             let mut invalid = meta();
             invalid.mtime_nsec = 1_000_000_000;
             tracker
                 .register_directory(
                     admission,
-                    open_dir(tmp.path()).await,
+                    open_dir(&child).await,
                     invalid,
                     false,
                     true,
                     None,
                 )
                 .unwrap();
-            tracker.mark_announced(tmp.path()).await.unwrap();
+            tracker.mark_announced(&child).await.unwrap();
             let observed = TimingObservation {
                 state: Some(tracker.state.clone()),
                 ..Default::default()
             };
             let result = tracker
-                .seal_directory(tmp.path(), 0)
+                .seal_directory(&child, 0)
                 .with_subscriber(observed.clone())
                 .await;
             assert_eq!(result.is_err(), fail_early);
@@ -1428,12 +1529,18 @@ mod tests {
             );
             if let Err(error) = result {
                 assert!(format!("{error:#}").contains("Invalid argument"));
+                tracker.with_state(|state| state.record_trace(Operation::Fatal, &child));
             }
             tracker.with_state(|state| {
                 state.finish_discovery(true).unwrap();
                 assert_eq!(state.is_done(), !fail_early);
                 assert_eq!(state.is_closing(), fail_early);
                 assert_eq!(state.error_collector.has_errors(), !fail_early);
+            });
+            tracker.write_trace(if fail_early {
+                "fatal_metadata_error"
+            } else {
+                "collected_metadata_error"
             });
         }
     }
@@ -1564,6 +1671,7 @@ mod tests {
         std::fs::create_dir(&sibling).unwrap();
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let tracker = shared_tracker();
+        tracker.start_trace(tmp.path());
         tracker.with_state(|state| state.preserve = common::preserve::Settings::default());
         register_shared(&tracker, tmp.path(), true).await;
         register_shared(&tracker, &first, false).await;
@@ -1625,6 +1733,7 @@ mod tests {
                 .with_state(|state| state.complete_finalization(&first))
                 .is_err()
         );
+        tracker.write_trace("blocked_sibling_commit");
     }
     #[tokio::test]
     async fn cancelled_finalizer_latches_teardown_without_settling_parent() {
@@ -1632,6 +1741,7 @@ mod tests {
         let child = tmp.path().join("child");
         std::fs::create_dir(&child).unwrap();
         let tracker = shared_tracker();
+        tracker.start_trace(tmp.path());
         register_shared(&tracker, tmp.path(), true).await;
         register_shared(&tracker, &child, false).await;
         tracker.mark_announced(tmp.path()).await.unwrap();
@@ -1660,6 +1770,7 @@ mod tests {
             (1, 0, 1)
         );
         tracker.with_state(|state| {
+            state.record_trace(Operation::Cancel, &child);
             state.finish_discovery(true).unwrap();
             assert!(state.is_closing());
             assert!(matches!(
@@ -1676,6 +1787,7 @@ mod tests {
             assert!(!state.is_done());
         });
         assert!(!tracker.send_destination_done().await.unwrap());
+        tracker.write_trace("cancelled_finalizer");
     }
     #[tokio::test]
     async fn done_send_is_not_retried_while_in_progress_or_after_success() {

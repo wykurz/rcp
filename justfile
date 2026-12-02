@@ -169,15 +169,15 @@ tla-unit-test:
 # Run exhaustive model checks and trace-validator unit tests (no Rust build)
 tla-check: tla-models tla-unit-test
 
-# Emit wire traces from Turmoil and teardown tests and validate every trace with TLC
+# Replay the copy workloads' wire events and internal tracker snapshots with TLC
 tla-traces:
     @set -eu; \
     trace_dir=$(mktemp -d); \
     trap 'rm -rf "$trace_dir"' EXIT; \
     RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_three_host; \
-    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_protocol -E 'test(=simulated_tla_transfer_protocol_traces) or test(=simulated_short_data_teardown_closes_control_without_done_and_fails_both_endpoints)'; \
-    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --lib -E 'test(=source::discovery::tests::trace_teardown::remote_teardown_trace) or test(=source::discovery::tests::trace_teardown::remote_teardown_trace_over_turmoil)'; \
-    python3 rcp/spec/check.py validate-traces --min-traces 57 "$trace_dir"
+    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_protocol -E 'test(simulated_tla_) or test(=simulated_short_data_teardown_closes_control_without_done_and_fails_both_endpoints)'; \
+    RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --lib -E 'test(/^directory_tracker::tests::/) or test(/^source::discovery::tests::trace_teardown::remote_teardown_trace/)'; \
+    python3 rcp/spec/check.py validate-traces --require-copy-workloads --min-traces 66 "$trace_dir"
 
 # Run all TLA+ model checks, trace-validator unit tests, and Rust execution trace checks
 tla: tla-check tla-traces
