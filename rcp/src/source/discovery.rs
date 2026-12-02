@@ -549,6 +549,16 @@ struct DiscoveryContext {
 
 impl DiscoveryContext {
     #[cfg(test)]
+    fn observe_file_job(&self, dst: &Path, event: tests::FileJobEvent) {
+        if let Some(observer) = self
+            .hooks
+            .as_ref()
+            .and_then(|hooks| hooks.file_job.as_ref())
+        {
+            observer(dst, event);
+        }
+    }
+    #[cfg(test)]
     async fn checkpoint(&self, event: &str, path: &Path, count: usize) -> anyhow::Result<()> {
         if let Some(hooks) = &self.hooks {
             hooks
@@ -745,17 +755,23 @@ impl DiscoveryContext {
                 return Err(anyhow::anyhow!("file admission closed"));
             }
         };
-        self.file_tx
-            .send(FileJob {
-                observation,
-                parent,
-                readiness,
-                _permit: permit,
-                obligation: Some(obligation),
-                is_root,
-            })
+        let job = FileJob {
+            observation,
+            parent,
+            readiness,
+            _permit: permit,
+            obligation: Some(obligation),
+            is_root,
+        };
+        let slot = self
+            .file_tx
+            .reserve()
             .await
-            .map_err(|_| anyhow::anyhow!("file dispatcher closed"))
+            .map_err(|_| anyhow::anyhow!("file dispatcher closed"))?;
+        #[cfg(test)]
+        self.observe_file_job(&job.observation.pair.dst, tests::FileJobEvent::Admit);
+        slot.send(job);
+        Ok(())
     }
 }
 
@@ -772,7 +788,7 @@ async fn file_job(
         .take()
         .expect("a queued file owns its obligation");
     // the queued job retains its admitted parent through readiness and payload completion.
-    obligated(obligation, async {
+    let result = obligated(obligation, async {
         let observation = &job.observation;
         if let Some(readiness) = &job.readiness {
             #[cfg(test)]
@@ -821,7 +837,13 @@ async fn file_job(
         )
         .await
     })
-    .await
+    .await;
+    #[cfg(test)]
+    context.observe_file_job(
+        &job.observation.pair.dst,
+        tests::FileJobEvent::Result(result.is_ok()),
+    );
+    result
 }
 
 /// Scan one directory under [`supervise`].
@@ -1501,6 +1523,7 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
+    mod trace_source_jobs;
     mod trace_teardown;
     use super::*;
     /// How long a test waits for a discovery run that must end before it reports a hang.
@@ -2554,7 +2577,13 @@ mod tests {
             + Sync,
     >;
 
+    pub(super) enum FileJobEvent {
+        Admit,
+        Result(bool),
+    }
+    type FileJobHook = Box<dyn Fn(&Path, FileJobEvent) + Send + Sync>;
     pub(super) struct Hooks {
+        pub(super) file_job: Option<FileJobHook>,
         pub(super) events: std::sync::Mutex<Vec<(String, PathBuf, usize)>>,
         pub(super) callback: HookCallback,
     }
@@ -2570,6 +2599,7 @@ mod tests {
             + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
+                file_job: None,
                 events: Default::default(),
                 callback: Box::new(callback),
             })

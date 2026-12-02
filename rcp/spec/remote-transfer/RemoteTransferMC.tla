@@ -43,6 +43,11 @@
  *      Two normal ancestors lead into a reserve subtree with two siblings.
  *      Three reserve credits leave room for an illegal fork if the scan
  *      ordering guard is lost, and a legal overlap after the first child End.
+ *
+ *   9. SourceJobsMC.cfg:
+ *      Two regular files in one directory. Queue admission, receiver
+ *      settlement and local sender results interleave independently. Done can
+ *      arrive with both jobs outstanding, including a subsequent fatal flush.
  *)
 EXTENDS RemoteTransfer
 
@@ -112,6 +117,9 @@ DryRoot == "NONE"
 DryFiles == {}
 EmptyMap == [x \in {} |-> "NONE"]
 
+JobDirs == {"root"}
+JobFileParent == [e \in FEFiles |-> "root"]
+
 BranchDirs == {"root", "normal", "lane", "first", "second"}
 BranchParent == [d \in BranchDirs \ {"root"} |->
                    CASE d = "normal" -> "root"
@@ -129,7 +137,7 @@ BranchBookkeeping ==
        \/ DestClaimFinalization(d) \/ DestCommitFinalization(d, FALSE)
        \/ SourceRecvRelease(d)
   \/ SourceSendDiscoveryComplete \/ DestRecvDiscoveryComplete
-  \/ DestSendDone \/ SourceRecvDone \/ DestFinish \/ SourceFinish
+  \/ DestSendDone \/ SourceRecvDone \/ SourceCloseAfterDrain \/ DestFinish \/ SourceFinish
 
 BranchProgress ==
   IF ENABLED BranchBookkeeping THEN BranchBookkeeping

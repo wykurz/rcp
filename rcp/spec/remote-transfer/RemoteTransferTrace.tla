@@ -6,9 +6,9 @@
  * rcp's Turmoil protocol tests (rcp/tests/turmoil_protocol.rs) and teardown
  * conformance tests (rcp/src/source/discovery/tests/trace_teardown.rs).
  *
- * Events are recorded at the Destination wire boundary (plus endpoint
- * SourceOutcome / DestOutcome), where every causal protocol dependency is
- * preserved. Regular file transfers emit `SourceSendFile` as soon as the `File`
+ * Events are recorded at the destination wire boundary, both endpoint
+ * outcomes and, for selected files, the source jobs themselves. Regular
+ * file transfers emit `SourceSendFile` as soon as the `File`
  * header is decoded and `DestRecvFilePayload` / `DestShortData` when the
  * payload completes or truncates. Complete bytes can justify local settlement
  * at Release/Done. A destination outcome can identify paths whose local write
@@ -29,18 +29,19 @@
  * ReserveLaneExclusivity, and reserve ancestor invariants remain strictly
  * enforced on every state.
  *
- * Checked with CHECK_DEADLOCK TRUE and all 9 RemoteTransfer safety invariants:
+ * Checked with CHECK_DEADLOCK TRUE and the RemoteTransfer safety invariants:
  *   - Any protocol violation deadlocks before `pc = Len(Trace)`.
  *   - Any incomplete trace deadlocks at `pc = Len(Trace)`.
  *   - Every state satisfies CreditBounds, ReserveLaneExclusivity,
  *     ManifestPrecedesReady, NoPrematureFinalization, BoundedChildAccounting,
- *     ReleaseOrdering, DoneSoundness, and NoFalseSourceSuccess.
+ *     ReleaseOrdering, DoneSoundness, NoFalseSourceSuccess and SourceJobDrain.
  *)
 EXTENDS RemoteTransfer
 
 CONSTANTS
   Trace,            \* Sequence of wire/outcome event records
-  RejectedInTrace   \* SUBSET Dirs: dirs that emit DirectorySkipped in Trace
+  RejectedInTrace,  \* SUBSET Dirs: dirs that emit DirectorySkipped in Trace
+  ObservedSourceJobs \* paths watched for actual admissions and returning workers
 
 VARIABLE pc
 
@@ -48,6 +49,7 @@ traceVars == <<vars, pc>>
 
 TraceInit ==
   /\ Init
+  /\ ObservedSourceJobs \subseteq {e \in Files : FileKind[e] = "file"}
   /\ pc = 0
 
 DestFailedInTrace ==
@@ -60,6 +62,14 @@ RecordedFileErrors ==
 
 PayloadsThrough(n) ==
   {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "DestRecvFilePayload"}}
+
+HeadersThrough(n) ==
+  {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "SourceSendFile"}}
+
+ControlFileOutcomes(e) ==
+  {Trace[i].outcome : i \in {j \in 1..Len(Trace) :
+      Trace[j].op = "DestProcessLeaf" /\ Trace[j].file = e
+      /\ Trace[j].outcome \in {"skipped", "unchanged"}}}
 
 UnsettledPayloads == {e \in PayloadsThrough(pc) : dstFileOutcome[e] = "none"}
 
@@ -129,6 +139,82 @@ PendingReady == { d \in Dirs : dstDirReply[d] = "ready" /\ ~srcDirReadySeen[d] }
 PendingSkipped == { d \in Dirs : dstDirReply[d] = "skipped" /\ ~srcDirSkippedSeen[d] }
 PendingRelease == { d \in Dirs : dstLifeReleased[d] /\ ~srcDirReleaseRecv[d] }
 
+ReceiveThroughDone ==
+  IF PendingReady # {} THEN SourceRecvReady(CHOOSE d \in PendingReady : TRUE)
+  ELSE IF PendingSkipped # {} THEN SourceRecvSkipped(CHOOSE d \in PendingSkipped : TRUE)
+  ELSE IF PendingRelease # {} THEN SourceRecvRelease(CHOOSE d \in PendingRelease : TRUE)
+  ELSE SourceRecvDone
+
+ReturnTraceCredit ==
+  LET d == CHOOSE x \in ReleasableCredits : TRUE IN
+  IF dstDirReply[d] = "skipped" /\ ~srcDirSkippedSeen[d] THEN SourceRecvSkipped(d)
+  ELSE IF ~srcDirReleaseRecv[d] THEN SourceRecvRelease(d)
+  ELSE SourceReleaseCredit(d)
+
+UnobservedAdmissions(entries) ==
+  {e \in entries \ ObservedSourceJobs : srcFileState[e] = "unseen" /\ srcJobs[e] = "none"}
+
+SendEndForTrace(ev) ==
+  LET d == ev.dir
+      submit == UnobservedAdmissions(ChildRegFiles(d))
+  IN IF dstDirReply[d] = "skipped" /\ ~srcDirSkippedSeen[d] /\ ~HasFutureChildBegin(d, pc)
+     THEN SourceRecvSkipped(d)
+     ELSE IF ~srcDirSkippedSeen[d] /\ submit # {} THEN SourceJobAdmit(CHOOSE e \in submit : TRUE)
+     ELSE SourceEndDirCount(d, ev.count)
+
+(* The source cannot send End or DiscoveryComplete after its fatal latch.
+   When the peer reads an in-flight seal later, replay its send before the
+   observed error, in source control-stream order. *)
+InFlightSeals ==
+  {i \in (pc + 1)..Len(Trace) :
+    IF Trace[i].op = "DestRecvEnd" THEN srcDirState[Trace[i].dir] = "scanning"
+    ELSE Trace[i].op = "DestRecvDiscoveryComplete" /\ ~discoverySent}
+
+SendFirstSeal ==
+  LET i == CHOOSE j \in InFlightSeals : \A k \in InFlightSeals : j <= k IN
+  IF Trace[i].op = "DestRecvEnd" THEN SendEndForTrace(Trace[i])
+  ELSE SourceSendDiscoveryComplete
+
+(* A fixture can see queue admission before its destination reads the
+   containing directory's Begin. Its eventual wire class still binds it. *)
+BeginJobAncestor(p) ==
+  LET path == {a \in Dirs : IsAncestor(a, p) /\ srcDirState[a] = "unseen"}
+      d == CHOOSE a \in path : \A b \in path : IsAncestor(a, b)
+  IN \E i \in (pc + 1)..Len(Trace) :
+       /\ Trace[i].op = "DestRecvBegin" /\ Trace[i].dir = d
+       /\ SourceBeginDir(d, Trace[i].class)
+
+(* The receiver's header tap and source task result can arrive in either
+   order. Materialize the actual send before the first observation, then
+   require exactly one receiver header before a payload or short-data event. *)
+SendPayloadForTrace(e) ==
+  LET p == FileParent[e] IN
+  IF ~limitsRecv THEN SourceRecvLimits
+  ELSE IF srcJobs[e] = "none" THEN e \notin ObservedSourceJobs /\ SourceJobAdmit(e)
+  ELSE IF p # "NONE" /\ ~srcDirReadySeen[p] THEN SourceRecvReady(p)
+  ELSE SourceSendFile(e)
+
+SendControlFileForTrace(e, outcome) ==
+  LET p == FileParent[e] IN
+  IF p # "NONE" /\ ~srcDirReadySeen[p] /\ (outcome = "unchanged" \/ srcJobs[e] = "active") THEN
+    SourceRecvReady(p)
+  ELSE IF outcome = "unchanged" THEN SourceSendFileUnchanged(e)
+  ELSE SourceSendFileSkipped(e)
+
+(* A wire-only trace does not observe which senders have returned. On
+   shutdown, an unexplained source error can be witnessed by an outstanding
+   sender's payload or control flush. Watching a job disables this inference;
+   a fatal teardown can still cancel a sibling before its worker returns. *)
+DrainForTrace ==
+  LET hidden == ActiveSourceJobs \ ObservedSourceJobs
+      senders == {e \in hidden : srcFileState[e] # "unseen"}
+      needsError == ~srcCollectedErr /\ \E i \in 1..Len(Trace) :
+                      Trace[i].op = "SourceOutcome" /\ ~Trace[i].ok
+  IN IF ~doneRecv THEN ObservedSourceJobs = {} /\ ReceiveThroughDone
+     ELSE IF needsError /\ senders # {} THEN SourceJobResult(CHOOSE e \in senders : TRUE, FALSE)
+     ELSE IF hidden # {} THEN SourceJobResult(CHOOSE e \in hidden : TRUE, TRUE)
+     ELSE SourceCloseAfterDrain
+
 (* Ready, a manifest, or a child's own preparation proves earlier secured
    publication up the path. A skipped descendant can instead have woken on
    an ancestor's rejection, even before that ancestor flushed its reply. *)
@@ -183,12 +269,7 @@ StepEvent(ev) ==
          IF ~limitsRecv THEN
            SourceRecvLimits /\ UNCHANGED pc
          ELSE IF ReleasableCredits # {} THEN
-           LET x == CHOOSE d \in ReleasableCredits : TRUE IN
-           IF dstDirReply[x] = "skipped" /\ ~srcDirSkippedSeen[x]
-           THEN SourceRecvSkipped(x) /\ UNCHANGED pc
-           ELSE IF ~srcDirReleaseRecv[x]
-           THEN SourceRecvRelease(x) /\ UNCHANGED pc
-           ELSE SourceReleaseCredit(x) /\ UNCHANGED pc
+           ReturnTraceCredit /\ UNCHANGED pc
          ELSE IF srcDirState[ev.dir] = "unseen" THEN
            SourceBeginDir(ev.dir, ev.class) /\ UNCHANGED pc
          ELSE
@@ -221,27 +302,54 @@ StepEvent(ev) ==
 
     [] ev.op = "DestRecvEnd" ->
          IF srcDirState[ev.dir] = "scanning" THEN
-           IF dstDirReply[ev.dir] = "skipped" /\ ~srcDirSkippedSeen[ev.dir]
-              /\ ~HasFutureChildBegin(ev.dir, pc)
-           THEN SourceRecvSkipped(ev.dir) /\ UNCHANGED pc
-           ELSE SourceEndDirCount(ev.dir, ev.count) /\ UNCHANGED pc
+           SendEndForTrace(ev) /\ UNCHANGED pc
          ELSE
            /\ DestRecvEnd(ev.dir)
            /\ dstDirExpected'[ev.dir] = ev.count
            /\ pc' = pc + 1
 
-    [] ev.op = "SourceSendFile" ->
+    [] ev.op = "SourceJobAdmit" ->
          LET p == FileParent[ev.file] IN
-         IF ~limitsRecv THEN
-           SourceRecvLimits /\ UNCHANGED pc
-         ELSE IF p # "NONE" /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
-           SourceRecvReady(p) /\ UNCHANGED pc
-         ELSE
-           SourceSendFile(ev.file) /\ pc' = pc + 1
+         /\ ev.file \in ObservedSourceJobs
+         /\ IF ~limitsRecv THEN SourceRecvLimits /\ UNCHANGED pc
+            ELSE IF p # "NONE" /\ srcDirState[p] = "unseen" THEN
+              IF ReleasableCredits # {} THEN ReturnTraceCredit /\ UNCHANGED pc
+              ELSE BeginJobAncestor(p) /\ UNCHANGED pc
+            ELSE SourceJobAdmit(ev.file) /\ pc' = pc + 1
+
+    [] ev.op = "SourceSendFile" ->
+         /\ ev.file \notin HeadersThrough(pc)
+         /\ IF srcFileState[ev.file] = "sent_file" THEN UNCHANGED vars /\ pc' = pc + 1
+            ELSE SendPayloadForTrace(ev.file)
+                 /\ pc' = IF srcFileState'[ev.file] = "sent_file" THEN pc + 1 ELSE pc
+
+    [] ev.op = "SourceJobResult" ->
+         LET p == FileParent[ev.file]
+             control == ControlFileOutcomes(ev.file)
+         IN
+         /\ ev.file \in ObservedSourceJobs /\ srcJobs[ev.file] = "active"
+         /\ IF srcFileState[ev.file] = "unseen" /\ ev.file \in HeadersThrough(Len(Trace)) THEN
+              SendPayloadForTrace(ev.file) /\ UNCHANGED pc
+            ELSE IF srcFileState[ev.file] = "unseen" /\ control # {} THEN
+              SendControlFileForTrace(ev.file, CHOOSE o \in control : TRUE) /\ UNCHANGED pc
+            ELSE IF ev.ok /\ srcFileState[ev.file] = "unseen" /\ p # "NONE"
+                       /\ dstDirReply[p] = "skipped" /\ ~srcDirSkippedSeen[p] THEN
+              SourceRecvSkipped(p) /\ UNCHANGED pc
+            ELSE IF ~ev.ok /\ srcFileState[ev.file] = "unseen" /\ p # "NONE"
+                       /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
+              SourceRecvReady(p) /\ UNCHANGED pc
+            ELSE IF ~ev.ok /\ InFlightSeals # {} THEN SendFirstSeal /\ UNCHANGED pc
+            ELSE SourceJobResult(ev.file, ev.ok) /\ pc' = pc + 1
+
+    [] ev.op = "SourceRecvDone" ->
+         /\ doneSent /\ ~doneRecv
+         /\ ReceiveThroughDone
+         /\ pc' = IF doneRecv' THEN pc + 1 ELSE pc
 
     [] ev.op = "DestRecvFilePayload" ->
          /\ ~dstFatal /\ ~doneSent
          /\ srcFileState[ev.file] = "sent_file" /\ dstFileOutcome[ev.file] = "none"
+         /\ ev.file \in HeadersThrough(pc)
          /\ ev.file \notin PayloadsThrough(pc)
          /\ UNCHANGED vars /\ pc' = pc + 1
 
@@ -252,17 +360,14 @@ StepEvent(ev) ==
     [] ev.op = "DestProcessLeaf" ->
          LET p == FileParent[ev.file] IN
          IF FileKind[ev.file] = "file" /\ ev.outcome \in {"ok", "recoverable_err"} THEN
-           DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
+           ev.file \in HeadersThrough(pc) /\ DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
          ELSE IF ~limitsRecv THEN
            SourceRecvLimits /\ UNCHANGED pc
-         ELSE IF ev.outcome = "unchanged"
-                 /\ p # "NONE" /\ dstDirReply[p] = "ready" /\ ~srcDirReadySeen[p] THEN
-           SourceRecvReady(p) /\ UNCHANGED pc
          ELSE IF srcFileState[ev.file] = "unseen" THEN
            /\ CASE FileKind[ev.file] = "symlink" /\ ev.outcome \in {"symlink_ok", "recoverable_err"} ->
                        SourceSendSymlink(ev.file)
-                [] ev.outcome = "skipped"    -> SourceSendFileSkipped(ev.file)
-                [] ev.outcome = "unchanged"  -> SourceSendFileUnchanged(ev.file)
+                [] ev.outcome \in {"skipped", "unchanged"} ->
+                       SendControlFileForTrace(ev.file, ev.outcome)
                 [] OTHER                     -> FALSE
            /\ UNCHANGED pc
          ELSE IF FileKind[ev.file] = "symlink" /\ p # "NONE" /\ dstDirState[p] = "preparing" THEN
@@ -271,6 +376,7 @@ StepEvent(ev) ==
            DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
 
     [] ev.op = "DestShortData" ->
+         /\ ev.file \in HeadersThrough(pc)
          /\ ev.file \notin PayloadsThrough(pc)
          /\ DestShortDataFault(ev.file) /\ pc' = pc + 1
 
@@ -293,6 +399,8 @@ StepEvent(ev) ==
     [] ev.op = "DestRecvDiscoveryComplete" ->
          IF ~DryRun /\ ~limitsRecv THEN
            SourceRecvLimits /\ UNCHANGED pc
+         ELSE IF ~DryRun /\ RootDir = "NONE" /\ UnobservedAdmissions({e \in Files : FileKind[e] = "file"}) # {} THEN
+           SourceJobAdmit(CHOOSE e \in UnobservedAdmissions({f \in Files : FileKind[f] = "file"}) : TRUE) /\ UNCHANGED pc
          ELSE IF ~discoverySent THEN
            SourceSendDiscoveryComplete /\ UNCHANGED pc
          ELSE
@@ -316,25 +424,19 @@ StepEvent(ev) ==
          ELSE FALSE
 
     [] ev.op = "ControlSrcEOF" ->
-         IF doneSent THEN
+         IF ctrlSrcClosed THEN
            UNCHANGED vars /\ pc' = pc + 1
-         ELSE IF ~srcFatal THEN
+         ELSE IF doneSent THEN
+           /\ DrainForTrace
+           /\ pc' = IF ctrlSrcClosed' THEN pc + 1 ELSE pc
+         ELSE
            /\ \/ SourceObserveControlEOF
               \/ SourceFatalAbort
            /\ pc' = pc + 1
-         ELSE
-           UNCHANGED vars /\ pc' = pc + 1
 
     [] ev.op = "SourceOutcome" ->
-         IF doneSent /\ ~doneRecv /\ ~srcFatal THEN
-           IF PendingReady # {} THEN
-             SourceRecvReady(CHOOSE d \in PendingReady : TRUE) /\ UNCHANGED pc
-           ELSE IF PendingSkipped # {} THEN
-             SourceRecvSkipped(CHOOSE d \in PendingSkipped : TRUE) /\ UNCHANGED pc
-           ELSE IF PendingRelease # {} THEN
-             SourceRecvRelease(CHOOSE d \in PendingRelease : TRUE) /\ UNCHANGED pc
-           ELSE
-             SourceRecvDone /\ UNCHANGED pc
+         IF doneSent /\ ~ctrlSrcClosed THEN
+           DrainForTrace /\ UNCHANGED pc
          ELSE IF ctrlDstClosed /\ ~doneSent /\ ~srcFatal THEN
            SourceObserveControlEOF /\ UNCHANGED pc
          ELSE IF ~ev.ok /\ ~srcFatal /\ ~srcCollectedErr /\ ~doneRecv THEN

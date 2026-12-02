@@ -305,7 +305,12 @@ fn assert_teardown_trace_order(events: &[&str]) {
     }
 }
 
-struct TurmoilTraceStream(turmoil::net::TcpStream);
+enum DestinationWireTap {
+    Control(tla_trace::TransferTraceRecorder),
+    Data(tla_trace::TransferTraceRecorder),
+}
+
+struct TurmoilTraceStream(turmoil::net::TcpStream, Option<DestinationWireTap>);
 
 impl tokio::io::AsyncRead for TurmoilTraceStream {
     fn poll_read(
@@ -347,15 +352,37 @@ impl remote::transport::TransportStream for TurmoilTraceStream {
     }
 
     fn into_split(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
-        let (read_half, write_half) = tokio::io::split(*self);
-        (
-            Box::new(read_half) as BoxedRead,
-            Box::new(write_half) as BoxedWrite,
-        )
+        let (read, write) = tokio::io::split(self.0);
+        match self.1 {
+            Some(DestinationWireTap::Control(rec)) => {
+                rec.tap_destination_control(Box::new(read), Box::new(write), false)
+            }
+            Some(DestinationWireTap::Data(rec)) => {
+                (rec.tap_destination_data(Box::new(read)), Box::new(write))
+            }
+            None => (Box::new(read), Box::new(write)),
+        }
     }
 }
 
-struct TurmoilTraceTransport;
+pub(super) struct TurmoilTraceTransport(pub(super) Option<tla_trace::TransferTraceRecorder>);
+
+/// A listener on the simulated source host used by the transfer trace workloads.
+pub(super) struct TurmoilTraceListener(turmoil::net::TcpListener);
+
+impl TurmoilTraceListener {
+    pub(super) async fn bind_source() -> std::io::Result<(Self, std::net::SocketAddr)> {
+        let listener = turmoil::net::TcpListener::bind(("0.0.0.0", 0)).await?;
+        let addr =
+            std::net::SocketAddr::new(turmoil::lookup("source"), listener.local_addr()?.port());
+        Ok((Self(listener), addr))
+    }
+
+    pub(super) async fn accept_stream(&self) -> std::io::Result<turmoil::net::TcpStream> {
+        let (stream, _) = self.0.accept().await?;
+        Ok(stream)
+    }
+}
 
 impl remote::transport::Transport for TurmoilTraceTransport {
     fn bind_control<'a>(
@@ -385,7 +412,7 @@ impl remote::transport::Transport for TurmoilTraceTransport {
         Box::pin(async move {
             let stream = turmoil::net::TcpStream::connect(addr).await?;
             Ok(remote::transport::BoxedTransportStream::new(
-                TurmoilTraceStream(stream),
+                TurmoilTraceStream(stream, self.0.clone().map(DestinationWireTap::Control)),
             ))
         })
     }
@@ -410,7 +437,7 @@ impl remote::transport::Transport for TurmoilTraceTransport {
         Box::pin(async move {
             let stream = turmoil::net::TcpStream::connect(addr).await?;
             Ok(remote::transport::BoxedTransportStream::new(
-                TurmoilTraceStream(stream),
+                TurmoilTraceStream(stream, self.0.clone().map(DestinationWireTap::Data)),
             ))
         })
     }
@@ -442,11 +469,8 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
     let tla_for_source = tla_rec.clone();
     let b_waiting_for_source = Arc::clone(&b_waiting);
     sim.client("source", async move {
-        let control = turmoil::net::TcpListener::bind(("0.0.0.0", 0)).await?;
-        let data = turmoil::net::TcpListener::bind(("0.0.0.0", 0)).await?;
-        let host_ip = turmoil::lookup("source");
-        let control_addr = std::net::SocketAddr::new(host_ip, control.local_addr()?.port());
-        let data_addr = std::net::SocketAddr::new(host_ip, data.local_addr()?.port());
+        let (control, control_addr) = TurmoilTraceListener::bind_source().await?;
+        let (data, data_addr) = TurmoilTraceListener::bind_source().await?;
         addrs_tx
             .send((control_addr, data_addr))
             .map_err(|_| anyhow::anyhow!("destination dropped address channel"))?;
@@ -529,7 +553,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         let dst_for_ctrl = dst_for_source.clone();
         let tla_for_ctrl = tla_for_source.clone();
         let control_relay = async move {
-            let (stream, _) = control.accept().await?;
+            let stream = control.accept_stream().await?;
             let (read, mut write) = tokio::io::split(stream);
             let mut destination = RecvStream::new(read);
             let mut to_source = SendStream::new(relay_write);
@@ -610,7 +634,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         let dst_for_data = dst_for_source.clone();
         let tla_for_data = tla_for_source;
         let data_relay = async move {
-            let (mut stream, _) = data.accept().await?;
+            let mut stream = data.accept_stream().await?;
             let mut from_source = RecvStream::new(relay_data);
             let header = from_source
                 .recv_object::<File>()
@@ -698,7 +722,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                 None,
                 &cleanup,
                 &peer_connected,
-                Arc::new(TurmoilTraceTransport),
+                Arc::new(TurmoilTraceTransport(None)),
             )),
         ))
         .await

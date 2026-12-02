@@ -2247,76 +2247,11 @@ impl TransportStream for TransferTapStream {
     fn into_split(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
         let (read_half, write_half) = tokio::io::split(self.inner);
         match self.kind {
-            TransferStreamKind::Control { dry_run } => {
-                let mut src_decoder = tla_trace::FrameDecoder::default();
-                let read_rec = self.recorder.clone();
-                let eof_rec = self.recorder.clone();
-                let tapped_read = tla_trace::TapStream::new(
-                    read_half,
-                    Some(Box::new(move |bytes: &[u8]| {
-                        src_decoder.push(bytes);
-                        loop {
-                            match src_decoder.next_object::<remote::protocol::SourceMessage>() {
-                                Ok(Some(msg)) => read_rec.record_source_message(&msg),
-                                Ok(None) => break,
-                                Err(err) => {
-                                    panic!("control source wire tap decode failed: {err:#}")
-                                }
-                            }
-                        }
-                    })),
-                    Some(Box::new(move |_is_err: bool| {
-                        eof_rec.record_control_src_eof();
-                    })),
-                    None,
-                    None,
-                    tla_trace::ShutdownTrigger::PollShutdownOnly,
-                );
-                let mut dst_decoder = tla_trace::FrameDecoder::default();
-                let mut limits_seen = dry_run;
-                let write_rec = self.recorder.clone();
-                let close_rec = self.recorder;
-                let tapped_write = tla_trace::TapStream::new(
-                    write_half,
-                    None,
-                    None,
-                    Some(Box::new(move |bytes: &[u8]| {
-                        dst_decoder.push(bytes);
-                        loop {
-                            if !limits_seen {
-                                match dst_decoder.next_object::<remote::protocol::DirectoryLimits>()
-                                {
-                                    Ok(Some(limits)) => {
-                                        limits_seen = true;
-                                        write_rec.record_limits(&limits);
-                                        continue;
-                                    }
-                                    Ok(None) => break,
-                                    Err(err) => {
-                                        panic!("control limits wire tap decode failed: {err:#}")
-                                    }
-                                }
-                            }
-                            match dst_decoder.next_object::<remote::protocol::DestinationMessage>()
-                            {
-                                Ok(Some(msg)) => write_rec.record_destination_message(&msg),
-                                Ok(None) => break,
-                                Err(err) => {
-                                    panic!("control destination wire tap decode failed: {err:#}")
-                                }
-                            }
-                        }
-                    })),
-                    Some(Box::new(move || {
-                        close_rec.record_control_dst_eof();
-                    })),
-                    tla_trace::ShutdownTrigger::PollShutdownOrDrop,
-                );
-                (
-                    Box::new(tapped_read) as BoxedRead,
-                    Box::new(tapped_write) as BoxedWrite,
-                )
-            }
+            TransferStreamKind::Control { dry_run } => self.recorder.tap_destination_control(
+                Box::new(read_half),
+                Box::new(write_half),
+                dry_run,
+            ),
             TransferStreamKind::Data { truncate } => {
                 let base_read: BoxedRead = match truncate {
                     Some((remaining_before_eof, trace)) => Box::new(TruncatingDataRead {
@@ -2327,31 +2262,9 @@ impl TransportStream for TransferTapStream {
                     }),
                     None => Box::new(read_half),
                 };
-                let decoder = Arc::new(Mutex::new(tla_trace::DataStreamDecoder::default()));
-                let dec_read = Arc::clone(&decoder);
-                let dec_eof = Arc::clone(&decoder);
-                let read_rec = self.recorder.clone();
-                let eof_rec = self.recorder;
-                let tapped_read = tla_trace::TapStream::new(
-                    base_read,
-                    Some(Box::new(move |bytes: &[u8]| {
-                        let events = dec_read.lock().unwrap().push(bytes);
-                        for ev in events {
-                            read_rec.record_data_event(ev);
-                        }
-                    })),
-                    Some(Box::new(move |_is_err: bool| {
-                        if let Some(ev) = dec_eof.lock().unwrap().on_eof() {
-                            eof_rec.record_data_event(ev);
-                        }
-                    })),
-                    None,
-                    None,
-                    tla_trace::ShutdownTrigger::PollShutdownOnly,
-                );
                 (
-                    Box::new(tapped_read) as BoxedRead,
-                    Box::new(write_half) as BoxedWrite,
+                    self.recorder.tap_destination_data(base_read),
+                    Box::new(write_half),
                 )
             }
         }

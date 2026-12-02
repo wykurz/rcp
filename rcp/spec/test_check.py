@@ -136,6 +136,65 @@ def delayed_file_trace(outcome: str) -> dict:
     }
 
 
+def source_job_trace(*, ok: bool, observed: bool = True) -> dict:
+    config = {
+        "files": ["f"],
+        "file_parent": {"f": "NONE"},
+        "file_kind": {"f": "file"},
+        "normal_limit": 2,
+        "reserve_limit": 1,
+    }
+    events = [{"op": "DestSendLimits"}]
+    if observed:
+        config["observed_source_jobs"] = ["f"]
+        events.append({"op": "SourceJobAdmit", "file": "f"})
+    events.extend([
+        {"op": "SourceSendFile", "file": "f"},
+        {"op": "DestRecvFilePayload", "file": "f"},
+        {"op": "DestRecvDiscoveryComplete", "has_root": True},
+        {"op": "DestSendDone"},
+    ])
+    if observed:
+        events.extend([
+            {"op": "SourceRecvDone"},
+            {"op": "SourceJobResult", "file": "f", "ok": ok},
+        ])
+    events.extend([{"op": "SourceOutcome", "ok": ok}, {"op": "DestOutcome", "ok": True}])
+    return {"spec": "RemoteTransfer", "config": config, "events": events}
+
+
+def two_source_jobs_trace() -> dict:
+    return {
+        "spec": "RemoteTransfer",
+        "config": {
+            "dirs": ["root"], "root_dir": "root", "files": ["a", "b"],
+            "file_parent": {"a": "root", "b": "root"},
+            "file_kind": {"a": "file", "b": "file"},
+            "normal_limit": 2, "reserve_limit": 1, "observed_source_jobs": ["a", "b"],
+        },
+        "events": [
+            {"op": "DestSendLimits"},
+            {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+            {"op": "DestSendReady", "dir": "root"},
+            {"op": "SourceJobAdmit", "file": "a"},
+            {"op": "SourceJobAdmit", "file": "b"},
+            {"op": "SourceSendFile", "file": "a"},
+            {"op": "SourceSendFile", "file": "b"},
+            {"op": "DestRecvEnd", "dir": "root", "count": 2},
+            {"op": "DestRecvDiscoveryComplete", "has_root": True},
+            {"op": "DestRecvFilePayload", "file": "a"},
+            {"op": "DestRecvFilePayload", "file": "b"},
+            {"op": "DestSendRelease", "dir": "root"},
+            {"op": "DestSendDone"},
+            {"op": "SourceRecvDone"},
+            {"op": "SourceJobResult", "file": "a", "ok": True},
+            {"op": "SourceJobResult", "file": "b", "ok": True},
+            {"op": "SourceOutcome", "ok": True},
+            {"op": "DestOutcome", "ok": True},
+        ],
+    }
+
+
 def reserved_siblings_trace() -> dict:
     parent = {"d": "root", "a": "d", "b": "a", "c": "a"}
     events = [{"op": "DestSendLimits"}]
@@ -340,6 +399,178 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
 
     def test_accepts_happy_transfer_with_reserve_lane_and_manifest(self) -> None:
         self.assertAccepted(happy_transfer_trace())
+
+    def test_wire_allows_receiver_success_with_late_sender_error(self) -> None:
+        self.assertAccepted(source_job_trace(ok=False, observed=False))
+
+    def test_source_drains_after_done_and_keeps_the_worker_result(self) -> None:
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                trace = source_job_trace(ok=ok)
+                self.assertAccepted(trace)
+                next(ev for ev in trace["events"] if ev["op"] == "SourceOutcome")["ok"] = not ok
+                self.assertRejected(trace)
+
+    def test_observed_file_cannot_close_control_or_report_success_while_pending(self) -> None:
+        trace = source_job_trace(ok=True)
+        events = trace["events"]
+        result = {"op": "SourceJobResult", "file": "f", "ok": True}
+        eof = {"op": "ControlSrcEOF"}
+        events.insert(events.index(result) + 1, eof)
+        self.assertAccepted(trace)
+        events.remove(eof)
+        events.insert(events.index(result), eof)
+        self.assertRejected(trace)
+        events.remove(eof)
+        events.remove(result)
+        events.append(result)
+        self.assertRejected(trace)
+
+    def test_missing_source_observations_cannot_be_inferred_for_a_watched_job(self) -> None:
+        for missing in ("SourceJobAdmit", "SourceRecvDone", "SourceJobResult"):
+            with self.subTest(missing=missing):
+                trace = source_job_trace(ok=True)
+                trace["events"] = [ev for ev in trace["events"] if ev["op"] != missing]
+                self.assertRejected(trace)
+
+    def test_second_outstanding_job_still_blocks_source_success(self) -> None:
+        trace = two_source_jobs_trace()
+        self.assertAccepted(trace)
+        # A second result for a cannot discharge b.
+        trace["events"][-3]["file"] = "a"
+        self.assertRejected(trace)
+
+    def test_fatal_job_can_cancel_its_admitted_sibling(self) -> None:
+        trace = two_source_jobs_trace()
+        events = trace["events"]
+        events.remove({"op": "SourceJobResult", "file": "b", "ok": True})
+        for event in events:
+            if event["op"] in ("SourceJobResult", "SourceOutcome"):
+                event["ok"] = False
+        self.assertAccepted(trace)
+        events.remove({"op": "SourceJobResult", "file": "a", "ok": False})
+        self.assertRejected(trace)
+
+    def test_root_job_can_fail_before_sending_a_file_header(self) -> None:
+        trace = source_job_trace(ok=False)
+        trace["events"] = [
+            {"op": "DestSendLimits"},
+            {"op": "SourceJobAdmit", "file": "f"},
+            {"op": "SourceJobResult", "file": "f", "ok": False},
+            {"op": "ControlSrcEOF"},
+            {"op": "SourceOutcome", "ok": False},
+            {"op": "DestOutcome", "ok": False},
+        ]
+        self.assertAccepted(trace)
+        # Discovery can already be on the control stream when the local worker fails.
+        trace["events"].insert(3, {"op": "DestRecvDiscoveryComplete", "has_root": True})
+        self.assertAccepted(trace)
+
+    def test_an_unrelated_source_abort_can_cancel_a_watched_job_before_done(self) -> None:
+        trace = source_job_trace(ok=False)
+        trace["events"] = [
+            {"op": "DestSendLimits"},
+            {"op": "SourceJobAdmit", "file": "f"},
+            {"op": "SourceOutcome", "ok": False},
+            {"op": "DestOutcome", "ok": False},
+        ]
+        self.assertAccepted(trace)
+
+    def test_queued_unchanged_file_can_fail_its_control_flush_after_done(self) -> None:
+        trace = delayed_file_trace("unchanged")
+        trace["config"].update(allow_manifests=True, observed_source_jobs=["f"])
+        events = trace["events"]
+        ready = events.index({"op": "DestSendReady", "dir": "root"})
+        events[ready:ready] = [
+            {"op": "SourceJobAdmit", "file": "f"},
+            {"op": "DestSendManifestChunk", "dir": "root"},
+        ]
+        events.remove({"op": "SourceSendFile", "file": "f"})
+        source = events.index({"op": "SourceOutcome", "ok": True})
+        events[source:source + 1] = [
+            {"op": "SourceRecvDone"},
+            {"op": "SourceJobResult", "file": "f", "ok": False},
+            {"op": "SourceOutcome", "ok": False},
+        ]
+        events[-1]["ok"] = True
+        self.assertAccepted(trace)
+        del trace["config"]["observed_source_jobs"]
+        trace["events"] = [e for e in events if e["op"] not in (
+            "SourceJobAdmit", "SourceRecvDone", "SourceJobResult"
+        )]
+        self.assertAccepted(trace)
+
+    def test_submission_waiting_for_capacity_can_finish_after_directory_rejection(self) -> None:
+        trace = two_source_jobs_trace()
+        trace["events"] = [
+            {"op": "DestSendLimits"},
+            {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+            {"op": "SourceJobAdmit", "file": "a"},
+            {"op": "DestSendSkipped", "dir": "root"},
+            {"op": "SourceJobResult", "file": "a", "ok": True},
+            {"op": "SourceJobAdmit", "file": "b"},
+            {"op": "SourceJobResult", "file": "b", "ok": True},
+            {"op": "DestRecvEnd", "dir": "root", "count": 2},
+            {"op": "DestSendRelease", "dir": "root"},
+            {"op": "DestRecvDiscoveryComplete", "has_root": True},
+            {"op": "DestSendDone"},
+            {"op": "SourceRecvDone"},
+            {"op": "SourceOutcome", "ok": True},
+            {"op": "DestOutcome", "ok": True},
+        ]
+        self.assertAccepted(trace)
+
+    def test_admitted_file_can_send_a_skip_only_after_its_parent_is_ready(self) -> None:
+        trace = delayed_file_trace("skipped")
+        trace["config"]["observed_source_jobs"] = ["f"]
+        events = trace["events"]
+        events[2:4] = [
+            {"op": "SourceJobAdmit", "file": "f"},
+            {"op": "DestSendReady", "dir": "root"},
+        ]
+        leaf = {"op": "DestProcessLeaf", "file": "f", "outcome": "skipped"}
+        events.insert(events.index(leaf) + 1, {"op": "SourceJobResult", "file": "f", "ok": True})
+        events[-2:] = [
+            {"op": "SourceRecvDone"},
+            {"op": "SourceOutcome", "ok": False},
+            {"op": "DestOutcome", "ok": True},
+        ]
+        self.assertAccepted(trace)
+        ready = {"op": "DestSendReady", "dir": "root"}
+        events.remove(ready)
+        events.insert(events.index(leaf) + 1, ready)
+        self.assertRejected(trace)
+
+    def test_source_result_may_precede_the_destination_reading_its_header(self) -> None:
+        trace = source_job_trace(ok=True)
+        events = trace["events"]
+        result = {"op": "SourceJobResult", "file": "f", "ok": True}
+        events.remove(result)
+        events.insert(events.index({"op": "SourceSendFile", "file": "f"}), result)
+        self.assertAccepted(trace)
+
+    def test_done_observation_requires_a_sent_done(self) -> None:
+        trace = source_job_trace(ok=True)
+        events = trace["events"]
+        events.remove({"op": "SourceRecvDone"})
+        events.insert(events.index({"op": "DestSendDone"}), {"op": "SourceRecvDone"})
+        self.assertRejected(trace)
+
+    def test_wire_cannot_invent_a_late_file_failure_without_a_payload_job(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "config": {"dry_run": True, "normal_limit": 2, "reserve_limit": 1},
+            "events": [
+                {"op": "DestRecvDryRunReady"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": False},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+        next(ev for ev in trace["events"] if ev["op"] == "SourceOutcome")["ok"] = False
+        self.assertRejected(trace)
 
     def test_secured_parent_allows_child_manifest_before_parent_ready(self) -> None:
         trace = happy_transfer_trace()
@@ -944,29 +1175,6 @@ class TestDirectoryTrackerTrace(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Invariant TrackerSnapshotMatches is violated", detail)
 
-    def test_exhaustive_transfer_reaches_an_abandoned_child_with_parent_outstanding(self) -> None:
-        # An invariant alone can pass if the fault action becomes unreachable.
-        # Check the model produces this distinct witness on its own transitions.
-        source = tla_check.SPEC_ROOT / "remote-transfer"
-        with tempfile.TemporaryDirectory(prefix="rcp-tla-witness-") as tmp:
-            work = Path(tmp)
-            for module in source.glob("*.tla"):
-                shutil.copyfile(module, work / module.name)
-            (work / "ClaimWitness.tla").write_text(
-                "---- MODULE ClaimWitness ----\nEXTENDS RemoteTransferMC\n"
-                "NoLostClaim == ~(\\E d \\in Dirs : d # RootDir /\\ dstDirState[d] = \"abandoned\"\n"
-                "  /\\ dstFatal /\\ ~dstDirSettledParent[d] /\\ ~dstLifeReleased[d]\n"
-                "  /\\ dstDirCompleted[Parent[d]] = 0)\n====\n",
-                encoding="utf-8",
-            )
-            (work / "Witness.cfg").write_text(
-                (source / "RootRejectMC.cfg").read_text() + "\nINVARIANT NoLostClaim\n",
-                encoding="utf-8",
-            )
-            rc, output = tla_check.run_tlc(self.tlc_cmd, work, "Witness.cfg", "ClaimWitness", "1")
-        self.assertNotEqual(rc, 0)
-        self.assertIn("Invariant NoLostClaim is violated", output)
-
     def test_child_cannot_secure_before_parent_publication(self) -> None:
         trace = tracker_trace()
         events = trace["events"]
@@ -1014,7 +1222,70 @@ class TestDirectoryTrackerTrace(unittest.TestCase):
         self.assertIn("Deadlock reached", detail)
 
 
+class TestTransferReachability(unittest.TestCase):
+    def assertReachable(self, config: str, predicate: str) -> None:
+        # An invariant can pass vacuously. Ask the exhaustive model for an actual witness.
+        source = tla_check.SPEC_ROOT / "remote-transfer"
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-witness-") as tmp:
+            work = Path(tmp)
+            for module in source.glob("*.tla"):
+                shutil.copyfile(module, work / module.name)
+            (work / "Witness.tla").write_text(
+                "---- MODULE Witness ----\nEXTENDS RemoteTransferMC\n"
+                f"Unreachable == ~({predicate})\n====\n",
+                encoding="utf-8",
+            )
+            (work / "Witness.cfg").write_text(
+                (source / config).read_text() + "\nINVARIANT Unreachable\n", encoding="utf-8"
+            )
+            rc, output = tla_check.run_tlc(find_tlc_cmd(), work, "Witness.cfg", "Witness", "1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Invariant Unreachable is violated", output)
+
+    def test_abandoned_child_with_parent_outstanding(self) -> None:
+        self.assertReachable("RootRejectMC.cfg", r'''
+            \E d \in Dirs : d # RootDir /\ dstDirState[d] = "abandoned"
+              /\ dstFatal /\ ~dstDirSettledParent[d] /\ ~dstLifeReleased[d]
+              /\ dstDirCompleted[Parent[d]] = 0''')
+
+    def test_done_received_with_two_source_jobs_outstanding(self) -> None:
+        self.assertReachable("SourceJobsMC.cfg", r'''
+            doneRecv /\ ~ctrlSrcClosed /\ Cardinality(ActiveSourceJobs) = 2''')
+
+    def test_late_failure_cancels_a_sibling_and_preserves_receiver_success(self) -> None:
+        self.assertReachable("SourceJobsMC.cfg", r'''
+            doneRecv /\ dstOutcome = "ok" /\ srcOutcome = "err"
+              /\ (\E e \in Files : srcJobs[e] = "failed")
+              /\ (\E e \in Files : srcJobs[e] = "cancelled")''')
+
+
 class TestCheckCliHelpers(unittest.TestCase):
+    def test_named_drain_workload_requires_both_results_after_done(self) -> None:
+        trace = two_source_jobs_trace()
+        name = "source_job_drains_after_done"
+        trace["scenario"] = name
+        events = trace["events"]
+        result = {"op": "SourceJobResult", "file": "a", "ok": True}
+        events.remove(result)
+        events.insert(events.index({"op": "SourceRecvDone"}), result)
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-drain-coverage-") as tmp:
+            path = Path(tmp) / "trace.json"
+            path.write_text(json.dumps(trace))
+            _, ok, _, detail = tla_check.validate_one_trace(
+                [], path, required_scenarios={f"RemoteTransfer:{name}"}
+            )
+        self.assertFalse(ok)
+        self.assertIn("expected (2, 0, 0), got (1, 0, 0)", detail)
+
+    def test_watched_source_jobs_must_name_distinct_regular_files(self) -> None:
+        trace = source_job_trace(ok=True)
+        with tempfile.TemporaryDirectory(prefix="rcp-tla-drain-config-") as tmp:
+            for invalid in (["unknown"], ["f", "f"], "f"):
+                with self.subTest(config=invalid):
+                    trace["config"]["observed_source_jobs"] = invalid
+                    with self.assertRaisesRegex(ValueError, "distinct regular files"):
+                        tla_check.generate_transfer_trace_module(Path(tmp), trace)
+
     def test_replay_checks_the_safety_invariants_in_every_exhaustive_config(self) -> None:
         configs = {tla_check.SPEC_ROOT / subdir / cfg for subdir, _, cfg in tla_check.MODEL_CONFIGS}
         self.assertEqual(configs, set(tla_check.SPEC_ROOT.glob("remote-*/*.cfg")))
