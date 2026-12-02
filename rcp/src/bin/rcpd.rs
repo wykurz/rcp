@@ -93,6 +93,15 @@ struct Args {
     )]
     sparse: common::copy_data::SparseMode,
 
+    /// Minimum logical file size eligible for --sparse=auto hole probing
+    #[arg(
+        long,
+        default_value_t,
+        value_name = "SIZE",
+        help_heading = "Copy options"
+    )]
+    sparse_min_size: common::copy_data::SparseMinSize,
+
     /// Block size scanned for all-zero runs under --sparse=always
     #[arg(
         long,
@@ -382,7 +391,7 @@ impl Args {
             reflink: Default::default(),
             sparse: self
                 .sparse
-                .with_zero_block_size(self.sparse_zero_block_size),
+                .resolve(self.sparse_min_size, self.sparse_zero_block_size),
             local_copy_handoff: Default::default(),
             local_copy_buffer_retention_limit: Default::default(),
             dereference: self.dereference,
@@ -853,10 +862,23 @@ mod tests {
     }
 
     #[test]
-    fn daemon_resolves_sparse_policy_and_zero_block_size() {
+    fn daemon_resolves_sparse_policy_and_tuning_sizes() {
         for (extra, expected) in [
-            (vec![], common::copy_data::SparsePolicy::Auto),
-            (vec!["--sparse=auto"], common::copy_data::SparsePolicy::Auto),
+            (vec![], common::copy_data::SparsePolicy::default()),
+            (
+                vec!["--sparse=auto"],
+                common::copy_data::SparsePolicy::default(),
+            ),
+            (
+                vec!["--sparse=auto", "--sparse-min-size=0"],
+                common::copy_data::SparsePolicy::Auto(common::copy_data::SparseMinSize::new(0)),
+            ),
+            (
+                vec!["--sparse=auto", "--sparse-min-size=1MiB"],
+                common::copy_data::SparsePolicy::Auto(common::copy_data::SparseMinSize::new(
+                    1024 * 1024,
+                )),
+            ),
             (
                 vec!["--sparse=never"],
                 common::copy_data::SparsePolicy::Never,
@@ -899,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_rejects_invalid_sparse_zero_block_sizes() {
+    fn daemon_rejects_invalid_sparse_tuning_sizes() {
         let too_large = (usize::MAX as u128 + 1).to_string();
         for value in ["0", "-1", "nonsense", too_large.as_str()] {
             let error = Args::try_parse_from([
@@ -910,6 +932,16 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             assert!(error.to_string().contains("--sparse-zero-block-size"));
+        }
+        for value in ["-1", "nonsense", "1 mile"] {
+            let error = Args::try_parse_from([
+                "rcpd",
+                "--role=source",
+                &format!("--sparse-min-size={value}"),
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("--sparse-min-size"));
         }
     }
 }

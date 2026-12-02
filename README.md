@@ -355,11 +355,11 @@ operation is unsupported, it falls back automatically to the userspace read/writ
 
 `--reflink=never` bypasses `copy_file_range` and goes directly to that userspace path. This is
 useful for benchmarks that must exclude all `copy_file_range` acceleration, including non-reflink
-kernel copies and NFS offload. By default (`--sparse=auto`, and always in `rlink --update`), the
-fallback preserves sparse regions by walking `SEEK_DATA`/`SEEK_HOLE` when the filesystem supports
-them, and otherwise performs a dense read/write copy. Thus `--reflink=never` still may produce a
-sparse destination: `--reflink` controls the data path, not physical disk usage, and reported bytes
-are logical file bytes rather than allocated disk bytes.
+kernel copies and NFS offload. By default (`--sparse=auto`, for both `rcp` and `rlink --update`),
+the fallback preserves sparse regions by walking `SEEK_DATA`/`SEEK_HOLE` when the filesystem
+supports them, and otherwise performs a dense read/write copy. Thus `--reflink=never` still may
+produce a sparse destination: `--reflink` controls the data path, not physical disk usage, and
+reported bytes are logical file bytes rather than allocated disk bytes.
 
 Copies between different filesystems usually take the userspace path as well: current kernels allow
 `copy_file_range` across filesystems only where a filesystem implements that itself, as NFS does.
@@ -384,21 +384,30 @@ same effect for remote copies. The option does not change the remote wire protoc
 
 ### Sparse files (`--sparse`)
 
-`--sparse=auto|always|never` controls sparse hole detection and preservation in `rcp`, for both
-remote and local userspace copies, and defaults to `auto`:
+`--sparse=auto|always|never` controls sparse hole detection and preservation in `rcp` (both remote
+and local userspace copies) and in `rlink --update` (copied files), and defaults to `auto`:
 
-- **`auto` (default)**: Preserves holes detected in sparse source files (without sending hole bytes
-  over the network) while transferring dense files normally.
+- **`auto` (default)**: Preserves holes detected in sparse source files of at least
+  `--sparse-min-size` (default `128KiB`) whose `st_blocks * 512 < size` (without sending hole bytes
+  over the network), while transferring smaller or dense files normally without `SEEK_DATA`/
+  `SEEK_HOLE` probing.
 - **`always`**: Preserves kernel holes and also scans read chunks for all-zero blocks so runs of
   allocated zeros become holes on the destination (matching GNU `cp --sparse=always`), even on
   filesystems without `SEEK_DATA`/`SEEK_HOLE` support.
 - **`never`**: Transfers and writes files densely without skipping holes.
 
+`--sparse-min-size=SIZE` (default `128KiB`, matching ZFS's default `recordsize`) sets the minimum
+logical file size eligible for `--sparse=auto` hole probing in `rcp` and `rlink --update`. Files
+smaller than this threshold skip `SEEK_DATA`/`SEEK_HOLE` probing and copy densely, avoiding per-file
+extent-tree syscalls on compressed or inline-data filesystems that report reduced `st_blocks` (e.g.
+ZFS, F2FS compression, or inline-data filesystems). Set to `0` to disable the minimum-size floor.
+Accepts byte sizes like `0`, `128KiB`, `1MiB`, or plain numbers in bytes.
+
 `--sparse-zero-block-size=SIZE` (default `4KiB`) sets the zero-scan granularity used by
-`--sparse=always`, independently of I/O chunk size, for both local userspace and remote copies.
-Larger sizes reduce scan work, wire extent-header overhead, and destination write fragmentation at
-the cost of coarser hole detection; smaller sizes detect smaller zero runs. Accepts byte sizes like
-`4KiB`, `64KiB`, `1MiB`, or plain numbers in bytes (must be greater than zero).
+`--sparse=always`, independently of I/O chunk size, for local userspace (`rcp` and `rlink --update`)
+and remote copies. Larger sizes reduce scan work, wire extent-header overhead, and destination write
+fragmentation at the cost of coarser hole detection; smaller sizes detect smaller zero runs. Accepts
+byte sizes like `4KiB`, `64KiB`, `1MiB`, or plain numbers in bytes (must be greater than zero).
 
 For local copies with the default `--reflink=auto`, in-kernel `copy_file_range` (including reflinks)
 still takes precedence when supported by the filesystem; pass `--reflink=never` alongside

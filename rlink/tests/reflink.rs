@@ -208,3 +208,180 @@ async fn rejects_a_buffer_retention_limit_that_is_not_a_size_before_updating() {
     ));
     assert!(!dst.exists());
 }
+
+#[test]
+fn sparse_cli_policies_control_update_copy_allocation() {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let logical: u64 = 8 * 1024 * 1024;
+    let src = tmp.path().join("src");
+    let update = tmp.path().join("update");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&update).unwrap();
+    // unchanged file stays hard-linked across all sparse modes
+    std::fs::write(src.join("unchanged"), b"same-size-content").unwrap();
+    std::fs::write(update.join("unchanged"), b"same-size-content").unwrap();
+    // changed sparse file in update (size differs from src so --update-compare=size copies it)
+    std::fs::write(src.join("sparse.bin"), b"old").unwrap();
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(update.join("sparse.bin"))
+            .unwrap();
+        file.set_len(logical).unwrap();
+        file.write_all_at(b"HEAD", 0).unwrap();
+        file.write_all_at(b"TAIL", 4 * 1024 * 1024).unwrap();
+        file.sync_all().unwrap();
+    }
+    let sparse_expected = std::fs::read(update.join("sparse.bin")).unwrap();
+    // changed dense zero-filled file in update
+    std::fs::write(src.join("dense_zeros.bin"), b"old").unwrap();
+    let mut dense_zeros = vec![0u8; logical as usize];
+    dense_zeros[..4].copy_from_slice(b"ZERO");
+    dense_zeros[4 * 1024 * 1024..4 * 1024 * 1024 + 4].copy_from_slice(b"MID!");
+    {
+        let mut file = std::fs::File::create(update.join("dense_zeros.bin")).unwrap();
+        file.write_all(&dense_zeros).unwrap();
+        file.sync_all().unwrap();
+    }
+    // 1. default (--sparse=auto) preserves holes on sparse.bin
+    let dst_auto = tmp.path().join("dst_auto");
+    Command::from_std(update_command(
+        &src,
+        &update,
+        &dst_auto,
+        Some("--reflink=never"),
+    ))
+    .assert()
+    .success();
+    assert_eq!(
+        inode(&dst_auto.join("unchanged")),
+        inode(&src.join("unchanged"))
+    );
+    assert_eq!(
+        std::fs::read(dst_auto.join("sparse.bin")).unwrap(),
+        sparse_expected
+    );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_auto.join("sparse.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
+    // 2. --sparse=auto --sparse-min-size=16MiB skips hole probing and copies 8 MiB densely
+    let dst_min_size = tmp.path().join("dst_min_size");
+    let mut cmd = update_command(&src, &update, &dst_min_size, Some("--reflink=never"));
+    let output = cmd
+        .args(["-vv", "--sparse=auto", "--sparse-min-size=16MiB"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let settings = stdout
+        .lines()
+        .find(|line| line.contains("link settings: Settings {"))
+        .expect("the link settings must be logged at debug level");
+    assert!(
+        settings.contains("sparse: Auto(SparseMinSize(16777216))"),
+        "expected configured sparse min size in settings: {settings}"
+    );
+    assert_eq!(
+        std::fs::read(dst_min_size.join("sparse.bin")).unwrap(),
+        sparse_expected
+    );
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_min_size.join("sparse.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Dense
+    );
+    // 3. --sparse=never copies sparse.bin densely
+    let dst_never = tmp.path().join("dst_never");
+    let mut cmd = update_command(&src, &update, &dst_never, Some("--reflink=never"));
+    cmd.arg("--sparse=never");
+    Command::from_std(cmd).assert().success();
+    assert_eq!(
+        std::fs::read(dst_never.join("sparse.bin")).unwrap(),
+        sparse_expected
+    );
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_never.join("sparse.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Dense
+    );
+    // 4. --sparse=always --sparse-zero-block-size=64KiB punches holes in dense_zeros.bin
+    let dst_always = tmp.path().join("dst_always");
+    let mut cmd = update_command(&src, &update, &dst_always, Some("--reflink=never"));
+    let output = cmd
+        .args(["-vv", "--sparse=always", "--sparse-zero-block-size=64KiB"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let settings = stdout
+        .lines()
+        .find(|line| line.contains("link settings: Settings {"))
+        .expect("the link settings must be logged at debug level");
+    assert!(
+        settings.contains("sparse: Always(SparseZeroBlockSize(65536))"),
+        "expected configured sparse zero block size in settings: {settings}"
+    );
+    assert_eq!(
+        std::fs::read(dst_always.join("dense_zeros.bin")).unwrap(),
+        dense_zeros
+    );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_always.join("dense_zeros.bin")).unwrap(),
+            logical
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
+}
+
+#[tokio::test]
+async fn rejects_invalid_sparse_options_before_updating() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, update) = update_tree(tmp.path()).await;
+    let dst = tmp.path().join("destination");
+    Command::from_std(update_command(
+        &src,
+        &update,
+        &dst,
+        Some("--sparse=sometimes"),
+    ))
+    .assert()
+    .code(2)
+    .stderr(predicates::str::contains(
+        "possible values: auto, always, never",
+    ));
+    assert!(!dst.exists());
+    for (flag, bad) in [
+        ("--sparse-zero-block-size", "0"),
+        ("--sparse-zero-block-size", "plenty"),
+        ("--sparse-min-size", "-1"),
+        ("--sparse-min-size", "plenty"),
+    ] {
+        Command::from_std(update_command(
+            &src,
+            &update,
+            &dst,
+            Some(&format!("{flag}={bad}")),
+        ))
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(flag));
+        assert!(!dst.exists());
+    }
+}

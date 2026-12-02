@@ -247,6 +247,7 @@ class WithFsWrapperTests(unittest.TestCase):
         cases = [
             ("btrfs", "btrfs", "RCP_TEST_FS_SUBVOL_B"),
             ("btrfs-noacl", "btrfs", None),
+            ("btrfs-compress", "btrfs", None),
             ("xfs", "xfs", None),
             ("ext4", "ext2/ext3", None),
             ("tmpfs", "tmpfs", None),
@@ -445,6 +446,14 @@ class WithFsWrapperTests(unittest.TestCase):
         self.assertFalse((self.state / "mounted").exists())
 
         result = self.run_wrapper(
+            "btrfs-compress", "pass", FS_TEST_STAT_TYPE="btrfs", FS_TEST_MOUNTINFO_OPTS="rw,relatime"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("compress-force=zstd", result.stderr)
+        self.assertFalse((self.state / "invoked").exists())
+        self.assertFalse((self.state / "mounted").exists())
+
+        result = self.run_wrapper(
             "ext4", "pass", FS_TEST_STAT_TYPE="ext2/ext3", FS_TEST_MOUNTINFO_FS="ext2"
         )
         self.assertNotEqual(result.returncode, 0)
@@ -467,6 +476,17 @@ class WithFsWrapperTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("non-root", result.stderr)
         self.assertFalse((self.state / "fixture").exists())
+
+    def test_btrfs_compress_accepts_unleveled_mountinfo_option(self):
+        result = self.run_wrapper(
+            "btrfs-compress",
+            "pass",
+            FS_TEST_STAT_TYPE="btrfs",
+            FS_TEST_MOUNTINFO_OPTS="rw,relatime,compress-force=zstd",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.state / "invoked").exists())
+        self.assertFalse((self.state / "mounted").exists())
 
     def assert_signal_stops_the_command_tree(self, profile, stat_type, signum, status):
         ready = self.state / "ready"
