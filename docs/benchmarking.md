@@ -1056,6 +1056,39 @@ just benchmark-matrix --manifest benchmarks/matrix-cases.json \
 - **What counts.** Neither tool says what it copied or what it used, so a reference copy counts on
   its exit status alone and has no CPU or memory figures.
 
+### Traced runs
+
+A matrix run that is given an empty directory for them (`--trace-root`) also records traces. Once
+the copies of a cell and the runs of the tools on them are done, it makes one more copy with rcp's
+[dial9 recorder](../README.md#dial9-flight-recorder) on, and each tool whose cell completed runs
+once more on that copy, recording too.
+
+```bash
+mkdir /tmp/matrix-traces
+just benchmark-matrix --manifest benchmarks/matrix-cases.json \
+    --cell commission-10k:local --cell commission-10k:local-rrm \
+    --bin-dir target/release --source-root /mnt/source --destination-root /mnt/destination \
+    --cache uncontrolled --trace-root /tmp/matrix-traces --output /tmp/matrix-results
+```
+
+- **No measurement.** A traced run comes after the measured ones and is no copy of any cell: the
+  cell's copies and its summary are what they are without it. What became of it is the `trace` of
+  its cell in `results.json`, and a traced run that fails changes no outcome. It counts when its
+  command exits zero; what its trace holds is for the reader of the trace to see.
+- **Its time.** A traced command gets three times what the slowest command of its cell took
+  (`--trace-limit`) and two minutes to finish its trace (`--trace-grace`), and never more than
+  `--timeout`: the cells after it are still to be measured.
+- **What is recorded.** `--trace-scope` names scopes by rcp's names for them, one by one, by default
+  the scheduler's events, stacks on and off the CPU and what the process used
+  (`tokio,cpu,sched,process`). The command is the cell's own with the recorder's options added, a
+  cache is dropped before it where one is before the measured ones, and a remote copy records in its
+  two daemons as well.
+- **What is left.** Each process leaves a directory of trace segments below the trace root, under
+  the file set and the scenario, of at most `--trace-max-size` bytes. A run records no more once its
+  traces come to `--trace-budget` bytes.
+- **What has none.** A cell that did not complete and a build from before the option: the cell's
+  `trace` says which. A cell of `cp` or `rsync` has no `trace` at all.
+
 ## Results and history
 
 Each output directory contains versioned `results.json`, a `summary.md`, and per-process logs.
