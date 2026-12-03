@@ -246,6 +246,15 @@ fn test_expand_missing_flag() {
 }
 
 #[test]
+fn test_is_subset_flag() {
+    Command::cargo_bin("rcmp")
+        .unwrap()
+        .args(["--is-subset", "--help"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn test_log_flag() {
     Command::cargo_bin("rcmp")
         .unwrap()

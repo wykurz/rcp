@@ -764,6 +764,7 @@ fn erofs_read_operations_and_remote_copy_behave_cleanly() -> anyhow::Result<()> 
             fail_early: true,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             filter: None,
         };
         let cmp_summary = cmp::cmp(&PROGRESS, &ro_src, &local_out, &log, &cmp_settings).await?;

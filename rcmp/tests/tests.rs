@@ -310,3 +310,225 @@ fn json_mismatch_output_handles_non_utf8_paths() {
         );
     }
 }
+
+#[test]
+fn is_subset_passes_when_dst_has_extra_entries_and_changed_dir_mtime() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(src.join("sub"))?;
+    std::fs::create_dir_all(dst.join("sub"))?;
+    let src_file = src.join("sub").join("a.txt");
+    let dst_file = dst.join("sub").join("a.txt");
+    std::fs::write(&src_file, "hello")?;
+    std::fs::write(&dst_file, "hello")?;
+    let shared_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_file_mtime(&src_file, shared_mtime)?;
+    filetime::set_file_mtime(&dst_file, shared_mtime)?;
+    // backdate src dirs and add extra files + extra dir in dst so dst dir mtimes differ
+    let old_dir_mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(&src, old_dir_mtime)?;
+    filetime::set_file_mtime(src.join("sub"), old_dir_mtime)?;
+    std::fs::write(dst.join("extra_root.txt"), "extra root content")?;
+    std::fs::write(dst.join("sub").join("extra_sub.txt"), "extra sub content")?;
+    std::fs::create_dir(dst.join("extra_dir"))?;
+    std::fs::write(dst.join("extra_dir").join("nested.txt"), "nested")?;
+    // default two-way comparison flags extra entries and dir mtime differences
+    Command::cargo_bin("rcmp")?
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"result\":\"src_missing\""));
+    // --is-subset ignores extra dst entries and skips directory metadata by default
+    let output = Command::cargo_bin("rcmp")?
+        .args(["--is-subset", "--summary"])
+        .args([&src, &dst])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output)?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected only summary JSON line: {stdout}");
+    let summary: serde_json::Value = serde_json::from_str(lines[0])?;
+    assert_eq!(summary["mismatch"]["file"]["same"], 1);
+    assert_eq!(summary["mismatch"]["dir"]["same"], 2);
+    assert_eq!(summary["mismatch"]["file"]["src_missing"], 0);
+    assert_eq!(summary["mismatch"]["dir"]["src_missing"], 0);
+    assert_eq!(summary["mismatch"]["file"]["dst_missing"], 0);
+    assert_eq!(summary["mismatch"]["dir"]["different"], 0);
+    assert_eq!(summary["src_bytes"], 5);
+    assert_eq!(summary["dst_bytes"], 5);
+    Ok(())
+}
+
+#[test]
+fn is_subset_respects_explicit_metadata_compare_override() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(src.join("sub"))?;
+    std::fs::create_dir_all(dst.join("sub"))?;
+    let src_file = src.join("sub").join("a.txt");
+    let dst_file = dst.join("sub").join("a.txt");
+    std::fs::write(&src_file, "hello")?;
+    std::fs::write(&dst_file, "hello")?;
+    let shared_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_file_mtime(&src_file, shared_mtime)?;
+    filetime::set_file_mtime(&dst_file, shared_mtime)?;
+    // make dst/sub mtime differ from src/sub (keep root mtimes identical for exact counts)
+    let old_dir_mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(src.join("sub"), old_dir_mtime)?;
+    std::fs::write(dst.join("sub").join("extra.txt"), "extra")?;
+    filetime::set_file_mtime(&src, shared_mtime)?;
+    filetime::set_file_mtime(&dst, shared_mtime)?;
+    // overriding --metadata-compare re-enables directory mtime checks while still ignoring src_missing
+    let output = Command::cargo_bin("rcmp")?
+        .args([
+            "--is-subset",
+            "--metadata-compare",
+            "f:mtime,size d:mtime l:mtime",
+            "--summary",
+        ])
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"result\":\"different\""))
+        .stdout(predicate::str::contains("\"src_type\":\"dir\""))
+        .stdout(predicate::str::contains("\"result\":\"src_missing\"").not())
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output)?;
+    let summary: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap())?;
+    assert_eq!(summary["mismatch"]["dir"]["different"], 1);
+    assert_eq!(summary["mismatch"]["dir"]["same"], 1);
+    assert_eq!(summary["mismatch"]["file"]["src_missing"], 0);
+    assert_eq!(summary["mismatch"]["file"]["same"], 1);
+    Ok(())
+}
+
+#[test]
+fn is_subset_checks_symlink_mtime_by_default() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src)?;
+    std::fs::create_dir(&dst)?;
+    let src_link = src.join("link");
+    let dst_link = dst.join("link");
+    std::os::unix::fs::symlink("target", &src_link)?;
+    std::os::unix::fs::symlink("target", &dst_link)?;
+    let shared_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_symlink_file_times(&src_link, shared_mtime, shared_mtime)?;
+    filetime::set_symlink_file_times(&dst_link, shared_mtime, shared_mtime)?;
+    // extra file in dst changes dst dir mtime, which --is-subset skips by default
+    std::fs::write(dst.join("extra.txt"), "extra")?;
+    let old_dir_mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(&src, old_dir_mtime)?;
+    Command::cargo_bin("rcmp")?
+        .args(["--is-subset"])
+        .args([&src, &dst])
+        .assert()
+        .success();
+    // changing the symlink's mtime must still fail under default --is-subset (l:mtime)
+    let newer_mtime = filetime::FileTime::from_unix_time(1_700_000_100, 0);
+    filetime::set_symlink_file_times(&dst_link, newer_mtime, newer_mtime)?;
+    let output = Command::cargo_bin("rcmp")?
+        .args(["--is-subset", "--summary"])
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"src_type\":\"symlink\""))
+        .stdout(predicate::str::contains("\"result\":\"different\""))
+        .stdout(predicate::str::contains("\"result\":\"src_missing\"").not())
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output)?;
+    let summary: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap())?;
+    assert_eq!(summary["mismatch"]["symlink"]["different"], 1);
+    assert_eq!(summary["mismatch"]["dir"]["different"], 0);
+    assert_eq!(summary["mismatch"]["file"]["src_missing"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn is_subset_exit_early_stops_on_src_mismatch_and_ignores_dst_extras() -> anyhow::Result<()> {
+    const FILES: usize = 32;
+    let src = tempdir()?;
+    let dst = tempdir()?;
+    for (dir, size) in [(&src, 1), (&dst, 2)] {
+        let mut config = common::filegen::FileGenConfig::new(dir.path(), vec![], FILES, size);
+        config.writebuf = size;
+        common::filegen::filegen(common::get_progress(), &config).await?;
+    }
+    // extra files in dst must never be reported
+    for idx in 0..8 {
+        std::fs::write(dst.path().join(format!("extra_{idx}.txt")), "extra")?;
+    }
+    let result = Command::cargo_bin("rcmp")?
+        .args([
+            "--is-subset",
+            "--exit-early",
+            "--max-files-in-flight=1",
+            "--max-workers=1",
+            "--metadata-compare=f:size",
+            "--summary",
+        ])
+        .args([src.path(), dst.path()])
+        .assert()
+        .code(1);
+    let rows = serde_json::Deserializer::from_slice(&result.get_output().stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    let (summary, mismatches) = rows.split_last().expect("expected a comparison summary");
+    let count = mismatches.len();
+    assert!(
+        (1..FILES).contains(&count),
+        "compared {count} of {FILES} files"
+    );
+    for mismatch in mismatches {
+        assert_eq!(mismatch["result"], "different", "{mismatch}");
+    }
+    assert_eq!(summary["mismatch"]["file"]["different"], count);
+    assert_eq!(summary["mismatch"]["file"]["src_missing"], 0);
+    Ok(())
+}
+
+#[test]
+fn is_subset_fails_on_missing_modified_or_type_mismatched_src_entries() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(src.join("dir_as_file"))?;
+    std::fs::create_dir(&dst)?;
+    // missing in dst
+    std::fs::write(src.join("missing.txt"), "abc")?;
+    // modified in dst
+    std::fs::write(src.join("changed.txt"), "abc")?;
+    std::fs::write(dst.join("changed.txt"), "abcd")?;
+    // directory in src replaced by regular file in dst
+    std::fs::write(dst.join("dir_as_file"), "not a dir")?;
+    // extra file in dst should not be reported
+    std::fs::write(dst.join("extra.txt"), "extra")?;
+    let output = Command::cargo_bin("rcmp")?
+        .args(["--is-subset", "--summary"])
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"result\":\"dst_missing\""))
+        .stdout(predicate::str::contains("\"result\":\"different\""))
+        .stdout(predicate::str::contains("\"result\":\"src_missing\"").not())
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output)?;
+    let summary: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap())?;
+    assert_eq!(summary["mismatch"]["file"]["dst_missing"], 1);
+    assert_eq!(summary["mismatch"]["file"]["different"], 1);
+    assert_eq!(summary["mismatch"]["dir"]["different"], 1);
+    assert_eq!(summary["mismatch"]["file"]["src_missing"], 0);
+    Ok(())
+}

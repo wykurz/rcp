@@ -250,7 +250,16 @@ Compare `<foo>` vs. `<bar>`:
 
 # --quiet with --log: silent stdout but differences still written to file
 > rcmp <foo> <bar> --quiet --log compare.log
+
+# verify that <foo> is a subset of <bar> (ignore extra entries in <bar>)
+> rcmp --is-subset <foo> <bar> --progress --summary
 ```
+
+With `--is-subset`, `rcmp` performs a one-way check verifying that every entry in `src` exists and
+matches in `dst` without scanning `dst` for extra entries (`src_missing`). Because extra entries in
+`dst` change parent directory timestamps, `--is-subset` defaults `--metadata-compare` to
+`"f:mtime,size l:mtime"` (skipping directory metadata checks while still verifying directory file
+types); pass `--metadata-compare` explicitly to override.
 
 With `--exit-early`, a directory stops scheduling comparisons once it observes a difference.
 Comparisons already in flight can still contribute differences to the log and summary.
