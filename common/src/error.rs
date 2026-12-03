@@ -4,6 +4,9 @@
 //! Each operation (copy, link, rm, filegen) wraps this with a per-operation
 //! `Summary` via a type alias.
 //!
+//! [`RunError`] is what a tool's top level hands to [`crate::run`] when its run failed: the error
+//! to report and, apart from it, the summary to print if one was asked for.
+//!
 //! # Logging Convention
 //! When logging this error, use `{:#}` or `{:?}` format to preserve the error chain:
 //! ```ignore
@@ -25,5 +28,35 @@ impl<S> OperationError<S> {
     #[must_use]
     pub fn new(source: anyhow::Error, summary: S) -> Self {
         OperationError { source, summary }
+    }
+}
+
+/// How a tool's run failed, for [`crate::run`] to report.
+///
+/// The error and the summary of the work done before it are kept apart, so that `--quiet`, which
+/// hides the error, does not hide a summary that was asked for. `summary` is `None` for a run
+/// that failed before it did any work, and for one whose summary nobody asked for.
+///
+/// Anything that converts into [`anyhow::Error`] converts into a `RunError` without a summary,
+/// so `?` works in a function that returns one.
+#[derive(Debug)]
+pub struct RunError<S> {
+    pub error: anyhow::Error,
+    pub summary: Option<S>,
+}
+
+impl<S> RunError<S> {
+    #[must_use]
+    pub fn new(error: anyhow::Error, summary: Option<S>) -> Self {
+        RunError { error, summary }
+    }
+}
+
+impl<S, E> From<E> for RunError<S>
+where
+    E: Into<anyhow::Error>,
+{
+    fn from(error: E) -> Self {
+        RunError::new(error.into(), None)
     }
 }

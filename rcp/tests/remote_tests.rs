@@ -2664,6 +2664,32 @@ fn test_remote_copy_directory_with_unreadable_files_continue() {
 }
 
 #[test]
+fn remote_copy_that_fails_prints_the_summary_it_was_asked_for_under_quiet() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_subdir = src_dir.path().join("mixed_dir");
+    std::fs::create_dir(&src_subdir).unwrap();
+    create_test_file(&src_subdir.join("file1.txt"), "readable content 1", 0o644);
+    create_test_file(&src_subdir.join("unreadable.txt"), "secret", 0o000);
+    let dst_subdir = dst_dir.path().join("mixed_dir");
+    let src_remote = format!("localhost:{}", src_subdir.to_str().unwrap());
+    let dst_remote = format!("localhost:{}", dst_subdir.to_str().unwrap());
+    // without -vv: the summary must be there because it was asked for, not because the run is verbose
+    let output =
+        run_rcp_with_args_at_default_verbosity(&["--quiet", "--summary", &src_remote, &dst_remote]);
+    print_command_output(&output);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // --quiet hides the error, and nothing else
+    assert!(stdout.starts_with("copy:\n-----\n"), "{stdout}");
+    assert!(!stdout.contains("Permission denied"), "{stdout}");
+    let summary = parse_summary_from_output(&output).expect("Failed to parse summary");
+    assert_eq!(summary.files_copied, 1);
+    assert_eq!(summary.directories_created, 1);
+    assert_eq!(summary.bytes_copied, "18 B");
+}
+
+#[test]
 fn test_remote_copy_directory_with_unreadable_files_fail_early() {
     require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();

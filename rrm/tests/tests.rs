@@ -159,6 +159,86 @@ fn fails_on_nonexistent_path() {
         .failure();
 }
 
+/// Runs rrm on a tree of three files (12 bytes) and on a path that does not exist: the tree is
+/// removed, and the run fails.
+fn failed_removal(options: &[&str]) -> std::process::Output {
+    let d = tempfile::tempdir().unwrap();
+    let tree = d.path().join("tree");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    for (name, content) in [("a", "aaa"), ("b", "bbbb"), ("sub/c", "ccccc")] {
+        std::fs::write(tree.join(name), content).unwrap();
+    }
+    // whether an error is printed with a backtrace is the environment's choice, and a CI runner
+    // makes another than a developer's shell: none here
+    let output = rrm()
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .args(options)
+        .arg(&tree)
+        .arg(d.path().join("does-not-exist"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{options:?}");
+    assert!(!tree.exists(), "{options:?}");
+    output
+}
+
+#[test]
+fn a_failed_removal_prints_the_summary_it_was_asked_for_under_quiet() {
+    let output = failed_removal(&["--quiet", "--summary"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // the summary of what was removed, as a run without --quiet prints it after its error
+    assert!(
+        stdout.starts_with("bytes removed: 12 B\nfiles removed: 3\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\nwalltime : "), "{stdout}");
+    // --quiet hides the error, and nothing else
+    assert!(!stdout.contains("No such file"), "{stdout}");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_removal_stopped_at_its_first_error_prints_the_summary_under_quiet() {
+    let d = tempfile::tempdir().unwrap();
+    let output = rrm()
+        .args(["--quiet", "--summary", "--fail-early"])
+        .arg(d.path().join("does-not-exist"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("bytes removed: 0 B\nfiles removed: 0\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("No such file"), "{stdout}");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_failed_removal_prints_its_error_and_then_the_summary() {
+    let output = failed_removal(&["--summary"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // the error, an empty line and the summary: one after the other
+    assert!(
+        stdout.contains("No such file or directory (os error 2)\n\nbytes removed: 12 B\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\nwalltime : "), "{stdout}");
+}
+
+#[test]
+fn quiet_alone_prints_nothing_for_a_failed_removal() {
+    let output = failed_removal(&["--quiet"]);
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+}
+
 #[cfg(target_env = "musl")]
 #[test]
 fn created_before_rejected_on_musl() {

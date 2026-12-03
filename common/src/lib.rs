@@ -154,6 +154,7 @@ pub use config::{
     FilesInFlightSource, MIN_DEFAULT_FILES_IN_FLIGHT, OutputConfig, OutputFormat,
     ResolvedFilesInFlight, ResultOutput, RuntimeConfig, ThrottleConfig, TracingConfig,
 };
+pub use error::RunError;
 // Re-export `Side` from the congestion crate so downstream binaries
 // (rcp, rrm, …) and integration tests can pass `common::Side::Source` /
 // `common::Side::Destination` to `walk::next_entry_probed` and friends
@@ -718,6 +719,10 @@ fn print_startup_configuration_error(
 /// Run an operation after startup, passing the endpoint admission installed for this runtime.
 ///
 /// Setup failure reports its diagnostic without invoking the operation callback.
+///
+/// A failed operation reports its error unless `quiet`, and then the summary that its
+/// [`RunError`] carries, if any: a summary that was asked for is printed whether or not the
+/// error is.
 #[instrument(skip(func))] // "func" is not Debug printable
 pub fn run<Fut, Summary, Error>(
     progress: Option<ProgressSettings>,
@@ -730,7 +735,7 @@ pub fn run<Fut, Summary, Error>(
 // we return an Option rather than a Result to indicate that callers of this function should NOT print the error
 where
     Summary: std::fmt::Display + serde::Serialize + Send + 'static,
-    Error: std::fmt::Display + std::fmt::Debug + Send + 'static,
+    Error: Into<RunError<Summary>> + Send + 'static,
     Fut: std::future::Future<Output = Result<Summary, Error>> + Send + 'static,
 {
     // force initialization of PROGRESS to set start_time at the beginning of the run
@@ -805,7 +810,7 @@ where
             let scope = timing_scope!("operation");
             let result = built.block_on(func(admission));
             scope.finish();
-            result
+            result.map_err(Into::<RunError<Summary>>::into)
         };
         // one object: the counters, and the statistics that text prints below. It is built
         // here, where text is printed, and written as the last thing this function does, so
@@ -824,9 +829,17 @@ where
                             }
                         }
                     }
-                    Err(err) => {
+                    Err(failure) => {
+                        // --quiet hides the error and nothing else: a summary that was asked
+                        // for follows it, or stands alone
                         if !quiet {
-                            println!("{err:?}");
+                            println!("{:?}", failure.error);
+                        }
+                        if let Some(summary) = &failure.summary {
+                            if !quiet {
+                                println!();
+                            }
+                            println!("{summary}");
                         }
                     }
                 }
@@ -836,12 +849,12 @@ where
                 }
             }
             ResultOutput::StderrErrorsOnly => {
-                if let Err(err) = &res
+                if let Err(failure) = &res
                     && !quiet
                 {
                     // ignore broken pipe if the parent SSH channel already closed stderr during teardown
                     use std::io::Write;
-                    let _ = writeln!(std::io::stderr(), "{err:?}");
+                    let _ = writeln!(std::io::stderr(), "{:?}", failure.error);
                 }
             }
         }

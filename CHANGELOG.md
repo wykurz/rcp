@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so `rlink --overwrite` previously unlinked the occupied destination before failing on the
   impossible cross-mount link; it now checks device and mount identity first and fails with `EXDEV`
   without removing the existing entry.
+- Print the summary that `--summary` asks for when a run fails under `--quiet`. `rcp`, `rrm`,
+  `rlink` and `rchm` printed only the wall time and the process statistics then, because the summary
+  of the work done was part of the error text that `--quiet` hides. `--quiet` now hides the error
+  alone.
 
 ## [0.43.0] - 2026-11-29
 

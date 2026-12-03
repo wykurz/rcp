@@ -85,6 +85,9 @@ struct Args {
     dry_run: Option<common::DryRunMode>,
 
     /// Print summary at the end
+    ///
+    /// A run that fails prints it too, for the work done until then. This also works with --quiet,
+    /// which hides the error alone.
     #[arg(long, help_heading = "Progress & output")]
     summary: bool,
 
@@ -148,7 +151,9 @@ struct Args {
 }
 
 #[instrument]
-async fn async_main(args: Args) -> Result<common::rm::Summary> {
+async fn async_main(
+    args: Args,
+) -> Result<common::rm::Summary, common::RunError<common::rm::Summary>> {
     // build filter settings once before the loop
     let filter = common::filter::FilterSettings::from_args(
         args.filter_file.as_deref(),
@@ -179,10 +184,10 @@ async fn async_main(args: Args) -> Result<common::rm::Summary> {
                 tracing::error!("{:#}", &error);
                 rm_summary = rm_summary + error.summary;
                 if args.fail_early {
-                    if args.summary {
-                        return Err(anyhow!("{}\n\n{}", error, &rm_summary));
-                    }
-                    return Err(anyhow!("{}", error));
+                    return Err(common::RunError::new(
+                        anyhow!("{}", error),
+                        args.summary.then_some(rm_summary),
+                    ));
                 }
                 error_collector.push(error.source);
             }
@@ -190,9 +195,13 @@ async fn async_main(args: Args) -> Result<common::rm::Summary> {
     }
     if let Some(err) = error_collector.into_error() {
         if args.summary {
-            return Err(anyhow!("{:#}\n\n{}", err, &rm_summary));
+            // beside a summary the error is its chain on one line, as it always was
+            return Err(common::RunError::new(
+                anyhow!("{:#}", err),
+                Some(rm_summary),
+            ));
         }
-        return Err(err);
+        return Err(err.into());
     }
     Ok(rm_summary)
 }
