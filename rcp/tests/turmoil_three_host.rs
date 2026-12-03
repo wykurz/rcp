@@ -12,7 +12,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -1288,17 +1288,17 @@ impl TunnelHandle for TurmoilTunnelHandle {
 enum TunnelBehavior {
     #[default]
     Normal,
-    StallUntilCancelled {
-        started: Arc<AtomicBool>,
-        dropped: Arc<AtomicBool>,
-    },
+    StallUntilCancelled(Arc<OnceLock<std::net::SocketAddr>>),
 }
 
-struct DropFlag(Arc<AtomicBool>);
+struct StalledFallback {
+    _listener: TcpListener,
+    recorder: tla_trace::SessionTraceRecorder,
+}
 
-impl Drop for DropFlag {
+impl Drop for StalledFallback {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.recorder.record("MasterCancelFallbackSetup");
     }
 }
 
@@ -1690,9 +1690,16 @@ impl RemoteBackend for TurmoilBackend {
         let trace = self.trace.clone();
         Box::pin(async move {
             let is_startup = !trace.dest_hello_sent.load(Ordering::Acquire);
-            if let TunnelBehavior::StallUntilCancelled { started, dropped } = behavior {
-                let _flag = DropFlag(dropped);
-                started.store(true, Ordering::Release);
+            if let TunnelBehavior::StallUntilCancelled(bound_addr) = behavior {
+                let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
+                bound_addr
+                    .set(listener.local_addr()?)
+                    .expect("fallback setup runs once");
+                trace.recorder.record("MasterStartFallbackSetup");
+                let _partial_setup = StalledFallback {
+                    _listener: listener,
+                    recorder: trace.recorder,
+                };
                 return std::future::pending::<anyhow::Result<OpenedTunnels>>().await;
             }
             let open_res = async {
@@ -2019,6 +2026,7 @@ impl ThreeHostConfig {
 }
 
 struct ThreeHostRun {
+    session_trace: tla_trace::SessionTraceRecorder,
     master_outcome: Option<MasterSessionOutcome>,
     observations: Arc<BackendObservations>,
     daemon_outcomes: Vec<(RcpdRole, RcpdResult)>,
@@ -2134,6 +2142,12 @@ where
                     return Ok(());
                 };
                 let outcome = run_master_session(plan, &mut backend).await;
+                if let TunnelBehavior::StallUntilCancelled(addr) = &backend.tunnel_behavior {
+                    let addr = addr.get().expect("stalled fallback acquired a listener");
+                    TcpListener::bind(*addr)
+                        .await
+                        .expect("cancelled fallback released its listener");
+                }
                 master_trace
                     .recorder
                     .record_ok("MasterFinished", outcome.result.is_ok());
@@ -2203,6 +2217,7 @@ where
         .to_owned();
     trace.recorder.write_if_enabled(&scenario, trace_mode);
     ThreeHostRun {
+        session_trace: trace.recorder,
         master_outcome: master_outcome.lock().unwrap().take(),
         observations,
         daemon_outcomes: std::mem::take(&mut *recorded_outcomes.lock().unwrap()),
@@ -2869,112 +2884,101 @@ fn three_host_auto_fallback_proxies_through_master_across_partitioned_data_plane
 }
 
 #[test]
-fn three_host_source_fails_during_master_fallback_setup() {
+fn three_host_source_timeout_cancels_fallback() {
     let src_dir = tempfile::tempdir().unwrap();
     populate_sample_tree(src_dir.path(), 2, 2048);
-    // (a) source times out waiting for destination while master fallback open_tunnels is stalled
-    {
-        let dst_dir = tempfile::tempdir().unwrap();
-        let mut pb = PlanBuilder::new(src_dir.path().to_path_buf(), dst_dir.path().join("out"));
-        pb.initial_topology = InitialTopology::Download;
-        pb.transport = RemoteTransport::Auto;
-        // source accept timeout = probe (2s) + 2 * conn_timeout (2 * 3s) = 8s
-        pb.probe_timeout_sec = 2;
-        pb.conn_timeout_sec = 3;
-        let fallback_started = Arc::new(AtomicBool::new(false));
-        let fallback_dropped = Arc::new(AtomicBool::new(false));
-        let mut cfg = ThreeHostConfig::new(pb.build());
-        cfg.tunnel_behavior = TunnelBehavior::StallUntilCancelled {
-            started: Arc::clone(&fallback_started),
-            dropped: Arc::clone(&fallback_dropped),
-        };
-        let mut partitioned = false;
-        let run = run_three_host_sim(cfg, |sim, edges, _| {
-            if !partitioned {
-                partitioned = true;
-                edges.src_dst.set_partitioned(true);
-                sim.partition(SOURCE_HOST, DEST_HOST);
-            }
-        });
-        assert_eq!(run.active_daemons, 0);
-        assert_eq!(run.active_tunnels, 0);
-        assert!(
-            fallback_started.load(Ordering::Acquire),
-            "fallback open_tunnels must have been entered"
-        );
-        assert!(
-            fallback_dropped.load(Ordering::SeqCst),
-            "in-flight fallback open_tunnels future must be cancelled when source fails"
-        );
-        let err = run.master_outcome.unwrap().result.unwrap_err();
-        let text = format!("{err:#}");
-        assert!(
-            text.contains("Source:") && text.contains("Timed out"),
-            "expected source accept timeout failure during stalled fallback, got: {text}"
-        );
-        assert!(
-            run.elapsed >= Duration::from_secs(8) && run.elapsed < Duration::from_secs(20),
-            "expected cancellation near source's 8s accept timeout, elapsed={:?}",
-            run.elapsed
-        );
-    }
-    // (b) destination disappears silently (partition + crash) while master fallback open_tunnels
-    // is stalled -> ServerAlive timeout triggers FallbackSelect::DestEvent, cancels open_tunnels,
-    // applies PEER_FAILURE_RESULT_GRACE to source, and closes source stdin
-    {
-        let dst_dir = tempfile::tempdir().unwrap();
-        let mut pb = PlanBuilder::new(src_dir.path().to_path_buf(), dst_dir.path().join("out"));
-        pb.initial_topology = InitialTopology::Download;
-        pb.transport = RemoteTransport::Auto;
-        pb.probe_timeout_sec = 2;
-        // long source accept timeout (2 + 2*15 = 32s) proves FallbackSelect::DestEvent won
-        pb.conn_timeout_sec = 15;
-        pb.keepalive_sec = 2;
-        let fallback_started = Arc::new(AtomicBool::new(false));
-        let fallback_dropped = Arc::new(AtomicBool::new(false));
-        let mut cfg = ThreeHostConfig::new(pb.build());
-        cfg.tunnel_behavior = TunnelBehavior::StallUntilCancelled {
-            started: Arc::clone(&fallback_started),
-            dropped: Arc::clone(&fallback_dropped),
-        };
-        let mut partitioned = false;
-        let mut dest_crashed = false;
-        let run = run_three_host_sim(cfg, |sim, edges, _| {
-            if !partitioned {
-                partitioned = true;
-                edges.src_dst.set_partitioned(true);
-                sim.partition(SOURCE_HOST, DEST_HOST);
-            }
-            if !dest_crashed && fallback_started.load(Ordering::Acquire) {
-                dest_crashed = true;
-                // partition BEFORE crash so Turmoil's drop-induced FIN is dropped and master
-                // genuinely detects silent loss through its 2s ServerAlive timeout
-                edges.master_dst.set_partitioned(true);
-                sim.partition(MASTER_HOST, DEST_HOST);
-                sim.crash(DEST_HOST);
-            }
-        });
-        assert!(
-            dest_crashed,
-            "destination crash must fire during stalled fallback"
-        );
-        assert_eq!(run.active_daemons, 0);
-        assert_eq!(run.active_tunnels, 0);
-        assert!(
-            fallback_dropped.load(Ordering::SeqCst),
-            "in-flight fallback open_tunnels future must be cancelled when destination crashes"
-        );
-        let err = format!("{:#}", run.master_outcome.unwrap().result.unwrap_err());
-        assert!(
-            err.contains("destination rcpd") && err.contains("keepalive timeout"),
-            "expected ServerAlive timeout diagnostic for destination, got: {err}"
-        );
-        assert!(
-            run.elapsed >= Duration::from_secs(4) && run.elapsed < Duration::from_secs(12),
-            "expected probe (~2s) + ServerAlive (~2s) + grace (~2s) well before 32s accept timeout, elapsed={:?}",
-            run.elapsed
-        );
-    }
+    let dst_dir = tempfile::tempdir().unwrap();
+    let mut plan = PlanBuilder::new(src_dir.path().to_path_buf(), dst_dir.path().join("out"));
+    plan.initial_topology = InitialTopology::Download;
+    plan.transport = RemoteTransport::Auto;
+    // source accept timeout = probe (2s) + 2 * conn_timeout (2 * 3s) = 8s
+    plan.probe_timeout_sec = 2;
+    plan.conn_timeout_sec = 3;
+    let mut cfg = ThreeHostConfig::new(plan.build());
+    cfg.tunnel_behavior = TunnelBehavior::StallUntilCancelled(Arc::default());
+    let run = run_three_host_sim(cfg, |sim, edges, elapsed| {
+        if elapsed.is_zero() {
+            edges.src_dst.set_partitioned(true);
+            sim.partition(SOURCE_HOST, DEST_HOST);
+        }
+    });
+    let err = format!("{:#}", run.master_outcome.unwrap().result.unwrap_err());
+    assert!(
+        err.contains("Source:") && err.contains("Timed out"),
+        "expected source accept timeout during stalled fallback, got: {err}"
+    );
+    assert_eq!(run.active_daemons, 0);
+    assert_eq!(run.active_tunnels, 0);
+    assert!(
+        (Duration::from_secs(8)..Duration::from_secs(20)).contains(&run.elapsed),
+        "expected source's eight-second accept timeout, elapsed={:?}",
+        run.elapsed
+    );
+    let delay = run
+        .session_trace
+        .elapsed_between("MasterRecvSourceResult", "MasterCloseDestStdin");
+    assert!(
+        delay < Duration::from_millis(100),
+        "destination waited {delay:?} after source timeout"
+    );
+}
+
+#[test]
+fn three_host_destination_crash_cancels_fallback() {
+    let src_dir = tempfile::tempdir().unwrap();
+    populate_sample_tree(src_dir.path(), 2, 2048);
+    let dst_dir = tempfile::tempdir().unwrap();
+    let mut plan = PlanBuilder::new(src_dir.path().to_path_buf(), dst_dir.path().join("out"));
+    plan.initial_topology = InitialTopology::Download;
+    plan.transport = RemoteTransport::Auto;
+    plan.probe_timeout_sec = 2;
+    // the source remains alive well beyond the two-second peer grace
+    plan.conn_timeout_sec = 15;
+    plan.keepalive_sec = 2;
+    let bound_addr = Arc::new(OnceLock::new());
+    let mut cfg = ThreeHostConfig::new(plan.build());
+    cfg.tunnel_behavior = TunnelBehavior::StallUntilCancelled(Arc::clone(&bound_addr));
+    let mut dest_crashed = false;
+    let run = run_three_host_sim(cfg, |sim, edges, elapsed| {
+        if elapsed.is_zero() {
+            edges.src_dst.set_partitioned(true);
+            sim.partition(SOURCE_HOST, DEST_HOST);
+        }
+        if !dest_crashed && bound_addr.get().is_some() {
+            dest_crashed = true;
+            // drop the crash-induced FIN so the master detects silent loss via ServerAlive
+            edges.master_dst.set_partitioned(true);
+            sim.partition(MASTER_HOST, DEST_HOST);
+            sim.crash(DEST_HOST);
+        }
+    });
+    assert!(dest_crashed, "destination must crash during fallback setup");
+    let err = format!("{:#}", run.master_outcome.unwrap().result.unwrap_err());
+    assert!(
+        err.contains("destination rcpd") && err.contains("keepalive timeout"),
+        "expected ServerAlive timeout diagnostic for destination, got: {err}"
+    );
+    assert_eq!(run.active_daemons, 0);
+    assert_eq!(run.active_tunnels, 0);
+    assert!(
+        run.elapsed < Duration::from_secs(12),
+        "destination loss exceeded keepalive and grace: {:?}",
+        run.elapsed
+    );
+    let cancel_delay = run
+        .session_trace
+        .elapsed_between("MasterDestLost", "MasterCancelFallbackSetup");
+    assert!(
+        cancel_delay < Duration::from_millis(100),
+        "setup outlived destination loss by {cancel_delay:?}"
+    );
+    let delay = run
+        .session_trace
+        .elapsed_between("MasterDestLost", "MasterCloseSourceStdin");
+    assert!(
+        (Duration::from_secs(2)..Duration::from_millis(2100)).contains(&delay),
+        "source stdin closed {delay:?} after destination loss; expected two seconds of peer grace"
+    );
 }
 
 #[test]

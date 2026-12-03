@@ -10,7 +10,7 @@ EXTENDS BoundedAdmission, Sequences
 CONSTANTS Dirs, Trace, RequiredPressure
 VARIABLES pc, begins, preparing, replies, ready, doneReceived, streamOrder, headers, payloads, witnessed
 
-ASSUME RequiredPressure \in {"none", "ready", "stream"}
+ASSUME RequiredPressure \in {"none", "ready", "stream", "disconnect", "manifest"}
 
 dirVars == <<begins, preparing, replies, ready>>
 dataVars == <<streamOrder, headers, payloads>>
@@ -27,9 +27,16 @@ ReservedDirs ==
     Trace[j].op = "DestRecvBegin" /\ Trace[j].class = "Reserve"}}
 ReadyPressure == AllWaitingForReady(ready, ReservedDirs)
 StreamPressure == WaitingForHeldStream(ReservedDirs)
-RequestedPressure ==
+(* A worker can return before the destination reads the FileUnchanged frame it sent. *)
+UnchangedThrough(n) ==
+  {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "DestProcessLeaf" /\ Trace[j].outcome = "unchanged"}}
+
+RequestedPressure(ev) ==
   CASE RequiredPressure = "ready" -> ReadyPressure
     [] RequiredPressure = "stream" -> StreamPressure
+    [] RequiredPressure = "manifest" ->
+         /\ ev.op = "DestProcessLeaf" /\ ev.outcome = "unchanged" /\ ev.file = "kept"
+         /\ Files = {"kept", "changed"} /\ jobPhase["kept"] = "new" /\ StreamHolders = {"changed"}
     [] OTHER -> TRUE
 
 TraceInit ==
@@ -41,14 +48,16 @@ TraceInit ==
 FileStep(ev) ==
   /\ ev.file \in Files
   /\ (ev.op \in {"SourceWaitPermit", "SourceJobAdmit"} =>
-        FileParent[ev.file] \in Registered \cup {"NONE"})
+        FileParent[ev.file] \in Registered \cup {"NONE"} /\ ev.file \notin UnchangedThrough(pc))
   /\ CASE ev.op = "SourceWaitPermit" -> WaitPermit(ev.file)
        [] ev.op = "SourceJobAdmit" -> Admit(ev.file)
        [] ev.op = "SourceWaitReady" -> WaitReady(ev.file, ready)
        [] ev.op = "SourceWaitStream" -> WaitStream(ev.file, ready)
        [] ev.op = "SourceAcquireStream" -> AcquireStream(ev.file, ready)
        [] ev.op = "SourceReleaseStream" -> ReleaseStream(ev.file)
-       [] ev.op = "SourceJobResult" -> ev.ok /\ FinishJob(ev.file)
+       [] ev.op = "SourceJobResult" ->
+            ev.ok /\ IF ev.file \in UnchangedThrough(Len(Trace))
+                     THEN FinishUnchangedJob(ev.file, ready) ELSE FinishJob(ev.file)
        [] OTHER -> FALSE
 
 DirectoryStep(ev) ==
@@ -75,7 +84,7 @@ TraceStep(ev) ==
          /\ ~doneReceived /\ ready = Dirs /\ doneReceived' = TRUE
          /\ UNCHANGED <<dirVars, jobPhase, dataVars>>
     [] ev.op = "SourceSendFile" ->
-         /\ ev.file \in Files \ headers /\ UsedStream(ev.file)
+         /\ ev.file \in Files \ (headers \cup UnchangedThrough(pc)) /\ UsedStream(ev.file)
          /\ (StreamLimit = 1 => Len(streamOrder) > 0 /\ Head(streamOrder) = ev.file)
          /\ headers' = headers \cup {ev.file}
          /\ UNCHANGED <<dirVars, doneReceived, jobPhase, streamOrder, payloads>>
@@ -84,6 +93,10 @@ TraceStep(ev) ==
          /\ payloads' = payloads \cup {ev.file}
          /\ streamOrder' = IF StreamLimit = 1 THEN Tail(streamOrder) ELSE streamOrder
          /\ UNCHANGED <<dirVars, doneReceived, jobPhase, headers>>
+    [] ev.op = "DestProcessLeaf" ->
+         /\ ev.outcome = "unchanged" /\ ev.file \in Files \ (headers \cup UnchangedThrough(pc))
+         /\ FileParent[ev.file] \in ready /\ jobPhase[ev.file] \in {"new", "queued", "waitReady", "unchanged"}
+         /\ UNCHANGED <<dirVars, doneReceived, jobPhase, dataVars>>
     [] OTHER ->
          /\ FileStep(ev)
          /\ streamOrder' = IF StreamLimit = 1 /\ ev.op = "SourceAcquireStream"
@@ -91,8 +104,13 @@ TraceStep(ev) ==
          /\ UNCHANGED <<dirVars, doneReceived, headers, payloads>>
 
 Complete ==
-  /\ doneReceived /\ payloads = Files /\ InPhase({"done"}) = Files
-  /\ witnessed
+  IF RequiredPressure = "disconnect" THEN
+    /\ ~doneReceived /\ Cardinality(payloads) = 1 /\ payloads = InPhase({"done"})
+    /\ Cardinality(Files) = 2 /\ Files \ payloads = InPhase({"new"})
+  ELSE /\ doneReceived /\ payloads = InPhase({"done"})
+       /\ Files \ payloads = UnchangedThrough(pc)
+       /\ UnchangedThrough(pc) \subseteq InPhase({"new", "unchanged"})
+       /\ witnessed
 
 TraceNext ==
   IF pc < Len(Trace) THEN
@@ -100,7 +118,7 @@ TraceNext ==
        IF ev.op = "DestSendLimits" THEN
          pc = 0 /\ UNCHANGED <<dirVars, doneReceived, dataVars, jobPhase>>
        ELSE pc > 0 /\ TraceStep(ev)
-    /\ witnessed' = (witnessed \/ RequestedPressure)
+    /\ witnessed' = (witnessed \/ RequestedPressure(Trace[pc + 1]))
     /\ pc' = pc + 1
   ELSE Complete /\ UNCHANGED traceVars
 

@@ -1,17 +1,17 @@
 ------------------------ MODULE DirectoryCreditTrace -------------------------
 EXTENDS DirectoryCredit, Sequences
 
-(* The same successful history supplies the wire, file-admission and directory
+(* The same history supplies the wire, file-admission and directory
    projections. Only the source observes acquisition, the last local descriptor
    and the actual permit return. The shared control stream delivers Ready and
    Released in send order. Done can precede local closure and permit return. *)
 CONSTANTS Files, Trace, RequiredPressure
-VARIABLES pc, dirPhase, replies, ready, jobs, source, normalWasFull, blockers, resumed
+VARIABLES discarded, pc, dirPhase, replies, ready, jobs, source, normalWasFull, blockers, resumed
 
-ASSUME RequiredPressure \in {"none", "local", "peer", "path"}
+ASSUME RequiredPressure \in {"none", "local", "peer", "path", "disconnect"}
 
 observations == <<dirPhase, replies, ready, jobs, source>>
-traceVars == <<pc, creditVars, observations, normalWasFull, blockers, resumed>>
+traceVars == <<discarded, pc, creditVars, observations, normalWasFull, blockers, resumed>>
 Registered == {d \in Dirs : dirPhase[d] # "new"}
 Ended == {d \in Dirs : dirPhase[d] = "ended"}
 ActiveJobs == {e \in Files : jobs[e] = "active"}
@@ -19,7 +19,7 @@ FileWaiters == {e \in Files : jobs[e] = "waiting"}
 Queued(message) == \E i \in 1..Len(replies) : replies[i] = message
 
 TraceInit ==
-  /\ CreditInit /\ pc = 0
+  /\ CreditInit /\ discarded = {} /\ pc = 0
   /\ dirPhase = [d \in Dirs |-> "new"] /\ replies = <<>> /\ ready = {}
   /\ jobs = [e \in Files |-> "new"] /\ source = "running"
   /\ normalWasFull = FALSE /\ blockers = {} /\ resumed = FALSE
@@ -81,7 +81,13 @@ FileStep(ev) ==
 
 Settled == returned = Dirs /\ \A e \in Files : jobs[e] = "done"
 
-TraceStep(ev) ==
+LostSiblingRelease ==
+  \E b \in SiblingBlockers("peer", Ended, ActiveJobs) :
+    /\ Len(replies) > 0 /\ Head(replies) = <<"release", b>>
+    /\ {FileParent[e] : e \in {f \in Files : jobs[f] = "done"}} = {b}
+    /\ {FileParent[e] : e \in {f \in Files : jobs[f] = "new"}} = waiter
+
+RunningStep(ev) ==
   CASE ev.op \in {"SourceAcquireDirectory", "SourceWaitDirectory",
                   "SourceDropDirectoryDescriptors", "SourceReturnDirectory"} ->
          OwnershipStep(ev) /\ UNCHANGED observations
@@ -99,14 +105,42 @@ TraceStep(ev) ==
          /\ source' = "ok" /\ UNCHANGED <<creditVars, dirPhase, replies, ready, jobs>>
     [] OTHER -> FALSE
 
-Complete == source = "ok" /\ (RequiredPressure = "none" \/ resumed)
+(* In the disconnect workload the peer's release was written but never
+   delivered. Terminal cleanup drops every remaining local permit. *)
+TraceStep(ev) ==
+  IF source = "cancelled" THEN
+    CASE ev.op = "SourceReturnDirectory" ->
+           DiscardDirectory(ev.dir, discarded) /\ UNCHANGED observations
+      [] ev.op = "SourceDropDirectoryDescriptors" ->
+           DropDescriptors(ev.dir, ActiveJobs) /\ UNCHANGED <<observations, discarded>>
+      [] ev.op = "SourceOutcome" ->
+           /\ ~ev.ok /\ Acquired = returned \cup discarded
+           /\ source' = "error"
+           /\ UNCHANGED <<creditVars, dirPhase, replies, ready, jobs, discarded>>
+      [] OTHER -> FALSE
+  ELSE IF ev.op = "ControlDestEOF" THEN
+    /\ RequiredPressure \in {"none", "disconnect"} /\ source = "running"
+    /\ LostSiblingRelease
+    /\ CancelDirectoryWait /\ source' = "cancelled"
+    /\ UNCHANGED <<discarded, dirPhase, replies, ready, jobs>>
+  ELSE RunningStep(ev) /\ UNCHANGED discarded
+
+Complete ==
+  \/ source = "ok" /\ RequiredPressure # "disconnect" /\ (RequiredPressure = "none" \/ resumed)
+  \/ source = "error" /\ RequiredPressure \in {"none", "disconnect"}
+DisconnectSafety ==
+  SafeAfterDisconnect(discarded, source \in {"cancelled", "error"}, Files,
+    {e \in Files : jobs[e] = "done"},
+    {e \in Files : jobs[e] = "new" /\ FileParent[e] \notin Registered},
+    \E i \in 1..pc : Trace[i].op = "SourceRecvDone")
+
 TraceAccepted == pc = Len(Trace) => Complete
 
 TraceNext ==
   IF pc < Len(Trace) THEN
-    /\ source # "ok"
+    /\ source \notin {"ok", "error"}
     /\ LET ev == Trace[pc + 1] IN
-       /\ IF pc = 0 THEN ev.op = "DestSendLimits" /\ UNCHANGED <<creditVars, observations>>
+       /\ IF pc = 0 THEN ev.op = "DestSendLimits" /\ UNCHANGED <<creditVars, observations, discarded>>
           ELSE TraceStep(ev)
        \* Only this scanner can spend a Normal credit. During its next biased
        \* select a worker can return one between the Normal poll and the

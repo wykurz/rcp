@@ -21,6 +21,7 @@ EXTENDS RemoteSession, FiniteSets
 
 CONSTANTS
   TraceMode,          \* "direct" | "master_ssh" | "auto_master"
+  RequiredCancellation,  \* "none" | "source_timeout" | "destination_crash"
   Trace               \* Sequence of event records: [op |-> ..., ok |-> ..., peer |-> ...]
 
 VARIABLE pc
@@ -72,6 +73,44 @@ EnsurePeersConnected ==
   THEN PeersConnect
   ELSE FALSE
 
+Saw(op) == \E i \in 1..pc : Trace[i].op = op
+
+SawBefore(first, second) ==
+  /\ Saw(second)
+  /\ \A j \in 1..pc : Trace[j].op = second => \E i \in 1..(j - 1) : Trace[i].op = first
+
+(* A stalled opener's entry and drop are observations of separate Rust operations.
+   The base model closes its opening tunnels atomically with receipt of the failure. *)
+ObserveFallbackCancel ==
+  /\ Saw("MasterStartFallbackSetup")
+  /\ ~Saw("MasterCancelFallbackSetup")
+  /\ ~Saw("MasterFallbackTunnelsOpened") /\ ~Saw("MasterFallbackTunnelsFailed")
+  /\ mTunnels = "closed"
+  /\ \/ /\ mPhase = "teardown" /\ mDstEnd = "abandoned" /\ mSrcEnd = "err_pre"
+        /\ ~Saw("MasterCloseDestStdin")
+     \/ /\ mPhase = "wait_peer" /\ mDstEnd = "lost" /\ mSrcEnd = "pending"
+        /\ ~Saw("MasterCloseSourceStdin")
+  /\ UNCHANGED vars
+
+(* Positive end-to-end evidence for each mandatory workload. In particular the
+   source-failure transition implicitly closes destination stdin in the base model;
+   replay must also observe the surviving daemon's stdin actually close before exit. *)
+CancellationWitness ==
+  IF RequiredCancellation = "none" THEN TRUE ELSE
+    /\ Saw("MasterCancelFallbackSetup")
+    /\ mPhase = "done_err" /\ srcState = "exited_err" /\ dstState = "exited_err"
+    /\ CASE RequiredCancellation = "source_timeout" ->
+              /\ dstLinkUp /\ mSrcEnd = "err_pre" /\ mDstEnd = "abandoned"
+              /\ SawBefore("MasterStartFallbackSetup", "SourceSendResult")
+              /\ SawBefore("MasterCloseDestStdin", "DestExit")
+         [] RequiredCancellation = "destination_crash" ->
+              /\ srcLinkUp /\ mDstEnd = "lost" /\ mSrcEnd = "abandoned"
+              /\ SawBefore("MasterStartFallbackSetup", "DestExit")
+              /\ SawBefore("DestExit", "BreakDestLink")
+              /\ SawBefore("BreakDestLink", "MasterDestLost")
+              /\ SawBefore("MasterCloseSourceStdin", "SourceExit")
+         [] OTHER -> FALSE
+
 (* Step matching one observed event at Trace[pc + 1].
    Returns TRUE with pc' = pc + 1 when the observed event fires directly, or
    TRUE with pc' = pc when a unique causally-preceding internal step is needed. *)
@@ -115,6 +154,12 @@ StepEvent(ev) ==
                 /\ Head(dstStdout) = "DirectConnectFailed"
                 /\ MasterDestEndedDuringFallback)
          /\ pc' = pc + 1
+    [] ev.op = "MasterStartFallbackSetup" ->
+         /\ mPhase = "fallback_opening" /\ mTunnels = "opening"
+         /\ ~Saw("MasterStartFallbackSetup")
+         /\ UNCHANGED vars /\ pc' = pc + 1
+    [] ev.op = "MasterCancelFallbackSetup" ->
+         ObserveFallbackCancel /\ pc' = pc + 1
     [] ev.op = "MasterFallbackTunnelsOpened" ->
          MasterFallbackTunnelsOpened /\ pc' = pc + 1
     [] ev.op = "MasterFallbackTunnelsFailed" ->
@@ -255,6 +300,6 @@ TraceNext ==
   \/ (pc < Len(Trace) /\ StepEvent(Trace[pc + 1]))
   \/ (pc = Len(Trace) /\ Terminated /\ UNCHANGED traceVars)
 
-TraceAccepted == pc = Len(Trace) => Terminated
+TraceAccepted == pc = Len(Trace) => Terminated /\ CancellationWitness
 
 =============================================================================

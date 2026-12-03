@@ -47,6 +47,8 @@ VARIABLE pc
 
 traceVars == <<vars, pc>>
 
+CopyOutcomes == ComparedFileOutcomes("kept", "changed")
+
 TraceInit ==
   /\ Init
   /\ ObservedSourceJobs \subseteq {e \in Files : FileKind[e] = "file"}
