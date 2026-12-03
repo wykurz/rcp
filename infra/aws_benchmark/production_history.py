@@ -15,6 +15,7 @@ from html import escape
 import math
 import sys
 
+from . import common
 from . import production_diagnostics as diagnostics
 from . import production_projection as projection
 from .common import SUITE_PROFILES, require
@@ -196,6 +197,12 @@ def _day(value):
 def moment(value):
     """Format a UTC time for reading; callers keep the ISO form in the markup."""
     return f"{_day(value)} {value.year} {value:%H:%M} UTC"
+
+
+def _dated(at):
+    """The day of a point, from the time it is plotted at."""
+    day = datetime.fromtimestamp(at, timezone.utc)
+    return f"{_day(day)} {day.year}"
 
 
 def time_html(text):
@@ -492,6 +499,20 @@ def model(records, companions, scenario=LOCAL, sets=None):
         points.sort(key=lambda item: (item["at"], item["run_key"]))
         _link(points)
     return cases, outside
+
+
+def weekly(kind):
+    """Whether the weekly suite measures on this storage beside the arrays.
+
+    A kind of copy that the weekly suite no longer has keeps its page and the points it had.
+    """
+    return any(common.matrix_storage(scenario) == kind for _, scenario in common.MATRIX_SUITES[common.MATRIX_WEEKLY])
+
+
+def last_day(records, companions, scenario):
+    """The day of the newest run that measured this kind of copy, where its plots end; None if no run did."""
+    newest = max((points[-1]["at"] for points in model(records, companions, scenario)[0].values() if points), default=None)
+    return None if newest is None else _dated(newest)
 
 
 def point(value, extra, scenario=LOCAL):
@@ -966,13 +987,24 @@ def _tools_row(windows, most_files):
 
 
 def _storage_row(windows):
-    """The row of the copies on other storage: each kind on its one file set, leading to its page."""
+    """The row of the copies on other storage: each kind on its one file set, leading to its page.
+
+    A kind that the weekly suite no longer measures keeps its plot, and the row says until when it
+    was measured.
+    """
     tiles = "".join(_tile(case, points, scenario, ROWS[scenario][1], (), row="overview-storage-title")
                     for scenario in (NFS, MEMORY) if scenario in windows
                     for case, points in windows[scenario].items())
+    where = []
+    for scenario, between in ((NFS, "between two NFS mounts"), (MEMORY, "between two filesystems in memory")):
+        newest = max((points[-1]["at"] for points in windows.get(scenario, {}).values() if points), default=None)
+        if weekly(scenario) or (scenario in windows and newest is None):
+            where.append(between)
+        elif scenario in windows:
+            where.append("until " + _dated(newest) + " " + between)
     return ("<section id='overview-storage' aria-labelledby='overview-storage-title'>"
             "<div class='overview-title'><h2 id='overview-storage-title'>Copies on other storage</h2>"
-            "<span>between two NFS mounts, and between two filesystems in memory</span></div>"
+            "<span>" + ", and ".join(where) + "</span></div>"
             "<div class='overview'>" + tiles + "</div></section>")
 
 

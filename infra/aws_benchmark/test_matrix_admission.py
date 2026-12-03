@@ -191,16 +191,17 @@ class MatrixWorkflowTests(unittest.TestCase):
     def test_a_scheduled_request_asks_for_the_one_scheduled_suite(self):
         scheduled = dict(GITHUB_EVENT_NAME="schedule", RCP_SCHEDULE_ENABLED="true",
                          RCP_EVENT_SCHEDULE=production_workflow.REGULAR_CRON)
-        # the weekly run is the weekly suite: each thing once, on file sets sized for it
-        self.assertEqual(production_workflow.SCHEDULED_SUITE, "matrix-weekly-2")
+        # the weekly run is the weekly suite: each thing once, on file sets sized for it, and each
+        # complete cell once more with a trace recorded
+        self.assertEqual(production_workflow.SCHEDULED_SUITE, "matrix-weekly-3")
         self.assertEqual(production_workflow.SCHEDULED_SUITE, common.MATRIX_WEEKLY)
         self.assertEqual(production_workflow.REGULAR_CRON, "17 8 * * 1")
         self.assertIn(production_workflow.SCHEDULED_SUITE, common.DURABLE_SUITES)
-        self.assertEqual(len(common.MATRIX_SUITES[production_workflow.SCHEDULED_SUITE]), 18)
+        self.assertEqual(len(common.MATRIX_SUITES[production_workflow.SCHEDULED_SUITE]), 14)
         self.assertEqual(production_workflow.selection(self.environment(**scheduled)),
                          (SHA, production_workflow.SCHEDULED_SUITE))
-        # nor the suite that had the slot before
-        for other in ("matrix-all-local", "bulk-1g-metadata", "matrix-all-local+remote"):
+        # nor a suite that had the slot before
+        for other in ("matrix-all-local", "bulk-1g-metadata", "matrix-all-local+remote", "matrix-weekly-2"):
             with self.assertRaisesRegex(ValueError, "scheduled requests cannot select another file set"):
                 production_workflow.selection(self.environment(**scheduled, RCP_REQUESTED_SUITE=other))
         # the retired Monday and Friday schedule is not a schedule any more

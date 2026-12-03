@@ -809,13 +809,14 @@ class ReportSiteTests(unittest.TestCase):
 
     def test_the_pages_say_what_cp_and_rsync_took_once_a_run_has_copied_with_them(self):
         import report_site
-        from infra.aws_benchmark import common, production_export
+        from infra.aws_benchmark import production_export
         from infra.aws_benchmark.test_matrix_pages import matrix_example
         def site(runs):
             return report_site.render_aws_benchmarks(
                 {record['run_key']: production_export.collection.encoded(record) for record, _ in runs},
                 diagnostics={record['run_key']: extra for record, extra in runs})
-        weekly = matrix_example(common.MATRIX_WEEKLY, at='2026-12-07T08:30:00+00:00')
+        # the weekly suite of the time, which measured in memory as well
+        weekly = matrix_example('matrix-weekly-2', at='2026-12-07T08:30:00+00:00')
         # until a run has a cell of one, no page says anything of them
         for path, document in site([weekly]).items():
             if path.suffix == '.html':
@@ -839,6 +840,36 @@ class ReportSiteTests(unittest.TestCase):
             self.assertNotIn("class='reference'", pages[root / name], name)
         # the copies by rcp of that run are points like any other: both runs are in every trend they share
         self.assertIn(' · 2 runs</p>', pages[root / 'local.html'])
+
+    def test_a_kind_of_copy_that_the_weekly_suite_left_out_keeps_its_page_and_says_until_when(self):
+        import report_site
+        from unittest import mock
+        from infra.aws_benchmark import common, production_export
+        from infra.aws_benchmark.test_matrix_pages import matrix_example
+        def site(runs):
+            return report_site.render_aws_benchmarks(
+                {record['run_key']: production_export.collection.encoded(record) for record, _ in runs},
+                diagnostics={record['run_key']: extra for record, extra in runs})
+        before = matrix_example('matrix-weekly-2', at='2026-12-01T08:30:00+00:00')
+        after = matrix_example('matrix-weekly-3', run='43300000101', at='2026-12-07T08:30:00+00:00')
+        root = Path('aws-benchmarks')
+        pages = site([before, after])
+        index, memory, mounts = (pages[root / name] for name in ('index.html', 'memory.html', 'nfs.html'))
+        # the first page names the kinds of copy that the weekly run tracks
+        self.assertIn('tracked from commit to commit: locally, through its remote path over loopback and between two '
+                      'mounts of a network filesystem, and how long', index)
+        self.assertNotIn('and in memory', index)
+        # the page of the copies in memory is kept, and says where its plots end
+        self.assertIn('No operation there waits for a disk. The weekly run no longer measures this: the last run that '
+                      'did is of 1 Dec 2026. <a href="setups.html#machine">Test setup</a>', memory)
+        self.assertIn(' · 1 run</p>', memory)
+        self.assertNotIn('no longer measures', mounts)
+        self.assertIn(' · 2 runs</p>', mounts)
+        # while the weekly suite measured there, both read as they did
+        with mock.patch.object(common, 'MATRIX_WEEKLY', 'matrix-weekly-2'):
+            pages = site([before, after])
+        self.assertIn('between two mounts of a network filesystem and in memory, and how long', pages[root / 'index.html'])
+        self.assertNotIn('no longer measures', pages[root / 'memory.html'])
 
     def test_each_other_tool_gets_a_page_of_its_own_once_a_run_times_it(self):
         import report_site
@@ -927,7 +958,8 @@ class ReportSiteTests(unittest.TestCase):
 
     def test_copies_on_other_storage_get_pages_of_their_own_once_a_run_measures_there(self):
         import report_site
-        from infra.aws_benchmark import production_export
+        from unittest import mock
+        from infra.aws_benchmark import common, production_export
         from infra.aws_benchmark.test_matrix_pages import matrix_example
         def site(runs):
             return report_site.render_aws_benchmarks(
@@ -946,7 +978,9 @@ class ReportSiteTests(unittest.TestCase):
                         self.assertNotIn(phrase, document.lower())
         everywhere = matrix_example('matrix-all-local+tools+remote+tools+nfs+tools+memory+tools', run='43200000002',
                                     at='2026-11-27T08:30:00+00:00')
-        pages = site([arrays, everywhere])
+        # as the pages were while the weekly suite measured in memory as well
+        with mock.patch.object(common, 'MATRIX_WEEKLY', 'matrix-weekly-2'):
+            pages = site([arrays, everywhere])
         index, setup = pages[Path('aws-benchmarks/index.html')], pages[Path('aws-benchmarks/setups.html')]
         mounts, memory = pages[Path('aws-benchmarks/nfs.html')], pages[Path('aws-benchmarks/memory.html')]
         self.assertIn('<h1>Copies between NFS mounts</h1><p class="lede">How long rcp takes to copy a dataset between '

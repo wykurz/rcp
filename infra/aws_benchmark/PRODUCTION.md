@@ -1070,12 +1070,14 @@ the part that its suite's plan names. A suite without `+tools` sends and accepts
 ### The weekly suite
 
 `matrix-weekly-2` is the suite made for the weekly run. It measures each thing once, on file sets
-small enough that a command takes a minute or two. The suites above are far from that.
-`matrix-all-local+tools+remote+tools` ran on 25 November 2026 (`repo-655073755-run-45515239343`) and
-measured its thirty-two cells in 8 h 20 min. A copy of a terabyte took 10.4 to 10.7 minutes and a
-copy or a tool on ten million small files up to 11.3, while the tools on the sets of large files
-were done in 0.0 to 1.5 seconds. The weekly suite has file sets of its own, sized from that run, and
-eighteen cells:
+small enough that a command takes a minute or two. `matrix-weekly-3`, which has the weekly slot now,
+is the same suite without its cells in memory
+([The suites that record traces](#the-suites-that-record-traces)). The suites above are far from
+that. `matrix-all-local+tools+remote+tools` ran on 25 November 2026
+(`repo-655073755-run-45515239343`) and measured its thirty-two cells in 8 h 20 min. A copy of a
+terabyte took 10.4 to 10.7 minutes and a copy or a tool on ten million small files up to 11.3, while
+the tools on the sets of large files were done in 0.0 to 1.5 seconds. The weekly suite has file sets
+of its own, sized from that run, and eighteen cells:
 
 | File set               | Files                              | Cells                                               | Each command          |
 | ---------------------- | ---------------------------------- | --------------------------------------------------- | --------------------- |
@@ -1211,10 +1213,10 @@ three-hour ones, and not both.
 ### The weekly schedule
 
 The scheduled run is the weekly suite. On a schedule event, Monday at 08:17 UTC, the workflow asks
-for `production_workflow.SCHEDULED_SUITE`, which is `matrix-weekly-2`;
-[The weekly suite](#the-weekly-suite) says what it measures. Neither the paired 1 GB run nor
-`matrix-all-local+remote`, which had this slot before, is scheduled any more. Each remains a suite
-that can be started by hand while the policy lists it.
+for `production_workflow.SCHEDULED_SUITE`, which is `matrix-weekly-3`;
+[The suites that record traces](#the-suites-that-record-traces) says what it measures. The paired 1
+GB run, `matrix-all-local+remote` and `matrix-weekly-2`, which had this slot before, are not
+scheduled any more. Each remains a suite that can be started by hand while the policy lists it.
 
 After submission succeeds, a separate 15-minute GitHub Actions job reuses the build for a bounded
 local and encrypted-loopback `--preserve-settings=all` benchmark. It receives no cloud credentials
@@ -1225,11 +1227,11 @@ for fixtures, verification and interpretation.
 
 The server admits a scheduled request only when its policy agrees, in three fields:
 
-- `scheduled_suite` names the one suite a scheduled request may ask for: `matrix-weekly-2`. A policy
+- `scheduled_suite` names the one suite a scheduled request may ask for: `matrix-weekly-3`. A policy
   stored before the field existed keeps its default, `bulk-1g-metadata`.
 - `scheduled_runtime_seconds` separately approves the runtime of the suite's profile: `28800` for
-  this suite and for `matrix-all-local+remote`, `43200` for every file set with the tools. It is
-  rejected when the scheduled suite has an ordinary plan.
+  this suite and for the two that had the slot before it, `43200` for every file set with the tools.
+  It is rejected when the scheduled suite has an ordinary plan.
 - `schedule_slots` holds the slot `[0, 8, 17]`: weekday 0 is Monday.
 
 A payload that names only one of the first two fields is not a recorded shape and is refused. A
@@ -1240,9 +1242,9 @@ manual opt-in never stands in for the scheduled one. The two approvals are separ
 policy can keep scheduling the eight-hour suite while a twelve-hour suite is tried by hand.
 
 The server refuses a request whose suite differs from its policy before any reservation, so source
-and policy cannot drift silently: under a policy that still names `matrix-all-local+remote`, a
-scheduled request for the weekly suite costs nothing and runs nothing. Changing what is scheduled
-therefore takes both a reviewed source change (the `SCHEDULED_SUITE` constant, the cron line and
+and policy cannot drift silently: under a policy that still names the suite before, a scheduled
+request for the weekly suite costs nothing and runs nothing. Changing what is scheduled therefore
+takes both a reviewed source change (the `SCHEDULED_SUITE` constant, the cron line and
 `REGULAR_CRON`) and a new policy version that names the same suite, its slot and its runtime. The
 policy change needs no image, no package and no stack update. Keep
 `RCP_AWS_PRODUCTION_SCHEDULE_ENABLED` off between the two, so that a slot in between is skipped
@@ -1403,11 +1405,7 @@ The weekly suite needs the same two things, and nothing else: it sends the binar
   `worker.py` is unchanged, so its pinned digest is.
 
 It runs for eight hours at most, so a policy that names it for a run by hand has
-`manual_runtime_seconds=28800`. The schedule asks for it: a policy that admits the scheduled run has
-`scheduled_suite` `matrix-weekly-2`, with `scheduled_runtime_seconds=28800` as for the suite that
-had the slot before. Under a policy that does not name it yet, a scheduled request is refused before
-any reservation: keep the schedule gate off until the policy does
-([The weekly schedule](#the-weekly-schedule)).
+`manual_runtime_seconds=28800`. The schedule asked for it until `matrix-weekly-3` took the slot.
 
 The reference suites need two things of a deployment, together:
 
@@ -1431,8 +1429,11 @@ The suites that record traces need three things of a deployment, together:
   measures and S3 refuses its traces: `worker.json` then names the error.
 
 `matrix-weekly-3` runs for eight hours at most, as the suite before it, so a policy that names it
-for a run by hand has `manual_runtime_seconds=28800`. The schedule asks for `matrix-weekly-2` until
-`production_workflow.SCHEDULED_SUITE` and the policy name the new suite.
+for a run by hand has `manual_runtime_seconds=28800`. The schedule asks for it: a policy that admits
+the scheduled run has `scheduled_suite` `matrix-weekly-3`, with `scheduled_runtime_seconds=28800` as
+for the suite that had the slot before. Under a policy that does not name it yet, a scheduled
+request is refused before any reservation: keep the schedule gate off until the policy does
+([The weekly schedule](#the-weekly-schedule)).
 
 The counts of NFS requests during rlink need a worker image of this revision. On an earlier image
 the runner cannot read them inside the measurement unit: the run page says `unavailable` under *NFS
@@ -1514,11 +1515,11 @@ For the suites that record traces, after the deployment above:
    the CPU and off it. A traced run counts when its command exits cleanly, so one whose kernel
    setting did not take, or whose recorder was refused its buffers, still shows as recorded and has
    no samples off the CPU.
-2. `matrix-weekly-3` by hand. Expect fourteen of fourteen measurements in about two hours and ten
-   minutes, each within the usual spread of the last run of `matrix-weekly-2`: the traced runs come
-   after the measured ones and should not move them.
-3. Once that run is as expected, the change of `SCHEDULED_SUITE` and the policy version that
-   schedules the suite. The schedule gate stays as it is.
+2. Once that run is as expected, the policy version that schedules `matrix-weekly-3`, which the
+   source asks for. A run by hand before that is possible while the policy names the suite for one.
+3. The first run of `matrix-weekly-3`, scheduled or by hand. Expect fourteen of fourteen
+   measurements in about two hours and ten minutes, each within the usual spread of the last run of
+   `matrix-weekly-2`: the traced runs come after the measured ones and should not move them.
 
 ### Find the evidence of a run
 

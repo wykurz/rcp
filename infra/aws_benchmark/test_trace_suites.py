@@ -117,9 +117,10 @@ class TracedSuiteTests(unittest.TestCase):
         # one request stores at most five gigabytes
         self.assertLess(common.MAX_TRACES, 5 * 10 ** 9)
 
-    def test_the_schedule_still_asks_for_the_suite_before(self):
-        self.assertEqual(workflow.SCHEDULED_SUITE, BEFORE)
-        self.assertEqual(common.MATRIX_WEEKLY, BEFORE)
+    def test_the_schedule_asks_for_it(self):
+        # the suite before it had the slot until a worker had shown that the traces arrive
+        self.assertEqual(workflow.SCHEDULED_SUITE, WEEKLY)
+        self.assertEqual(common.MATRIX_WEEKLY, WEEKLY)
         self.assertRegex(WEEKLY, r"^matrix-weekly-[1-9][0-9]*$")
 
     def test_the_workflow_offers_the_suites(self):
