@@ -3,10 +3,15 @@
 //! Talks directly to an existing OpenSSH `ControlMaster` Unix domain socket using the OpenSSH
 //! multiplex protocol v4 (`MUX_C_OPEN_FWD` / `MUX_C_CLOSE_FWD`), supporting both local (`-L`) and
 //! dynamically-allocated remote (`-R 127.0.0.1:0:...` returning `MUX_S_REMOTE_PORT`) port forwards
-//! without spawning extra subprocesses or depending on external crates.
+//! without spawning extra subprocesses. A shared master lends its primary forwards to one tunnel
+//! set at a time. Cancellation closes acknowledged listeners on a fresh mux connection. An OPEN
+//! whose reply is outstanding gets its CLOSE on the original connection, so OpenSSH processes it
+//! after recording the allocated port. The cleanup scope retains the lease through rollback. If
+//! OpenSSH never confirms closure, the master can still run commands, but forwarding on it ends.
 
 use anyhow::Context as _;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use futures::StreamExt as _;
+use tokio::io::AsyncWriteExt as _;
 
 const SSHMUX_VER: u32 = 4;
 const MUX_MSG_HELLO: u32 = 0x0000_0001;
@@ -517,8 +522,15 @@ fn decode_fwd_reply(mut payload: &[u8], expected_request_id: u32) -> anyhow::Res
 }
 
 struct MuxClient<S> {
-    stream: S,
+    stream: tokio_util::codec::FramedRead<S, tokio_util::codec::LengthDelimitedCodec>,
     next_request_id: u32,
+    pending_open: Option<OpenRequest>,
+    opened: Vec<PrimaryForward>,
+}
+
+enum OpenRequest {
+    Writing,
+    AwaitingReply(u32, PrimaryForward),
 }
 
 impl MuxClient<tokio::net::UnixStream> {
@@ -537,18 +549,25 @@ impl MuxClient<tokio::net::UnixStream> {
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
     async fn handshake(stream: S) -> anyhow::Result<Self> {
+        let decoder = tokio_util::codec::LengthDelimitedCodec::builder()
+            .max_frame_length(MAX_MUX_PACKET_LEN)
+            .new_codec();
         let mut client = Self {
-            stream,
+            stream: tokio_util::codec::FramedRead::new(stream, decoder),
             next_request_id: 1,
+            pending_open: None,
+            opened: Vec::new(),
         };
         let hello = encode_hello_packet();
         client
             .stream
+            .get_mut()
             .write_all(&hello)
             .await
             .context("failed to write OpenSSH mux HELLO")?;
         client
             .stream
+            .get_mut()
             .flush()
             .await
             .context("failed to flush OpenSSH mux HELLO")?;
@@ -557,22 +576,12 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
         Ok(client)
     }
 
-    async fn read_packet(&mut self) -> anyhow::Result<Vec<u8>> {
-        let mut len_buf = [0u8; 4];
+    async fn read_packet(&mut self) -> anyhow::Result<bytes::BytesMut> {
         self.stream
-            .read_exact(&mut len_buf)
+            .next()
             .await
-            .context("failed to read OpenSSH mux packet length")?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_MUX_PACKET_LEN {
-            anyhow::bail!("invalid OpenSSH mux packet length: {len}");
-        }
-        let mut payload = vec![0u8; len];
-        self.stream
-            .read_exact(&mut payload)
-            .await
-            .context("failed to read OpenSSH mux packet payload")?;
-        Ok(payload)
+            .context("OpenSSH mux socket closed before its reply")?
+            .context("failed to read OpenSSH mux packet")
     }
 
     fn alloc_request_id(&mut self) -> u32 {
@@ -584,32 +593,54 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
     async fn send_fwd_request(
         &mut self,
         msg_type: u32,
-        direction: ForwardDirection,
-        listen_host: &str,
-        listen_port: u32,
-        target: std::net::SocketAddr,
+        request: PrimaryForward,
     ) -> anyhow::Result<MuxFwdReply> {
-        let request_id = self.alloc_request_id();
-        let target_host = target.ip().to_string();
+        let request_id = self.write_fwd_request(msg_type, request).await?;
+        let reply = self.read_packet().await?;
+        let reply = decode_fwd_reply(&reply, request_id)?;
+        self.pending_open = None;
+        if msg_type == MUX_C_OPEN_FWD
+            && matches!(reply, MuxFwdReply::Ok | MuxFwdReply::RemotePort(_))
+        {
+            self.opened.push(request);
+        }
+        Ok(reply)
+    }
+
+    async fn write_fwd_request(
+        &mut self,
+        msg_type: u32,
+        forward: PrimaryForward,
+    ) -> anyhow::Result<u32> {
+        let id = self.alloc_request_id();
         let packet = encode_fwd_packet(
             msg_type,
-            request_id,
-            direction,
-            listen_host,
-            listen_port,
-            &target_host,
-            u32::from(target.port()),
+            id,
+            forward.direction,
+            &forward.listen_addr.ip().to_string(),
+            u32::from(forward.listen_addr.port()),
+            &forward.target_addr.ip().to_string(),
+            u32::from(forward.target_addr.port()),
         );
+        if msg_type == MUX_C_OPEN_FWD {
+            self.pending_open = Some(OpenRequest::Writing);
+        }
         self.stream
+            .get_mut()
             .write_all(&packet)
             .await
             .context("failed to send OpenSSH mux forwarding request")?;
+        // once the complete frame is in the socket, OpenSSH can open the listener even if the
+        // caller never receives its reply. A partial frame cannot open one.
+        if msg_type == MUX_C_OPEN_FWD {
+            self.pending_open = Some(OpenRequest::AwaitingReply(id, forward));
+        }
         self.stream
+            .get_mut()
             .flush()
             .await
             .context("failed to flush OpenSSH mux forwarding request")?;
-        let reply = self.read_packet().await?;
-        decode_fwd_reply(&reply, request_id)
+        Ok(id)
     }
 
     async fn open_remote_forward(
@@ -621,10 +652,11 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
         match self
             .send_fwd_request(
                 MUX_C_OPEN_FWD,
-                ForwardDirection::Remote,
-                &listen_host,
-                0,
-                target,
+                PrimaryForward {
+                    direction: ForwardDirection::Remote,
+                    listen_addr: std::net::SocketAddr::new(listen_ip, 0),
+                    target_addr: target,
+                },
             )
             .await?
         {
@@ -664,10 +696,11 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
             match self
                 .send_fwd_request(
                     MUX_C_OPEN_FWD,
-                    ForwardDirection::Local,
-                    &listen_host,
-                    u32::from(port),
-                    target,
+                    PrimaryForward {
+                        direction: ForwardDirection::Local,
+                        listen_addr: std::net::SocketAddr::new(listen_ip, port),
+                        target_addr: target,
+                    },
                 )
                 .await?
             {
@@ -718,6 +751,9 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
         match self.open_forward_on_ip(direction, target, preferred).await {
             Ok(addr) => Ok(addr),
             Err(first_err) => {
+                if self.pending_open.is_some() {
+                    return Err(first_err);
+                }
                 let Some(fallback) = address_family.fallback_loopback_ip_for(direction) else {
                     return Err(first_err);
                 };
@@ -735,77 +771,78 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> MuxClient<S> {
         }
     }
 
-    async fn close_forward(
-        &mut self,
-        direction: ForwardDirection,
-        listen_ip: std::net::IpAddr,
-        close_listen_port: u32,
-        target: std::net::SocketAddr,
-    ) -> anyhow::Result<()> {
-        let listen_host = listen_ip.to_string();
-        match self
-            .send_fwd_request(
-                MUX_C_CLOSE_FWD,
-                direction,
-                &listen_host,
-                close_listen_port,
-                target,
-            )
-            .await?
-        {
-            MuxFwdReply::Ok => Ok(()),
-            MuxFwdReply::RemotePort(_) => Ok(()),
+    async fn close_forward(&mut self, forward: PrimaryForward) -> anyhow::Result<()> {
+        let reply = self.send_fwd_request(MUX_C_CLOSE_FWD, forward).await?;
+        forward.check_closed(reply)
+    }
+
+    async fn close_pending(mut self) -> anyhow::Result<()> {
+        let Some(OpenRequest::AwaitingReply(open_id, forward)) = self.pending_open.take() else {
+            return Ok(());
+        };
+        // OpenSSH pauses this mux connection until sshd confirms a reverse OPEN. Queueing
+        // CLOSE here preserves that order even when we have read only part of the OPEN reply.
+        let close_id = self.write_fwd_request(MUX_C_CLOSE_FWD, forward).await?;
+        let opened = self.read_packet().await?;
+        let opened = decode_fwd_reply(&opened, open_id)?;
+        let closed = self.read_packet().await?;
+        let closed = decode_fwd_reply(&closed, close_id)?;
+        if matches!(opened, MuxFwdReply::Ok | MuxFwdReply::RemotePort(_)) {
+            forward.check_closed(closed)?;
+        }
+        Ok(())
+    }
+}
+
+impl<S> MuxClient<S> {
+    fn try_map_stream<T>(
+        self,
+        convert: impl FnOnce(S) -> std::io::Result<T>,
+    ) -> std::io::Result<MuxClient<T>> {
+        let parts = self.stream.into_parts();
+        let mut stream = tokio_util::codec::FramedRead::new(convert(parts.io)?, parts.codec);
+        *stream.read_buffer_mut() = parts.read_buf;
+        Ok(MuxClient {
+            stream,
+            next_request_id: self.next_request_id,
+            pending_open: self.pending_open,
+            opened: self.opened,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PrimaryForward {
+    direction: ForwardDirection,
+    // the original listen endpoint is also the CLOSE key, including port zero for a dynamic -R
+    listen_addr: std::net::SocketAddr,
+    target_addr: std::net::SocketAddr,
+}
+
+impl PrimaryForward {
+    fn check_closed(self, reply: MuxFwdReply) -> anyhow::Result<()> {
+        match reply {
+            MuxFwdReply::Ok | MuxFwdReply::RemotePort(_) => Ok(()),
             MuxFwdReply::PermissionDenied(reason) | MuxFwdReply::Failure(reason) => {
                 anyhow::bail!(
-                    "failed to close SSH port forward {listen_host}:{close_listen_port} -> {target}: {reason}"
+                    "failed to close SSH port forward {} -> {}: {reason}",
+                    self.listen_addr,
+                    self.target_addr
                 )
             }
         }
     }
 }
 
-#[derive(Debug)]
-struct PrimaryForward {
-    control_path: std::path::PathBuf,
-    direction: ForwardDirection,
-    listen_ip: std::net::IpAddr,
-    // dynamic reverse forwards (`-R <ip>:0:<target>`) are indexed in OpenSSH's mux table by their
-    // requested listen port `0`, not the dynamically allocated port returned in MUX_S_REMOTE_PORT.
-    close_listen_port: u32,
-    target_addr: std::net::SocketAddr,
-}
-
-impl PrimaryForward {
-    fn from_opened(
-        control_path: &std::path::Path,
-        direction: ForwardDirection,
-        listen_addr: std::net::SocketAddr,
-        target_addr: std::net::SocketAddr,
-    ) -> Self {
-        let close_listen_port = match direction {
-            ForwardDirection::Local => u32::from(listen_addr.port()),
-            ForwardDirection::Remote => 0,
-        };
-        Self {
-            control_path: control_path.to_path_buf(),
-            direction,
-            listen_ip: listen_addr.ip(),
-            close_listen_port,
-            target_addr,
-        }
-    }
-}
-
 /// Active set of 1..=K SSH port forwards carrying source↔destination control and data traffic.
 ///
-/// Dropping this value releases any owned SSH sessions through [`crate::RemoteCleanup`]. Prefer
-/// calling [`Self::close`] on graceful teardown so port forwards opened on a shared primary
-/// control socket are also closed politely via `MUX_C_CLOSE_FWD`.
+/// Dropping this value closes shared primary forwards and releases owned SSH sessions through
+/// [`crate::RemoteCleanup`]. [`Self::close`] also waits for the primary forwards to close.
 pub struct SshTunnelSet {
     control_addr: std::net::SocketAddr,
     data_addrs: Vec<std::net::SocketAddr>,
     requested_tunnels: usize,
-    primary_forwards: Vec<PrimaryForward>,
+    primary_forwards: Option<PrimaryForwards>,
     owned_sessions: Vec<crate::ManagedSshSession>,
 }
 
@@ -902,7 +939,7 @@ impl SshTunnelSet {
                 target_data,
                 address_family,
                 timeout,
-                true,
+                Some((cleanup, primary.0.primary_forwards.clone())),
             )
             .await?;
         let mut data_addrs = Vec::with_capacity(requested_tunnels);
@@ -1060,7 +1097,7 @@ impl SshTunnelSet {
             target_data,
             address_family,
             remaining,
-            false,
+            None,
         )
         .await?;
         let mut owned_sessions = Vec::with_capacity(max_tunnels);
@@ -1095,7 +1132,7 @@ impl SshTunnelSet {
             control_addr,
             data_addrs,
             requested_tunnels,
-            primary_forwards: Vec::new(),
+            primary_forwards: None,
             owned_sessions,
         })
     }
@@ -1103,13 +1140,8 @@ impl SshTunnelSet {
     /// Politely close any forwards opened on a caller-owned primary SSH session and tear down
     /// owned tunnel sessions.
     pub async fn close(mut self) {
-        let forwards = std::mem::take(&mut self.primary_forwards);
-        if !forwards.is_empty() {
-            close_primary_forwards_with(forwards, |path| {
-                let path = path.to_path_buf();
-                async move { MuxClient::connect(&path).await }
-            })
-            .await;
+        if let Some(mut primary) = self.primary_forwards.take() {
+            primary.close().await;
         }
         drop(self.owned_sessions);
     }
@@ -1396,37 +1428,108 @@ fn remaining_budget(deadline: Option<tokio::time::Instant>) -> std::time::Durati
     }
 }
 
-async fn close_primary_forwards_with<S, F, Fut>(forwards: Vec<PrimaryForward>, connect: F)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    F: Fn(&std::path::Path) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<MuxClient<S>>>,
-{
-    let _ = tokio::time::timeout(PRIMARY_FORWARD_CLOSE_GRACE, async {
-        for fwd in forwards {
-            match connect(&fwd.control_path).await {
-                Ok(mut mux) => {
-                    if let Err(error) = mux
-                        .close_forward(
-                            fwd.direction,
-                            fwd.listen_ip,
-                            fwd.close_listen_port,
-                            fwd.target_addr,
-                        )
-                        .await
-                    {
-                        tracing::debug!("failed to close SSH port forward cleanly: {error:#}");
-                    }
-                }
+#[derive(Default, PartialEq, Eq)]
+pub(crate) enum PrimaryForwardStatus {
+    #[default]
+    Ready,
+    CleanupUnconfirmed,
+}
+
+pub(crate) type PrimaryForwardLock = std::sync::Arc<tokio::sync::Mutex<PrimaryForwardStatus>>;
+
+struct PrimaryForwards {
+    control_path: std::path::PathBuf,
+    owner: Option<(
+        crate::RemoteCleanup,
+        tokio::sync::OwnedMutexGuard<PrimaryForwardStatus>,
+    )>,
+    opening: Option<MuxClient<tokio::net::UnixStream>>,
+    opened: Vec<PrimaryForward>,
+}
+
+impl PrimaryForwards {
+    // hand off cleanup before awaiting it, including on graceful close: any caller can disappear
+    // mid-close. The worker owns the session lease until OpenSSH has processed its CLOSE requests.
+    fn start_close(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let (cleanup, mut lease) = self.owner.take()?;
+        let pending = self.opening.take().and_then(|mut mux| {
+            self.opened.append(&mut mux.opened);
+            matches!(mux.pending_open, Some(OpenRequest::AwaitingReply(..)))
+                .then(|| mux.try_map_stream(tokio::net::UnixStream::into_std))
+        });
+        if self.opened.is_empty() && pending.is_none() {
+            return None;
+        }
+        let path = std::mem::take(&mut self.control_path);
+        let opened = std::mem::take(&mut self.opened);
+        let (done, finished) = tokio::sync::oneshot::channel();
+        // a late CLOSE could remove a retry's identical reverse-forward tuple. Only a confirmed
+        // rollback makes this master reusable, including when the worker cannot be started.
+        *lease = PrimaryForwardStatus::CleanupUnconfirmed;
+        let submitted = cleanup.submit_disposable("rcp-ssh-forward-cleanup", move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|runtime| {
+                    runtime.block_on(close_primary_forwards(&path, opened, pending))
+                });
+            match result {
+                Ok(()) => *lease = PrimaryForwardStatus::Ready,
                 Err(error) => {
-                    tracing::debug!(
-                        "failed to connect to SSH control socket to close port forward: {error:#}"
-                    );
+                    tracing::debug!("SSH port forward cleanup was not confirmed: {error:#}")
                 }
             }
+            let _ = done.send(());
+        });
+        if let Err(error) = submitted {
+            tracing::error!("failed to schedule SSH port forward cleanup: {error:#}");
+            return None;
         }
+        Some(finished)
+    }
+
+    async fn close(&mut self) {
+        if let Some(finished) = self.start_close() {
+            // the supervisor may be delayed before the worker even starts. It retains the lease
+            // and finishes cleanup independently when the caller's grace expires.
+            let _ = tokio::time::timeout(PRIMARY_FORWARD_CLOSE_GRACE, finished).await;
+        }
+    }
+}
+
+async fn close_primary_forwards(
+    path: &std::path::Path,
+    opened: Vec<PrimaryForward>,
+    pending: Option<std::io::Result<MuxClient<std::os::unix::net::UnixStream>>>,
+) -> anyhow::Result<()> {
+    let confirmed = futures::future::join_all(opened.into_iter().map(|forward| async move {
+        MuxClient::connect(path).await?.close_forward(forward).await
+    }));
+    let outstanding = async {
+        if let Some(mux) = pending {
+            mux?.try_map_stream(tokio::net::UnixStream::from_std)?
+                .close_pending()
+                .await?;
+        }
+        anyhow::Ok(())
+    };
+    let (confirmed, outstanding) = tokio::time::timeout(PRIMARY_FORWARD_CLOSE_GRACE, async {
+        tokio::join!(confirmed, outstanding)
     })
-    .await;
+    .await
+    .context("timed out closing SSH port forwards")?;
+    for result in confirmed {
+        result?;
+    }
+    outstanding
+}
+
+impl Drop for PrimaryForwards {
+    fn drop(&mut self) {
+        self.start_close();
+    }
 }
 
 async fn open_primary_forwards_with_timeout(
@@ -1436,122 +1539,59 @@ async fn open_primary_forwards_with_timeout(
     target_data: Option<std::net::SocketAddr>,
     address_family: SshAddressFamily,
     timeout: std::time::Duration,
-    record_primary: bool,
+    shared: Option<(&crate::RemoteCleanup, PrimaryForwardLock)>,
 ) -> anyhow::Result<(
     std::net::SocketAddr,
     Option<std::net::SocketAddr>,
-    Vec<PrimaryForward>,
+    Option<PrimaryForwards>,
 )> {
-    open_primary_forwards_with_connector(
-        control_path,
-        direction,
-        target_control,
-        target_data,
-        address_family,
-        timeout,
-        record_primary,
-        |path| {
-            let path = path.to_path_buf();
-            async move { MuxClient::connect(&path).await }
-        },
-    )
+    let mut primary = PrimaryForwards {
+        control_path: control_path.to_path_buf(),
+        owner: None,
+        opening: None,
+        opened: Vec::new(),
+    };
+    let result = tokio::time::timeout(timeout, async {
+        if let Some((cleanup, lease)) = shared {
+            let lease = lease.lock_owned().await;
+            anyhow::ensure!(
+                *lease == PrimaryForwardStatus::Ready,
+                "previous SSH port forward cleanup was not confirmed on this primary session"
+            );
+            primary.owner = Some((cleanup.clone(), lease));
+        }
+        let mux = primary
+            .opening
+            .insert(MuxClient::connect(control_path).await?);
+        let control_addr = mux
+            .open_forward(direction, target_control, address_family)
+            .await?;
+        let data_addr = if let Some(target_data) = target_data {
+            let family = match direction {
+                ForwardDirection::Local => address_family,
+                ForwardDirection::Remote if control_addr.is_ipv6() => SshAddressFamily::Inet6,
+                ForwardDirection::Remote => SshAddressFamily::Inet,
+            };
+            Some(mux.open_forward(direction, target_data, family).await?)
+        } else {
+            None
+        };
+        primary.opened = std::mem::take(&mut mux.opened);
+        primary.opening = None;
+        anyhow::Ok((control_addr, data_addr))
+    })
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn open_primary_forwards_with_connector<S, F, Fut>(
-    control_path: &std::path::Path,
-    direction: ForwardDirection,
-    target_control: std::net::SocketAddr,
-    target_data: Option<std::net::SocketAddr>,
-    address_family: SshAddressFamily,
-    timeout: std::time::Duration,
-    record_primary: bool,
-    connect: F,
-) -> anyhow::Result<(
-    std::net::SocketAddr,
-    Option<std::net::SocketAddr>,
-    Vec<PrimaryForward>,
-)>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    F: Fn(&std::path::Path) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<MuxClient<S>>>,
-{
-    let deadline = checked_deadline(timeout);
-    let timeout_context = || {
+    .with_context(|| {
         format!(
             "timed out opening SSH port forwards after {}",
             humantime::format_duration(timeout)
         )
-    };
-    let (mut mux, control_addr) = tokio::time::timeout(timeout, async {
-        let mut mux = connect(control_path).await?;
-        let control_addr = mux
-            .open_forward(direction, target_control, address_family)
-            .await?;
-        anyhow::Ok((mux, control_addr))
     })
-    .await
-    .with_context(timeout_context)??;
-    let mut primary_forwards = Vec::new();
-    if record_primary {
-        primary_forwards.push(PrimaryForward::from_opened(
-            control_path,
-            direction,
-            control_addr,
-            target_control,
-        ));
-    }
-    let Some(target_data) = target_data else {
-        return Ok((control_addr, None, primary_forwards));
-    };
-    let remaining = match deadline {
-        Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
-        None => std::time::Duration::MAX,
-    };
-    let data_address_family = match direction {
-        ForwardDirection::Local => address_family,
-        ForwardDirection::Remote => {
-            if control_addr.is_ipv6() {
-                SshAddressFamily::Inet6
-            } else {
-                SshAddressFamily::Inet
-            }
-        }
-    };
-    let data_result = if remaining.is_zero() {
-        Err(anyhow::anyhow!(timeout_context()))
-    } else {
-        match tokio::time::timeout(
-            remaining,
-            mux.open_forward(direction, target_data, data_address_family),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(timeout_context())),
-        }
-    };
-    match data_result {
-        Ok(addr) => {
-            if record_primary {
-                primary_forwards.push(PrimaryForward::from_opened(
-                    control_path,
-                    direction,
-                    addr,
-                    target_data,
-                ));
-            }
-            Ok((control_addr, Some(addr), primary_forwards))
-        }
+    .and_then(std::convert::identity);
+    match result {
+        Ok((control, data)) => Ok((control, data, primary.owner.is_some().then_some(primary))),
         Err(error) => {
-            // drop the possibly-stalled or broken mux stream and roll back the already-opened
-            // control forward on a fresh mux connection bounded by PRIMARY_FORWARD_CLOSE_GRACE
-            drop(mux);
-            if !primary_forwards.is_empty() {
-                close_primary_forwards_with(primary_forwards, connect).await;
-            }
+            primary.close().await;
             Err(error)
         }
     }
@@ -1762,8 +1802,69 @@ async fn open_extra_data_tunnels(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt as _;
+
+    async fn read_frame(stream: &mut tokio::net::UnixStream) -> Vec<u8> {
+        let len = stream.read_u32().await.unwrap() as usize;
+        assert!(len <= MAX_MUX_PACKET_LEN);
+        let mut payload = vec![0; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    // interpose on just the opening mux connection. Other connections (including rollback)
+    // reach the same live OpenSSH master directly once the opening connection is accepted.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn hold_data_forward_reply(
+        proxy: tokio::net::UnixListener,
+        control_path: &std::path::Path,
+        real_path: &std::path::Path,
+    ) -> ([std::net::SocketAddr; 2], tokio::sync::oneshot::Sender<()>) {
+        let (mut client, _) = tokio::net::UnixListener::accept(&proxy).await.unwrap();
+        std::fs::rename(real_path, control_path).unwrap();
+        let mut master = tokio::net::UnixStream::connect(control_path).await.unwrap();
+        let hello = read_frame(&mut client).await;
+        master.write_all(&frame_mux_payload(&hello)).await.unwrap();
+        let hello = read_frame(&mut master).await;
+        client.write_all(&frame_mux_payload(&hello)).await.unwrap();
+        let mut listeners = Vec::new();
+        loop {
+            let request = read_frame(&mut client).await;
+            master
+                .write_all(&frame_mux_payload(&request))
+                .await
+                .unwrap();
+            let reply = read_frame(&mut master).await;
+            let mut cursor = request.as_slice();
+            assert_eq!(read_u32(&mut cursor).unwrap(), MUX_C_OPEN_FWD);
+            let request_id = read_u32(&mut cursor).unwrap();
+            let direction = read_u32(&mut cursor).unwrap();
+            let ip = read_ssh_string(&mut cursor).unwrap().parse().unwrap();
+            let requested = u16::try_from(read_u32(&mut cursor).unwrap()).unwrap();
+            let port = match (direction, decode_fwd_reply(&reply, request_id).unwrap()) {
+                (MUX_FWD_LOCAL, MuxFwdReply::Ok) => requested,
+                (MUX_FWD_REMOTE, MuxFwdReply::RemotePort(port)) => port,
+                other => panic!("unexpected OpenSSH forward reply: {other:?}"),
+            };
+            listeners.push(std::net::SocketAddr::new(ip, port));
+            if listeners.len() == 2 {
+                let (release, released) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let (mut requests, mut replies) = client.into_split();
+                    let (mut from_master, mut to_master) = master.into_split();
+                    let _ = tokio::join!(tokio::io::copy(&mut requests, &mut to_master), async {
+                        let _ = released.await;
+                        replies.write_all(&frame_mux_payload(&reply)).await?;
+                        tokio::io::copy(&mut from_master, &mut replies).await
+                    },);
+                });
+                return (listeners.try_into().unwrap(), release);
+            }
+            client.write_all(&frame_mux_payload(&reply)).await.unwrap();
+        }
+    }
 
     #[test]
     fn parse_ssh_g_output_resolves_alias_fields_and_forward_agent() {
@@ -2160,21 +2261,8 @@ proxyjump jump.internal
             allocated,
             "[::1]:44321".parse::<std::net::SocketAddr>().unwrap()
         );
-        let fwd = PrimaryForward::from_opened(
-            std::path::Path::new("/tmp/mock"),
-            ForwardDirection::Remote,
-            allocated,
-            target,
-        );
-        client
-            .close_forward(
-                fwd.direction,
-                fwd.listen_ip,
-                fwd.close_listen_port,
-                fwd.target_addr,
-            )
-            .await
-            .unwrap();
+        let forward = client.opened.pop().unwrap();
+        client.close_forward(forward).await.unwrap();
         server.await.unwrap();
     }
 
@@ -2270,90 +2358,91 @@ proxyjump jump.internal
 
     #[tokio::test]
     async fn open_primary_forwards_rolls_back_control_forward_on_data_timeout_over_fresh_mux() {
-        let (c1, mut s1) = tokio::io::duplex(4096);
-        let (c2, mut s2) = tokio::io::duplex(4096);
-        let connections =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-                c1, c2,
-            ])));
-        let first_server = tokio::spawn(async move {
-            let mut len = [0u8; 4];
-            s1.read_exact(&mut len).await.unwrap();
-            let mut payload = vec![0u8; u32::from_be_bytes(len) as usize];
-            s1.read_exact(&mut payload).await.unwrap();
-            s1.write_all(&encode_hello_packet()).await.unwrap();
-            // 1st MUX_C_OPEN_FWD (control): reply with allocated remote port
-            s1.read_exact(&mut len).await.unwrap();
-            let mut req1 = vec![0u8; u32::from_be_bytes(len) as usize];
-            s1.read_exact(&mut req1).await.unwrap();
-            let mut cursor = req1.as_slice();
-            assert_eq!(read_u32(&mut cursor).unwrap(), MUX_C_OPEN_FWD);
-            let req1_id = read_u32(&mut cursor).unwrap();
-            let mut reply1 = Vec::new();
-            write_u32(&mut reply1, MUX_S_REMOTE_PORT);
-            write_u32(&mut reply1, req1_id);
-            write_u32(&mut reply1, 41111);
-            s1.write_all(&frame_mux_payload(&reply1)).await.unwrap();
-            s1.flush().await.unwrap();
-            // 2nd MUX_C_OPEN_FWD (data): read request and stall until client drops on timeout
-            s1.read_exact(&mut len).await.unwrap();
-            let mut req2 = vec![0u8; u32::from_be_bytes(len) as usize];
-            s1.read_exact(&mut req2).await.unwrap();
-            let mut eof = [0u8; 1];
-            let _ = s1.read(&mut eof).await;
-        });
-        let rollback_server = tokio::spawn(async move {
-            let mut len = [0u8; 4];
-            s2.read_exact(&mut len).await.unwrap();
-            let mut payload = vec![0u8; u32::from_be_bytes(len) as usize];
-            s2.read_exact(&mut payload).await.unwrap();
-            s2.write_all(&encode_hello_packet()).await.unwrap();
-            // expect MUX_C_CLOSE_FWD for the rolled-back dynamic reverse forward (original port 0)
-            s2.read_exact(&mut len).await.unwrap();
-            let mut close_req = vec![0u8; u32::from_be_bytes(len) as usize];
-            s2.read_exact(&mut close_req).await.unwrap();
-            let mut cursor = close_req.as_slice();
-            assert_eq!(read_u32(&mut cursor).unwrap(), MUX_C_CLOSE_FWD);
-            let close_id = read_u32(&mut cursor).unwrap();
+        async fn accept_mux(listener: &tokio::net::UnixListener) -> tokio::net::UnixStream {
+            let (mut stream, _) = tokio::net::UnixListener::accept(listener).await.unwrap();
+            assert_eq!(
+                decode_hello_packet(&read_frame(&mut stream).await).unwrap(),
+                SSHMUX_VER
+            );
+            stream.write_all(&encode_hello_packet()).await.unwrap();
+            stream
+        }
+        async fn expect_request(
+            stream: &mut tokio::net::UnixStream,
+            kind: u32,
+            target: u32,
+        ) -> u32 {
+            let frame = read_frame(stream).await;
+            let mut cursor = frame.as_slice();
+            assert_eq!(read_u32(&mut cursor).unwrap(), kind);
+            let id = read_u32(&mut cursor).unwrap();
             assert_eq!(read_u32(&mut cursor).unwrap(), MUX_FWD_REMOTE);
             assert_eq!(read_ssh_string(&mut cursor).unwrap(), "127.0.0.1");
             assert_eq!(read_u32(&mut cursor).unwrap(), 0);
             assert_eq!(read_ssh_string(&mut cursor).unwrap(), "127.0.0.1");
-            assert_eq!(read_u32(&mut cursor).unwrap(), 50001);
-            let mut ok = Vec::new();
-            write_u32(&mut ok, MUX_S_OK);
-            write_u32(&mut ok, close_id);
-            s2.write_all(&frame_mux_payload(&ok)).await.unwrap();
-            s2.flush().await.unwrap();
+            assert_eq!(read_u32(&mut cursor).unwrap(), target);
+            id
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut opening = accept_mux(&listener).await;
+            let id = expect_request(&mut opening, MUX_C_OPEN_FWD, 50001).await;
+            let reply = [
+                MUX_S_REMOTE_PORT.to_be_bytes(),
+                id.to_be_bytes(),
+                41111u32.to_be_bytes(),
+            ]
+            .concat();
+            opening.write_all(&frame_mux_payload(&reply)).await.unwrap();
+            let id = expect_request(&mut opening, MUX_C_OPEN_FWD, 50002).await;
+            let reply = [
+                MUX_S_REMOTE_PORT.to_be_bytes(),
+                id.to_be_bytes(),
+                42222u32.to_be_bytes(),
+            ]
+            .concat();
+            let frame = frame_mux_payload(&reply);
+            // timeout after the decoder has consumed the length and part of the data reply
+            opening.write_all(&frame[..6]).await.unwrap();
+            let mut rollback = accept_mux(&listener).await;
+            let id = expect_request(&mut rollback, MUX_C_CLOSE_FWD, 50001).await;
+            let ok = [MUX_S_OK.to_be_bytes(), id.to_be_bytes()].concat();
+            rollback.write_all(&frame_mux_payload(&ok)).await.unwrap();
+            let id = expect_request(&mut opening, MUX_C_CLOSE_FWD, 50002).await;
+            opening.write_all(&frame[6..]).await.unwrap();
+            let ok = [MUX_S_OK.to_be_bytes(), id.to_be_bytes()].concat();
+            opening.write_all(&frame_mux_payload(&ok)).await.unwrap();
         });
-        let err = open_primary_forwards_with_connector(
-            std::path::Path::new("/tmp/mock-mux"),
+        let cleanup = crate::RemoteCleanup::new().unwrap();
+        let lease = PrimaryForwardLock::default();
+        let err = open_primary_forwards_with_timeout(
+            &path,
             ForwardDirection::Remote,
             "127.0.0.1:50001".parse().unwrap(),
             Some("127.0.0.1:50002".parse().unwrap()),
             SshAddressFamily::Any,
             std::time::Duration::from_millis(150),
-            true,
-            move |_path| {
-                let connections = connections.clone();
-                async move {
-                    let stream = connections
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .context("no mock mux connection left")?;
-                    MuxClient::handshake(stream).await
-                }
-            },
+            Some((&cleanup, lease.clone())),
         )
         .await
-        .expect_err("stalled data forward must time out");
+        .err()
+        .expect("stalled data forward must time out");
         assert!(
             format!("{err:#}").contains("timed out opening SSH port forwards"),
             "unexpected timeout error: {err:#}"
         );
-        first_server.await.unwrap();
-        rollback_server.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            server.await.unwrap();
+            assert!(
+                *lease.lock().await == PrimaryForwardStatus::Ready,
+                "rollback must decode both acknowledgements after the fragmented reply"
+            );
+        })
+        .await
+        .expect("rollback must finish on both mux connections");
+        cleanup.finish();
     }
 
     #[cfg(unix)]
@@ -2399,7 +2488,7 @@ proxyjump jump.internal
                 })
                 .collect(),
             requested_tunnels: requested,
-            primary_forwards: Vec::new(),
+            primary_forwards: None,
             owned_sessions: Vec::new(),
         };
         assert_eq!(make(0, 1).format_tunnel_summary(), "1 tunnel");

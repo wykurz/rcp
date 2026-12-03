@@ -9,6 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Release partially opened SSH forwards when remote-copy setup is cancelled. A retry can reuse the
+  connection once OpenSSH confirms cleanup. If confirmation times out, further forwarding requires a
+  fresh connection.
 - Preserve an existing destination file or directory tree when `rlink --overwrite` targets a
   different filesystem, subvolume, or bind mount. Linux `linkat(2)` reports `EEXIST` before `EXDEV`,
   so `rlink --overwrite` previously unlinked the occupied destination before failing on the
