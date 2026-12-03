@@ -33,6 +33,8 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "RemoteTransferMC", "ReserveLaneMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "SiblingTeardownMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "SourceJobsMC.cfg"),
+    ("remote-transfer", "BoundedAdmissionMC", "BoundedReadyMC.cfg"),
+    ("remote-transfer", "BoundedAdmissionMC", "BoundedStreamMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
@@ -70,9 +72,26 @@ SOURCE_DRAIN_WORKLOADS = {
     "RemoteTransfer:source_job_failure_cancels_sibling": (0, 1, 1),
 }
 
+# Required effective file and stream limits, and the saturation state TLC must reach.
+BOUNDED_ADMISSION_WORKLOADS = {
+    "RemoteTransfer:bounded_admission_waits_for_ready": (1, 1, "ready"),
+    "RemoteTransfer:bounded_admission_waits_for_stream": (2, 1, "stream"),
+}
+ADMISSION_INVARIANTS = ["AdmissionBounds", "TraceAccepted"]
+# The same JSON history supplies both views. Cross-endpoint observations belong to both.
+ADMISSION_LOCAL_EVENTS = {
+    "SourceRegisterBegin", "SourceRecvReady", "SourceWaitPermit", "SourceWaitReady", "SourceWaitStream",
+    "SourceAcquireStream", "SourceReleaseStream",
+}
+ADMISSION_EVENTS = ADMISSION_LOCAL_EVENTS | {
+    "DestSendLimits", "DestRecvBegin", "DestSendReady", "SourceJobAdmit", "SourceJobResult", "SourceSendFile",
+    "DestRecvFilePayload", "SourceRecvDone",
+}
+
 # Required by the CI workload corpus. Additional seeds or repeats of another
 # scenario cannot replace the workload that exercises a specific transition.
 COPY_WORKLOADS = {
+    *BOUNDED_ADMISSION_WORKLOADS,
     *SOURCE_DRAIN_WORKLOADS,
     "DirectoryTracker:blocked_sibling_commit",
     "DirectoryTracker:cancelled_finalizer",
@@ -436,6 +455,60 @@ def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
     return module, f"{module}.cfg"
 
 
+def source_admission_limits(config: dict) -> tuple[int, int] | None:
+    keys = ("pending_limit", "stream_limit", "scan_limit")
+    if all(key not in config for key in keys):
+        return None
+    for key in keys:
+        value = config.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{key} must be a positive integer for bounded admission replay")
+    if config["scan_limit"] != 1:
+        raise ValueError("bounded admission replay currently models scan_limit=1")
+    return config["pending_limit"], config["stream_limit"]
+
+
+def generate_admission_trace_module(
+    work: Path, config: dict, events: list[dict], limits: tuple[int, int], pressure: str
+) -> tuple[str, str]:
+    files = config["files"]
+    if set(config.get("observed_source_jobs", ())) != set(files) or any(
+        config["file_kind"][f] != "file" for f in files
+    ):
+        raise ValueError("bounded admission replay requires observations for every regular payload job")
+    module = "RunBoundedAdmissionTrace"
+    encoded = ",\n  ".join(tla_record(event) for event in events)
+    (work / f"{module}.tla").write_text(
+        f"---- MODULE {module} ----\nEXTENDS BoundedAdmissionTrace\n"
+        f"RunDirs == {tla_set(config.get('dirs', []))}\nRunFiles == {tla_set(files)}\n"
+        f"RunFileParent == {tla_map(config['file_parent'])}\nRunTrace == <<\n  {encoded}\n>>\n====\n",
+        encoding="utf-8",
+    )
+    (work / f"{module}.cfg").write_text(
+        "INIT TraceInit\nNEXT TraceNext\nCHECK_DEADLOCK TRUE\nCONSTANTS\n"
+        "  Dirs <- RunDirs\n  Files <- RunFiles\n  FileParent <- RunFileParent\n  Trace <- RunTrace\n"
+        f"  PendingLimit = {limits[0]}\n  StreamLimit = {limits[1]}\n  ScanLimit = {config['scan_limit']}\n"
+        f"  RequiredPressure = {tla_str(pressure)}\n"
+        + "".join(f"INVARIANT {inv}\n" for inv in ADMISSION_INVARIANTS),
+        encoding="utf-8",
+    )
+    return module, f"{module}.cfg"
+
+
+def required_admission_pressure(
+    data: dict, limits: tuple[int, int] | None, expected: tuple[int, int, str]
+) -> str:
+    pending, streams, pressure = expected
+    if limits != (pending, streams):
+        raise ValueError(f"expected bounded workload limits Q={pending}, E={streams}; got {limits}")
+    if not all(
+        any(e["op"] == op and e["ok"] is True for e in data["events"])
+        for op in ("SourceOutcome", "DestOutcome")
+    ):
+        raise ValueError("bounded workload requires both endpoints to succeed")
+    return pressure
+
+
 def require_source_drain_witness(data: dict, expected: tuple[int, int, int]) -> None:
     """Keep a named workload from passing after its intended ordering disappears."""
     watched = data["config"].get("observed_source_jobs", [])
@@ -491,14 +564,27 @@ def validate_one_trace(
             for src in (SPEC_ROOT / subdir).iterdir():
                 if src.suffix == ".tla":
                     shutil.copyfile(src, work / src.name)
-            module_name, cfg_name = generator(work, data)
-            rc, output = run_tlc(tlc_cmd, work, cfg_name, module_name, workers="1")
-            elapsed = time.monotonic() - started
-            n_events = len(data["events"])
-            ok, detail = verify_tlc_success(rc, output, min_distinct=n_events + 1)
-            if ok:
-                return label, True, elapsed, f"{n_events} events, {detail}"
-            return label, False, elapsed, detail
+            events = data["events"]
+            limits = source_admission_limits(data["config"]) if spec == "RemoteTransfer" else None
+            pressure = "none"
+            if required_scenarios and label in required_scenarios and label in BOUNDED_ADMISSION_WORKLOADS:
+                pressure = required_admission_pressure(data, limits, BOUNDED_ADMISSION_WORKLOADS[label])
+            if limits is None:
+                replays = [(*generator(work, data), len(events))]
+            else:
+                wire = [e for e in events if e["op"] not in ADMISSION_LOCAL_EVENTS]
+                admission = [e for e in events if e["op"] in ADMISSION_EVENTS]
+                wire_module = generator(work, {**data, "events": wire})
+                admission_module = generate_admission_trace_module(work, data["config"], admission, limits, pressure)
+                replays = [(*wire_module, len(wire)), (*admission_module, len(admission))]
+            details = []
+            for module, cfg_name, count in replays:
+                rc, output = run_tlc(tlc_cmd, work, cfg_name, module, workers="1")
+                ok, detail = verify_tlc_success(rc, output, min_distinct=count + 1)
+                if not ok:
+                    return label, False, time.monotonic() - started, f"{module}: {detail}"
+                details.append(detail if len(replays) == 1 else f"{module}: {detail}")
+            return label, True, time.monotonic() - started, f"{len(events)} events, {', '.join(details)}"
     except Exception as exc:
         return label, False, time.monotonic() - started, f"invalid trace {trace_path}: {exc}"
 

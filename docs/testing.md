@@ -798,9 +798,17 @@ cancellation and metadata failure. Source-side Turmoil workloads hold the final 
 the destination has received the payload. They release two jobs separately after the source receives
 `DestinationDone`, fail a root file's flush, or fail one of two jobs while its sibling is still
 blocked. They check the returned error, sibling cancellation, destination success and copied bytes.
-Replay requires each workload's jobs to reach those outcomes after Done. `nix develop` provides
-`tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for invariants, design decisions,
-and non-Nix usage.
+Replay requires each workload's jobs to reach those outcomes after Done.
+
+The two bounded-admission workloads copy three distinct files under `a/b/c` using one scanner and
+one connected data stream. One delays the deepest directory's Ready until the only admitted worker
+and the scanner are both blocked. The other admits two workers, then holds the first sender's flush
+until the second worker waits for its stream. Both verify the bytes of every destination file and
+both endpoint results. CI replays each history twice, checking the transfer protocol and the source
+resource limits, including that the waits actually coincide in the reserve lane.
+
+`nix develop` provides `tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for
+invariants, design decisions, and non-Nix usage.
 
 Register a required copy scenario in `COPY_WORKLOADS` in `rcp/spec/check.py` and include its test in
 `just tla-traces`.

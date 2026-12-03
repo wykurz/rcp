@@ -76,6 +76,11 @@ Two specifications split the protocol along its natural architectural seam:
    - The source can receive `DestinationDone` while admitted file jobs are still running. Normal
      shutdown waits for every job. A late sender failure survives teardown and the destination can
      still succeed.
+   - For successful regular-file copies, a bounded scanner can fill its file-job slots while workers
+     wait for their parent's Ready or a data stream. File jobs and unanswered directory Begins each
+     have their own limit of Q. A worker holds its file slot until it returns and can give back its
+     stream earlier. With one scanner and one connected stream, the source control reader and
+     destination can keep making progress while discovery is blocked.
 
 Low-level mechanics — TLS cryptography, OS socket options, filesystem TOCTOU hardening (see
 [docs/tocttou.md](../../docs/tocttou.md)), and in-process semaphore lock ordering — are
@@ -125,6 +130,9 @@ specific protocol dimension:
 - `SiblingTeardownMC.cfg` — sibling directories with files and fatal short-data teardown.
 - `SourceJobsMC.cfg` — two regular files in one directory, including a late failure while a sibling
   is still running.
+- `BoundedReadyMC.cfg` and `BoundedStreamMC.cfg` — three regular files at the bottom of a four-level
+  tree. One or two file-job slots share one stream. Both configurations enter the reserve lane and
+  require both endpoints to succeed under weak fairness when Ready delivery and I/O can progress.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
@@ -154,6 +162,13 @@ incomplete termination deadlocks TLC and fails CI.
 
 Tracker replay requires the destination's internal transitions to agree with the model independently
 of its wire replies. Each required copy workload must produce a passing trace.
+
+Bounded admission replay checks the same history against the wire protocol and the source's file and
+stream ownership. The required histories must reach a state in a reserved directory where the
+scanner is waiting for a file slot while workers are waiting for Ready or a held stream. These
+checks assume a preconnected stream pool. Source directory-descriptor drops have no trace event. For
+example, a destination release can arrive while a sender still holds its parent directory open.
+Replay cannot determine from that release when the source can admit a reserved sibling.
 
 Some facts require observations at different boundaries:
 

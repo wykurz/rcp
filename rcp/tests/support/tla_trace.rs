@@ -6,7 +6,8 @@
 //!
 //! Symlink messages, regular file headers, complete payloads and truncations are wire observations.
 //! The destination result can additionally identify a final-chunk write failure on a single root file.
-//! Source jobs selected by a fixture also have local admission, result and Done-receipt observations.
+//! Selected source jobs have local admission, result and Done-receipt observations. Bounded
+//! workloads also observe when a file actually waits, borrows a stream and returns it.
 
 #![allow(dead_code)]
 
@@ -450,6 +451,27 @@ impl SessionTraceRecorder {
     }
 }
 
+/// Local observations from the source admission gates and file workers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceEvent {
+    Limits {
+        pending: usize,
+        scans: usize,
+        streams: usize,
+    },
+    RegisterBegin,
+    RecvReady,
+    WaitPermit,
+    Admit,
+    WaitReady,
+    WaitStream,
+    AcquireStream,
+    ReleaseStream,
+    Result(bool),
+}
+
+pub(crate) type SourceObserver = Arc<dyn Fn(&Path, SourceEvent) + Send + Sync>;
+
 /// Recorder for `RemoteTransfer.tla` traces emitted at the Destination wire boundary.
 #[derive(Clone)]
 pub struct TransferTraceRecorder {
@@ -464,6 +486,7 @@ struct TransferTraceState {
     normal_limit: usize,
     reserve_limit: usize,
     observed_source_jobs: BTreeSet<String>,
+    source_limits: Option<(usize, usize, usize)>,
     dirs: BTreeSet<String>,
     root_dir: String,
     parent: BTreeMap<String, String>,
@@ -500,6 +523,7 @@ impl TransferTraceRecorder {
                 normal_limit: 2,
                 reserve_limit: 1,
                 observed_source_jobs: BTreeSet::new(),
+                source_limits: None,
                 dirs: BTreeSet::new(),
                 root_dir: "NONE".to_owned(),
                 parent: BTreeMap::new(),
@@ -889,23 +913,33 @@ impl TransferTraceRecorder {
             files.iter().map(|file| (*file).to_owned()).collect();
     }
 
-    pub fn record_source_job_admit(&self, dst: &Path) {
+    pub fn record_source_event(&self, dst: &Path, event: SourceEvent) {
         let mut s = self.inner.lock().unwrap();
-        let file = Self::rel_id(&s.dst_root, dst);
-        if s.observed_source_jobs.contains(&file) {
-            s.register_leaf(&file, dst, false, "file");
-            s.events
-                .push(json!({ "op": "SourceJobAdmit", "file": file }));
-        }
-    }
-
-    pub fn record_source_job_result(&self, dst: &Path, ok: bool) {
-        let mut s = self.inner.lock().unwrap();
-        let file = Self::rel_id(&s.dst_root, dst);
-        if s.observed_source_jobs.contains(&file) {
-            s.events
-                .push(json!({ "op": "SourceJobResult", "file": file, "ok": ok }));
-        }
+        let id = Self::rel_id(&s.dst_root, dst);
+        let event = match event {
+            SourceEvent::Limits {
+                pending,
+                scans,
+                streams,
+            } => {
+                assert!(s.source_limits.replace((pending, scans, streams)).is_none());
+                return;
+            }
+            SourceEvent::RegisterBegin => json!({ "op": "SourceRegisterBegin", "dir": id }),
+            SourceEvent::RecvReady => json!({ "op": "SourceRecvReady", "dir": id }),
+            _ if !s.observed_source_jobs.contains(&id) => return,
+            SourceEvent::Admit => {
+                s.register_leaf(&id, dst, false, "file");
+                json!({ "op": "SourceJobAdmit", "file": id })
+            }
+            SourceEvent::Result(ok) => json!({ "op": "SourceJobResult", "file": id, "ok": ok }),
+            SourceEvent::WaitPermit => json!({ "op": "SourceWaitPermit", "file": id }),
+            SourceEvent::WaitReady => json!({ "op": "SourceWaitReady", "file": id }),
+            SourceEvent::WaitStream => json!({ "op": "SourceWaitStream", "file": id }),
+            SourceEvent::AcquireStream => json!({ "op": "SourceAcquireStream", "file": id }),
+            SourceEvent::ReleaseStream => json!({ "op": "SourceReleaseStream", "file": id }),
+        };
+        s.events.push(event);
     }
 
     pub fn record_source_recv_done(&self) {
@@ -954,7 +988,7 @@ impl TransferTraceRecorder {
 
     pub fn snapshot(&self, scenario: &str) -> Value {
         let s = self.inner.lock().unwrap();
-        json!({
+        let mut snapshot = json!({
             "spec": "RemoteTransfer",
             "scenario": scenario,
             "config": {
@@ -972,7 +1006,13 @@ impl TransferTraceRecorder {
                 "allow_manifests": s.allow_manifests,
             },
             "events": s.events,
-        })
+        });
+        if let Some((pending, scans, streams)) = s.source_limits {
+            snapshot["config"]["scan_limit"] = json!(scans);
+            snapshot["config"]["pending_limit"] = json!(pending);
+            snapshot["config"]["stream_limit"] = json!(streams);
+        }
+        snapshot
     }
 
     pub fn write_if_enabled(&self, scenario: &str) {

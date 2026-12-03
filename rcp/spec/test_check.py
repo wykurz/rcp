@@ -33,11 +33,13 @@ def find_tlc_cmd() -> list[str]:
     return tla_check.resolve_tlc_cmd(Path(jar) if jar else None, bin_name)
 
 
-def validate_payload(tlc_cmd: list[str], payload: dict) -> tuple[bool, str]:
+def validate_payload(
+    tlc_cmd: list[str], payload: dict, *, required_scenarios: set[str] | None = None
+) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory(prefix="rcp-tla-unit-") as tmp:
         trace_path = Path(tmp) / "trace.json"
         trace_path.write_text(json.dumps(payload), encoding="utf-8")
-        _, ok, _, detail = tla_check.validate_one_trace(tlc_cmd, trace_path)
+        _, ok, _, detail = tla_check.validate_one_trace(tlc_cmd, trace_path, required_scenarios=required_scenarios)
         return ok, detail
 
 
@@ -1226,12 +1228,14 @@ class TestTransferReachability(unittest.TestCase):
     def assertReachable(self, config: str, predicate: str) -> None:
         # An invariant can pass vacuously. Ask the exhaustive model for an actual witness.
         source = tla_check.SPEC_ROOT / "remote-transfer"
+        model = next(module for group, module, cfg in tla_check.MODEL_CONFIGS
+                     if group == source.name and cfg == config)
         with tempfile.TemporaryDirectory(prefix="rcp-tla-witness-") as tmp:
             work = Path(tmp)
             for module in source.glob("*.tla"):
                 shutil.copyfile(module, work / module.name)
             (work / "Witness.tla").write_text(
-                "---- MODULE Witness ----\nEXTENDS RemoteTransferMC\n"
+                f"---- MODULE Witness ----\nEXTENDS {model}\n"
                 f"Unreachable == ~({predicate})\n====\n",
                 encoding="utf-8",
             )
@@ -1257,6 +1261,12 @@ class TestTransferReachability(unittest.TestCase):
             doneRecv /\ dstOutcome = "ok" /\ srcOutcome = "err"
               /\ (\E e \in Files : srcJobs[e] = "failed")
               /\ (\E e \in Files : srcJobs[e] = "cancelled")''')
+
+    def test_full_file_admission_with_workers_waiting_for_ready(self) -> None:
+        self.assertReachable("BoundedReadyMC.cfg", r"ReadyPressure /\ SrcReserveHeld = 2")
+
+    def test_full_file_admission_with_a_worker_waiting_for_the_only_stream(self) -> None:
+        self.assertReachable("BoundedStreamMC.cfg", r"StreamPressure /\ SrcReserveHeld = 1")
 
 
 class TestCheckCliHelpers(unittest.TestCase):
@@ -1287,17 +1297,18 @@ class TestCheckCliHelpers(unittest.TestCase):
                         tla_check.generate_transfer_trace_module(Path(tmp), trace)
 
     def test_replay_checks_the_safety_invariants_in_every_exhaustive_config(self) -> None:
-        configs = {tla_check.SPEC_ROOT / subdir / cfg for subdir, _, cfg in tla_check.MODEL_CONFIGS}
-        self.assertEqual(configs, set(tla_check.SPEC_ROOT.glob("remote-*/*.cfg")))
-        for path in sorted(configs):
+        configs = {tla_check.SPEC_ROOT / subdir / cfg: module
+                   for subdir, module, cfg in tla_check.MODEL_CONFIGS}
+        self.assertEqual(set(configs), set(tla_check.SPEC_ROOT.glob("remote-*/*.cfg")))
+        replay_invariants = {
+            "RemoteSession": tla_check.SESSION_INVARIANTS,
+            "RemoteTransferMC": tla_check.TRANSFER_INVARIANTS,
+            "BoundedAdmissionMC": tla_check.ADMISSION_INVARIANTS + tla_check.TRANSFER_INVARIANTS,
+        }
+        for path, module in sorted(configs.items()):
             with self.subTest(config=path.name):
-                replay = (
-                    tla_check.SESSION_INVARIANTS
-                    if path.parent.name == "remote-session"
-                    else tla_check.TRANSFER_INVARIANTS
-                )
                 exhaustive = re.findall(r"^INVARIANT\s+(\w+)$", path.read_text(), re.MULTILINE)
-                self.assertEqual(set(exhaustive), set(replay) - {"TraceAccepted"})
+                self.assertEqual(set(exhaustive), set(replay_invariants[module]) - {"TraceAccepted"})
 
     def test_duplicate_workload_cannot_replace_missing_named_scenario(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rcp-tla-corpus-") as tmp:
