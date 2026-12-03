@@ -164,7 +164,7 @@ tla-models *ARGS:
 
 # Test TLA+ trace validator positive and negative regression cases
 tla-unit-test:
-    python3 -m unittest -v rcp/spec/test_check.py
+    python3 -m unittest discover -v -s rcp/spec -p 'test_*.py'
 
 # Run exhaustive model checks and trace-validator unit tests (no Rust build)
 tla-check: tla-models tla-unit-test
@@ -177,7 +177,7 @@ tla-traces:
     RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_three_host; \
     RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --test turmoil_protocol -E 'test(simulated_tla_) or test(=simulated_short_data_teardown_closes_control_without_done_and_fails_both_endpoints)'; \
     RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --lib -E 'test(/^directory_tracker::tests::/) or test(/^source::discovery::tests::trace_teardown::remote_teardown_trace/) or test(/^source::discovery::tests::trace_source_jobs::/)'; \
-    python3 rcp/spec/check.py validate-traces --require-copy-workloads --min-traces 69 "$trace_dir"
+    python3 rcp/spec/check.py validate-traces --require-copy-workloads --min-traces 71 "$trace_dir"
 
 # Run all TLA+ model checks, trace-validator unit tests, and Rust execution trace checks
 tla: tla-check tla-traces

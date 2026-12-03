@@ -1,13 +1,15 @@
-//! Source file-job conformance while the receiver finishes ahead of the sender's last flush.
+//! Source file-job conformance under admission pressure and during the final drain.
+
+mod bounded_admission;
 use super::trace_teardown::{TurmoilTraceListener, TurmoilTraceTransport};
-use super::{Fatal, FileJobEvent, HOOKS, Hooks, SrcDst, run, settings};
-use crate::tla_trace::{DataStreamDecoder, DataWireEvent, TransferTraceRecorder};
+use super::{Fatal, HOOKS, Hooks, SrcDst, run, settings};
+use crate::tla_trace::{DataStreamDecoder, DataWireEvent, SourceEvent, TransferTraceRecorder};
 use anyhow::Context as _;
 use remote::protocol::{DestinationTransport, DirectoryLimits, PeerAuth};
 use remote::streams::{BoxedRead, BoxedWrite, RecvStream, SendStream};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::future::Future as _;
+use std::future::Future;
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -72,8 +74,8 @@ fn admission_identifies_files_without_a_wire_record() {
     let trace = TransferTraceRecorder::new(root.clone(), false, false, false);
     trace.observe_source_jobs(&["parent/file"]);
     let file = root.join("parent/file");
-    trace.record_source_job_admit(&file);
-    trace.record_source_job_result(&file, false);
+    trace.record_source_event(&file, SourceEvent::Admit);
+    trace.record_source_event(&file, SourceEvent::Result(false));
     let snapshot = trace.snapshot("pre_header");
     let config = &snapshot["config"];
     assert_eq!(config["files"], json!(["parent/file"]));
@@ -118,24 +120,62 @@ fn file_path(root: &Path, name: &str) -> PathBuf {
     }
 }
 
-fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
+type Flushes = mpsc::UnboundedReceiver<(PathBuf, oneshot::Sender<io::Result<()>>)>;
+
+struct SourceEndpoint {
+    root: SrcDst,
+    control: remote::streams::BoxedSharedSendStream,
+    replies: remote::streams::BoxedRecvStream,
+    pool: Arc<crate::source::AcceptingSendStreamPool>,
+    limits: DirectoryLimits,
+    admission: common::EndpointAdmission,
+    concurrency: remote::ResolvedRemoteConcurrency,
+    trace: TransferTraceRecorder,
+}
+
+impl SourceEndpoint {
+    async fn copy(self, hooks: Arc<Hooks>) -> anyhow::Result<()> {
+        let result = HOOKS
+            .scope(
+                hooks,
+                run(
+                    settings(false),
+                    Default::default(),
+                    self.root,
+                    self.control,
+                    self.replies,
+                    self.pool,
+                    Arc::new(Fatal::new(Default::default())),
+                    self.concurrency.max_connections().get(),
+                    self.concurrency.max_pending_files().get(),
+                    self.admission,
+                    common::FilesInFlightSource::Automatic,
+                    self.limits,
+                    Arc::default(),
+                ),
+            )
+            .await;
+        self.trace.record_source_outcome(result.is_ok());
+        result
+    }
+}
+
+fn run_copy<F: Future<Output = anyhow::Result<()>>>(
+    files: &[(&str, &[u8])],
+    streams: NonZeroUsize,
+    soft_limit: u64,
+    drive: impl FnOnce(SourceEndpoint, Flushes) -> F + 'static,
+) -> turmoil::Result<TransferTraceRecorder> {
     let temp = tempfile::tempdir()?;
     let src = temp.path().join("source");
     let dst = temp.path().join("destination");
-    let files: &[(&str, &[u8])] = match case {
-        Case::FailRoot => &[(".", b"root payload")],
-        Case::DrainBoth | Case::CancelSibling => &[("a", b"first file"), ("b", b"second file")],
-    };
-    if files.len() > 1 {
-        std::fs::create_dir(&src)?;
-    }
     for &(name, bytes) in files {
-        std::fs::write(file_path(&src, name), bytes)?;
+        let file = file_path(&src, name);
+        std::fs::create_dir_all(file.parent().expect("a fixture file has a parent"))?;
+        std::fs::write(file, bytes)?;
     }
     let trace = TransferTraceRecorder::new(dst.clone(), false, false, false);
     trace.observe_source_jobs(&files.iter().map(|(name, _)| *name).collect::<Vec<_>>());
-    let one = NonZeroUsize::MIN;
-    let streams = NonZeroUsize::new(files.len()).unwrap();
     let concurrency = remote::resolve_remote_concurrency(
         common::ConcurrencyLimit::Limited(streams),
         streams,
@@ -143,7 +183,7 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
     )?;
     let pending = concurrency.max_pending_files();
     let admission = common::EndpointAdmission::Remote(common::RemoteResources::for_limits(
-        NonZeroU64::new(1024),
+        NonZeroU64::new(soft_limit),
         streams,
         streams,
         pending,
@@ -171,76 +211,130 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
             .recv_object::<DirectoryLimits>()
             .await?
             .context("missing initial directory limits")?;
-        let (waiting, mut flushes) = mpsc::unbounded_channel();
+        let (waiting, flushes) = mpsc::unbounded_channel();
         let (return_tx, recv) = async_channel::bounded(streams.get());
-        let pool = Arc::new(crate::source::AcceptingSendStreamPool {
-            recv,
-            return_tx: return_tx.clone(),
-        });
-        let accept = async move {
-            for _ in 0..streams.get() {
-                let stream = data.accept_stream().await?;
-                let writer = FinalFlush {
-                    writer: Box::new(stream),
-                    decoder: DataStreamDecoder::default(),
-                    file: None,
-                    waiting: waiting.clone(),
-                    release: None,
-                };
-                return_tx
-                    .send(SendStream::new(Box::new(writer) as BoxedWrite))
-                    .await
-                    .ok()
-                    .context("source closed its data pool")?;
-            }
-            anyhow::Ok(())
-        };
-        let done = Arc::new(Notify::new());
-        let observed_done = done.clone();
-        let receipt_trace = source_trace.clone();
-        let job_trace = source_trace.clone();
-        let (result_tx, mut job_results) = mpsc::unbounded_channel();
-        let hooks = Arc::new(Hooks {
-            events: Default::default(),
-            callback: Box::new(move |event, _, _| {
-                if event == "destination_done" {
-                    receipt_trace.record_source_recv_done();
-                    observed_done.notify_one();
-                }
-                Box::pin(async { Ok(()) })
-            }),
-            file_job: Some(Box::new(move |path, event| match event {
-                FileJobEvent::Admit => job_trace.record_source_job_admit(path),
-                FileJobEvent::Result(ok) => {
-                    job_trace.record_source_job_result(path, ok);
-                    result_tx
-                        .send((path.to_owned(), ok))
-                        .expect("source driver dropped the results");
-                }
-            })),
-        });
-        let copy = run(
-            settings(false),
-            Default::default(),
-            SrcDst { src, dst: dst_path },
-            Arc::new(tokio::sync::Mutex::new(SendStream::new(
+        // every destination connection is already in the pool before a file can wait on it
+        for _ in 0..streams.get() {
+            let writer = FinalFlush {
+                writer: Box::new(data.accept_stream().await?),
+                decoder: DataStreamDecoder::default(),
+                file: None,
+                waiting: waiting.clone(),
+                release: None,
+            };
+            return_tx
+                .try_send(SendStream::new(Box::new(writer) as BoxedWrite))
+                .expect("room for each configured stream");
+        }
+        drop(waiting);
+        let endpoint = SourceEndpoint {
+            root: SrcDst { src, dst: dst_path },
+            control: Arc::new(tokio::sync::Mutex::new(SendStream::new(
                 Box::new(writer) as BoxedWrite
             ))),
-            control_rx,
-            pool,
-            Arc::new(Fatal::new(Default::default())),
-            one.get(),
-            pending.get(),
-            admission,
-            common::FilesInFlightSource::Automatic,
+            replies: control_rx,
+            pool: Arc::new(crate::source::AcceptingSendStreamPool { recv, return_tx }),
             limits,
-            Arc::default(),
-        );
-        let mut source = Box::pin(common::task_scope::scope_progress(
+            admission,
+            concurrency,
+            trace: source_trace,
+        };
+        Box::pin(common::task_scope::scope_progress(
             Arc::new(common::progress::Progress::new()),
-            common::task_scope::scope_tasks(HOOKS.scope(hooks, copy)),
-        ));
-        let drive = async {
+            common::task_scope::scope_tasks(drive(endpoint, flushes)),
+        ))
+        .await?;
+        Ok(())
+    };
+    sim.client("source", source_host);
+    let dest_trace = trace.clone();
+    let file_count = files.len();
+    let byte_count: u64 = files.iter().map(|(_, data)| data.len() as u64).sum();
+    sim.client("destination", async move {
+        let (control, data) = listening.await?;
+        let (master, _unused_master) = remote::stdio::daemon_control_channel();
+        let cleanup = remote::RemoteCleanup::new()?;
+        let result = Box::pin(common::task_scope::scope_progress(
+            Arc::new(common::progress::Progress::new()),
+            common::task_scope::scope_tasks(crate::destination::run_destination_with_transport(
+                &control,
+                &[data],
+                "source",
+                &settings(false),
+                false,
+                0,
+                &common::preserve::preserve_none(),
+                &remote::TcpConfig::default(),
+                concurrency,
+                admission,
+                None,
+                &PeerAuth::None,
+                &DestinationTransport::Direct,
+                &master,
+                None,
+                &cleanup,
+                &Arc::default(),
+                Arc::new(TurmoilTraceTransport(Some(dest_trace.clone()))),
+            )),
+        ))
+        .await;
+        cleanup.finish();
+        dest_trace.record_dest_result(&result);
+        let (_, summary) = result?;
+        assert_eq!(summary.files_copied, file_count);
+        assert_eq!(summary.bytes_copied, byte_count);
+        Ok(())
+    });
+    sim.run()?;
+    let mut delivered = trace.received_payloads();
+    delivered.sort();
+    let mut expected: Vec<_> = files.iter().map(|(name, _)| *name).collect();
+    expected.sort_unstable();
+    assert_eq!(delivered, expected, "payload identities at destination");
+    for &(name, bytes) in files {
+        assert_eq!(std::fs::read(file_path(&dst, name))?, bytes, "{name}");
+    }
+    Ok(trace)
+}
+
+fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
+    let files: &[(&str, &[u8])] = match case {
+        Case::FailRoot => &[(".", b"root payload")],
+        Case::DrainBoth | Case::CancelSibling => &[("a", b"first file"), ("b", b"second file")],
+    };
+    let streams = NonZeroUsize::new(files.len()).unwrap();
+    let trace = run_copy(
+        files,
+        streams,
+        1024,
+        move |endpoint, mut flushes| async move {
+            let source_trace = endpoint.trace.clone();
+            let done = Arc::new(Notify::new());
+            let observed_done = done.clone();
+            let receipt_trace = source_trace.clone();
+            let job_trace = source_trace.clone();
+            let (result_tx, mut job_results) = mpsc::unbounded_channel();
+            let hooks = Arc::new(Hooks {
+                events: Default::default(),
+                callback: Box::new(move |event, _, _| {
+                    if event == "destination_done" {
+                        receipt_trace.record_source_recv_done();
+                        observed_done.notify_one();
+                    }
+                    Box::pin(async { Ok(()) })
+                }),
+                observe: Some(Arc::new(move |path, event| match event {
+                    SourceEvent::Admit => job_trace.record_source_event(path, event),
+                    SourceEvent::Result(ok) => {
+                        job_trace.record_source_event(path, event);
+                        result_tx
+                            .send((path.to_owned(), ok))
+                            .expect("source driver dropped the results");
+                    }
+                    _ => {}
+                })),
+            });
+            let mut source = Box::pin(endpoint.copy(hooks));
             let mut held = BTreeMap::new();
             tokio::select! {
                 result = &mut source => panic!("source finished with its final flush held: {result:?}"),
@@ -284,7 +378,6 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
                 }
             }
             let result = source.await;
-            source_trace.record_source_outcome(result.is_ok());
             if case == Case::CancelSibling {
                 let (_, sibling) = held.pop_first().expect("missing sibling flush");
                 assert!(
@@ -301,56 +394,12 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
             } else {
                 result?;
             }
-            anyhow::Ok(())
-        };
-        tokio::try_join!(accept, drive)?;
-        Ok(())
-    };
-    sim.client("source", source_host);
-    let dest_trace = trace.clone();
-    sim.client("destination", async move {
-        let (control, data) = listening.await?;
-        let (master, _unused_master) = remote::stdio::daemon_control_channel();
-        let cleanup = remote::RemoteCleanup::new()?;
-        let result = Box::pin(common::task_scope::scope_progress(
-            Arc::new(common::progress::Progress::new()),
-            common::task_scope::scope_tasks(crate::destination::run_destination_with_transport(
-                &control,
-                &[data],
-                "source",
-                &settings(false),
-                false,
-                0,
-                &common::preserve::preserve_none(),
-                &remote::TcpConfig::default(),
-                concurrency,
-                admission,
-                None,
-                &PeerAuth::None,
-                &DestinationTransport::Direct,
-                &master,
-                None,
-                &cleanup,
-                &Arc::default(),
-                Arc::new(TurmoilTraceTransport(Some(dest_trace.clone()))),
-            )),
-        ))
-        .await;
-        cleanup.finish();
-        dest_trace.record_dest_result(&result);
-        let (_, summary) = result?;
-        assert_eq!(summary.files_copied, files.len());
-        assert_eq!(
-            summary.bytes_copied,
-            files.iter().map(|(_, data)| data.len() as u64).sum::<u64>()
-        );
-        Ok(())
-    });
-    sim.run()?;
+            Ok(())
+        },
+    )?;
     let snapshot = trace.snapshot(scenario);
     let source_ok = case == Case::DrainBoth;
-    for &(file, bytes) in files {
-        assert_eq!(std::fs::read(file_path(&dst, file))?, bytes);
+    for &(file, _) in files {
         let mut events = vec![
             json!({"op": "SourceJobAdmit", "file": file}),
             json!({"op": "SourceSendFile", "file": file}),

@@ -126,12 +126,12 @@ async fn send_file_tcp(
     tracing::debug!("Sending file content for {:?}", src);
     // borrow a stream FIRST to provide backpressure. files are only opened after we have
     // a stream available, which limits memory usage when destination is slow.
+    #[cfg(not(test))]
+    let borrow = stream_pool.borrow();
+    #[cfg(test)]
+    let borrow = tests::observe_borrow(&stream_pool, dst);
     let mut pooled_stream = common::timing_scope!(trace, "source.file.wait_stream")
-        .measure(
-            stream_pool
-                .borrow()
-                .instrument(tracing::trace_span!("borrow_stream")),
-        )
+        .measure(borrow.instrument(tracing::trace_span!("borrow_stream")))
         .await?;
     // now that we have a stream, acquire file-related resources
     let open_file_guard = common::timing_scope!(trace, "source.file.wait_open")
@@ -477,6 +477,8 @@ impl AcceptingSendStreamPool {
             stream: Some(stream),
             return_tx: self.return_tx.clone(),
             reusable: true,
+            #[cfg(test)]
+            observe_release: None,
         })
     }
 }
@@ -487,6 +489,8 @@ struct PooledAcceptedSendStream {
     stream: Option<remote::streams::BoxedSendStream>,
     reusable: bool,
     return_tx: async_channel::Sender<remote::streams::BoxedSendStream>,
+    #[cfg(test)]
+    observe_release: Option<(std::path::PathBuf, crate::tla_trace::SourceObserver)>,
 }
 
 impl PooledAcceptedSendStream {
@@ -504,6 +508,10 @@ impl PooledAcceptedSendStream {
 
 impl Drop for PooledAcceptedSendStream {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some((dst, observer)) = self.observe_release.take() {
+            observer(&dst, crate::tla_trace::SourceEvent::ReleaseStream);
+        }
         if let Some(stream) = self.stream.take()
             && self.reusable
         {

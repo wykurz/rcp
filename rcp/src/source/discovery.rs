@@ -59,6 +59,9 @@
 
 mod resources;
 
+#[cfg(test)]
+use crate::tla_trace::{SourceEvent, SourceObserver};
+
 use anyhow::Context;
 use common::preserve::Metadata as _;
 use common::safedir::Dir;
@@ -549,12 +552,12 @@ struct DiscoveryContext {
 
 impl DiscoveryContext {
     #[cfg(test)]
-    fn observe_file_job(&self, dst: &Path, event: tests::FileJobEvent) {
-        if let Some(observer) = self
-            .hooks
-            .as_ref()
-            .and_then(|hooks| hooks.file_job.as_ref())
-        {
+    fn observer(&self) -> Option<&SourceObserver> {
+        self.hooks.as_ref().and_then(|hooks| hooks.observe.as_ref())
+    }
+    #[cfg(test)]
+    fn observe(&self, dst: &Path, event: SourceEvent) {
+        if let Some(observer) = self.observer() {
             observer(dst, event);
         }
     }
@@ -645,6 +648,8 @@ impl DiscoveryContext {
         admission: &resources::DirectoryAdmission,
     ) -> anyhow::Result<Arc<Readiness>> {
         let readiness = self.registry.register(pair, admission.credit()).await?;
+        #[cfg(test)]
+        self.observe(&pair.dst, SourceEvent::RegisterBegin);
         self.send(SourceMessage::DirectoryBegin {
             src: pair.src.clone(),
             dst: pair.dst.clone(),
@@ -748,7 +753,14 @@ impl DiscoveryContext {
             // file path so discovery never waits here for directory readiness.
             return obligated(obligation, self.send_unchanged(&observation)).await;
         }
-        let permit = match self.files.clone().acquire_owned().await {
+        let acquire = self.files.clone().acquire_owned();
+        #[cfg(test)]
+        let acquire = super::tests::on_contention(
+            acquire,
+            || self.files.available_permits() == 0,
+            || self.observe(&observation.pair.dst, SourceEvent::WaitPermit),
+        );
+        let permit = match acquire.await {
             Ok(permit) => permit,
             Err(error) => {
                 self.fatal.publish(error.into());
@@ -769,7 +781,7 @@ impl DiscoveryContext {
             .await
             .map_err(|_| anyhow::anyhow!("file dispatcher closed"))?;
         #[cfg(test)]
-        self.observe_file_job(&job.observation.pair.dst, tests::FileJobEvent::Admit);
+        self.observe(&job.observation.pair.dst, SourceEvent::Admit);
         slot.send(job);
         Ok(())
     }
@@ -797,6 +809,7 @@ async fn file_job(
                 match futures::poll!(wait.as_mut()) {
                     std::task::Poll::Ready(state) => state,
                     std::task::Poll::Pending => {
+                        context.observe(&observation.pair.dst, SourceEvent::WaitReady);
                         context
                             .checkpoint("wait_ready", &observation.pair.src, 0)
                             .await?;
@@ -822,7 +835,7 @@ async fn file_job(
             }
             Parent::Path => super::FileRead::Path,
         };
-        super::send_file_tcp(
+        let send = super::send_file_tcp(
             &context.settings,
             context.capture,
             &observation.pair.src,
@@ -834,14 +847,16 @@ async fn file_job(
             context.control.clone(),
             read,
             &context.fatal,
-        )
-        .await
+        );
+        #[cfg(test)]
+        let send = super::tests::SOURCE_OBSERVER.scope(context.observer().cloned(), send);
+        send.await
     })
     .await;
     #[cfg(test)]
-    context.observe_file_job(
+    context.observe(
         &job.observation.pair.dst,
-        tests::FileJobEvent::Result(result.is_ok()),
+        SourceEvent::Result(result.is_ok()),
     );
     result
 }
@@ -1358,17 +1373,17 @@ pub(super) async fn run(
     mut receiver: remote::streams::BoxedRecvStream,
     pool: Arc<super::AcceptingSendStreamPool>,
     fatal: Arc<Fatal>,
-    branches: usize,
+    streams: usize,
     pending: usize,
     admission: common::EndpointAdmission,
     files_source: common::FilesInFlightSource,
     receiver_limits: remote::protocol::DirectoryLimits,
     errors: Arc<common::error_collector::ErrorCollector>,
 ) -> anyhow::Result<()> {
-    let (directories, branches, pending) = resources::DirectoryBudget::for_endpoint(
+    let (directories, scans, pending) = resources::DirectoryBudget::for_endpoint(
         admission,
         files_source,
-        branches,
+        streams,
         pending,
         receiver_limits,
     )?;
@@ -1385,7 +1400,7 @@ pub(super) async fn run(
             )
         })
         .unwrap_or(directories);
-    let branches = Arc::new(tokio::sync::Semaphore::new(branches));
+    let branches = Arc::new(tokio::sync::Semaphore::new(scans));
     #[cfg(test)]
     let branches = tests::SCAN_CREDIT
         .try_with(Clone::clone)
@@ -1407,6 +1422,15 @@ pub(super) async fn run(
         #[cfg(test)]
         hooks: tests::HOOKS.try_with(Clone::clone).ok(),
     });
+    #[cfg(test)]
+    context.observe(
+        &root.dst,
+        SourceEvent::Limits {
+            pending,
+            scans,
+            streams,
+        },
+    );
     {
         // serialize registration with publication: an acceptor can fail before discovery starts
         let primary = fatal.error.lock().unwrap();
@@ -1477,7 +1501,11 @@ pub(super) async fn run(
                 message = received.recv(), if !destination_done => {
                     match message.context("control reader exited without a terminal message")??.context("destination closed control before DestinationDone")? {
                         DestinationMessage::DirectoryManifestChunk { dst, entries } => context.registry.manifest(&dst, entries)?,
-                        DestinationMessage::DirectoryReady { src, dst } => context.registry.resolve(&src, &dst, false)?,
+                        DestinationMessage::DirectoryReady { src, dst } => {
+                            context.registry.resolve(&src, &dst, false)?;
+                            #[cfg(test)]
+                            context.observe(&dst, SourceEvent::RecvReady);
+                        }
                         DestinationMessage::DirectorySkipped { src, dst } => context.registry.resolve(&src, &dst, true)?,
                         DestinationMessage::DirectoryReleased { src, dst } => context.registry.release(&src, &dst)?,
                         DestinationMessage::DestinationDone => {
@@ -2577,13 +2605,8 @@ mod tests {
             + Sync,
     >;
 
-    pub(super) enum FileJobEvent {
-        Admit,
-        Result(bool),
-    }
-    type FileJobHook = Box<dyn Fn(&Path, FileJobEvent) + Send + Sync>;
     pub(super) struct Hooks {
-        pub(super) file_job: Option<FileJobHook>,
+        pub(super) observe: Option<SourceObserver>,
         pub(super) events: std::sync::Mutex<Vec<(String, PathBuf, usize)>>,
         pub(super) callback: HookCallback,
     }
@@ -2599,7 +2622,7 @@ mod tests {
             + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
-                file_job: None,
+                observe: None,
                 events: Default::default(),
                 callback: Box::new(callback),
             })

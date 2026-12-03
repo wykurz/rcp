@@ -1,6 +1,52 @@
 use super::*;
+use crate::tla_trace::{SourceEvent, SourceObserver};
 use futures::FutureExt as _;
 use tokio::io::AsyncReadExt as _;
+
+tokio::task_local! {
+    pub(super) static SOURCE_OBSERVER: Option<SourceObserver>;
+}
+
+/// Report a pending acquisition only when the resource was exhausted before its first poll.
+///
+/// Tokio can also return Pending when a task runs out of cooperative budget.
+pub(super) async fn on_contention<F: Future>(
+    future: F,
+    exhausted: impl FnOnce() -> bool,
+    report: impl FnOnce(),
+) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut report = exhausted().then_some(report);
+    std::future::poll_fn(|cx| {
+        let result = future.as_mut().poll(cx);
+        if result.is_pending()
+            && let Some(report) = report.take()
+        {
+            report();
+        }
+        result
+    })
+    .await
+}
+
+pub(super) async fn observe_borrow(
+    pool: &AcceptingSendStreamPool,
+    dst: &std::path::Path,
+) -> anyhow::Result<PooledAcceptedSendStream> {
+    let borrow = pool.borrow();
+    let Some(observer) = SOURCE_OBSERVER.try_with(Clone::clone).ok().flatten() else {
+        return borrow.await;
+    };
+    let mut stream = on_contention(
+        borrow,
+        || pool.recv.is_empty(),
+        || observer(dst, SourceEvent::WaitStream),
+    )
+    .await?;
+    observer(dst, SourceEvent::AcquireStream);
+    stream.observe_release = Some((dst.to_owned(), observer));
+    Ok(stream)
+}
 
 struct HeaderMutation {
     stream: tokio::io::DuplexStream,
