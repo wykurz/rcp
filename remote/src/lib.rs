@@ -1349,6 +1349,7 @@ struct ManagedSshSessionInner {
     control_directory: Option<std::path::PathBuf>,
     host_key_policy: HostKeyPolicy,
     next_exec_log_id: std::sync::atomic::AtomicU64,
+    primary_forwards: ssh_tunnel::PrimaryForwardLock,
     cleanup: RemoteCleanup,
 }
 
@@ -1416,6 +1417,7 @@ impl ManagedSshSession {
             control_directory: Some(control_directory),
             host_key_policy,
             next_exec_log_id: std::sync::atomic::AtomicU64::new(0),
+            primary_forwards: std::sync::Arc::default(),
             cleanup,
         }))
     }
@@ -6115,6 +6117,167 @@ mod tests {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn check_cancelled_primary_forwards(
+            direction: ssh_tunnel::ForwardDirection,
+            acknowledge_rollback: bool,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let directory = tempfile::tempdir().unwrap();
+            let sshd = PrivateSshd::start(std::net::Ipv4Addr::LOCALHOST.into());
+            let known_hosts = directory.path().join("known_hosts");
+            std::fs::write(
+                &known_hosts,
+                format!("[127.0.0.1]:{} {}\n", sshd.addr.port(), sshd.host_pub_key),
+            )
+            .unwrap();
+            write_ssh_config_wrapper(
+                directory.path(),
+                &format!(
+                    "Host localhost\n HostName 127.0.0.1\n Port {}\n IdentitiesOnly yes\n IdentityFile {}\n StrictHostKeyChecking yes\n UserKnownHostsFile {}\n",
+                    sshd.addr.port(),
+                    sshd.client_key.display(),
+                    known_hosts.display(),
+                ),
+            );
+            let cleanup = RemoteCleanup::new().unwrap();
+            let session = SshSession::local();
+            let timeout = std::time::Duration::from_secs(5);
+            let primary = setup_ssh_session_with_program(
+                &session,
+                &PreparationContext::uncancelled(cleanup.clone()),
+                &directory.path().join("bin/ssh"),
+                BootstrapDeadline::new(timeout),
+                SshConnectOptions::default(),
+            )
+            .await
+            .unwrap();
+            let control_path = primary.control_path();
+            let real_path = control_path.with_extension("real");
+            std::fs::rename(&control_path, &real_path).unwrap();
+            let proxy = tokio::net::UnixListener::bind(&control_path).unwrap();
+            let control = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let data = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let open = || {
+                ssh_tunnel::SshTunnelSet::open_on_existing_session(
+                    direction,
+                    &primary,
+                    &session,
+                    control.local_addr().unwrap(),
+                    Some(data.local_addr().unwrap()),
+                    1,
+                    ssh_tunnel::SshAddressFamily::Inet,
+                    None,
+                    None,
+                    0,
+                    timeout,
+                    &cleanup,
+                    &[],
+                )
+            };
+            // the master has opened both listeners. Withhold the data acknowledgement from the
+            // fallback future, then drop that future exactly as a terminal daemon result does.
+            let held = ssh_tunnel::tests::hold_data_forward_reply(proxy, &control_path, &real_path);
+            let mut opening = Box::pin(open());
+            let (listeners, release) = tokio::select! {
+                result = &mut opening => panic!("setup returned before the data acknowledgement: {result:?}"),
+                held = held => held,
+            };
+            for addr in listeners {
+                assert_eq!(
+                    std::net::TcpListener::bind(addr).unwrap_err().kind(),
+                    std::io::ErrorKind::AddrInUse
+                );
+            }
+            drop(opening);
+            async fn rebind(addr: std::net::SocketAddr) -> std::net::TcpListener {
+                loop {
+                    match std::net::TcpListener::bind(addr) {
+                        Ok(listener) => return listener,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("cannot rebind {addr}: {error:#}"),
+                    }
+                }
+            }
+            // retry immediately, while the original mux still withholds its acknowledgements.
+            // Hold both old ports so the retry must allocate new listeners.
+            let mut retry = Box::pin(open());
+            let _rebound = tokio::select! {
+                result = &mut retry => panic!("retry returned before rollback settled: {result:?}"),
+                ports = async { tokio::join!(rebind(listeners[0]), rebind(listeners[1])) } => ports,
+                () = tokio::time::sleep(timeout) => panic!("cancelled {direction:?} fallback kept its listeners"),
+            };
+            if !acknowledge_rollback {
+                let error = retry
+                    .await
+                    .expect_err("an unconfirmed close must prevent forwarding reuse");
+                assert!(
+                    format!("{error:#}")
+                        .contains("previous SSH port forward cleanup was not confirmed"),
+                    "{error:#}"
+                );
+                assert!(primary.command("true").status().await.unwrap().success());
+                drop(release);
+                drop(primary);
+                cleanup.finish();
+                return;
+            }
+            release.send(()).unwrap();
+            let retry = retry.await.expect("retry on the same primary master");
+            assert!(primary.command("true").status().await.unwrap().success());
+            for (addr, target) in [
+                (retry.control_addr(), &control),
+                (retry.data_addrs()[0], &data),
+            ] {
+                tokio::time::timeout(timeout, async {
+                    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    client.write_all(b"x").await.unwrap();
+                    let (mut peer, _) = target.accept().await.unwrap();
+                    assert_eq!(peer.read_u8().await.unwrap(), b'x');
+                })
+                .await
+                .expect("retry must forward traffic");
+            }
+            retry.close().await;
+            let published = open().await.unwrap();
+            let (control, data) = (published.control_addr(), published.data_addrs()[0]);
+            drop(published);
+            tokio::time::timeout(timeout, async {
+                tokio::join!(rebind(control), rebind(data))
+            })
+            .await
+            .expect("dropping a published set must release both listeners");
+            drop(primary);
+            cleanup.finish();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox lacks OpenSSH")]
+        #[tokio::test]
+        async fn cancelled_local_fallback_releases_listeners_on_live_primary() {
+            check_cancelled_primary_forwards(ssh_tunnel::ForwardDirection::Local, true).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox lacks OpenSSH")]
+        #[tokio::test]
+        async fn cancelled_reverse_fallback_releases_listeners_on_live_primary() {
+            check_cancelled_primary_forwards(ssh_tunnel::ForwardDirection::Remote, true).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox lacks OpenSSH")]
+        #[tokio::test]
+        async fn unconfirmed_reverse_close_refuses_forwarding_reuse_on_live_primary() {
+            check_cancelled_primary_forwards(ssh_tunnel::ForwardDirection::Remote, false).await;
         }
 
         /// OpenSSH reads `~/.ssh/config` from `getpwuid(getuid())->pw_dir` (ignoring `$HOME`), so
