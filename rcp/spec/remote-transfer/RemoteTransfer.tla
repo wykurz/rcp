@@ -28,7 +28,7 @@
  *     admitted job. A late payload sender failure still tears down the source.
  *   - Dry-run preview mode (DryRunReady -> DiscoveryComplete(FALSE) -> Done)
  *)
-EXTENDS DirectoryLifecycle, FiniteSets, Naturals, Sequences
+EXTENDS DirectoryLifecycle, FileOutcomes, FiniteSets, Naturals, Sequences
 
 CONSTANTS
   Dirs,           \* Finite set of directory identifiers (empty for dry-run / root leaf)
@@ -193,7 +193,7 @@ NextReservedRoot(newActive, classes, curRoot) ==
   ELSE curRoot
 
 RegularFilesSettled ==
-  \A e \in Files : srcFileState[e] = "sent_file" => dstFileOutcome[e] \in {"ok", "recoverable_err"}
+  \A e \in Files : srcFileState[e] = "sent_file" => dstFileOutcome[e] \in RegularFileOutcomes
 
 CanSettleIn(d) ==
   CanRecordChild(dstDirState[d], dstDirEndRecv[d], dstDirCompleted[d], dstDirExpected[d])
@@ -854,7 +854,7 @@ DestProcessLeaf(e, outcome) ==
   /\ ~dstFatal
   /\ dstFileOutcome[e] = "none"
   /\ (outcome = "recoverable_err" => ~FailEarly)
-  /\ \/ (srcFileState[e] = "sent_file" /\ outcome \in {"ok", "recoverable_err"})
+  /\ \/ (srcFileState[e] = "sent_file" /\ outcome \in RegularFileOutcomes)
      \/ (srcFileState[e] = "sent_symlink" /\ outcome \in {"symlink_ok", "recoverable_err"} /\ ~discoveryRecv)
      \/ (srcFileState[e] = "sent_skipped" /\ outcome = "skipped")
      \/ (srcFileState[e] = "sent_unchanged" /\ outcome = "unchanged")
@@ -1236,7 +1236,7 @@ ProgressNext ==
   \/ \E d \in Dirs : SourceRecvReady(d)
   \/ \E d \in Dirs : SourceRecvSkipped(d)
   \/ \E d \in Dirs : DestRecvEnd(d)
-  \/ \E e \in Files, o \in {"ok", "recoverable_err", "skipped", "unchanged", "symlink_ok"} :
+  \/ \E e \in Files, o \in RegularFileOutcomes \cup {"skipped", "unchanged", "symlink_ok"} :
        DestProcessLeaf(e, o)
   \/ \E d \in Dirs : DestClaimFinalization(d)
   \/ \E d \in Dirs : DestCommitFinalization(d, FALSE)
@@ -1294,7 +1294,7 @@ TypeOK ==
   /\ dstDirEndRecv \in [Dirs -> BOOLEAN]
   /\ \A d \in Dirs : dstDirExpected[d] \in Nat /\ dstDirCompleted[d] \in Nat
   /\ dstDirSettledParent \in [Dirs -> BOOLEAN]
-  /\ dstFileOutcome \in [Files -> {"none", "ok", "recoverable_err", "skipped", "unchanged", "symlink_ok", "short_data"}]
+  /\ dstFileOutcome \in [Files -> RegularFileOutcomes \cup {"none", "skipped", "unchanged", "symlink_ok", "short_data"}]
   /\ dstRootTerminal \in BOOLEAN
   /\ dstLifeActive \subseteq Dirs
   /\ dstLifeClass \in [Dirs -> {"none", "Normal", "Reserve"}]

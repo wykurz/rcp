@@ -140,6 +140,9 @@ specific protocol dimension:
   the earlier file job is still running.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
+- `FileAccountingMC.cfg` — fully written regular files can finish in any order. A metadata or close
+  failure makes the copy fail. Each successful close contributes one file and its logical size to
+  the reported totals, including when metadata preservation failed.
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
   (`--ignore-existing`), and transport faults.
 
@@ -273,8 +276,11 @@ just tla-check
 # Run Rust/Turmoil tests emitting wire traces and validate every trace with TLC
 just tla-traces
 
-# Run all TLA+ suites
+# Run the models, validator tests and Rust/Turmoil traces
 just tla
+
+# Replay remote-copy summaries against observed filesystem faults (requires FUSE)
+just tla-fuse-traces
 ```
 
 Without Nix, pass a local `tla2tools.jar` via `RCP_TLC_JAR=/path/to/tla2tools.jar` (or `--tlc-jar`)
@@ -286,6 +292,7 @@ In CI, `.depot/actions/setup-tlc` installs the pinned TLA+ Tools 1.8.0 JAR (SHA-
   (`.depot/workflows/ci.yml`).
 - `just tla-traces` runs in `test-musl-debug` (`.github/workflows/validate.yml`) and `test`
   (`.depot/workflows/ci.yml`), reusing the compiled debug test binaries.
+- `just tla-fuse-traces` runs in GitHub's `test-musl-debug` job, where the FUSE device is available.
 
 ## Keeping Specifications Current
 

@@ -1321,6 +1321,7 @@ class TestCheckCliHelpers(unittest.TestCase):
             "ManifestAdmissionMC": tla_check.ADMISSION_INVARIANTS + tla_check.transfer_invariants("manifest"),
             "DirectoryCreditMC": tla_check.directory_credit_invariants("none") + bounded,
             "DirectoryCreditDisconnectMC": tla_check.directory_credit_invariants("disconnect") + bounded,
+            "FileAccountingMC": tla_check.ACCOUNTING_INVARIANTS,
         }
         for path, module in sorted(configs.items()):
             with self.subTest(config=path.name):

@@ -179,9 +179,17 @@ tla-traces:
     RCP_TLA_TRACE_DIR="$trace_dir" ./scripts/cargo-host.sh nextest run -p rcp-tools-rcp --lib -E 'test(/^directory_tracker::tests::/) or test(/^source::discovery::tests::trace_teardown::remote_teardown_trace/) or test(/^source::discovery::tests::trace_source_jobs::/)'; \
     python3 rcp/spec/check.py validate-traces --require-workloads --min-traces 76 "$trace_dir"
 
-# Run all TLA+ model checks, trace-validator unit tests, and Rust execution trace checks
+# Run TLA+ model checks, trace-validator unit tests and Rust/Turmoil replay
 tla: tla-check tla-traces
-    @echo "✅ All TLA+ checks passed!"
+    @echo "✅ TLA+ models, validator tests and Rust/Turmoil replay passed!"
+
+# Run the FUSE fault suite and check the master's file and byte counts against filesystem observations
+tla-fuse-traces:
+    @set -eu; \
+    trace_dir=$(mktemp -d); \
+    trap 'rm -rf "$trace_dir"' EXIT; \
+    RCP_TLA_TRACE_DIR="$trace_dir" just test-fuse-faults; \
+    python3 rcp/spec/check.py validate-traces --require-accounting-workloads "$trace_dir"
 
 # Run TLA+ checks in `just ci` when TLC is available, matching `_ci-nix-targets`
 _ci-tla:

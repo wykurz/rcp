@@ -39,6 +39,7 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditMC.cfg"),
     ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditPathMC.cfg"),
     ("remote-transfer", "DirectoryCreditDisconnectMC", "DirectoryCreditDisconnectMC.cfg"),
+    ("remote-transfer", "FileAccountingMC", "FileAccountingMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
@@ -107,6 +108,13 @@ DIRECTORY_CREDIT_EVENTS = DIRECTORY_CREDIT_LOCAL_EVENTS | {
     "ControlDestEOF", "DestSendLimits", "SourceRegisterBegin", "DestRecvBegin", "DestRecvEnd",
     "DestSendReady", "SourceRecvReady", "DestSendRelease", "SourceRecvDone", "SourceOutcome",
     "SourceWaitPermit", "SourceJobAdmit", "SourceJobResult",
+}
+
+# The native FUSE lane emits independent filesystem observations for this corpus.
+ACCOUNTING_INVARIANTS = ["AccountingSafety", "TraceAccepted"]
+ACCOUNTING_WORKLOADS = {
+    "FileAccounting:metadata_failure", "FileAccounting:close_failure",
+    "FileAccounting:metadata_and_close_failure",
 }
 
 # Required by the CI workload corpus. Additional seeds or repeats of another
@@ -209,15 +217,15 @@ def tla_set(values: list[str]) -> str:
     return "{" + ", ".join(tla_str(v) for v in values) + "}"
 
 
-def tla_map(mapping: dict[str, str]) -> str:
+def tla_map(mapping: dict[str, str] | dict[str, int], encode=tla_str) -> str:
     if not mapping:
         return '[x \\in {} |-> "NONE"]'
     domain = tla_set(list(mapping.keys()))
     if len(mapping) == 1:
         val = next(iter(mapping.values()))
-        return f"[x \\in {domain} |-> {tla_str(val)}]"
+        return f"[x \\in {domain} |-> {encode(val)}]"
     branches = " [] ".join(
-        f"x = {tla_str(k)} -> {tla_str(v)}" for k, v in mapping.items()
+        f"x = {tla_str(k)} -> {encode(v)}" for k, v in mapping.items()
     )
     return f"[x \\in {domain} |-> CASE {branches}]"
 
@@ -494,6 +502,31 @@ def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
     return module, f"{module}.cfg"
 
 
+def generate_accounting_trace_module(work: Path, data: dict) -> tuple[str, str]:
+    sizes = data["files"]
+    if not isinstance(sizes, dict) or not sizes or any(type(n) is not int or n < 0 for n in sizes.values()):
+        raise ValueError("FileAccounting requires a nonempty map of file paths to nonnegative input lengths")
+    events = data["events"]
+    if not isinstance(events, list) or not events:
+        raise ValueError("FileAccounting requires a nonempty events list")
+    scenario = data.get("scenario")
+    required = f"FileAccounting:{scenario}" in ACCOUNTING_WORKLOADS
+    module = "RunFileAccountingTrace"
+    encoded = ",\n  ".join(tla_record(event) for event in events)
+    (work / f"{module}.tla").write_text(
+        f"---- MODULE {module} ----\nEXTENDS FileAccountingTrace\n"
+        f"RunSizes == {tla_map(sizes, str)}\nRunTrace == <<\n  {encoded}\n>>\n====\n", encoding="utf-8",
+    )
+    (work / f"{module}.cfg").write_text(
+        "INIT TraceInit\nNEXT TraceNext\nCHECK_DEADLOCK TRUE\nCONSTANTS\n"
+        "  FileSizes <- RunSizes\n  Trace <- RunTrace\n"
+        f"  RequiredFault = {tla_str(scenario if required else 'none')}\n"
+        f"  FaultFile = {tla_str(data['fault_file'] if required else '')}\n"
+        + "".join(f"INVARIANT {inv}\n" for inv in ACCOUNTING_INVARIANTS), encoding="utf-8",
+    )
+    return module, f"{module}.cfg"
+
+
 def source_admission_limits(config: dict) -> tuple[int, int] | None:
     keys = ("pending_limit", "stream_limit", "scan_limit")
     if all(key not in config for key in keys):
@@ -689,6 +722,9 @@ def validate_one_trace(
         elif spec == "DirectoryTracker":
             subdir = "remote-transfer"
             generator = generate_tracker_trace_module
+        elif spec == "FileAccounting":
+            subdir = "remote-transfer"
+            generator = generate_accounting_trace_module
         else:
             return label, False, time.monotonic() - started, f"unknown spec {spec!r} in {trace_path}"
 
@@ -829,6 +865,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Require all named transfer, directory tracker and session workloads used by CI",
     )
+    p_traces.add_argument(
+        "--require-accounting-workloads", action="store_true",
+        help="Require the native FUSE metadata, close and combined-failure workloads",
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -836,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "check-models":
             return cmd_check_models(tlc_cmd, args.only, args.workers)
         required = COPY_WORKLOADS.union(FALLBACK_CANCELLATION_WORKLOADS) if args.require_workloads else set()
+        if args.require_accounting_workloads:
+            required.update(ACCOUNTING_WORKLOADS)
         return cmd_validate_traces(tlc_cmd, args.paths, args.jobs, args.min_traces, required)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)

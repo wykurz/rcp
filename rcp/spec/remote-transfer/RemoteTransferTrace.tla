@@ -80,7 +80,7 @@ SymlinksThrough(n) ==
 
 LocalLeafResults ==
   {i \in 1..Len(Trace) :
-      Trace[i].op = "DestProcessLeaf" /\ Trace[i].outcome \in {"ok", "recoverable_err", "symlink_ok"}}
+      Trace[i].op = "DestProcessLeaf" /\ Trace[i].outcome \in RegularFileOutcomes \cup {"symlink_ok"}}
 
 ClassifiedLeaves == {Trace[i].file : i \in LocalLeafResults}
 
@@ -361,7 +361,7 @@ StepEvent(ev) ==
 
     [] ev.op = "DestProcessLeaf" ->
          LET p == FileParent[ev.file] IN
-         IF FileKind[ev.file] = "file" /\ ev.outcome \in {"ok", "recoverable_err"} THEN
+         IF FileKind[ev.file] = "file" /\ ev.outcome \in RegularFileOutcomes THEN
            ev.file \in HeadersThrough(pc) /\ DestProcessLeaf(ev.file, ev.outcome) /\ pc' = pc + 1
          ELSE IF ~limitsRecv THEN
            SourceRecvLimits /\ UNCHANGED pc
