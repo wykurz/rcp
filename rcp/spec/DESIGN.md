@@ -148,12 +148,13 @@ specific protocol dimension:
 
 ### Replaying Rust Workloads
 
-Formal specifications go stale quickly if they are checked only in isolation from the code. To keep
-both specs coupled to `rcp` in CI without adding instrumentation to production binaries, test-only
-stream taps (`rcp/tests/support/tla_trace.rs`) wrap the simulated transport streams inside:
+Test-only stream taps (`rcp/tests/support/tla_trace.rs`) and observers of production tracing spans
+record the events that tie both specs to `rcp` in CI.
 
 - `rcp/tests/turmoil_three_host.rs` — emits `RemoteSession` JSON traces across 3-host scenarios
-  (bootstrap faults, auto-fallback cancellations, watchdogs, and multi-edge chaos sweeps).
+  (bootstrap faults, auto-fallback cancellations, a bandwidth wait interrupted by destination loss,
+  watchdogs, and multi-edge chaos sweeps). The rejected-file workloads also record `RemoteTransfer`
+  histories that follow a single data stream through recovery or fatal teardown.
 - `rcp/tests/turmoil_protocol.rs` — emits `RemoteTransfer` JSON traces across full-tree copy,
   depth-first reserve scans with overlapping lifetimes, overwrite manifests and `FileUnchanged`,
   rejected directory subtrees, reserve-depth exhaustion in collect-errors and `--fail-early` modes,
@@ -188,10 +189,9 @@ Some facts require observations at different boundaries:
   cannot enforce simultaneous normal-slot saturation at the instant source enters the reserve lane;
   strict saturation is checked exhaustively in `RemoteTransfer`, while wire traces still enforce all
   credit bounds, reserve exclusivity, and reserve ancestor invariants.
-- `turmoil_three_host` encrypts the source-to-destination connection with mTLS, so the master/daemon
-  stdio tap does not inspect `DestinationDone` directly on that wire;
-  `SourceSuccessRequiresDestDone` is checked exhaustively in `RemoteSession` and directly on the
-  plaintext transfer wire in `RemoteTransferTrace`.
+- The master/daemon stdio tap sees coarse session results. `SourceSuccessRequiresDestDone` is
+  checked exhaustively in `RemoteSession`. Workloads that select plaintext transfer framing can also
+  observe `DestinationDone` directly on the peer control stream.
 - A decoded regular-file header creates an obligation. Reading all its bytes is a separate event. A
   symlink frame likewise records receipt before its local outcome is known. Replay can infer
   settlement from the subsequent release or `DestinationDone`. A destination error can identify a

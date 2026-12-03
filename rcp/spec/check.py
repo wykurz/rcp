@@ -77,6 +77,11 @@ SOURCE_DRAIN_WORKLOADS = {
     "RemoteTransfer:source_job_failure_cancels_sibling": (0, 1, 1),
 }
 
+REJECTED_DRAIN_WORKLOADS = {
+    "RemoteTransfer:rejected_file_drain_completes": "complete",
+    "RemoteTransfer:rejected_file_drain_interrupted": "interrupted",
+}
+
 # Required effective file and stream limits, and the saturation state TLC must reach.
 BOUNDED_ADMISSION_WORKLOADS = {
     "RemoteTransfer:bounded_admission_waits_for_ready": (1, 1, "ready"),
@@ -122,6 +127,7 @@ ACCOUNTING_WORKLOADS = {
 COPY_WORKLOADS = {
     *BOUNDED_ADMISSION_WORKLOADS,
     *DIRECTORY_CREDIT_WORKLOADS,
+    *REJECTED_DRAIN_WORKLOADS,
     *SOURCE_DRAIN_WORKLOADS,
     "DirectoryTracker:blocked_sibling_commit",
     "DirectoryTracker:cancelled_finalizer",
@@ -147,9 +153,10 @@ COPY_WORKLOADS = {
 }
 
 
-FALLBACK_CANCELLATION_WORKLOADS = {
+SESSION_CANCELLATION_WORKLOADS = {
     "RemoteSession:three_host_source_timeout_cancels_fallback": "source_timeout",
     "RemoteSession:three_host_destination_crash_cancels_fallback": "destination_crash",
+    "RemoteSession:three_host_destination_crash_cancels_bandwidth_wait": "bandwidth_wait",
 }
 
 VALID_SESSION_MODES = {"direct", "master_ssh", "auto_master"}
@@ -376,7 +383,7 @@ def generate_session_trace_module(work: Path, trace_data: dict) -> tuple[str, st
     if not isinstance(events, list) or not events:
         raise ValueError("RemoteSession trace must contain a non-empty events list")
     scenario = f"RemoteSession:{trace_data.get('scenario')}"
-    cancellation = FALLBACK_CANCELLATION_WORKLOADS.get(scenario, "none")
+    cancellation = SESSION_CANCELLATION_WORKLOADS.get(scenario, "none")
     encoded_events = ",\n  ".join(tla_record(ev) for ev in events)
     tla_src = (
         "---- MODULE RunSessionTrace ----\n"
@@ -433,10 +440,16 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
             if ev.get("op") == "DestSendSkipped" and "dir" in ev
         }
     )
+    drain_mode = REJECTED_DRAIN_WORKLOADS.get(f"RemoteTransfer:{trace_data.get('scenario')}")
+    drain_fixture = ""
+    if drain_mode:
+        fields = {k: cfg[k] for k in ("drain_file", "drain_size", "sibling_file", "sibling_size", "data_streams")}
+        drain_fixture = f"RunDrain == {tla_record({**fields, 'mode': drain_mode})}\n"
     encoded_events = ",\n  ".join(tla_record(ev) for ev in events)
     tla_src = (
         "---- MODULE RunTransferTrace ----\n"
-        "EXTENDS RemoteTransferTrace\n"
+        f"EXTENDS {'RejectedDrainTrace' if drain_mode else 'RemoteTransferTrace'}\n"
+        f"{drain_fixture}"
         f"RunDirs == {tla_set(dirs)}\n"
         f"RunRootDir == {tla_str(root_dir)}\n"
         f"RunParent == {tla_map(parent)}\n"
@@ -450,7 +463,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
     )
     cfg_src = (
         "INIT TraceInit\n"
-        "NEXT TraceNext\n"
+        f"NEXT {'DrainTraceNext' if drain_mode else 'TraceNext'}\n"
         "CHECK_DEADLOCK TRUE\n"
         "CONSTANTS\n"
         "  Dirs <- RunDirs\n"
@@ -469,6 +482,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
         "  StrictReserveEntry = FALSE\n"
         "  RejectedInTrace <- RunRejected\n"
         "  Trace <- RunTrace\n"
+        + ("  Drain <- RunDrain\nINVARIANT DrainAccepted\n" if drain_mode else "")
         + "".join(f"INVARIANT {inv}\n" for inv in transfer_invariants(pressure))
     )
     (work / "RunTransferTrace.tla").write_text(tla_src, encoding="utf-8")
@@ -875,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
         tlc_cmd = resolve_tlc_cmd(args.tlc_jar, args.tlc_bin)
         if args.command == "check-models":
             return cmd_check_models(tlc_cmd, args.only, args.workers)
-        required = COPY_WORKLOADS.union(FALLBACK_CANCELLATION_WORKLOADS) if args.require_workloads else set()
+        required = COPY_WORKLOADS.union(SESSION_CANCELLATION_WORKLOADS) if args.require_workloads else set()
         if args.require_accounting_workloads:
             required.update(ACCOUNTING_WORKLOADS)
         return cmd_validate_traces(tlc_cmd, args.paths, args.jobs, args.min_traces, required)

@@ -8,6 +8,10 @@
 //! surviving daemon's input. The stalled opener holds a simulated listener, and the master rebinds
 //! its address after cancellation to verify that the listener was released.
 
+#[path = "support/bandwidth_wait.rs"]
+mod bandwidth_wait;
+#[path = "support/drain_recovery.rs"]
+mod drain_recovery;
 #[path = "support/tla_trace.rs"]
 mod tla_trace;
 
@@ -83,27 +87,34 @@ impl tracing::field::Visit for MessageVisitor {
     }
 }
 
-struct NoticeSubscriber {
+struct SimulationSubscriber {
     collector: NoticeCollector,
+    drain: Option<Arc<drain_recovery::DrainProbe>>,
+    bandwidth: Option<(
+        Arc<bandwidth_wait::BandwidthWait>,
+        tla_trace::SessionTraceRecorder,
+    )>,
     next_id: AtomicU64,
 }
 
-impl NoticeSubscriber {
-    fn new(collector: NoticeCollector) -> Self {
-        Self {
-            collector,
-            next_id: AtomicU64::new(1),
-        }
-    }
-}
-
-impl tracing::Subscriber for NoticeSubscriber {
+impl tracing::Subscriber for SimulationSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == common::NOTICE_TARGET
+            || (self.drain.is_some() && metadata.name() == drain_recovery::SPAN_NAME)
+            || (self.bandwidth.is_some() && metadata.name() == bandwidth_wait::SPAN_NAME)
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let id = tracing::span::Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed));
+        if let Some(drain) = &self.drain
+            && span.metadata().name() == drain_recovery::SPAN_NAME
+        {
+            drain.span.set(id.clone()).expect("one rejected file");
+        }
+        if let Some((wait, _)) = &self.bandwidth {
+            wait.schedule(&id, span);
+        }
+        id
     }
 
     fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
@@ -118,9 +129,27 @@ impl tracing::Subscriber for NoticeSubscriber {
         }
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, span: &tracing::span::Id) {
+        if let Some(drain) = &self.drain {
+            drain.enter_or_exit(span, true);
+        }
+        if let Some((wait, trace)) = &self.bandwidth {
+            wait.enter(span, trace);
+        }
+    }
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, span: &tracing::span::Id) {
+        if let Some(drain) = &self.drain {
+            drain.enter_or_exit(span, false);
+        }
+    }
+
+    fn try_close(&self, span: tracing::span::Id) -> bool {
+        if let Some((wait, trace)) = &self.bandwidth {
+            wait.close(&span, trace);
+        }
+        true
+    }
 }
 
 /// Shared simulated link-health state for one edge in the 3-host topology.
@@ -236,6 +265,7 @@ struct TurmoilStream {
     link_health: Arc<TurmoilLinkHealth>,
     created_drop_epoch: u64,
     on_write_bytes: Option<ByteHookFn>,
+    drain: Option<(Arc<drain_recovery::DrainProbe>, drain_recovery::StreamKind)>,
 }
 
 impl TurmoilStream {
@@ -258,6 +288,7 @@ impl TurmoilStream {
             link_health,
             created_drop_epoch,
             on_write_bytes,
+            drain: None,
         }
     }
 
@@ -372,12 +403,15 @@ impl TransportStream for TurmoilStream {
         Ok(addr)
     }
 
-    fn into_split(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+    fn into_split(mut self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+        let drain = self.drain.take();
         let (read_half, write_half) = tokio::io::split(*self);
-        (
-            Box::new(read_half) as BoxedRead,
-            Box::new(write_half) as BoxedWrite,
-        )
+        let read: BoxedRead = Box::new(read_half);
+        let write: BoxedWrite = Box::new(write_half);
+        match drain {
+            Some((probe, kind)) => probe.tap(kind, read, write),
+            None => (read, write),
+        }
     }
 }
 
@@ -463,6 +497,7 @@ struct ThreeHostTransport {
     edges: ThreeEdgeHealth,
     on_data_write_bytes: Option<ByteHookFn>,
     inject_connect_refused_once: Option<Arc<AtomicBool>>,
+    drain: Option<Arc<drain_recovery::DrainProbe>>,
 }
 
 impl Transport for ThreeHostTransport {
@@ -544,14 +579,12 @@ impl Transport for ThreeHostTransport {
             let health = self.edges.for_dest_connect(addr.ip(), master_ip);
             let idle =
                 (config.keepalive_sec > 0).then(|| Duration::from_secs(config.keepalive_sec));
-            Ok(BoxedTransportStream::new(TurmoilStream::new(
-                stream,
-                peer_ip_override,
-                idle,
-                idle,
-                health,
-                None,
-            )))
+            let mut stream = TurmoilStream::new(stream, peer_ip_override, idle, idle, health, None);
+            stream.drain = self
+                .drain
+                .clone()
+                .map(|p| (p, drain_recovery::StreamKind::Control));
+            Ok(BoxedTransportStream::new(stream))
         })
     }
 
@@ -570,14 +603,12 @@ impl Transport for ThreeHostTransport {
             let health = self.edges.for_dest_connect(addr.ip(), master_ip);
             let idle =
                 (keepalive_sec > 0).then(|| Duration::from_secs(keepalive_sec.saturating_mul(2)));
-            Ok(BoxedTransportStream::new(TurmoilStream::new(
-                stream,
-                peer_ip_override,
-                idle,
-                idle,
-                health,
-                None,
-            )))
+            let mut stream = TurmoilStream::new(stream, peer_ip_override, idle, idle, health, None);
+            stream.drain = self
+                .drain
+                .clone()
+                .map(|p| (p, drain_recovery::StreamKind::Data));
+            Ok(BoxedTransportStream::new(stream))
         })
     }
 }
@@ -606,6 +637,7 @@ struct DaemonFaultConfig {
     post_copy_exit_error: Option<String>,
     on_data_write_bytes: Option<ByteHookFn>,
     inject_connect_refused_once: Option<Arc<AtomicBool>>,
+    drain: Option<Arc<drain_recovery::DrainProbe>>,
     auto_files_in_flight: NonZeroUsize,
 }
 
@@ -619,6 +651,7 @@ impl Default for DaemonFaultConfig {
             post_copy_exit_error: None,
             on_data_write_bytes: None,
             inject_connect_refused_once: None,
+            drain: None,
             auto_files_in_flight: NonZeroUsize::new(4).unwrap(),
         }
     }
@@ -1103,6 +1136,7 @@ async fn run_simulated_daemon_task(
         edges: edges.clone(),
         on_data_write_bytes: faults.on_data_write_bytes.clone(),
         inject_connect_refused_once: faults.inject_connect_refused_once.clone(),
+        drain: faults.drain.clone(),
     });
     let progress = Arc::new(common::progress::Progress::new());
     let result = common::task_scope::scope_progress(
@@ -1119,6 +1153,9 @@ async fn run_simulated_daemon_task(
     .await;
     if let Some(cleanup) = remote_cleanup {
         cleanup.finish();
+    }
+    if let Some(probe) = &faults.drain {
+        probe.daemon_outcome(spec.role, &result);
     }
     if let Some(task) = burst_task {
         let _ = task.await;
@@ -2006,6 +2043,7 @@ fn populate_sample_tree(root: &Path, file_count: usize, file_size: usize) {
 
 struct ThreeHostConfig {
     plan: MasterSessionPlan,
+    bandwidth_wait: Option<Arc<bandwidth_wait::BandwidthWait>>,
     source_faults: DaemonFaultConfig,
     dest_faults: DaemonFaultConfig,
     source_peer: Result<(PeerIdentity, Option<std::net::SocketAddr>), String>,
@@ -2021,6 +2059,7 @@ impl ThreeHostConfig {
     fn new(plan: MasterSessionPlan) -> Self {
         Self {
             plan,
+            bandwidth_wait: None,
             source_faults: DaemonFaultConfig::default(),
             dest_faults: DaemonFaultConfig::default(),
             source_peer: Ok((default_peer_identity(SOURCE_HOST), None)),
@@ -2052,6 +2091,7 @@ where
     StepFn: FnMut(&mut turmoil::Sim<'_>, &ThreeEdgeHealth, Duration),
 {
     install_crypto_provider();
+    let drain = cfg.dest_faults.drain.clone();
     let mut builder = turmoil::Builder::new();
     builder
         .simulation_duration(cfg.sim_duration)
@@ -2188,7 +2228,15 @@ where
         Ok(())
     });
     let notices = NoticeCollector::default();
-    let subscriber = NoticeSubscriber::new(notices.clone());
+    let subscriber = SimulationSubscriber {
+        collector: notices.clone(),
+        drain,
+        bandwidth: cfg
+            .bandwidth_wait
+            .clone()
+            .map(|wait| (wait, trace.recorder.clone())),
+        next_id: AtomicU64::new(1),
+    };
     tracing::subscriber::with_default(subscriber, || {
         loop {
             let elapsed = sim.elapsed();
@@ -2219,6 +2267,10 @@ where
             }
         }
     });
+    if let Some(wait) = &cfg.bandwidth_wait {
+        // dropping the source runtime could cancel a detached sleep and hide a leak
+        wait.assert_released();
+    }
     let elapsed = sim.elapsed();
     let scenario = std::thread::current()
         .name()
@@ -3497,6 +3549,67 @@ fn three_host_seeded_chaos_across_all_three_edges() {
     assert!(
         successes > 0 && clean_failures > 0,
         "chaos sweep should observe both recovered successes ({successes}) and clean failures ({clean_failures})"
+    );
+}
+
+#[test]
+fn three_host_destination_crash_cancels_bandwidth_wait() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("payload");
+    std::fs::write(&src, vec![0xa5; 64 * 1024]).unwrap();
+    let wait = Arc::new(bandwidth_wait::BandwidthWait::new(&src));
+    let dst_dir = tempfile::tempdir().unwrap();
+    let mut plan = PlanBuilder::new(src, dst_dir.path().join("out"));
+    // the header consumes the first grant, delaying the next payload byte well past the watchdog
+    plan.bandwidth_limit = NonZeroU64::new(1);
+    plan.buffer_size = 16 * 1024;
+    plan.max_connections = 1;
+    let mut cfg = ThreeHostConfig::new(plan.build());
+    cfg.bandwidth_wait = Some(Arc::clone(&wait));
+    cfg.sim_duration = Duration::from_secs(12);
+    let mut crashed = false;
+    let run = run_three_host_sim(cfg, |sim, edges, _| {
+        if !crashed && wait.pending() {
+            assert!(
+                wait.payload_is_open(),
+                "the paused sender must hold its payload descriptor"
+            );
+            crashed = true;
+            // keep the surviving source from learning about the crash over the data connection,
+            // and let the master's ServerAlive watchdog detect the missing destination
+            sim.hold(SOURCE_HOST, DEST_HOST);
+            edges.master_dst.set_partitioned(true);
+            sim.partition(MASTER_HOST, DEST_HOST);
+            sim.crash(DEST_HOST);
+        }
+    });
+    assert!(
+        crashed,
+        "destination must crash while the source is waiting for bandwidth"
+    );
+    let err = format!("{:#}", run.master_outcome.unwrap().result.unwrap_err());
+    assert!(
+        err.contains("destination rcpd") && err.contains("keepalive timeout"),
+        "expected a destination keepalive failure, got {err}"
+    );
+    assert!(
+        matches!(
+            &run.daemon_outcomes[..],
+            [(RcpdRole::Source, RcpdResult::Failure { error, .. })]
+                if error.contains("master control channel lost") && error.contains("closed its stdin")
+        ),
+        "expected only the surviving source to report cancellation, got {:?}",
+        run.daemon_outcomes
+    );
+    assert_eq!(run.active_daemons, 0);
+    assert_eq!(run.active_tunnels, 0);
+    // elapsed includes bootstrap and all daemon cleanup, so this is a strict bound on the
+    // interval from the first pending poll to the end of the session
+    assert!(
+        run.elapsed < wait.grant_delay(),
+        "session took {:?} with the source grant due after {:?}",
+        run.elapsed,
+        wait.grant_delay(),
     );
 }
 

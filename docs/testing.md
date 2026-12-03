@@ -829,6 +829,20 @@ destination's input. Losing the destination must give the source its grace perio
 input. Each trace must show the failure that interrupted setup, cancellation, and the surviving
 peer's input closing. The tests also rebind the simulated listener that the interrupted setup owned.
 
+Two three-host copies use the same pair of files and a single data stream. The destination rejects
+the first file before reading its payload. When the remaining bytes arrive, the sibling must copy
+intact and the master's error must count exactly that sibling and its bytes. When the stream ends
+partway through the discard, the receiver must abandon it after the first EOF and close control
+without `DestinationDone`. Both daemons must fail, the sibling must be absent and the master must
+report zero files and bytes. Both runs check the rejected file's original contents.
+
+A paced-copy workload crashes the destination while a source sender waits for its next bandwidth
+grant. It holds the peer link so the source learns of the crash when the master closes its input.
+The test observes an open descriptor for the source file at the crash and checks that it closes
+before the simulated runtime shuts down. Both daemons must stop and the master must fail before the
+grant comes due in virtual time. Session replay checks that the same wait spans the crash and ends
+after the master closes the source's input.
+
 `nix develop` provides `tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for
 invariants, design decisions, and non-Nix usage.
 

@@ -21,7 +21,7 @@ EXTENDS RemoteSession, FiniteSets
 
 CONSTANTS
   TraceMode,          \* "direct" | "master_ssh" | "auto_master"
-  RequiredCancellation,  \* "none" | "source_timeout" | "destination_crash"
+  RequiredCancellation,  \* "none" | "source_timeout" | "destination_crash" | "bandwidth_wait"
   Trace               \* Sequence of event records: [op |-> ..., ok |-> ..., peer |-> ...]
 
 VARIABLE pc
@@ -97,18 +97,30 @@ ObserveFallbackCancel ==
    replay must also observe the surviving daemon's stdin actually close before exit. *)
 CancellationWitness ==
   IF RequiredCancellation = "none" THEN TRUE ELSE
-    /\ Saw("MasterCancelFallbackSetup")
     /\ mPhase = "done_err" /\ srcState = "exited_err" /\ dstState = "exited_err"
     /\ CASE RequiredCancellation = "source_timeout" ->
+              /\ Saw("MasterCancelFallbackSetup")
               /\ dstLinkUp /\ mSrcEnd = "err_pre" /\ mDstEnd = "abandoned"
               /\ SawBefore("MasterStartFallbackSetup", "SourceSendResult")
               /\ SawBefore("MasterCloseDestStdin", "DestExit")
          [] RequiredCancellation = "destination_crash" ->
+              /\ Saw("MasterCancelFallbackSetup")
               /\ srcLinkUp /\ mDstEnd = "lost" /\ mSrcEnd = "abandoned"
               /\ SawBefore("MasterStartFallbackSetup", "DestExit")
               /\ SawBefore("DestExit", "BreakDestLink")
               /\ SawBefore("BreakDestLink", "MasterDestLost")
               /\ SawBefore("MasterCloseSourceStdin", "SourceExit")
+         [] RequiredCancellation = "bandwidth_wait" ->
+              \* This workload holds the peer link so only the master can cancel the sender.
+              /\ srcLinkUp /\ ~destDone /\ ~Saw("DestSendResult")
+              /\ mDstEnd = "lost" /\ mSrcEnd = "abandoned"
+              /\ SawBefore("SourceWaitBandwidth", "DestExit")
+              /\ SawBefore("DestExit", "BreakDestLink")
+              /\ SawBefore("BreakDestLink", "MasterDestLost")
+              /\ SawBefore("MasterDestLost", "MasterCloseSourceStdin")
+              /\ SawBefore("MasterCloseSourceStdin", "SourceCancelBandwidthWait")
+              /\ SawBefore("SourceCancelBandwidthWait", "SourceExit")
+              /\ SawBefore("SourceExit", "MasterFinished")
          [] OTHER -> FALSE
 
 (* Step matching one observed event at Trace[pc + 1].
@@ -164,6 +176,14 @@ StepEvent(ev) ==
          MasterFallbackTunnelsOpened /\ pc' = pc + 1
     [] ev.op = "MasterFallbackTunnelsFailed" ->
          MasterFallbackTunnelsFailed /\ pc' = pc + 1
+    [] ev.op = "SourceWaitBandwidth" ->
+         IF ~srcPeerConn THEN EnsurePeersConnected /\ UNCHANGED pc
+         ELSE /\ srcState = "connected" /\ dstState = "connected" /\ ~destDone
+              /\ ~Saw("SourceWaitBandwidth")
+              /\ UNCHANGED vars /\ pc' = pc + 1
+    [] ev.op = "SourceCancelBandwidthWait" ->
+         /\ SrcActive /\ Saw("SourceWaitBandwidth") /\ ~Saw("SourceCancelBandwidthWait")
+         /\ UNCHANGED vars /\ pc' = pc + 1
     [] ev.op = "SourceSendResult" ->
          IF ev.ok THEN
            IF ~srcPeerConn

@@ -525,6 +525,7 @@ struct TransferTraceState {
     file_payload_modes: BTreeMap<String, FilePayloadMode>,
     received_payloads: Vec<String>,
     data_streams_opened: usize,
+    observing_drain: bool,
     done_sent: bool,
     dst_fatal: bool,
     control_dst_eof_recorded: bool,
@@ -538,6 +539,13 @@ impl TransferTraceState {
         self.files.insert(id.to_owned());
         self.file_parent.insert(id.to_owned(), parent);
         self.file_kind.insert(id.to_owned(), kind.to_owned());
+    }
+
+    fn register_input_files(&mut self, files: &[&str]) {
+        for &file in files {
+            let dst = self.dst_root.join(file);
+            self.register_leaf(file, &dst, file == ".", "file");
+        }
     }
 }
 
@@ -563,6 +571,7 @@ impl TransferTraceRecorder {
                 file_payload_modes: BTreeMap::new(),
                 received_payloads: Vec::new(),
                 data_streams_opened: 0,
+                observing_drain: false,
                 done_sent: false,
                 dst_fatal: false,
                 control_dst_eof_recorded: false,
@@ -845,9 +854,18 @@ impl TransferTraceRecorder {
         self.inner.lock().unwrap().received_payloads.clone()
     }
 
+    pub fn record_drain_progress(&self, dst: &Path, consumed: usize) {
+        let mut s = self.inner.lock().unwrap();
+        let file = Self::rel_id(&s.dst_root, dst);
+        s.observing_drain = true;
+        s.events
+            .push(json!({ "op": "DestDrainProgress", "file": file, "consumed": consumed }));
+    }
+
     pub fn record_data_event(&self, event: DataWireEvent) {
         let mut s = self.inner.lock().unwrap();
-        if s.dst_fatal {
+        // a later header after an interrupted drain would contradict the pooled-stream contract
+        if s.dst_fatal && !s.observing_drain {
             return;
         }
         let dst_root = s.dst_root.clone();
@@ -937,14 +955,15 @@ impl TransferTraceRecorder {
         })
     }
 
+    /// Include known input files in model scope even when their headers never reach the receiver.
+    pub fn register_input_files(&self, files: &[&str]) {
+        self.inner.lock().unwrap().register_input_files(files);
+    }
+
     /// Select the source jobs whose local admission and result this fixture observes.
     pub fn observe_source_jobs(&self, files: &[&str]) {
         let mut s = self.inner.lock().unwrap();
-        for &file in files {
-            // the configured input includes files whose parent might never get a credit
-            let dst = s.dst_root.join(file);
-            s.register_leaf(file, &dst, file == ".", "file");
-        }
+        s.register_input_files(files);
         s.observed_source_jobs = files.iter().map(|file| (*file).to_owned()).collect();
     }
 

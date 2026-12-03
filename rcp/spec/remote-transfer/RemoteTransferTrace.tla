@@ -57,10 +57,16 @@ TraceInit ==
 DestFailedInTrace ==
   \E i \in 1..Len(Trace) : Trace[i].op = "DestOutcome" /\ ~Trace[i].ok
 
+DrainProgressThrough(n) ==
+  {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "DestDrainProgress"}}
+
+(* The rejected-file workload observes which payload the receiver discards.
+   Its collected error cannot be attributed to a successful sibling. *)
 RecordedFileErrors ==
   UNION {Trace[i].recoverable_files :
            i \in {j \in 1..Len(Trace) : Trace[j].op = "DestOutcome"
                                         /\ "recoverable_files" \in DOMAIN Trace[j]}}
+  \cup DrainProgressThrough(Len(Trace))
 
 PayloadsThrough(n) ==
   {Trace[i].file : i \in {j \in 1..n : Trace[j].op = "DestRecvFilePayload"}}
