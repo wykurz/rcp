@@ -62,6 +62,19 @@ the commands, and only a command's duration is measured from outside. A build
 from before rcp had the option is timed all the same: its transfer counts are
 read from the text summary, and it has no figures.
 
+A run that is given a place for them (`--trace-root`) also records traces: once a copy cell
+and the tool cells on its copies are done, it makes one more copy with rcp's dial9 recorder on
+(`--dial9-trace`), and each tool whose cell completed runs once more on that copy, recording
+too. These traced runs are no measurements. They come after the ones that are, are no copy of
+any cell, and whatever becomes of one is noted in the `trace` of its cell and changes no
+outcome. One counts when its command exits zero: what its trace holds is for the reader of
+the trace to see. It gets three times what the slowest command of its cell took and two
+minutes to finish its trace (`--trace-limit`, `--trace-grace`), not the limit that catches
+hangs: the cells after it are still to be measured. Each process leaves a directory of trace segments below the trace root, under
+the file set and the scenario, of at most `--trace-max-size` bytes; a run stops recording
+once its traces have filled `--trace-budget`. A cell of cp or rsync has no trace, and neither
+has a cell that did not complete or a build from before the option.
+
 The results are saved after every step, so a run that is stopped keeps the cells
 it finished. Once the allocation has ended nothing more is removed: clearing
 millions of files could outlast the time that is left, and the worker's storage
@@ -214,6 +227,25 @@ STATISTICS = (("user_seconds", "cpu_time_user_ms", 1000), ("system_seconds", "cp
               ("involuntary_switches", "involuntary_context_switches", None),
               ("minor_faults", "minor_page_faults", None), ("major_faults", "major_page_faults", None))
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00")
+# how a command is told to record itself with dial9, what it may be told to record, and what a
+# traced run records unless the run is told otherwise: the scheduler's events, stacks on and off
+# the CPU and what the process used. `tracing` adds rcp's own spans, at a cost that shows
+TRACE_OPTION = "--dial9-trace"
+TRACE_SCOPES = ("tokio", "cpu", "sched", "process", "tracing")
+TRACE_DEFAULT = "tokio,cpu,sched,process"
+# bytes that one process may leave, and that the traces of a run may come to before it records no more
+TRACE_MAX_SIZE = 512 * 1024 * 1024
+TRACE_BUDGET = 4 * 1024 ** 3
+TRACE_STATUSES = ("ok", "failed", "timed_out", "interrupted", "not_run")
+# whether a build knows the option: it does, it refuses it, or it could not be asked
+TRACE_CAPABILITIES = ("enabled", "unsupported", "unavailable")
+# a remote copy leaves a directory for rcp and one for each daemon
+MAX_TRACE_DIRECTORIES = 16
+# what a traced command may take unless a run is told: this many times the slowest command of its
+# cell, and these seconds for every process of it to finish its trace. Recording should cost a
+# command a few percent, and the cells after a traced run are still to be measured
+TRACE_LIMIT = 3
+TRACE_GRACE = 120
 
 
 class Allocation:
@@ -271,6 +303,20 @@ def _arguments(argv):
     parser.add_argument("--reference-limit", type=float, default=REFERENCE_LIMIT,
                         help="a copy by cp or rsync is cut off after this many times the median of rcp's copies "
                              "in the cell beside it")
+    parser.add_argument("--trace-root", type=Path,
+                        help="an empty directory: each complete cell is run once more with dial9 recording, "
+                             "and its traces are kept here")
+    parser.add_argument("--trace-scope", default=TRACE_DEFAULT, help="what a traced run records, by the names of "
+                        f"rcp's --dial9-trace-scope: of {', '.join(TRACE_SCOPES)}")
+    parser.add_argument("--trace-max-size", type=int, default=TRACE_MAX_SIZE,
+                        help="bytes of trace that one process of a traced run may leave")
+    parser.add_argument("--trace-budget", type=int, default=TRACE_BUDGET,
+                        help="a run records no further trace once its traces have come to this many bytes")
+    parser.add_argument("--trace-limit", type=float, default=TRACE_LIMIT,
+                        help="a traced command is cut off after this many times what the slowest command of its "
+                             "cell took, and the seconds of --trace-grace; --timeout bounds it as every command")
+    parser.add_argument("--trace-grace", type=float, default=TRACE_GRACE,
+                        help="seconds a traced command has on top of that, for each process of it to finish its trace")
     parser.add_argument("--runner-label", default="local")
     parser.add_argument("--purpose", choices=PURPOSES, default="performance")
     parser.add_argument("--output", type=Path, required=True)
@@ -399,6 +445,17 @@ def _persist(output, record, sampler=None):
         note = (cell["outcome"]["message"] or "").replace("|", "\\|").replace("\n", " ")
         lines.append(f"| {cell['case_id']} | {cell['scenario']} | {cell['outcome']['status']} | {numbers} | "
                      f"{sum(item['status'] == 'ok' for item in cell['copies'])} | {note} |")
+    traces = [cell for cell in record["cells"] if "trace" in cell]
+    if traces:
+        lines += ["", "Traced runs are no measurements: each is one more copy or run of a complete cell, with dial9 "
+                  "recording.", "", "| File set | Scenario | Trace | Seconds | Bytes | Note |",
+                  "| --- | --- | --- | ---: | ---: | --- |"]
+        for cell in traces:
+            trace = cell["trace"]
+            seconds = f"{trace['elapsed_seconds']:.3f}" if trace.get("elapsed_seconds") is not None else "—"
+            note = (trace["message"] or "").replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {cell['case_id']} | {cell['scenario']} | {trace['status']} | {seconds} | "
+                         f"{trace.get('bytes', '—')} | {note} |")
     (output / "summary.md").write_text("\n".join(lines) + "\n")
 
 
@@ -541,6 +598,60 @@ def _bound_logs(directory):
             continue
 
 
+def _trace_settings(args):
+    """How a run records its traces, checked before any work; None for a run that records none."""
+    if args.trace_root is None:
+        return None
+    if not args.trace_root.is_dir() or any(args.trace_root.iterdir()):
+        raise ValueError(f"trace root must be an empty directory: {args.trace_root}")
+    scopes = args.trace_scope.split(",")
+    if len(set(scopes)) != len(scopes) or not set(scopes) <= set(TRACE_SCOPES):
+        raise ValueError(f"trace scopes are of {', '.join(TRACE_SCOPES)}, each once: {args.trace_scope!r}")
+    if "sched" in scopes and "tokio" not in scopes:
+        # rcp refuses the one without the other, at the start of every traced command
+        raise ValueError("the trace scope sched needs tokio")
+    if args.trace_max_size <= 0 or args.trace_budget <= 0:
+        raise ValueError("the size of a trace and the budget of a run's traces must be positive")
+    if not (math.isfinite(args.trace_limit) and args.trace_limit > 0
+            and math.isfinite(args.trace_grace) and args.trace_grace >= 0):
+        raise ValueError("the trace limit must be finite and positive, and the time to finish a trace finite "
+                         "and not negative")
+    return dict(scopes=scopes, max_size_bytes=args.trace_max_size, budget_bytes=args.trace_budget,
+                limit=args.trace_limit, grace_seconds=args.trace_grace, tools={})
+
+
+def _trace_left(directory):
+    """What the recorder left for one command: a directory of trace segments for each of its processes.
+
+    Each is noted by its name, its files and their bytes. Nothing is followed out of the directory.
+    A file that goes while the directory is read is not there: a process that was cut may still
+    be replacing a segment by its compressed form.
+    """
+    found = []
+    with os.scandir(directory) as entries:
+        for entry in sorted(entries, key=lambda entry: entry.name):
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            files = size = 0
+            for parent, _, names in os.walk(entry.path):
+                for name in names:
+                    try:
+                        observed = os.lstat(os.path.join(parent, name))
+                    except FileNotFoundError:
+                        continue
+                    files += 1
+                    size += observed.st_size
+            found.append(dict(name=entry.name, files=files, bytes=size))
+    return found
+
+
+def _close_traces(record, stopped):
+    """Say why a cell whose traced run never came up has no trace: `stopped` is why a complete cell has none."""
+    for cell in record["cells"]:
+        if cell.get("trace") == dict(status="not_run", message="not started"):
+            cell["trace"]["message"] = stopped if cell["outcome"]["status"] == "complete" else "the cell did not complete"
+
+
 def main(argv=None):
     args = _arguments(argv)
     manifest = run.load_manifest(args.manifest)
@@ -555,6 +666,7 @@ def main(argv=None):
     for root in (args.source_root, args.destination_root):
         if not root.is_dir():
             raise ValueError(f"scratch parent does not exist: {root}")
+    tracing = _trace_settings(args)
     elsewhere = storages(planned, args)
     # the storage beside the disks that this run has roots on, and why it has none on the rest
     usable = {kind: storage for kind, storage in elsewhere.items() if "unavailable" not in storage}
@@ -571,6 +683,8 @@ def main(argv=None):
         context["storages"] = elsewhere
     if any(scenario in REFERENCES for _, scenario in planned):
         context["reference_limit"] = args.reference_limit
+    if tracing is not None:
+        context["trace"] = tracing
     file_sets = []
     for case, _ in planned:
         if all(item["case"]["id"] != case["id"] for item in file_sets):
@@ -585,7 +699,11 @@ def main(argv=None):
                     cell_id=cell_id(case, scenario, _variant(scenario, variant), context),
                     variant=_variant(scenario, variant),
                     outcome=dict(status="not_run", stage=None, message="not started"),
-                    copies=[], summary=None) for case, scenario in planned])
+                    copies=[], summary=None,
+                    # a cell of cp or rsync has no recorder to turn on
+                    **(dict(trace=dict(status="not_run", message="not started"))
+                       if tracing is not None and scenario not in REFERENCES else {}))
+               for case, scenario in planned])
     # a selection or label that the results document cannot hold is refused before any work
     validate(record)
     output.mkdir(parents=True, exist_ok=False)
@@ -599,6 +717,8 @@ def main(argv=None):
     made, scratch = [], {}
     # ended: the allocation leaves no time for another command; finished: the plan ran to its end
     ended = finished = False
+    # bytes of trace that the traced runs have left so far
+    traced_bytes = 0
     _persist(output, record)
     try:
         # a tool is needed only when a cell selects it
@@ -619,6 +739,17 @@ def main(argv=None):
         context["summary_format"] = "json" if reports else "text"
         if reports:
             context["resources"] = dict(policy=RESOURCE_POLICY)
+        if tracing is not None:
+            trace_root = args.trace_root.resolve()
+            # every tool of the suite has the recorder or none has, but each is asked for itself
+            for name in ("rcp", *selected):
+                try:
+                    tracing["tools"][name] = ("enabled" if _accepts_option(paths[name], f"{TRACE_OPTION}={trace_root}/d9")
+                                              else "unsupported")
+                except InterruptedError:
+                    raise
+                except (OSError, subprocess.TimeoutExpired):
+                    tracing["tools"][name] = "unavailable"
         context["environment"] = run.environment(args.source_root, args.destination_root)
         for storage in usable.values():
             storage["filesystem"] = {side: run._mount(storage[side]) for side in ("source", "destination")}
@@ -702,6 +833,30 @@ def main(argv=None):
         def progress_args(tool):
             return work_progress.OPTIONS if context.get("work_progress", {}).get(tool) == "enabled" else ()
 
+        def copy_commands(cell, source, destination, recorder=()):
+            """The commands of one copy by rcp for a copy cell. Its options go before the two operands."""
+            kind = storage_of(cell["scenario"])
+            commands = run.plan_commands(variant, seen(source, kind, "source"),
+                                         seen(destination, kind, "destination"), paths, "local")
+            flags = (*progress_args("rcp"), *recorder, *((SUMMARY_FORMAT,) if reports else ()))
+            if flags:
+                commands = [[*command[:-2], *flags, *command[-2:]] for command in commands]
+            if remote(cell):
+                commands = [endpoint.command(command, paths["rcpd"]) for command in commands]
+            return commands
+
+        def tool_command(follower, places, recorder=()):
+            """The command of one run of a tool cell's tool on the trees at `places`.
+
+            Its options go before the operands, and the summary's is the last of them.
+            """
+            tool, kind = TOOLS[follower["scenario"]], storage_of(follower["scenario"])
+            return [paths[tool["variant"]["tool"]], *tool["variant"]["args"],
+                    *progress_args(tool["variant"]["tool"]), *recorder, SUMMARY_FORMAT,
+                    # the copy and what a tool makes beside it are on the destination side
+                    *(str(seen(places[name], kind, "source" if name == "source" else "destination"))
+                      for name in tool["operands"])]
+
         def timed_command(cell, item, commands, directory, timeout, files, *,
                           nfs_root=None, prepared_root=None, **options):
             tool = cell["variant"]["tool"]
@@ -741,20 +896,21 @@ def main(argv=None):
             except OSError:
                 pass
 
-        def free(path, case_index, trial=None, *, plain=False):
+        def free(path, case_index, trial=None, *, plain=False, phase="cleanup"):
             """Remove data whose space later cells need, within what is left of the allocation.
 
             A run that times rrm clears its trees with it. Once rrm fails at one, or `plain` says
             that a measured run of it has just failed on this tree, rm -rf clears this tree and
             every later one: a broken rrm must not leave the next copy without space, and one
-            that hangs must not cost the run its hang limit for every tree.
+            that hangs must not cost the run its hang limit for every tree. `phase` is what the
+            removal is a part of, for the sampler.
             """
             nonlocal ended, remover
             limit = None if ended else allocation.limit(args.timeout)
             if limit is None:
                 ended = True
                 return
-            mark("cleanup", case_index, trial)
+            mark(phase, case_index, trial)
             if plain and remover is not None:
                 remover = None
                 record["rrm_fallback"] = "a measured run of rrm failed"
@@ -902,12 +1058,7 @@ def main(argv=None):
                 makes = "tree" in tool["operands"]
                 if makes:
                     places["tree"].parent.mkdir(parents=True, exist_ok=True)
-                # the option goes before the operands
-                command = [paths[tool["variant"]["tool"]], *tool["variant"]["args"],
-                           *progress_args(tool["variant"]["tool"]), SUMMARY_FORMAT,
-                           # the copy and what a tool makes beside it are on the destination side
-                           *(str(seen(places[name], kind, "source" if name == "source" else "destination"))
-                             for name in tool["operands"])]
+                command = tool_command(follower, places)
                 nfs_root = prepared_root = None
                 if sampler is not None and follower["scenario"] == "nfs-rlink":
                     nfs_root = usable["nfs"]["destination"]
@@ -1045,14 +1196,7 @@ def main(argv=None):
                 destination = scratch[HOME[kind]][1] / trial
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if reference is None:
-                    commands = run.plan_commands(variant, seen(source, kind, "source"),
-                                                 seen(destination, kind, "destination"), paths, "local")
-                    # output options go before the two operands
-                    flags = progress_args("rcp") + ((SUMMARY_FORMAT,) if reports else ())
-                    if flags:
-                        commands = [[*command[:-2], *flags, *command[-2:]] for command in commands]
-                    if loopback:
-                        commands = [endpoint.command(command, paths["rcpd"]) for command in commands]
+                    commands = copy_commands(cell, source, destination)
                 else:
                     commands = [reference_command(reference["variant"], paths[reference["tool"]],
                                                   seen(source, kind, "source"), seen(destination, kind, "destination"),
@@ -1168,6 +1312,168 @@ def main(argv=None):
                     free(destination, case_index, item["trial_index"], plain=failed)
                 measurements.add_cost(item, "cleanup", cleaned)
 
+        def unrecordable(tool):
+            """Why a tool of this build cannot be told to record, or None when it can."""
+            capability = tracing["tools"].get(tool)
+            return (None if capability == "enabled" else
+                    f"this build of {tool} does not know {TRACE_OPTION}" if capability == "unsupported" else
+                    f"this build of {tool} could not be asked whether it knows {TRACE_OPTION}")
+
+        def traced_command(case_index, cell, what, build, source, files, *, cold, loopback):
+            """Run one command of a complete cell with the recorder on; return whether it ran clean.
+
+            `what` names the command, a "copy" or a "run" of a tool, and `build` makes its
+            commands from the recorder's options. What became of it is the cell's `trace`, and
+            only that: no outcome changes here. Whatever the recorder left is noted, too, after a
+            command that failed. The command has a limit of its own, from what the cell's
+            commands took: one that hangs must not cost the cells after it their time.
+            """
+            nonlocal ended, traced_bytes
+            tool, label = cell["variant"]["tool"], "the traced " + what
+            bound = min(args.timeout, tracing["limit"] * cell["summary"]["maximum"] + tracing["grace_seconds"])
+
+            def close(status, message, **more):
+                cell["trace"] = dict(more, status=status, message=message)
+                return status == "ok"
+
+            if unrecordable(tool) is not None:
+                return close("not_run", unrecordable(tool))
+            if traced_bytes >= tracing["budget_bytes"]:
+                return close("not_run", "the traces of this run have filled their budget of "
+                                        f"{tracing['budget_bytes']} bytes")
+            limit = None if ended else allocation.limit(bound)
+            if limit is None:
+                ended = True
+                return close("not_run", f"allocation ended before {label}")
+            where = Path(cell["case_id"]) / cell["scenario"]
+            if loopback:
+                try:
+                    endpoint.ensure()
+                except InterruptedError:
+                    raise
+                except (private_sshd.EndpointError, OSError, subprocess.SubprocessError) as error:
+                    # the next remote cell finds the endpoint as it is and settles what that means
+                    return close("failed", "the private ssh endpoint stopped and could not be started again "
+                                           f"before {label}: {error}")
+            mark("trace", case_index)
+            if cold:
+                # until a step says otherwise this is under way: that is what a stop finds on disk
+                close("interrupted", f"run stopped during cache preparation before {label}")
+                save()
+                try:
+                    run._prepare_cache(args.cache, source, limit[0], cache_timeout=limit[0])
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    slow = _out_of_time(error)
+                    ended = limit[1] and (slow or allocation.limit(bound) is None)
+                    return close("interrupted" if ended else "timed_out" if slow else "failed",
+                                 f"allocation ended during cache preparation before {label}" if ended else
+                                 f"cache preparation before {label} failed: {error}")
+                limit = allocation.limit(bound)
+                if limit is None:
+                    ended = True
+                    return close("not_run", f"allocation ended after cache preparation before {label}")
+            kept = trace_root / where
+            kept.mkdir(parents=True, exist_ok=True)
+            commands = build((f"{TRACE_OPTION}={kept / 'd9'}", f"--dial9-trace-scope={','.join(tracing['scopes'])}",
+                              f"--dial9-max-size={tracing['max_size_bytes']}"))
+            close("interrupted", f"run stopped during {label}", command=commands[0], limit_seconds=bound)
+            save()
+            item = cell["trace"]
+
+            def note():
+                """Note what the recorder left: every byte of it counts against the budget, named or not."""
+                nonlocal traced_bytes
+                left = _trace_left(kept)
+                named = left[:MAX_TRACE_DIRECTORIES]
+                item.update(directories=named, bytes=sum(directory["bytes"] for directory in named))
+                traced_bytes += sum(directory["bytes"] for directory in left)
+
+            options = dict(environment=endpoint.environment()) if loopback else {}
+            try:
+                outcome = timed_command(cell, item, commands, output / "logs" / where / "trace", limit[0], files,
+                                        **options)
+            except BaseException:
+                # a stop. What was left is noted if it can be, and nothing takes the place of the stop
+                try:
+                    note()
+                except OSError:
+                    pass
+                raise
+            if loopback:
+                # a daemon finishes its trace after rcp has returned: what it left is read once it is gone
+                _end_daemons(endpoint, item, outcome["ok"])
+            note()
+            if outcome["timed_out"]:
+                ended = limit[1]
+                item.update(status="interrupted" if ended else "timed_out",
+                            message=f"allocation ended during {label}" if ended else
+                            f"{label} did not finish within {bound:.1f} s" + (
+                                "" if bound == args.timeout else
+                                f", {tracing['limit']:g} times the slowest {what} of its cell and "
+                                f"{tracing['grace_seconds']:g} s to finish its trace"))
+            elif not outcome["ok"]:
+                codes = outcome["exit_codes"]
+                item.update(status="failed",
+                            message=f"{label} could not be started: {outcome['launch_error']}"
+                            if outcome["launch_error"] is not None else
+                            f"{label} failed with exit " +
+                            (f"code {codes[0]}" if len(codes) == 1 else f"codes {codes}") +
+                            f"; see 0.stdout.log and 0.stderr.log in logs/{where}/trace")
+            else:
+                item.update(status="ok", message=None)
+            save()
+            return item["status"] == "ok"
+
+        def trace_cells(case_index, cell, followers, source, contents):
+            """Record a complete copy cell once more, and each of its complete tool cells on that copy.
+
+            The traced copy is made as every copy of the cell is, in a place of its own, and the
+            tools run on it in their order: rrm's traced run is what removes it. A tool cell that
+            did not complete has no traced run, and none has one when the traced copy failed.
+            """
+            cells = [cell, *followers]
+            complete = [item for item in cells if item["outcome"]["status"] == "complete"]
+            for item in cells:
+                if item not in complete:
+                    item["trace"] = dict(status="not_run", message="the cell did not complete")
+            if cell not in complete:
+                return
+            kind = storage_of(cell["scenario"])
+            trial = Path(cell["case_id"]) / cell["scenario"] / "trace"
+            destination = scratch[HOME[kind]][1] / trial
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            copied = traced_command(case_index, cell, "copy",
+                                    lambda recorder: copy_commands(cell, source, destination, recorder),
+                                    source, contents["files"], cold=kind not in UNCACHED, loopback=remote(cell))
+            removed = False
+            for follower in [item for name in TOOL_RUNS for item in complete[1:]
+                             if TOOLS[item["scenario"]]["tool"] == name]:
+                tool = TOOLS[follower["scenario"]]
+                if not copied:
+                    # why there is no traced copy to work on: it was not made for the reason its
+                    # cell gives, or it was made and did not complete
+                    follower["trace"] = dict(status="not_run", message=unrecordable(tool["tool"]) or (
+                        cell["trace"]["message"] if cell["trace"]["status"] == "not_run" else
+                        f"the traced copy of the {cell['scenario']} cell did not complete"))
+                    continue
+                places = dict(source=source, copy=destination,
+                              tree=scratch[HOME[kind]][1] / follower["case_id"] / follower["scenario"] / "trace")
+                makes = "tree" in tool["operands"]
+                if makes:
+                    places["tree"].parent.mkdir(parents=True, exist_ok=True)
+                ran = traced_command(case_index, follower, "run", lambda recorder, follower=follower, places=places:
+                                     [tool_command(follower, places, recorder)],
+                                     source, contents["files"], cold=kind in COLD_TOOLS, loopback=False)
+                if makes:
+                    free(places["tree"], case_index, phase="trace")
+                removed = removed or tool["removes"] and ran
+            if not removed:
+                # a traced rrm that failed is the recorder's failure as likely as rrm's: rrm still clears
+                free(destination, case_index, phase="trace")
+            save()
+
         def fail(cells, error):
             """Charge an error nobody foresaw to the cells it interrupted; finished cells keep their result."""
             for cell in cells:
@@ -1232,7 +1538,26 @@ def main(argv=None):
                         _bound_logs(output / "logs" / case["id"] / item["scenario"] / str(len(item["copies"])))
                         free(scratch[home][1] / case["id"] / item["scenario"], case_index)
                 save()
+                if tracing is None or cell["scenario"] in REFERENCES:
+                    continue
+                # the cells are measured and settled: what happens to a traced run is its own affair
+                try:
+                    trace_cells(case_index, cell, followers, source, file_set["expected_counts"])
+                except InterruptedError:
+                    raise
+                except Exception as error:
+                    for item in (cell, *followers):
+                        if item["trace"]["status"] == "interrupted" or item["trace"]["message"] == "not started":
+                            item["trace"] = dict(item["trace"], status="failed",
+                                                 message=f"unexpected {type(error).__name__}: {error}")
+                    if endpoint is not None and remote(cell):
+                        _end_daemons(endpoint, {}, False)
+                    for item in (cell, *followers):
+                        _bound_logs(output / "logs" / case["id"] / item["scenario"] / "trace")
+                        free(scratch[home][1] / case["id"] / item["scenario"] / "trace", case_index, phase="trace")
+                save()
             free(fixture, case_index)
+        _close_traces(record, "the run ended before the traced run")
         complete = sum(cell["outcome"]["status"] == "complete" for cell in record["cells"])
         record["status"] = ("complete" if complete == len(record["cells"]) else "partial" if complete else "failed")
         finished = True
@@ -1242,6 +1567,7 @@ def main(argv=None):
         for cell in record["cells"]:
             if cell["outcome"]["message"] == "not started":
                 cell["outcome"] = dict(status="not_run", stage=None, message="the run stopped before this cell")
+        _close_traces(record, "the run stopped before the traced run")
         raise
     finally:
         # save first; a stop signal that arrives now waits until the results are on disk
@@ -1345,6 +1671,19 @@ def _validate(record):
         and isinstance(item.get("storage_ids"), dict) and set(item["storage_ids"]) == {"source", "destination"}
         and all(value is None or _text(value) for value in item["storage_ids"].values())
         for item in elsewhere.values()), "invalid storages")
+    # how a run that records traces does it, and which of its tools know the recorder's option
+    tracing = context.get("trace")
+    _check(tracing is None or isinstance(tracing, dict)
+           and set(tracing) == {"scopes", "max_size_bytes", "budget_bytes", "limit", "grace_seconds", "tools"}
+           and isinstance(tracing["scopes"], list) and tracing["scopes"]
+           and all(isinstance(scope, str) for scope in tracing["scopes"])
+           and len(set(tracing["scopes"])) == len(tracing["scopes"]) and set(tracing["scopes"]) <= set(TRACE_SCOPES)
+           and all(type(tracing[key]) is int and tracing[key] > 0 for key in ("max_size_bytes", "budget_bytes"))
+           and all(type(tracing[key]) in (int, float) and math.isfinite(tracing[key]) for key in ("limit", "grace_seconds"))
+           and tracing["limit"] > 0 and tracing["grace_seconds"] >= 0
+           and isinstance(tracing["tools"], dict) and set(tracing["tools"]) <= {"rcp", *TOOL_RUNS}
+           and all(isinstance(value, str) and value in TRACE_CAPABILITIES for value in tracing["tools"].values()),
+           "invalid trace settings")
     tools = record.get("tools")
     # a run that stops before it has read its tools still reports, with none recorded
     _check(isinstance(tools, dict)
@@ -1415,6 +1754,7 @@ def _validate(record):
                    f"{name}.summary does not match its copies")
         else:
             _check(summary is None, f"{name} has a summary without completing")
+        _validate_trace(cell, name, tracing)
     # a run with reference cells says what multiple of rcp's time their copies were given, and each
     # such cell that was measured was given that multiple of the median of the cell beside it
     if any(cell["scenario"] in REFERENCES for cell in cells):
@@ -1448,6 +1788,39 @@ def _validate(record):
     _check("rrm_fallback" not in record or _text(record["rrm_fallback"]), "rrm_fallback must be a short text")
     _check(isinstance(record.get("phase_seconds", {}), dict), "phase_seconds must be an object")
     return record
+
+
+def _validate_trace(cell, name, tracing):
+    """Check what a cell says of its traced run: every cell of the rcp tools says it in a run that records traces."""
+    if tracing is None:
+        _check("trace" not in cell, f"{name} has a trace in a run that records none")
+        return
+    if cell["scenario"] in REFERENCES:
+        _check("trace" not in cell, f"{name} has a trace that only a cell of the rcp tools has")
+        return
+    trace = cell.get("trace")
+    _check(isinstance(trace, dict) and trace.get("status") in TRACE_STATUSES and "message" in trace
+           and (trace["message"] is None or isinstance(trace["message"], str)), f"{name}.trace is invalid")
+    _check(trace["status"] == "not_run" or cell["outcome"]["status"] == "complete",
+           f"{name} was traced without completing")
+    if trace["status"] == "ok":
+        _number(trace.get("elapsed_seconds"), f"{name}.trace.elapsed_seconds")
+        _check(trace.get("exit_codes") == [0] and trace.get("timed_out") is False,
+               f"{name}.trace is ok without a clean exit")
+    elif trace.get("elapsed_seconds") is not None:
+        _number(trace["elapsed_seconds"], f"{name}.trace.elapsed_seconds")
+    if "limit_seconds" in trace:
+        _number(trace["limit_seconds"], f"{name}.trace.limit_seconds", positive=True)
+    if trace["status"] == "ok" or "directories" in trace:
+        directories = trace.get("directories")
+        _check(isinstance(directories, list) and len(directories) <= MAX_TRACE_DIRECTORIES and all(
+            isinstance(item, dict) and set(item) == {"name", "files", "bytes"}
+            and _text(item["name"], 255) and "/" not in item["name"] and item["name"] not in (".", "..")
+            and all(type(item[key]) is int and item[key] >= 0 for key in ("files", "bytes"))
+            for item in directories) and len({item["name"] for item in directories}) == len(directories),
+            f"{name}.trace.directories is invalid")
+        _check(type(trace.get("bytes")) is int and trace["bytes"] == sum(item["bytes"] for item in directories),
+               f"{name}.trace.bytes is not the sum of its directories")
 
 
 if __name__ == "__main__":

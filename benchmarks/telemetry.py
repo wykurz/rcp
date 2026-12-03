@@ -26,8 +26,9 @@ MATRIX_LIMITS = MappingProxyType(dict(max_samples=5120, max_bytes=16 * 1024 * 10
 READ_BYTES = 64 * 1024
 MAX_NUMBER = (1 << 63) - 1
 ARTIFACT = "system-telemetry.jsonl"
+# `trace` is a traced run of the benchmark matrix: a command that is recorded and not measured
 PHASES = frozenset({"setup", "generation", "initial_verification", "capacity", "preparation", "cache",
-    "command", "timings", "destination", "summary", "metadata", "source", "cleanup", "unattributed"})
+    "command", "timings", "destination", "summary", "metadata", "source", "cleanup", "unattributed", "trace"})
 COUNTERS = {"cpu": ("usage_usec", "user_usec", "system_usec", "nr_periods", "nr_throttled", "throttled_usec"),
     "events": ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")}
 MEMORY = ("MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached", "SwapTotal", "SwapFree", "Dirty", "Writeback")
