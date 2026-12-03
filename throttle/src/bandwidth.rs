@@ -8,6 +8,7 @@ use std::num::NonZeroU64;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
+use tracing::Instrument as _;
 
 /// Target number of pacing slices per second (~50 ms per slice).
 const PACING_SLICES_PER_SEC: u64 = 20;
@@ -107,7 +108,14 @@ impl BandwidthLimiter {
             (start > now).then_some(start)
         };
         if let Some(deadline) = wait_until {
-            tokio::time::sleep_until(deadline).await;
+            let span = tracing::trace_span!(
+                "bandwidth.wait",
+                bytes,
+                wait_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            );
+            tokio::time::sleep_until(deadline).instrument(span).await;
         }
     }
 }
