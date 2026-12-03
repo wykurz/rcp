@@ -270,3 +270,104 @@ fn a_failed_copy_reports_in_text_with_its_statistics_whatever_the_format() {
         );
     }
 }
+
+/// Runs rcp on a copy that fails: [`source_tree`] with one more file that cannot be read. The
+/// other three files are still copied unless the run is told to stop at the first error.
+///
+/// Whether an error is printed with a backtrace is the environment's choice (`RUST_BACKTRACE`),
+/// and a CI runner makes another than a developer's shell: the test makes it here.
+fn failed_copy_in(options: &[&str], backtrace: bool) -> std::process::Output {
+    let (src_dir, dst_dir) = setup_test_env();
+    let src = source_tree(src_dir.path());
+    create_test_file(&src.join("unreadable"), "secret", 0o000);
+    let mut command = assert_cmd::Command::cargo_bin("rcp").unwrap();
+    command.env_remove("RUST_LIB_BACKTRACE");
+    if backtrace {
+        command.env("RUST_BACKTRACE", "1");
+    } else {
+        command.env_remove("RUST_BACKTRACE");
+    }
+    let output = command
+        .args(options)
+        .arg(&src)
+        .arg(dst_dir.path().join("copy"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{options:?}");
+    output
+}
+
+fn failed_copy(options: &[&str]) -> std::process::Output {
+    failed_copy_in(options, false)
+}
+
+#[test]
+fn a_failed_copy_prints_the_summary_it_was_asked_for_under_quiet() {
+    // a failed run reports in text whatever the format, so the same holds for both
+    for format in ["text", "json"] {
+        let output = failed_copy(&["--quiet", "--summary", "--output-format", format]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        // the summary of what was copied, as a run without --quiet prints it after its error
+        assert!(stdout.starts_with("copy:\n-----\n"), "{format}: {stdout}");
+        assert!(stdout.contains("files copied: 3"), "{format}: {stdout}");
+        assert!(stdout.contains("\nwalltime : "), "{format}: {stdout}");
+        // --quiet hides the error, and nothing else
+        assert!(!stdout.contains("Permission denied"), "{format}: {stdout}");
+        assert!(output.stderr.is_empty(), "{format}");
+    }
+}
+
+#[test]
+fn a_copy_stopped_at_its_first_error_prints_the_summary_under_quiet() {
+    let output = failed_copy(&["--quiet", "--summary", "--fail-early"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // how many files were copied before the error is a matter of timing; that the summary is there is not
+    assert!(stdout.starts_with("copy:\n-----\n"), "{stdout}");
+    assert!(stdout.contains("\nfiles copied: "), "{stdout}");
+    assert!(!stdout.contains("Permission denied"), "{stdout}");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_failed_copy_prints_its_error_and_then_the_summary() {
+    for options in [&["--summary"][..], &["--summary", "--fail-early"]] {
+        let output = failed_copy(options);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        // the error, an empty line and the summary: one after the other
+        assert!(
+            stdout.contains("for reading: Permission denied (os error 13)\n\ncopy:\n-----\n"),
+            "{options:?}: {stdout}"
+        );
+        assert!(stdout.contains("\nwalltime : "), "{options:?}: {stdout}");
+    }
+}
+
+#[test]
+fn a_backtrace_stays_with_the_error_of_a_failed_copy() {
+    // asked for a backtrace, a run prints it after its error and before the summary
+    let output = failed_copy_in(&["--summary"], true);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let error = stdout.find("for reading: Permission denied (os error 13)\n");
+    let backtrace = stdout.find("\nStack backtrace:\n");
+    let summary = stdout.find("\n\ncopy:\n-----\n");
+    assert!(
+        error.is_some() && error < backtrace && backtrace < summary,
+        "{error:?} {backtrace:?} {summary:?}: {stdout}"
+    );
+    // --quiet hides it with the error
+    let output = failed_copy_in(&["--quiet", "--summary"], true);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("copy:\n-----\n"), "{stdout}");
+    assert!(!stdout.contains("Stack backtrace"), "{stdout}");
+}
+
+#[test]
+fn quiet_alone_prints_nothing_for_a_failed_copy() {
+    let output = failed_copy(&["--quiet"]);
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+}

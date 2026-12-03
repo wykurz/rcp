@@ -466,6 +466,76 @@ fn child_failure_does_not_block_parent_change() {
     std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Runs rchm on a directory whose child cannot be read: both are changed, the child cannot be
+/// entered, and the run fails.
+fn failed_change(options: &[&str]) -> std::process::Output {
+    let d = tempfile::tempdir().unwrap();
+    let parent = d.path().join("parent");
+    let child = parent.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // whether an error is printed with a backtrace is the environment's choice, and a CI runner
+    // makes another than a developer's shell: none here
+    let output = rchm()
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .args(options)
+        .args(["--mode", "d:g+w"])
+        .arg(&parent)
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{options:?}");
+    output
+}
+
+#[test]
+fn a_failed_change_prints_the_summary_it_was_asked_for_under_quiet() {
+    for options in [
+        &["--quiet", "--summary"][..],
+        &["--quiet", "--summary", "--fail-early"],
+    ] {
+        let output = failed_change(options);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        // the summary of what was changed, as a run without --quiet prints it after its error
+        assert!(
+            stdout.starts_with("files changed: 0\nsymlinks changed: 0\ndirectories changed: "),
+            "{options:?}: {stdout}"
+        );
+        assert!(stdout.contains("\nwalltime : "), "{options:?}: {stdout}");
+        // --quiet hides the error, and nothing else
+        assert!(
+            !stdout.contains("Permission denied"),
+            "{options:?}: {stdout}"
+        );
+        assert!(output.stderr.is_empty(), "{options:?}");
+    }
+}
+
+#[test]
+fn a_failed_change_prints_its_error_and_then_the_summary() {
+    let output = failed_change(&["--summary"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // the error, an empty line and the summary: one after the other
+    assert!(
+        stdout.contains("for reading: Permission denied (os error 13)\n\nfiles changed: 0\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\ndirectories changed: 2\n"), "{stdout}");
+}
+
+#[test]
+fn quiet_alone_prints_nothing_for_a_failed_change() {
+    let output = failed_change(&["--quiet"]);
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+}
+
 #[test]
 fn defer_dir_changes_allows_removing_owner_traversal() {
     // --defer-dir-changes (post-order): process contents first, then strip the dir's perms.

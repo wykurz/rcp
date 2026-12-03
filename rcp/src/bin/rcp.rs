@@ -262,6 +262,9 @@ struct Args {
     dry_run: Option<common::DryRunMode>,
 
     /// Print summary at the end
+    ///
+    /// A run that fails prints it too, for the work done until then. This also works with --quiet,
+    /// which hides the error alone.
     #[arg(long, help_heading = "Progress & output")]
     summary: bool,
 
@@ -974,11 +977,11 @@ async fn async_main(
     args: Args,
     files_in_flight: common::ResolvedFilesInFlight,
     cleanup: Option<remote::RemoteCleanup>,
-) -> anyhow::Result<common::copy::Summary> {
+) -> Result<common::copy::Summary, common::RunError<common::copy::Summary>> {
     if args.paths.len() < 2 {
-        return Err(anyhow!(
-            "You must specify at least one source path and one destination path!"
-        ));
+        return Err(
+            anyhow!("You must specify at least one source path and one destination path!").into(),
+        );
     }
     let src_strings = &args.paths[0..args.paths.len() - 1];
     // `.`/`..` (and `dir/.`, `dir/..`) source operands are supported: `common::copy` decomposes them
@@ -988,12 +991,14 @@ async fn async_main(
     if args.delete && src_strings.len() > 1 {
         return Err(anyhow!(
             "--delete requires a single source; mirroring multiple sources into one destination is not supported"
-        ));
+        )
+        .into());
     }
     if args.overwrite_filter.is_some() && !(args.overwrite || args.delete) {
         return Err(anyhow!(
             "--overwrite-filter requires --overwrite (or --delete, which implies it)"
-        ));
+        )
+        .into());
     }
     // choose parser based on --force-remote flag
     let parse_fn = if args.force_remote {
@@ -1013,7 +1018,8 @@ async fn async_main(
                 "Cannot mix different path types in the source list: {:?} and {:?}",
                 first_src_path_type,
                 path_type
-            ));
+            )
+            .into());
         }
     }
     let dst_string = args.paths.last().unwrap();
@@ -1029,10 +1035,11 @@ async fn async_main(
     if has_remote_paths && src_strings.len() > 1 {
         return Err(anyhow!(
             "Multiple sources are currently not supported when using remote paths!"
-        ));
+        )
+        .into());
     }
     if has_remote_paths && args.delete {
-        return Err(anyhow!("--delete is not yet supported for remote copies"));
+        return Err(anyhow!("--delete is not yet supported for remote copies").into());
     }
     // if any of the src/dst paths are remote, we'll be using the rcpd
     let remote_src_dst = if has_remote_paths {
@@ -1086,9 +1093,12 @@ async fn async_main(
                 if let Some(copy_error) = error.downcast_ref::<common::copy::Error>()
                     && args.summary
                 {
-                    return Err(anyhow!("{}\n\n{}", copy_error, &copy_error.summary));
+                    return Err(common::RunError::new(
+                        anyhow!("{}", copy_error),
+                        Some(copy_error.summary),
+                    ));
                 }
-                Err(error)
+                Err(error.into())
             }
         };
     }
@@ -1116,7 +1126,8 @@ async fn async_main(
         return Err(anyhow!(
             "Multiple sources can only be copied INTO a directory; if this is your intent - follow the \
             destination path with a trailing slash"
-        ));
+        )
+        .into());
     }
     let mut src_dst: Vec<(std::path::PathBuf, std::path::PathBuf)> =
         Vec::with_capacity(parsed_srcs.len());
@@ -1126,17 +1137,17 @@ async fn async_main(
         let dst_path = match path::resolve_destination(parsed_src, &dst_parsed, dst_string)? {
             path::PathType::Local(p) => p,
             path::PathType::Remote(_) => {
-                return Err(anyhow!(
-                    "Internal error: unexpected remote path in local copy branch"
-                ));
+                return Err(
+                    anyhow!("Internal error: unexpected remote path in local copy branch").into(),
+                );
             }
         };
         let src_path = match parsed_src {
             path::PathType::Local(p) => p.clone(),
             path::PathType::Remote(_) => {
-                return Err(anyhow!(
-                    "Internal error: unexpected remote path in local copy branch"
-                ));
+                return Err(
+                    anyhow!("Internal error: unexpected remote path in local copy branch").into(),
+                );
             }
         };
         // previews report attempted work; only real copies need this existing-destination preflight
@@ -1163,7 +1174,8 @@ async fn async_main(
                     "Destination path {dst_path:?} already exists! \n\
                     If you want to copy INTO it, then follow the destination path with a trailing slash (/). Use \
                     --overwrite if you want to overwrite it"
-                ));
+                )
+                .into());
             }
         }
         src_dst.push((src_path, dst_path));
@@ -1185,7 +1197,8 @@ async fn async_main(
                      --require-toctou-safe; run them as separate copies (concurrent copies sharing a \
                      destination directory would race the reused-directory lockdown)",
                     dst
-                ));
+                )
+                .into());
             }
         }
     }
@@ -1283,10 +1296,10 @@ async fn async_main(
                 }
                 Err(error) => {
                     if fail_early {
-                        if args.summary {
-                            return Err(anyhow!("{}\n\n{}", error, &copy_summary));
-                        }
-                        return Err(anyhow!("{}", error));
+                        return Err(common::RunError::new(
+                            anyhow!("{}", error),
+                            args.summary.then_some(copy_summary),
+                        ));
                     }
                     error_collector.push(error.into());
                 }
@@ -1295,25 +1308,30 @@ async fn async_main(
     }
     if let Some(err) = error_collector.into_error() {
         if args.summary {
-            return Err(anyhow!("{:#}\n\n{}", err, &copy_summary));
+            // beside a summary the error is its chain on one line, as it always was
+            return Err(common::RunError::new(
+                anyhow!("{:#}", err),
+                Some(copy_summary),
+            ));
         }
-        return Err(err);
+        return Err(err.into());
     }
     Ok(copy_summary)
 }
 
 /// Fold one source→destination copy result into the running summary, applying the shared error
 /// policy: on success add the summary; on a copy error log it, add its partial summary, and either
-/// signal an immediate `--fail-early` return (`Some(err)`) or push it to `error_collector` and
-/// continue (`None`). Used by both the concurrent (default) and serialized (`--require-toctou-safe`
-/// multi-source) dispatch paths so both apply identical accounting and fail-early behavior.
+/// signal an immediate `--fail-early` return (`Some(err)`, with the summary so far when
+/// `want_summary`) or push it to `error_collector` and continue (`None`). Used by both the
+/// concurrent (default) and serialized (`--require-toctou-safe` multi-source) dispatch paths so
+/// both apply identical accounting and fail-early behavior.
 fn fold_copy_result(
     result: Result<common::copy::Summary, common::copy::Error>,
     copy_summary: &mut common::copy::Summary,
     error_collector: &common::error_collector::ErrorCollector,
     fail_early: bool,
     want_summary: bool,
-) -> Option<anyhow::Error> {
+) -> Option<common::RunError<common::copy::Summary>> {
     match result {
         Ok(summary) => {
             *copy_summary = *copy_summary + summary;
@@ -1323,11 +1341,10 @@ fn fold_copy_result(
             tracing::error!("{:#}", &error);
             *copy_summary = *copy_summary + error.summary;
             if fail_early {
-                return Some(if want_summary {
-                    anyhow!("{}\n\n{}", error, copy_summary)
-                } else {
-                    anyhow!("{}", error)
-                });
+                return Some(common::RunError::new(
+                    anyhow!("{}", error),
+                    want_summary.then_some(*copy_summary),
+                ));
             }
             error_collector.push(error.source);
             None
@@ -1864,7 +1881,8 @@ mod tests {
             Some(remote::RemoteCleanup::new().unwrap()),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
         assert!(
             error.to_string().contains("pending file capacity"),
             "capacity validation must precede remote HOME lookup: {error:#}"

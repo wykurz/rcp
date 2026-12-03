@@ -709,6 +709,8 @@ For detailed security architecture and threat model, see `docs/security.md`.
 - sent to `stdout`
 - by default disabled
 - enabled using `--summary`
+- a run that fails prints it too, after its error, for the work done until then. `--quiet` hides the
+  error and not the summary
 - as text it lists what was done, then the wall time and the statistics of the process: CPU time,
   peak memory, context switches and page faults. After a remote copy the statistics are listed for
   the master and for the source and destination `rcpd`
@@ -742,7 +744,7 @@ those of the tool that ran (`rcp` shown here). The top-level statistics are thos
 that prints the summary; `remote` is present only after a remote copy, and each role in it carries
 the same statistics as the top level. With verbose logging on, log lines share `stdout` with the
 object, which is printed last. A run that fails reports in text, as without the option: its error,
-then the statistics.
+then what was done until then and the statistics.
 
 ## Filtering
 

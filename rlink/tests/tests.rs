@@ -229,6 +229,74 @@ fn test_overwrite_fail_without_flag() {
         .failure();
 }
 
+/// Runs rlink on a tree with two files and a directory that cannot be read: the two files are
+/// linked, and the run fails.
+fn failed_link(options: &[&str]) -> std::process::Output {
+    let (src_dir, dst_dir, _) = setup_test_env();
+    let tree = src_dir.path().join("tree");
+    let closed = tree.join("closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    create_test_file(&tree.join("a"), "aaa", 0o644);
+    create_test_file(&tree.join("b"), "bbbb", 0o644);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // whether an error is printed with a backtrace is the environment's choice, and a CI runner
+    // makes another than a developer's shell: none here
+    let output = assert_cmd::Command::cargo_bin("rlink")
+        .unwrap()
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .args(options)
+        .arg(&tree)
+        .arg(dst_dir.path().join("links"))
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{options:?}");
+    output
+}
+
+#[test]
+fn a_failed_link_prints_the_summary_it_was_asked_for_under_quiet() {
+    let output = failed_link(&["--quiet", "--summary"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // the summary of what was linked, as a run without --quiet prints it after its error
+    assert!(stdout.starts_with("copy:\n-----\n"), "{stdout}");
+    assert!(
+        stdout.contains("\nlink:\n-----\nhard-links created: 2\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\nwalltime : "), "{stdout}");
+    // --quiet hides the error, and nothing else
+    assert!(!stdout.contains("rlink encountered errors"), "{stdout}");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_failed_link_prints_its_error_and_then_the_summary() {
+    let output = failed_link(&["--summary"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // the error, an empty line and the summary: one after the other
+    assert!(
+        stdout.contains("rlink encountered errors\n\ncopy:\n-----\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nlink:\n-----\nhard-links created: 2\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn quiet_alone_prints_nothing_for_a_failed_link() {
+    let output = failed_link(&["--quiet"]);
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+}
+
 #[test]
 fn test_trailing_slash_behavior() {
     let (src_dir, dst_dir, _) = setup_test_env();

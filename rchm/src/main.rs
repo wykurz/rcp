@@ -62,6 +62,9 @@ struct Args {
     #[arg(long, value_name = "MODE", help_heading = "Filtering")]
     dry_run: Option<common::DryRunMode>,
     /// Print summary at the end
+    ///
+    /// A run that fails prints it too, for the work done until then. This also works with --quiet,
+    /// which hides the error alone.
     #[arg(long, help_heading = "Progress & output")]
     summary: bool,
 
@@ -198,12 +201,12 @@ fn build_settings(args: &Args) -> Result<common::chmod::Settings> {
 }
 
 #[instrument]
-async fn async_main(args: Args) -> Result<common::chmod::Summary> {
+async fn async_main(
+    args: Args,
+) -> Result<common::chmod::Summary, common::RunError<common::chmod::Summary>> {
     let settings = build_settings(&args)?;
     if args.paths.is_empty() {
-        return Err(anyhow!(
-            "no paths given: specify at least one path to modify"
-        ));
+        return Err(anyhow!("no paths given: specify at least one path to modify").into());
     }
     let mut join_set = tokio::task::JoinSet::new();
     for path in args.paths {
@@ -219,10 +222,10 @@ async fn async_main(args: Args) -> Result<common::chmod::Summary> {
                 tracing::error!("{:#}", &error);
                 summary = summary + error.summary;
                 if args.fail_early {
-                    if args.summary {
-                        return Err(anyhow!("{}\n\n{}", error, &summary));
-                    }
-                    return Err(anyhow!("{}", error));
+                    return Err(common::RunError::new(
+                        anyhow!("{}", error),
+                        args.summary.then_some(summary),
+                    ));
                 }
                 error_collector.push(error.source);
             }
@@ -230,9 +233,10 @@ async fn async_main(args: Args) -> Result<common::chmod::Summary> {
     }
     if let Some(err) = error_collector.into_error() {
         if args.summary {
-            return Err(anyhow!("{:#}\n\n{}", err, &summary));
+            // beside a summary the error is its chain on one line, as it always was
+            return Err(common::RunError::new(anyhow!("{:#}", err), Some(summary)));
         }
-        return Err(err);
+        return Err(err.into());
     }
     Ok(summary)
 }

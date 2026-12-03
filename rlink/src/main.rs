@@ -221,6 +221,9 @@ struct Args {
     dry_run: Option<common::DryRunMode>,
 
     /// Print summary at the end
+    ///
+    /// A run that fails prints it too, for the work done until then. This also works with --quiet,
+    /// which hides the error alone.
     #[arg(long, help_heading = "Progress & output")]
     summary: bool,
 
@@ -306,7 +309,9 @@ fn resolve_dst_root(src: &std::path::Path, dst: &str) -> Result<std::path::PathB
     }
 }
 
-async fn async_main(args: Args) -> Result<common::link::Summary> {
+async fn async_main(
+    args: Args,
+) -> Result<common::link::Summary, common::RunError<common::link::Summary>> {
     // `.`/`..` (and `dir/.`, `dir/..`) source operands are supported: `common::link` decomposes them
     // via `split_root_operand` (canonicalizing `.`/`..`), so `rlink . dst` hard-links the current
     // directory just like `rrm .`/`rchm .` already work. (`/` is rejected there.) Use a shell glob
@@ -331,7 +336,8 @@ async fn async_main(args: Args) -> Result<common::link::Summary> {
                 "Destination path {dst:?} already exists! \n\
                 If you want to copy INTO it then follow the destination path with a trailing slash (/) or use \
                 --overwrite if you want to overwrite it"
-            ));
+            )
+            .into());
         }
     }
     // parse preserve settings
@@ -347,7 +353,7 @@ async fn async_main(args: Args) -> Result<common::link::Summary> {
         && let Err(msg) = common::validate_update_compare_vs_preserve(&update_compare, &preserve)
     {
         if !args.allow_lossy_update {
-            return Err(anyhow!("{msg}"));
+            return Err(anyhow!("{msg}").into());
         }
         tracing::warn!("{msg}");
     }
@@ -396,10 +402,10 @@ async fn async_main(args: Args) -> Result<common::link::Summary> {
         Ok(summary) => Ok(summary),
         Err(error) => {
             tracing::error!("{:#}", &error);
-            if args.summary {
-                return Err(anyhow!("rlink encountered errors\n\n{}", &error.summary));
-            }
-            Err(anyhow!("rlink encountered errors"))
+            Err(common::RunError::new(
+                anyhow!("rlink encountered errors"),
+                args.summary.then_some(error.summary),
+            ))
         }
     }
 }
