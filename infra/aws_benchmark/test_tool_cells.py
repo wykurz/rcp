@@ -71,7 +71,8 @@ class ToolSuiteTests(unittest.TestCase):
                 # a suite name says whether it times the tools; a weekly suite, named after what
                 # it is for, does
                 self.assertEqual(any(scenario in matrix.TOOLS for _, scenario in cells),
-                                 "+tools" in suite or suite in common.MATRIX_WEEKLY_SUITES)
+                                 "+tools" in suite or suite in (*common.MATRIX_WEEKLY_SUITES,
+                                                                *common.MATRIX_TRACED_SUITES))
                 self.assertLessEqual({scenario for _, scenario in cells}, set(matrix.SCENARIOS))
                 # and the runner accepts its selection: every tool cell has the copy cell it follows
                 selected = matrix.selection(manifest, [case + ":" + scenario for case, scenario in cells])
@@ -84,7 +85,7 @@ class ToolSuiteTests(unittest.TestCase):
             f"matrix-{selection}-{scenarios}" for scenarios in WITH_TOOLS for selection in SELECTIONS))
         # the suites with cells on other storage follow (test_storage_cells.py), the weekly suites
         # (test_weekly_suite.py) and the suites with reference cells (test_reference_cells.py)
-        self.assertEqual(len(common.DURABLE_SUITES), 51)
+        self.assertEqual(len(common.DURABLE_SUITES), 53)
         for suite in earlier:
             with self.subTest(suite=suite):
                 contract = common.durable_plan_contract(common.durable_plan_for_suite(suite))
@@ -95,7 +96,7 @@ class ToolSuiteTests(unittest.TestCase):
     def test_a_suite_with_tools_needs_their_binaries_and_no_other_suite_does(self):
         for suite in common.DURABLE_SUITES:
             with self.subTest(suite=suite):
-                timed = "+tools" in suite or suite in common.MATRIX_WEEKLY_SUITES
+                timed = "+tools" in suite or suite in (*common.MATRIX_WEEKLY_SUITES, *common.MATRIX_TRACED_SUITES)
                 names = ("rcp", "rcpd", "filegen", *(TOOLS if timed else ()))
                 contract = common.durable_plan_contract(common.durable_plan_for_suite(suite))
                 self.assertEqual(contract["binary_names"], names)

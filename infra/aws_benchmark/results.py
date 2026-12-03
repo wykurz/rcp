@@ -370,6 +370,7 @@ def validate_qualification(evidence, result, policy, *, producer_role="execution
                 and context["timeout_seconds"] == contract["timeout"]
                 # what a reference copy was given is the suite's to say, and no other suite gives one
                 and context.get("reference_limit") == contract.get("reference_limit")
+                and _recorded_as_the_suite_says(context.get("trace"), contract.get("trace"))
                 and [(cell["case_id"], cell["scenario"]) for cell in result["cells"]] == list(contract["cells"]),
                 "unexpected matrix measurement contract")
         # one build is measured; the request's baseline copies of the same bytes are not run. Every
@@ -398,6 +399,21 @@ def validate_qualification(evidence, result, policy, *, producer_role="execution
                     for trial in result["trials"]), "incomplete paired comparison")
     # approval also validates the current source proof; callers cannot bypass inspection
     report.validate_result(result)
+
+
+def _recorded_as_the_suite_says(recorded, suite):
+    """Whether a run recorded traces as its suite says, or recorded none.
+
+    What a traced run records, may leave and may take is the suite's to say, and no other
+    suite's runs record. Traces are an aid: a run of such a suite whose worker had no place for
+    them measured all the same, and says nothing of traces.
+    """
+    if recorded is None:
+        return True
+    return (suite is not None and isinstance(recorded, dict)
+            and recorded.get("scopes") == list(suite["scopes"])
+            and recorded.get("max_size_bytes") == suite["max_size"] and recorded.get("budget_bytes") == suite["budget"]
+            and recorded.get("limit") == suite["limit"] and recorded.get("grace_seconds") == suite["grace"])
 
 
 def clean_exit(evidence):

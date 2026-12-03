@@ -125,7 +125,7 @@ class StorageSuiteTests(unittest.TestCase):
 
     def test_earlier_suites_and_every_recorded_plan_are_what_they_were(self):
         # a plan version is a promise to every run recorded under it
-        later = (*ADDED, *common.MATRIX_WEEKLY_SUITES, *common.MATRIX_REFERENCE_SUITES)
+        later = (*ADDED, *common.MATRIX_WEEKLY_SUITES, *common.MATRIX_REFERENCE_SUITES, *common.MATRIX_TRACED_SUITES)
         earlier = {version: contract for version, contract in common._RECORDED_DURABLE_CONTRACTS.items()
                    if not any(version.startswith(suite + "-plan-") for suite in later)}
         self.assertEqual(len(earlier), 44)
@@ -335,7 +335,7 @@ class StorageRecordTests(unittest.TestCase):
             with self.subTest(suite=suite):
                 # a suite with reference cells has the version after these (test_reference_cells.py)
                 expected = ("rcp-production-public-report-v7" if suite in common.MATRIX_REFERENCE_SUITES else
-                            V6 if suite in (*ADDED, *common.MATRIX_WEEKLY_SUITES) else
+                            V6 if suite in (*ADDED, *common.MATRIX_WEEKLY_SUITES, *common.MATRIX_TRACED_SUITES) else
                             V5 if "+tools" in suite else V4)
                 self.assertEqual(projection.matrix_schema(scenario for _, scenario in cells), expected)
         self.assertEqual(projection.MATRIX_SCHEMAS[:3], (V4, V5, V6))

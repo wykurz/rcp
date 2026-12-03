@@ -137,10 +137,11 @@ still runs. Never disable runtime merely to close admission.
 Each worker receives a mailbox scoped to its credential-origin instance ARN. Inputs are sealed to
 exact S3 object versions; outputs and retained evidence use create-only writes. A stale publisher
 cannot overwrite another instance's mailbox. The worker can read its fixed inputs/window and write
-its two outputs, but cannot list the bucket, launch resources or alter IAM. These are the trusted
-supervisor's credentials. Candidate workloads retain the existing unprivileged, network-isolated
-sandbox and cannot reach metadata, S3 or GitHub. They cannot self-certify trusted controller or
-teardown evidence.
+its two outputs and, beside the mailbox, the one archive of its run's traces
+([The suites that record traces](#the-suites-that-record-traces)), but cannot list the bucket,
+launch resources or alter IAM. These are the trusted supervisor's credentials. Candidate workloads
+retain the existing unprivileged, network-isolated sandbox and cannot reach metadata, S3 or GitHub.
+They cannot self-certify trusted controller or teardown evidence.
 
 Metadata validation verifies expected paths, types, counts, sizes and required metadata, outside
 copy timing and with the existing cache behavior. It does **not** establish content integrity or
@@ -1161,6 +1162,38 @@ longer, so the suite has the longest allocation, twelve hours with its fixed $65
 time a run takes. `matrix-commission-reference` has the same kinds of cell on the two small
 fixtures, to exercise such a run end to end in minutes. That is forty-six suites.
 
+### The suites that record traces
+
+`matrix-weekly-3` is the weekly suite with two changes. It has no cells in memory, which gave what
+the cells on the arrays gave: its fourteen cells are those of `matrix-weekly-2` on the arrays and on
+the network filesystem, with the same file sets, so every trend there continues. And it records
+traces. Once the copies of a cell and the runs of the tools on them are measured, the runner makes
+one more copy with rcp's dial9 recorder on, and each tool runs once more on that copy, recording
+too. [Traced runs](../../docs/benchmarking.md#traced-runs) says how.
+
+- **No measurement.** A traced run comes after the measured ones and is no copy of any cell.
+  Whatever becomes of it changes no outcome, and its time has a row of its own under *Where the time
+  went*. It gets three times what the slowest command of its cell took and two minutes more, so one
+  that hangs costs the cells after it minutes and not their place in the allocation.
+- **What is recorded.** The scheduler's events, stacks on and off the CPU and what each process
+  used, for every process of the command: three for a remote copy. A process may leave 512 MiB of
+  trace, and a run records no more once its traces come to three gigabytes.
+- **The kernel setting.** For such a run the worker sets `kernel.perf_event_paranoid` to 1, where
+  the image has 4: dial9 reads the stacks through perf events, which the benchmark account may not
+  open otherwise. The setting says who may observe a process, and costs a command that records
+  nothing nothing.
+- **Where the traces go.** The worker sends them as one archive before the results, to
+  `production/traces/<instance ARN>/traces.zip` in the benchmark bucket: written once, kept for 90
+  days, and never published. They are sent only in the time that is not kept for the results: a run
+  that used up its allocation has two or three minutes for them. A worker that cannot make room for
+  them, or cannot send them, measures and reports all the same, and `worker.json` says what happened
+  ([Find the evidence of a run](#find-the-evidence-of-a-run)).
+
+About two hours and ten minutes of work are expected: the two hours of `matrix-weekly-2`, less the
+27 minutes of its cells in memory, and about 35 minutes of traced runs, which no worker has
+measured. The suite has the eight-hour allocation of the one before it. `matrix-commission-trace`
+has each kind of its cells on the two small fixtures. That is forty-eight suites.
+
 ### Select a run by hand
 
 The workflow's `suite` input offers every matrix suite. The server admits one only when the policy's
@@ -1387,6 +1420,20 @@ The reference suites need two things of a deployment, together:
 weekly suite by hand. The policy version that schedules the weekly suite, or any after it, can name
 `matrix-reference-1` instead: a scheduled run has its own runtime.
 
+The suites that record traces need three things of a deployment, together:
+
+- **The server packages of this revision.** Earlier packages do not know these suites or the version
+  of their diagnostics.
+- **A worker image of this revision.** Its runner records, and its `worker.py` has a new pinned
+  digest, which gives the launch template new startup data.
+- **The stack template of this revision.** The worker's role may write the trace object, and the
+  bucket removes what is under `production/traces/` after 90 days. Under an earlier template the run
+  measures and S3 refuses its traces: `worker.json` then names the error.
+
+`matrix-weekly-3` runs for eight hours at most, as the suite before it, so a policy that names it
+for a run by hand has `manual_runtime_seconds=28800`. The schedule asks for `matrix-weekly-2` until
+`production_workflow.SCHEDULED_SUITE` and the policy name the new suite.
+
 The counts of NFS requests during rlink need a worker image of this revision. On an earlier image
 the runner cannot read them inside the measurement unit: the run page says `unavailable` under *NFS
 client RPCs during rlink*, and every measurement is what it would be with them. The build of an
@@ -1444,8 +1491,8 @@ For the weekly suite, after the deployment above:
 2. `matrix-weekly-2` by hand. Expect eighteen of eighteen measurements in about two hours, and each
    command on the arrays between forty seconds and a little over two minutes. The cells on NFS and
    in memory are the ones no worker has measured: if one takes seconds, or many minutes, its file
-   set needs another size, which is a new file set in `matrix-weekly-3`. From this run on the pages
-   show the file sets of the weekly suite.
+   set needs another size, which is a new file set in the next weekly suite. From this run on the
+   pages show the file sets of the weekly suite.
 3. Once that run is as expected, the policy version that schedules the suite, and then the schedule
    gate.
 
@@ -1458,6 +1505,20 @@ For the reference suite, after the deployment above:
 2. `matrix-reference-1` by hand, once. Expect five to seven hours of work, and its page about 14 h
    15 min after admission. From then on the page of each kind of copy shows what `cp` and `rsync`
    took beside rcp.
+
+For the suites that record traces, after the deployment above:
+
+1. `matrix-commission-trace`: a few minutes of work. Expect twelve of twelve measurements, and in
+   the run's `worker.json` a `traces` entry with the key, the size and the digest of its archive.
+   Fetch the archive as below and let dial9's analysis read one trace: it should count samples on
+   the CPU and off it. A traced run counts when its command exits cleanly, so one whose kernel
+   setting did not take, or whose recorder was refused its buffers, still shows as recorded and has
+   no samples off the CPU.
+2. `matrix-weekly-3` by hand. Expect fourteen of fourteen measurements in about two hours and ten
+   minutes, each within the usual spread of the last run of `matrix-weekly-2`: the traced runs come
+   after the measured ones and should not move them.
+3. Once that run is as expected, the change of `SCHEDULED_SUITE` and the policy version that
+   schedules the suite. The schedule gate stays as it is.
 
 ### Find the evidence of a run
 
@@ -1479,3 +1540,20 @@ run's public record. Start with `summary.html` and `report.json`: they hold ever
 reason. The worker's own results and logs are in `results.zip` under `benchmark/results/`, with each
 copy's output in `logs/<file set>/<scenario>/<copy>/`. The archive is never unpacked by the helper;
 what a worker wrote is untrusted data, to be listed and read, not run.
+
+The traces of a run that recorded them are one more object, outside that prefix and not fetched by
+the helper. `worker.json` in `results.zip` names it under `traces`, with its key, its size and its
+SHA-256, or says why there is none; the output of a traced run is in
+`logs/<file set>/<scenario>/trace/`. Fetch the archive with operator credentials, compare its
+digest, and unpack it into a directory of its own:
+
+```bash
+unzip -p "$HOME/evidence-43075583972/results.zip" worker.json | jq .traces
+aws s3 cp "s3://$BUCKET/$KEY" "$HOME/traces-43075583972.zip"
+sha256sum "$HOME/traces-43075583972.zip"
+unzip "$HOME/traces-43075583972.zip" -d "$HOME/traces-43075583972"
+```
+
+Below `<file set>/<scenario>/` there is a directory for each process of that cell's traced run. Read
+one with dial9's own tools, such as `dial9 serve --local-dir <directory>`. The object is removed 90
+days after the run.

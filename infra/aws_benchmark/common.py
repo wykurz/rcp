@@ -21,10 +21,13 @@ DURABLE_PROTOCOL = "rcp-durable-v1"
 DIRECT_PROTOCOL = "rcp-direct-v1"
 MAX_BINARY = 128 * 1024 * 1024
 MAX_RESULT = 64 * 1024 * 1024
+# the traces of a run leave the worker as one object, and one request stores at most five gigabytes
+MAX_TRACES = 4_900_000_000
 INSTANCE_TYPE = "c5d.24xlarge"
 WINDOW_KEY = "control/window.json"
 REQUEST_KEY = "input/request.json"
 RESULTS_KEY = "output/results.zip"
+TRACES_KEY = "traces.zip"
 STATUS_KEY = "output/status.json"
 PENDING = "pending"
 COMPLETED = "completed"
@@ -261,6 +264,49 @@ for _suite, _cells in _REFERENCE_SUITES.items():
         cases=tuple(dict.fromkeys(case for case, _ in _cells)), cells=_cells, repetitions=3, timeout=3600,
         purpose="commissioning" if _commissioning else "performance", reference_limit=MATRIX_REFERENCE_LIMIT,
         runner_label="aws-c5d24-ext4-raid0-matrix-v1", active=False)
+# the suites whose runs also record traces. Once the copies of a cell and the runs of the tools on
+# them are done, the runner makes one more copy with rcp's dial9 recorder on, and each tool runs once
+# more on that copy, recording too (benchmarks/matrix.py). These are no measurements: they come
+# after the ones that are and are no copy of any cell. What they leave says what the runtime and
+# the processors did during such a command, for the day a time moves and nobody knows why.
+#
+# A run records the scheduler's events, stacks on and off the CPU and what each process used. The
+# spans of rcp's own tracing are left out: with them a copy of small files took a seventh longer
+# and four fifths more CPU in user space. A process may leave 512 MiB, where the copy of two
+# million small files leaves about 300 MB, and a run stops recording at three gigabytes, so that
+# its traces fit the one object that carries them out of the worker (MAX_TRACES). A traced command
+# gets three times what the slowest command of its cell took and two minutes to finish its trace:
+# recording should cost it a few percent, and the cells after it are still to be measured.
+MATRIX_TRACE = MappingProxyType(dict(scopes=("tokio", "cpu", "sched", "process"), max_size=512 * 1024 * 1024,
+                                     budget=3 * 1024 ** 3, limit=3, grace=120))
+_TRACED_SUITES = {
+    # the third weekly suite: the second without its cells in memory, which gave what the cells
+    # on the arrays gave (within a few percent, for 27 of 120 minutes), and with traces
+    "matrix-weekly-3": (
+        *((case, scenario) for case in ("bulk-1g-200gb", "bulk-1m-200gb") for scenario in ("local", "remote")),
+        *(("tiny-1k-2048k", scenario) for scenario in ("local", *_LOCAL_TOOLS, "remote", "remote-rrm")),
+        *(("tiny-1k-700x1024", scenario) for scenario in ("nfs", *_NFS_TOOLS))),
+    # each kind of its cells on the small fixtures: every step of such a run in minutes
+    "matrix-commission-trace": (
+        *(("commission-64m", scenario) for scenario in ("local", "remote")),
+        *(("commission-10k", scenario) for scenario in ("local", *_LOCAL_TOOLS, "remote", "remote-rrm",
+                                                        "nfs", *_NFS_TOOLS)))}
+MATRIX_TRACED_SUITES = tuple(_TRACED_SUITES)
+for _suite, _cells in _TRACED_SUITES.items():
+    _version = _suite + "-plan-v1"
+    _commissioning = "commission" in _suite
+    # the weekly suite keeps the allocation of the one before it; tracing adds about half an hour
+    _base = _RECORDED_DURABLE_CONTRACTS[
+        "bulk-100m-qualification-budget-v1" if _commissioning else "all-filesets-qualification-budget-v1"]
+    _RECORDED_DURABLE_CONTRACTS[_version] = MappingProxyType(dict(
+        _base, suite=_suite, timing_basis="fixed allocation; cells that do not fit are reported as not run",
+        binary_names=(*BINARY_NAMES, *MATRIX_TOOLS),
+        plan=MappingProxyType(dict(_base["plan"], version=_version, minimum_worker_seconds=3600))))
+    _MATRIX_PLAN_VERSIONS[_suite] = _version
+    _MATRIX_PROFILES[_suite] = dict(
+        cases=tuple(dict.fromkeys(case for case, _ in _cells)), cells=_cells, repetitions=3, timeout=3600,
+        purpose="commissioning" if _commissioning else "performance", trace=MATRIX_TRACE,
+        runner_label="aws-c5d24-ext4-raid0-matrix-v1", active=False)
 _CURRENT_PLAN_VERSIONS = MappingProxyType({
     "bulk-1g-metadata": "bulk-metadata-plan-v1",
     "bulk-100m-metadata": "bulk-100m-qualification-budget-v1",
@@ -345,6 +391,9 @@ def matrix_contract(suite):
     if "reference_limit" in profile:
         # only a suite with reference cells has one: every other contract is what it was
         contract["reference_limit"] = profile["reference_limit"]
+    if "trace" in profile:
+        # and only a suite that records traces says what its runs record
+        contract["trace"] = profile["trace"]
     return contract
 
 

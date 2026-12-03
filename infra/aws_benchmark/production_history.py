@@ -1077,7 +1077,8 @@ def storage_html(run, href, rows, sets):
 AROUND = {"generation": "Generating the file sets", "cache": "Emptying the page cache before a command",
           "copies": "Removing the copies", "links": "Removing the trees that rlink made",
           "file_sets": "Removing each file set and what was left of its copies",
-          "checks": "Checking the file sets and the copies", "other": "Other steps"}
+          "checks": "Checking the file sets and the copies",
+          "traces": "Runs recorded with dial9, which are no measurements", "other": "Other steps"}
 # how long the longest bar of a table is, in the units of its drawing
 SHARE_WIDTH = 160
 
