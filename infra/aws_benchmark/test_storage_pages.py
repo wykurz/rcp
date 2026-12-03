@@ -2,6 +2,7 @@
 
 import re
 import unittest
+from unittest import mock
 
 from . import common, other_storage, production_diagnostics as diagnostics, production_export as export
 from . import production_history as history
@@ -160,7 +161,9 @@ class StorageDescriptionTests(unittest.TestCase):
 class StorageOverviewTests(unittest.TestCase):
     def test_the_first_page_has_one_row_for_the_copies_on_other_storage(self):
         records, companions = split(weeks(2, suite=WEEKLY))
-        html = history.overview(records, companions)
+        # as the row read while the weekly suite measured in memory as well (test_weekly_pages.py has the row since)
+        with mock.patch.object(common, "MATRIX_WEEKLY", "matrix-weekly-2"):
+            html = history.overview(records, companions)
         # after the rows of the arrays and before the tools: one row, a tile for each kind of copy
         self.assertEqual(re.findall(r"<section id='overview-([a-z]+)'", html), ["local", "remote", "storage", "tools"])
         self.assertIn("<section id='overview-storage' aria-labelledby='overview-storage-title'>"

@@ -452,13 +452,18 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
             '<th>Commit</th><th>Took</th><th>Collected</th></tr></thead><tbody>' + ''.join(rows) +
             '</tbody></table></div>'
             if rows else '<p>' + html.escape(empty or 'No public records are listed.') + '</p>')
+    # the kinds of copy on other storage that the weekly suite measures: one that it has left out keeps its
+    # page and its plots, and is not named among what is tracked
+    tracked = [other for other in others if production_history.weekly(other)]
     # the first page shows every trend at once, as copy duration; a run covers every kind of copy, so the
     # list of runs is here too
     pages[home] = aws_page(home, 'AWS benchmarks', (
         '<h1>AWS benchmarks</h1><p class="lede">How long rcp takes to copy '
         '<a href="setups.html#datasets">fixed datasets</a> on one AWS machine type, tracked from commit to commit' + (
             ': locally, through its remote path over loopback, between two mounts of a network filesystem and in '
-            'memory' if remote and len(others) == 2 else
+            'memory' if remote and len(tracked) == 2 else
+            ': locally, through its remote path over loopback and between two mounts of a network filesystem'
+            if remote and tracked == [production_history.NFS] else
             ': locally, and through its remote path over loopback' if remote else '') + (
             ', and how long ' + ', '.join(tools[:-1]) + ' and ' + tools[-1] + ' take on each copy'
             if len(tools) > 1 else ', and how long ' + tools[0] + ' takes on each copy' if tools else '') +
@@ -488,9 +493,14 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
     for other in others:
         title, name = production_history.ROWS[other][:2]
         route = Path('aws-benchmarks') / name
+        ended = ''
+        if other not in tracked:
+            last = production_history.last_day(normalized, diagnostics, other)
+            ended = ' The weekly run no longer measures this' + (
+                ': the last run that did is of ' + last + '.' if last else '.')
         pages[route] = aws_page(route, title + ' · AWS benchmarks', (
             '<h1>' + title + '</h1><p class="lede">How long rcp takes to copy a dataset ' + where[other][0] +
-            ' on one AWS machine, with the CPU time and peak memory of the copy. ' + where[other][1] +
+            ' on one AWS machine, with the CPU time and peak memory of the copy. ' + where[other][1] + ended +
             ' <a href="setups.html#machine">Test setup</a> says how that storage is made; ' + elsewhere +
             production_history.render(normalized, diagnostics, other)), navigation(route), footer)
     # what each of the other tools does to a copy, for the first line of its page

@@ -2,13 +2,16 @@
 
 import re
 import unittest
+from unittest import mock
 
 from . import common, production_diagnostics as diagnostics, production_export as export, production_history as history
 from .test_matrix_pages import matrix_example
 from .test_production_history import split
 from .test_tool_pages import weeks
 
-WEEKLY = common.MATRIX_WEEKLY
+# the suite that made these file sets the pages' own. It measured on every storage the pages know; the
+# suite that took its place measures the same cells without those in memory (test_trace_suites.py)
+WEEKLY = "matrix-weekly-2"
 # every file set there was, under every scenario of its storage: the runs before the weekly suite
 BEFORE = "matrix-all-local+tools+remote+tools+nfs+tools+memory+tools"
 OLD = ["bulk-1g-1tb", "bulk-100m-1024gb", "bulk-1m-1024gb", "tiny-1k-10240k"]
@@ -21,6 +24,18 @@ CURRENT = ["1 GB files", "1 MB files", "1 KB files"]
 # the suite that was defined first and never ran
 NEVER_RAN = "matrix-weekly-1"
 TOOLS = ("rcmp", "rlink", "rrm")
+# the suite that took the weekly slot: the same cells without those in memory
+TRACED = "matrix-weekly-3"
+BOTH = "<span>between two NFS mounts, and between two filesystems in memory</span>"
+
+
+def taken_over(weekly=2, traced=2):
+    """Weekly runs of the suite that measured in memory as well, then of the one that took its place."""
+    first = [matrix_example(WEEKLY, run=str(43300000001 + index), at=f"2026-12-{1 + 7 * index:02d}T08:30:00+00:00")
+             for index in range(weekly)]
+    later = [matrix_example(TRACED, run=str(43300000101 + index), at=f"2026-12-{15 + 7 * index:02d}T08:30:00+00:00")
+             for index in range(traced)]
+    return split(first + later)
 
 
 def titles(html):
@@ -355,6 +370,61 @@ class SetupPageTests(unittest.TestCase):
         self.assertNotIn("200 GB", text)
         self.assertNotIn("a minute or two", text)
         self.assertNotIn("no tool is timed there", text)
+
+
+class TakeoverTests(unittest.TestCase):
+    """The weekly suite may leave a kind of copy out: its trends end, and its page says so."""
+
+    def test_the_suite_that_took_the_slot_continues_the_trends_it_measures(self):
+        records, companions = taken_over()
+        for scenario, sets in (("local", NEW), ("remote", NEW), ("nfs", [NFS_SET])):
+            cases, _ = history.model(records, companions, scenario)
+            self.assertEqual({case: len(points) for case, points in cases.items()}, dict.fromkeys(sets, 4), scenario)
+        for tool in TOOLS:
+            cases, _ = history.model(records, companions, tool)
+            self.assertEqual((len(cases[SMALL]), len(cases[NFS_SET])), (4, 4), tool)
+
+    def test_the_trends_in_memory_end_with_the_last_run_that_measured_there(self):
+        records, companions = taken_over()
+        cases, _ = history.model(records, companions, "memory")
+        self.assertEqual({case: len(points) for case, points in cases.items()}, {NEW_MEMORY: 2})
+        self.assertEqual(history.last_day(records, companions, "memory"), "8 Dec 2026")
+        self.assertEqual(history.last_day(records, companions, "nfs"), "22 Dec 2026")
+        # nothing to date where no run measured
+        self.assertIsNone(history.last_day(*split([matrix_example(TRACED)]), "memory"))
+
+    def test_the_weekly_suite_says_which_storage_it_measures_on(self):
+        self.assertEqual((history.weekly("nfs"), history.weekly("memory")), (True, False))
+        with mock.patch.object(common, "MATRIX_WEEKLY", WEEKLY):
+            self.assertEqual((history.weekly("nfs"), history.weekly("memory")), (True, True))
+
+    def test_the_first_page_says_until_when_a_kind_of_copy_was_measured(self):
+        records, companions = taken_over()
+        page = history.overview(records, companions)
+        self.assertIn("<span>between two NFS mounts, and until 8 Dec 2026 between two filesystems in memory</span>", page)
+        self.assertNotIn(BOTH, page)
+        # its plot is still there, with the last point it had
+        self.assertIn("history-" + NEW_MEMORY, page)
+        # while the weekly suite measures there, the row reads as it did
+        with mock.patch.object(common, "MATRIX_WEEKLY", WEEKLY):
+            self.assertIn(BOTH, history.overview(records, companions))
+        # and a site that never had such a copy says nothing of it
+        without = history.overview(*split([matrix_example(TRACED)]))
+        self.assertIn("<span>between two NFS mounts</span>", without)
+        self.assertNotIn("in memory", without)
+
+    def test_a_kind_that_no_run_measured_well_keeps_its_place_without_a_day(self):
+        # the cells in memory of the only run that had them failed: the row keeps their plot, and has no day to name
+        lost = {index: dict(status="failed", stage="storage", message="the worker could not prepare this storage")
+                for index, (_, scenario) in enumerate(common.MATRIX_SUITES[WEEKLY])
+                if common.matrix_storage(scenario) == "memory"}
+        records, companions = split([matrix_example(WEEKLY, at="2026-12-01T08:30:00+00:00", outcomes=lost),
+                                     matrix_example(TRACED, run="43300000101", at="2026-12-15T08:30:00+00:00")])
+        self.assertIsNone(history.last_day(records, companions, "memory"))
+        page = history.overview(records, companions)
+        self.assertIn("<h3 id='overview-memory-" + NEW_MEMORY + "'>1 KB files in memory</h3></figcaption>"
+                      "<p class='delta'>No qualified run yet.</p>", page)
+        self.assertIn(BOTH, page)
 
 
 if __name__ == "__main__":

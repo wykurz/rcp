@@ -384,6 +384,11 @@ a cell on it; a point there holds the three runs of the tool after the one kind 
 benchmarks page gains one row for the two, after the rows of the arrays. The test setup page then
 also says how that storage is made. The rows, pages and trends of the arrays are unchanged.
 
+A kind of copy that the weekly suite no longer measures keeps its page, its plots and its place in
+that row. Its page then names the last run that measured it, the row says until when, and the AWS
+benchmarks page no longer names it among what is tracked. With `matrix-weekly-3` in the weekly slot,
+that is the copies in memory.
+
 The pages show one generation of file sets as the current one. Until a run of
 [the weekly suite](PRODUCTION.md#the-weekly-suite) has measured something, that is the generation
 described above. From then on it is that suite's: 200 GB of 1 GB and of 1 MB files, and 2,048,000

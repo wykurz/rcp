@@ -19,9 +19,10 @@ WORKFLOW = "wykurz/rcp/.github/workflows/aws-benchmark-production.yml@refs/heads
 
 # one weekly slot: Monday 08:17 UTC
 REGULAR_CRON = "17 8 * * 1"
-# the suite a scheduled run asks for, the weekly suite: each thing once, on file sets sized for it.
-# The server admits it only if its policy names the same suite and approves its eight-hour runtime
-SCHEDULED_SUITE = "matrix-weekly-2"
+# the suite a scheduled run asks for, the weekly suite: each thing once, on file sets sized for it,
+# and each complete cell once more with a trace recorded. The server admits it only if its policy
+# names the same suite and approves its eight-hour runtime
+SCHEDULED_SUITE = "matrix-weekly-3"
 
 
 def source(environment):
