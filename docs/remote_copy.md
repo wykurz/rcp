@@ -627,6 +627,7 @@ CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu ./scripts/cargo-host.sh build --rele
 | `--max-files-in-flight=LIMIT`               | Positive `N` or `unlimited`; automatic `F = max(source CPUs, 4)`                                  |
 | `--max-connections=N`                       | Maximum concurrent data connections (default: 100)                                                |
 | `--pending-writes-multiplier=N`             | Pending-task capacity multiplier (default: 4)                                                     |
+| `--remote-bandwidth-limit=RATE`             | Aggregate source→destination data-stream throughput cap (e.g. `100MiB/s`, `500Mbps`, `0` = off)   |
 | `--sparse=WHEN`                             | Sparse hole policy: `auto` (default), `always` (also punch zero blocks), or `never` (dense)       |
 | `--sparse-min-size=SIZE`                    | Minimum logical size eligible for `--sparse=auto` hole probing, `0` disables (default: `128KiB`)  |
 | `--sparse-zero-block-size=SIZE`             | Zero-scan block size for `--sparse=always`, independent of I/O chunk size (default: `4KiB`)       |

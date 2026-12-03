@@ -864,6 +864,7 @@ fn build_daemon_session_config(
         buffer_size: config.buffer_size,
         buffer_retention_limit: config.buffer_retention_limit,
         keepalive_sec: config.remote_keepalive_sec,
+        bandwidth_limit: config.bandwidth_limit,
     };
     let overwrite_compare = common::parse_metadata_cmp_settings(&config.overwrite_compare)?;
     let copy_settings_base = common::copy::Settings {
@@ -1797,6 +1798,7 @@ struct PlanBuilder {
     automatic_concurrency: bool,
     ssh_tunnels: Option<NonZeroUsize>,
     buffer_size: usize,
+    bandwidth_limit: Option<NonZeroU64>,
     resolved_src_ssh: Option<ResolvedSshConfig>,
     resolved_dst_ssh: Option<ResolvedSshConfig>,
 }
@@ -1820,6 +1822,7 @@ impl PlanBuilder {
             automatic_concurrency: false,
             ssh_tunnels: None,
             buffer_size: 16 * 1024,
+            bandwidth_limit: None,
             resolved_src_ssh: Some(default_resolved_ssh(SOURCE_HOST)),
             resolved_dst_ssh: Some(default_resolved_ssh(DEST_HOST)),
         }
@@ -1857,6 +1860,7 @@ impl PlanBuilder {
             buffer_size: Some(self.buffer_size),
             buffer_retention_limit: None,
             keepalive_sec: self.keepalive_sec,
+            bandwidth_limit: self.bandwidth_limit,
         };
         let rcpd = RcpdConfig {
             verbose: 0,
@@ -1890,6 +1894,7 @@ impl PlanBuilder {
             network_profile: remote::NetworkProfile::Internet,
             buffer_size: Some(self.buffer_size),
             buffer_retention_limit: None,
+            bandwidth_limit: self.bandwidth_limit,
             max_connections: self.max_connections,
             pending_writes_multiplier: mult.get(),
             chrome_trace_prefix: None,
@@ -3485,4 +3490,55 @@ fn three_host_seeded_chaos_across_all_three_edges() {
         successes > 0 && clean_failures > 0,
         "chaos sweep should observe both recovered successes ({successes}) and clean failures ({clean_failures})"
     );
+}
+
+#[test]
+fn three_host_bandwidth_limit_paces_transfer_and_keeps_control_alive() {
+    let src_dir = tempfile::tempdir().unwrap();
+    // 6 files × 64 KiB = 384 KiB (+ zero.bin) across 4 pooled data connections
+    populate_sample_tree(src_dir.path(), 6, 64 * 1024);
+    let expected = snapshot_tree(src_dir.path());
+    for (topology, transport, label) in [
+        (InitialTopology::ThreeHost, RemoteTransport::Tcp, "tcp"),
+        (InitialTopology::Download, RemoteTransport::Ssh, "ssh"),
+    ] {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let mut pb = PlanBuilder::new(src_dir.path().to_path_buf(), dst_dir.path().join("out"));
+        pb.initial_topology = topology;
+        pb.transport = transport;
+        pb.max_connections = 4;
+        pb.buffer_size = 64 * 1024;
+        // keepalive_sec = 2 is 3x shorter than the ~6 s paced transfer, verifying that control
+        // streams and master heartbeats stay unthrottled while data streams are capped at 64 KiB/s
+        pb.keepalive_sec = 2;
+        pb.bandwidth_limit = Some(NonZeroU64::new(64 * 1024).unwrap());
+        let mut cfg = ThreeHostConfig::new(pb.build());
+        cfg.sim_duration = Duration::from_secs(60);
+        let run = run_three_host_sim(cfg, |_, _, _| {});
+        assert_eq!(
+            run.active_daemons, 0,
+            "{label}: leaked active daemon(s) after throttled transfer"
+        );
+        assert_eq!(
+            run.active_tunnels, 0,
+            "{label}: leaked active tunnel(s) after throttled transfer"
+        );
+        let outcome = run
+            .master_outcome
+            .unwrap_or_else(|| panic!("{label}: master did not finish"));
+        let summary = outcome
+            .result
+            .unwrap_or_else(|err| panic!("{label}: throttled transfer failed: {err:#}"));
+        assert_eq!(summary.files_copied, 7, "{label}: unexpected files_copied");
+        assert_eq!(
+            snapshot_tree(&dst_dir.path().join("out")),
+            expected,
+            "{label}: destination tree differs from source"
+        );
+        assert!(
+            run.elapsed >= Duration::from_millis(5500) && run.elapsed <= Duration::from_secs(10),
+            "{label}: expected 384 KiB at 64 KiB/s to take ~6 s in virtual time, got {:?}",
+            run.elapsed
+        );
+    }
 }

@@ -60,7 +60,8 @@ pub struct ProtocolVersion {
 /// `--sparse` rcpd spawn argument.
 /// Revision 17 adds the `--dial9-trace`, `--dial9-trace-scope`, `--dial9-max-size`,
 /// `--dial9-segment-size`, and `--dial9-cpu-frequency` rcpd spawn arguments.
-pub const WIRE_REVISION: u32 = 17;
+/// Revision 18 adds the `--remote-bandwidth-limit` rcpd spawn argument.
+pub const WIRE_REVISION: u32 = 18;
 
 impl ProtocolVersion {
     /// Get the current protocol version

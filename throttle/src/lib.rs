@@ -5,13 +5,15 @@
 //!
 //! # Overview
 //!
-//! The throttle system provides descriptor admission and two types of rate limiting:
+//! The throttle system provides descriptor admission and three types of rate limiting:
 //!
 //! 1. **Descriptor Admission** - Bounds concurrent fd-bearing leaf and metadata operations with
 //!    held/released semaphores
 //! 2. **Operations Throttle** - Limits the number of operations per second with replenished tokens
 //! 3. **I/O Operations Throttle** - Limits I/O operations per second based on chunk size with
 //!    replenished tokens
+//! 4. **Bandwidth Limiter** - Caps aggregate byte throughput across concurrent remote data streams
+//!    using a session-scoped GCRA virtual schedule ([`BandwidthLimiter`])
 //!
 //! # Usage Patterns
 //!
@@ -156,7 +158,10 @@
 //! }
 //! ```
 
+mod bandwidth;
 mod semaphore;
+
+pub use bandwidth::BandwidthLimiter;
 
 /// Which filesystem side a metadata syscall touches.
 ///

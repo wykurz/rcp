@@ -193,6 +193,7 @@ pub async fn run_remote_copy_with_options(
         buffer_size: Some(64 * 1024),
         buffer_retention_limit: Some(64 * 1024),
         keepalive_sec: 30,
+        bandwidth_limit: None,
     };
     let rcpd = RcpdConfig {
         verbose: 0,
@@ -226,6 +227,7 @@ pub async fn run_remote_copy_with_options(
         network_profile: remote::NetworkProfile::Datacenter,
         buffer_size: Some(64 * 1024),
         buffer_retention_limit: Some(64 * 1024),
+        bandwidth_limit: None,
         max_connections: max_connections.get(),
         pending_writes_multiplier: pending_writes_multiplier.get(),
         chrome_trace_prefix: None,

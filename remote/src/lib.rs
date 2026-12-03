@@ -1770,6 +1770,7 @@ impl BootstrapDeadline {
     }
 }
 
+mod bandwidth;
 mod deploy;
 pub mod port_ranges;
 pub mod protocol;
@@ -1782,6 +1783,8 @@ pub mod tls;
 pub mod tracelog;
 pub mod transport;
 pub mod version;
+
+pub use bandwidth::BandwidthLimit;
 
 /// Network profile for TCP configuration tuning
 ///
@@ -1862,6 +1865,10 @@ pub struct TcpConfig {
     /// Liveness budget for every rcp TCP connection (seconds), 0 disables it.
     /// See [`ConnectionKind`].
     pub keepalive_sec: u64,
+    /// Optional aggregate source-to-destination data-stream throughput cap in bytes per second.
+    /// Applied only to pooled data connections on the source daemon; control streams remain
+    /// unthrottled.
+    pub bandwidth_limit: Option<std::num::NonZeroU64>,
 }
 
 /// Default ceiling for concurrent remote data connections.
@@ -1957,6 +1964,7 @@ impl Default for TcpConfig {
             buffer_size: None,
             buffer_retention_limit: None,
             keepalive_sec: DEFAULT_REMOTE_KEEPALIVE_SEC,
+            bandwidth_limit: None,
         }
     }
 }
@@ -5060,6 +5068,7 @@ mod tests {
                 network_profile: NetworkProfile::default(),
                 buffer_size: None,
                 buffer_retention_limit: None,
+                bandwidth_limit: None,
                 max_connections: 4,
                 pending_writes_multiplier: 1,
                 chrome_trace_prefix: None,

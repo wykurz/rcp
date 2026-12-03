@@ -492,6 +492,8 @@ pub struct RcpdConfig {
     /// the smaller of the copy buffer and the profile's socket buffer size.
     /// Zero disables retention without changing I/O chunk sizes.
     pub buffer_retention_limit: Option<usize>,
+    /// Optional aggregate source-to-destination data-stream throughput cap in bytes per second.
+    pub bandwidth_limit: Option<std::num::NonZeroU64>,
     /// Connection ceiling passed to this daemon. The automatic source receives configured `M`;
     /// negotiated source/destination configurations receive effective `E`.
     pub max_connections: usize,
@@ -618,6 +620,9 @@ impl RcpdConfig {
         }
         if let Some(v) = self.buffer_retention_limit {
             args.push(format!("--buffer-retention-limit={v}"));
+        }
+        if let Some(rate) = self.bandwidth_limit {
+            args.push(format!("--remote-bandwidth-limit={rate}"));
         }
         args.push(format!("--max-connections={}", self.max_connections));
         args.push(format!(
@@ -1428,6 +1433,7 @@ mod tests {
             network_profile: crate::NetworkProfile::default(),
             buffer_size: None,
             buffer_retention_limit: None,
+            bandwidth_limit: None,
             max_connections: 1,
             pending_writes_multiplier: 1,
             chrome_trace_prefix: None,
@@ -1450,6 +1456,24 @@ mod tests {
         assert!(!config.to_args().iter().any(|arg| arg == "--preview-only"));
         config.preview_only = true;
         assert!(config.to_args().iter().any(|arg| arg == "--preview-only"));
+    }
+
+    #[test]
+    fn to_args_propagates_remote_bandwidth_limit_only_when_set() {
+        let mut config = minimal_rcpd_config();
+        assert!(
+            !config
+                .to_args()
+                .iter()
+                .any(|arg| arg.starts_with("--remote-bandwidth-limit"))
+        );
+        config.bandwidth_limit = std::num::NonZeroU64::new(12_500_000);
+        assert!(
+            config
+                .to_args()
+                .iter()
+                .any(|arg| arg == "--remote-bandwidth-limit=12500000")
+        );
     }
 
     #[test]

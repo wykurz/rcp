@@ -377,6 +377,10 @@ impl AcceptingSendStreamPool {
         let (profile, keepalive_sec) = (tcp_config.network_profile, tcp_config.keepalive_sec);
         let accept_tls_timeout = std::time::Duration::from_secs(tcp_config.conn_timeout_sec);
         let payload_buffer_retention_limit = tcp_config.effective_buffer_retention_limit();
+        let bandwidth_limiter = tcp_config.bandwidth_limit.map(|rate| {
+            tracing::info!("Source data-stream bandwidth limit: {} B/s", rate);
+            Arc::new(throttle::BandwidthLimiter::new(rate))
+        });
         // spawn task to accept data connections and manage pool
         common::task_scope::spawn_tracked(tasks, async move {
             // retain channels outside the supervised body: panic publication must precede a
@@ -411,7 +415,8 @@ impl AcceptingSendStreamPool {
                                             "data",
                                         ).await {
                                             Ok((send_stream, _recv_stream)) => send_stream
-                                                .with_payload_buffer_retention_limit(payload_buffer_retention_limit),
+                                                .with_payload_buffer_retention_limit(payload_buffer_retention_limit)
+                                                .with_bandwidth_limiter(bandwidth_limiter.clone()),
                                             Err(e) => {
                                                 tracing::warn!("Dropping data connection: {:#}", &e);
                                                 continue;

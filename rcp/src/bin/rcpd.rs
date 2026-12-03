@@ -254,6 +254,13 @@ struct Args {
     #[arg(long, value_name = "BYTES", help_heading = "Remote copy options")]
     buffer_retention_limit: Option<usize>,
 
+    /// Limit aggregate source→destination data-stream throughput (0 = unlimited).
+    ///
+    /// Accepts byte rates (e.g. "100MiB/s", "10485760") or bit rates (e.g. "1Gbps", "500Mbps").
+    /// Applied only when running in `--role=source`.
+    #[arg(long, value_name = "RATE", help_heading = "Remote copy options")]
+    remote_bandwidth_limit: Option<remote::BandwidthLimit>,
+
     /// Maximum concurrent data connections (default: 100)
     ///
     /// This separately configurable ceiling defaults to 100. Effective data streams are
@@ -378,6 +385,9 @@ impl Args {
             buffer_size: self.buffer_size,
             buffer_retention_limit: self.buffer_retention_limit,
             keepalive_sec: self.remote_keepalive_sec,
+            bandwidth_limit: self
+                .remote_bandwidth_limit
+                .and_then(remote::BandwidthLimit::bytes_per_sec),
         }
     }
     /// Build the base copy settings for [`daemon_session::DaemonSessionConfig`]. `filter` and
@@ -984,6 +994,7 @@ mod tests {
             network_profile: remote::NetworkProfile::default(),
             buffer_size: None,
             buffer_retention_limit: None,
+            bandwidth_limit: std::num::NonZeroU64::new(12_500_000),
             max_connections: 4,
             pending_writes_multiplier: 1,
             chrome_trace_prefix: None,
@@ -1002,5 +1013,9 @@ mod tests {
         let parsed = Args::try_parse_from(&argv).expect("rcpd must parse RcpdConfig::to_args()");
         assert_eq!(parsed.common.dial9_config(), Some(dial9));
         assert_eq!(parsed.profile_level, "info");
+        assert_eq!(
+            parsed.to_tcp_config().bandwidth_limit,
+            std::num::NonZeroU64::new(12_500_000)
+        );
     }
 }

@@ -464,6 +464,16 @@ Two complementary mechanisms: **static caps** that you set once based on budget 
 - set `--iops-throttle` to limit the maximum number of I/O operations per second
   - MUST be used with `--chunk-size`, which is used to calculate I/O operations per file
 
+- set `--remote-bandwidth-limit <RATE>` (`rcp` only) to cap aggregate source-to-destination
+  throughput for remote copies without saturating shared network links
+  - accepts byte rates with an optional `/s` suffix (e.g. `100MiB/s`, `50MB`, `500KiB/s`, or plain
+    bytes/sec) and explicit bit-rate suffixes (`bps`, `bit`, `bit/s`, e.g. `1Gbps`, `500Mbps`,
+    `100Mbit/s`); `B`/`b` units are always bytes per second for consistency with other size flags,
+    and `0` disables
+  - paces all pooled data connections together while leaving control messages, heartbeats, and
+    skipped sparse holes unthrottled; accepted and ignored on local copies so wrapper scripts can
+    pass it uniformly
+
 - set `--max-files-in-flight=N|unlimited` to control applicable file-like copy, link, comparison,
   removal, chmod, and generation work
   - a positive `N` sets a finite ceiling; `unlimited` removes the user ceiling, while numeric `0` is
