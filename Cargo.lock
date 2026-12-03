@@ -2451,6 +2451,7 @@ dependencies = [
  "assert_cmd",
  "bytesize",
  "clap",
+ "filetime",
  "predicates",
  "rcp-tools-common",
  "serde_json",

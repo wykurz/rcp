@@ -97,6 +97,7 @@
 //!     fail_early: false,
 //!     exit_early: false,
 //!     expand_missing: false,
+//!     is_subset: false,
 //!     compare: Default::default(),
 //!     filter: None,
 //! };

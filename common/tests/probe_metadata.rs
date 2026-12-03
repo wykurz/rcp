@@ -521,6 +521,7 @@ async fn cmp_emits_metadata_samples_per_tree_entry() {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: Default::default(),
             filter: None,
         },
@@ -539,6 +540,58 @@ async fn cmp_emits_metadata_samples_per_tree_entry() {
         sink.metadata_count_for(congestion::Side::Destination),
         6,
         "expected 6 dst metadata probes (one symlink_metadata per entry)",
+    );
+}
+
+#[tokio::test]
+async fn cmp_is_subset_does_not_probe_destination_only_entries() {
+    // pins that is_subset skips destination enumeration and never probes destination-only entries
+    let _guard = SINK_GUARD.lock().await;
+    let sink = install_sink();
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    make_small_tree(&src).await.expect("create src tree");
+    make_small_tree(&dst).await.expect("create dst tree");
+    // add extra files and a nested directory in dst that do not exist in src
+    let extra_dir = dst.join("extra_only");
+    tokio::fs::create_dir(&extra_dir)
+        .await
+        .expect("create extra_only dir");
+    for idx in 0..10 {
+        tokio::fs::write(dst.join(format!("extra_{idx}.txt")), "extra")
+            .await
+            .expect("write extra root file");
+        tokio::fs::write(extra_dir.join(format!("nested_{idx}.txt")), "nested")
+            .await
+            .expect("write extra nested file");
+    }
+    let log = common::cmp::LogWriter::silent().await.expect("silent log");
+    let summary = common::cmp::cmp(
+        &PROGRESS,
+        &src,
+        &dst,
+        &log,
+        &common::cmp::Settings {
+            is_subset: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("subset cmp succeeds");
+    congestion::clear_sample_sink();
+    assert!(!summary.has_differences(), "expected no subset differences");
+    // 6 entries × 1 src symlink_metadata each = 6 src probes
+    assert_eq!(
+        sink.metadata_count_for(congestion::Side::Source),
+        6,
+        "expected 6 src metadata probes (one symlink_metadata per src entry)",
+    );
+    // 6 entries × 1 dst symlink_metadata each = 6 dst probes (none for extra dst entries)
+    assert_eq!(
+        sink.metadata_count_for(congestion::Side::Destination),
+        6,
+        "expected 6 dst metadata probes (extra dst entries must not be probed)",
     );
 }
 

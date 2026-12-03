@@ -1,6 +1,15 @@
 use anyhow::Result;
 use clap::Parser;
 
+/// Default metadata comparison attributes for two-way comparisons.
+const DEFAULT_METADATA_COMPARE: &str = "f:mtime,size d:mtime l:mtime";
+
+/// Default metadata comparison attributes for `--is-subset` comparisons.
+///
+/// Omits directory metadata (`d:mtime`) because extra entries in `dst` modify parent directory
+/// timestamps even when every entry in `src` matches.
+const DEFAULT_SUBSET_METADATA_COMPARE: &str = "f:mtime,size l:mtime";
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "rcmp",
@@ -22,6 +31,9 @@ EXAMPLES:
     # Compare two directories (differences printed to stdout)
     rcmp /foo /bar --progress --summary
 
+    # Verify that /foo is a subset of /bar (ignore extra entries in /bar)
+    rcmp --is-subset /foo /bar --progress --summary
+
     # Compare and log differences to a file
     rcmp /foo /bar --progress --summary --log compare.log
 
@@ -36,14 +48,20 @@ struct Args {
     /// Where `<type>` is one of: "f" (file), "d" (directory), "l" (symlink)
     /// And `<attributes>` is a comma separated list of: uid, gid, mode, size, mtime, ctime
     ///
+    /// Defaults to "f:mtime,size d:mtime l:mtime", or "f:mtime,size l:mtime" when --is-subset
+    /// is set (skipping directory metadata checks unless overridden).
+    ///
     /// Example: "f:mtime,ctime,mode,size d:mtime,ctime,mode l:mtime,ctime,mode"
-    #[arg(
-        long,
-        default_value = "f:mtime,size d:mtime l:mtime",
-        value_name = "SETTINGS",
-        help_heading = "Comparison options"
-    )]
-    metadata_compare: String,
+    #[arg(long, value_name = "SETTINGS", help_heading = "Comparison options")]
+    metadata_compare: Option<String>,
+
+    /// Verify that src is a subset of dst (one-way comparison)
+    ///
+    /// Ignores entries present only in dst (src_missing) without scanning dst directories.
+    /// Unless --metadata-compare is specified explicitly, directory metadata (such as directory
+    /// mtime) is not compared since extra entries in dst modify parent directory timestamps.
+    #[arg(long, help_heading = "Comparison options")]
+    is_subset: bool,
 
     /// Exit on first error
     #[arg(short = 'e', long = "fail-early", help_heading = "Comparison options")]
@@ -133,6 +151,18 @@ struct Args {
     dst: std::path::PathBuf,
 }
 
+impl Args {
+    fn resolved_metadata_compare(&self) -> &str {
+        self.metadata_compare
+            .as_deref()
+            .unwrap_or(if self.is_subset {
+                DEFAULT_SUBSET_METADATA_COMPARE
+            } else {
+                DEFAULT_METADATA_COMPARE
+            })
+    }
+}
+
 async fn async_main(args: Args) -> Result<common::cmp::Summary> {
     // build filter settings from CLI arguments
     let filter = common::filter::FilterSettings::from_args(
@@ -140,7 +170,7 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
         &args.include,
         &args.exclude,
     )?;
-    let compare = common::parse_compare_settings(&args.metadata_compare)?;
+    let compare = common::parse_compare_settings(args.resolved_metadata_compare())?;
     // output to stdout if no log file and not quiet
     let use_stdout = args.log.is_none() && !args.quiet;
     let log_handle =
@@ -153,6 +183,7 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
             fail_early: args.fail_early,
             exit_early: args.exit_early,
             expand_missing: args.expand_missing,
+            is_subset: args.is_subset,
             compare,
             filter,
         },
@@ -202,4 +233,69 @@ fn main() -> Result<()> {
         Some(_) => 0,
         None => 2,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn default_metadata_compare_depends_on_is_subset() {
+        let two_way = Args::try_parse_from(["rcmp", "/src", "/dst"]).expect("parse two-way");
+        assert!(!two_way.is_subset);
+        let two_way_cmp = common::parse_compare_settings(two_way.resolved_metadata_compare())
+            .expect("parse two-way metadata-compare");
+        assert!(two_way_cmp[common::cmp::ObjType::File].mtime);
+        assert!(two_way_cmp[common::cmp::ObjType::File].size);
+        assert!(two_way_cmp[common::cmp::ObjType::Dir].mtime);
+        assert!(two_way_cmp[common::cmp::ObjType::Symlink].mtime);
+        let subset =
+            Args::try_parse_from(["rcmp", "--is-subset", "/src", "/dst"]).expect("parse subset");
+        assert!(subset.is_subset);
+        let subset_cmp = common::parse_compare_settings(subset.resolved_metadata_compare())
+            .expect("parse subset metadata-compare");
+        assert!(subset_cmp[common::cmp::ObjType::File].mtime);
+        assert!(subset_cmp[common::cmp::ObjType::File].size);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].uid);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].gid);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].mode);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].size);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].mtime);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].ctime);
+        assert!(subset_cmp[common::cmp::ObjType::Symlink].mtime);
+    }
+
+    #[test]
+    fn explicit_metadata_compare_overrides_is_subset_default() {
+        let overridden = Args::try_parse_from([
+            "rcmp",
+            "--is-subset",
+            "--metadata-compare",
+            "f:mtime,size d:mtime,mode l:mtime",
+            "/src",
+            "/dst",
+        ])
+        .expect("parse overridden subset");
+        assert!(overridden.is_subset);
+        assert_eq!(
+            overridden.resolved_metadata_compare(),
+            "f:mtime,size d:mtime,mode l:mtime"
+        );
+        let empty = Args::try_parse_from([
+            "rcmp",
+            "--is-subset",
+            "--metadata-compare",
+            "",
+            "/src",
+            "/dst",
+        ])
+        .expect("parse empty metadata-compare");
+        assert_eq!(empty.resolved_metadata_compare(), "");
+    }
 }

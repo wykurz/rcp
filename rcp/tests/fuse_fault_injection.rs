@@ -94,6 +94,7 @@ fn default_cmp_settings(fail_early: bool) -> cmp::Settings {
         fail_early,
         exit_early: false,
         expand_missing: false,
+        is_subset: false,
         compare: enum_map::enum_map! {
             _ => default_compare_settings(),
         },

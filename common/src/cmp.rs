@@ -26,12 +26,15 @@ pub enum ObjType {
 
 pub type ObjSettings = EnumMap<ObjType, filecmp::MetadataCmpSettings>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub compare: ObjSettings,
     pub fail_early: bool,
     pub exit_early: bool,
     pub expand_missing: bool,
+    /// When true, perform a one-way subset check (`src` ⊆ `dst`): skip scanning `dst` for
+    /// destination-only entries (`SrcMissing`).
+    pub is_subset: bool,
     pub filter: Option<crate::filter::FilterSettings>,
 }
 
@@ -83,7 +86,7 @@ fn path_to_json_string(path: &std::path::Path) -> String {
     out
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Summary {
     pub mismatch: Mismatch,
     pub skipped: Skipped,
@@ -693,8 +696,8 @@ async fn cmp_internal(
     let mut children = ChildComparisons::new(settings.fail_early, |error| {
         tracing::error!("cmp: {src:?} vs {dst:?} failed with: {error:#}");
     });
-    // create a set of all the files we already processed
-    let mut processed_files = std::collections::HashSet::new();
+    // track processed names only when we will also scan dst for destination-only entries
+    let mut processed_files = (!settings.is_subset).then(std::collections::HashSet::new);
     // iterate through src entries and recursively call "cmp" on each one
     loop {
         children.drain_ready(&mut cmp_summary)?;
@@ -734,7 +737,9 @@ async fn cmp_internal(
                 continue;
             }
         }
-        processed_files.insert(entry_name.to_owned());
+        if let Some(processed) = &mut processed_files {
+            processed.insert(entry_name.to_owned());
+        }
         let dst_path = dst.join(entry_name);
         let log = log.clone();
         let settings = settings.clone();
@@ -774,94 +779,97 @@ async fn cmp_internal(
     // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
     // one thing we CAN do however is to drop it as soon as we're done with it
     drop(src_entries);
-    tracing::debug!("process contents of 'dst' directory");
-    let mut dst_entries = tokio::fs::read_dir(dst)
-        .await
-        .with_context(|| format!("cannot open directory {:?} for reading", &dst))?;
-    // iterate through update entries and log each one that's not present in src
-    loop {
-        children.drain_ready(&mut cmp_summary)?;
-        if settings.exit_early && cmp_summary.has_differences() {
-            break;
-        }
-        let Some((dst_entry, entry_file_type)) =
-            crate::walk::next_entry_probed(&mut dst_entries, congestion::Side::Destination, || {
-                format!("failed traversing directory {:?}", &dst)
-            })
+    if let Some(processed_files) = processed_files {
+        tracing::debug!("process contents of 'dst' directory");
+        let mut dst_entries = tokio::fs::read_dir(dst)
+            .await
+            .with_context(|| format!("cannot open directory {:?} for reading", &dst))?;
+        // iterate through dst entries and log each one that's not present in src
+        loop {
+            children.drain_ready(&mut cmp_summary)?;
+            if settings.exit_early && cmp_summary.has_differences() {
+                break;
+            }
+            let Some((dst_entry, entry_file_type)) = crate::walk::next_entry_probed(
+                &mut dst_entries,
+                congestion::Side::Destination,
+                || format!("failed traversing directory {:?}", &dst),
+            )
             .await?
-        else {
-            break;
-        };
-        let entry_path = dst_entry.path();
-        let entry_name = entry_path.file_name().unwrap();
-        if processed_files.contains(entry_name) {
-            // we already must have considered this file, skip it
-            continue;
-        }
-        // apply filter if configured - if this entry would be filtered, don't report as missing
-        if let Some(ref filter) = settings.filter {
-            // compute relative path from dest_root for filter matching
-            let relative_path = crate::walk::relative_to_root(&entry_path, dest_root);
-            let is_dir = entry_file_type.map(|ft| ft.is_dir()).unwrap_or(false);
-            if !matches!(
-                filter.should_include(relative_path, is_dir),
-                crate::filter::FilterResult::Included
-            ) {
-                // increment skipped counter based on entry type
-                let entry_obj_type = if is_dir {
-                    ObjType::Dir
-                } else if entry_file_type.map(|ft| ft.is_symlink()).unwrap_or(false) {
-                    ObjType::Symlink
-                } else {
-                    ObjType::File
-                };
-                cmp_summary.skipped[entry_obj_type] += 1;
+            else {
+                break;
+            };
+            let entry_path = dst_entry.path();
+            let entry_name = entry_path.file_name().unwrap();
+            if processed_files.contains(entry_name) {
+                // we already must have considered this file, skip it
                 continue;
             }
-        }
-        tracing::debug!("found a new entry in the 'dst' directory");
-        let dst_path = dst.join(entry_name);
-        let dst_entry_metadata = crate::walk::run_metadata_probed(
-            congestion::Side::Destination,
-            congestion::MetadataOp::Stat,
-            tokio::fs::symlink_metadata(&dst_path),
-        )
-        .await
-        .with_context(|| format!("failed reading metadata from {:?}", &dst_path))?;
-        let dst_obj_type = obj_type(&dst_entry_metadata);
-        if settings.expand_missing && dst_entry_metadata.is_dir() {
-            let expanded = expand_missing_tree(
-                prog_track,
-                &dst_path,
-                &src.join(entry_name),
-                dest_root,
-                CompareResult::SrcMissing,
-                log,
-                settings,
+            // apply filter if configured - if this entry would be filtered, don't report as missing
+            if let Some(ref filter) = settings.filter {
+                // compute relative path from dest_root for filter matching
+                let relative_path = crate::walk::relative_to_root(&entry_path, dest_root);
+                let is_dir = entry_file_type.map(|ft| ft.is_dir()).unwrap_or(false);
+                if !matches!(
+                    filter.should_include(relative_path, is_dir),
+                    crate::filter::FilterResult::Included
+                ) {
+                    // increment skipped counter based on entry type
+                    let entry_obj_type = if is_dir {
+                        ObjType::Dir
+                    } else if entry_file_type.map(|ft| ft.is_symlink()).unwrap_or(false) {
+                        ObjType::Symlink
+                    } else {
+                        ObjType::File
+                    };
+                    cmp_summary.skipped[entry_obj_type] += 1;
+                    continue;
+                }
+            }
+            tracing::debug!("found a new entry in the 'dst' directory");
+            let dst_path = dst.join(entry_name);
+            let dst_entry_metadata = crate::walk::run_metadata_probed(
+                congestion::Side::Destination,
+                congestion::MetadataOp::Stat,
+                tokio::fs::symlink_metadata(&dst_path),
             )
             .await
-            .inspect_err(|error| {
-                tracing::error!("expand_missing_tree: {dst_path:?} failed with: {error:#}");
-            });
-            children.add_result(&mut cmp_summary, expanded)?;
-        } else {
-            if dst_entry_metadata.is_file() {
-                cmp_summary.dst_bytes += dst_entry_metadata.len();
+            .with_context(|| format!("failed reading metadata from {:?}", &dst_path))?;
+            let dst_obj_type = obj_type(&dst_entry_metadata);
+            if settings.expand_missing && dst_entry_metadata.is_dir() {
+                let expanded = expand_missing_tree(
+                    prog_track,
+                    &dst_path,
+                    &src.join(entry_name),
+                    dest_root,
+                    CompareResult::SrcMissing,
+                    log,
+                    settings,
+                )
+                .await
+                .inspect_err(|error| {
+                    tracing::error!("expand_missing_tree: {dst_path:?} failed with: {error:#}");
+                });
+                children.add_result(&mut cmp_summary, expanded)?;
+            } else {
+                if dst_entry_metadata.is_file() {
+                    cmp_summary.dst_bytes += dst_entry_metadata.len();
+                }
+                cmp_summary.mismatch[dst_obj_type][CompareResult::SrcMissing] += 1;
+                log.log_mismatch(
+                    CompareResult::SrcMissing,
+                    None,
+                    &src.join(entry_name),
+                    Some(dst_obj_type),
+                    &dst_path,
+                )
+                .await?;
             }
-            cmp_summary.mismatch[dst_obj_type][CompareResult::SrcMissing] += 1;
-            log.log_mismatch(
-                CompareResult::SrcMissing,
-                None,
-                &src.join(entry_name),
-                Some(dst_obj_type),
-                &dst_path,
-            )
-            .await?;
         }
+        // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
+        // one thing we CAN do however is to drop it as soon as we're done with it
+        drop(dst_entries);
     }
-    // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
-    // one thing we CAN do however is to drop it as soon as we're done with it
-    drop(dst_entries);
     children.finish(cmp_summary).await
 }
 
@@ -902,7 +910,7 @@ mod cmp_tests {
         release
             .send(())
             .expect("second child must still be waiting");
-        let error = children.finish(summary).await.err().expect("child errors");
+        let error = children.finish(summary).await.expect_err("child errors");
         let message = error.to_string();
         assert!(message.contains("first child failed"), "{message}");
         assert!(message.contains("second child failed"), "{message}");
@@ -1019,6 +1027,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1099,6 +1108,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1130,6 +1140,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1171,6 +1182,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1221,6 +1233,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1268,6 +1281,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1306,6 +1320,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1342,6 +1357,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1389,6 +1405,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings {
                     size: true,
@@ -1439,6 +1456,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1482,6 +1500,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1531,6 +1550,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1584,6 +1604,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1642,6 +1663,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1696,6 +1718,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1748,6 +1771,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: true,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1789,6 +1813,7 @@ mod cmp_tests {
             fail_early: false,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             compare: enum_map! {
                 ObjType::File => filecmp::MetadataCmpSettings::default(),
                 ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1816,6 +1841,395 @@ mod cmp_tests {
             0,
             "should not report individual files as DstMissing"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn is_subset_ignores_dst_only_entries_and_counts_only_compared_dst_bytes() -> Result<()> {
+        let tmp_dir = setup_test_dirs(true).await?;
+        // add extra files and an extra nested subtree in dst (also updates dst dir mtimes)
+        tokio::fs::write(tmp_dir.join("bar").join("extra_root.txt"), "extra root").await?;
+        tokio::fs::write(
+            tmp_dir.join("bar").join("bar").join("extra_child.txt"),
+            "extra child",
+        )
+        .await?;
+        let extra_dir = tmp_dir.join("bar").join("extra_dir");
+        tokio::fs::create_dir(&extra_dir).await?;
+        tokio::fs::write(extra_dir.join("nested.txt"), "nested extra data").await?;
+        let log_path = tmp_dir.join("subset.log");
+        let log =
+            LogWriter::new(Some(log_path.as_path()), false, crate::OutputFormat::Json).await?;
+        let compare_settings = Settings {
+            is_subset: true,
+            compare: enum_map! {
+                ObjType::File => filecmp::MetadataCmpSettings {
+                    size: true,
+                    mtime: true,
+                    ..Default::default()
+                },
+                ObjType::Dir => filecmp::MetadataCmpSettings::default(),
+                ObjType::Symlink => filecmp::MetadataCmpSettings {
+                    mtime: true,
+                    ..Default::default()
+                },
+                ObjType::Other => filecmp::MetadataCmpSettings::default(),
+            },
+            ..Default::default()
+        };
+        let summary = cmp(
+            &PROGRESS,
+            &tmp_dir.join("foo"),
+            &tmp_dir.join("bar"),
+            &log,
+            &compare_settings,
+        )
+        .await?;
+        log.finish().await?;
+        assert!(!summary.has_differences(), "expected no subset differences");
+        // src has 5 regular files (0.txt, bar/1.txt, bar/2.txt, bar/3.txt, baz/4.txt), 1 byte each
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Same], 5);
+        assert_eq!(summary.mismatch[ObjType::Dir][CompareResult::Same], 3);
+        assert_eq!(summary.mismatch[ObjType::Symlink][CompareResult::Same], 2);
+        for (_, counts) in &summary.mismatch {
+            assert_eq!(counts[CompareResult::SrcMissing], 0);
+            assert_eq!(counts[CompareResult::DstMissing], 0);
+            assert_eq!(counts[CompareResult::Different], 0);
+        }
+        assert_eq!(summary.src_bytes, 5);
+        // extra dst files must not be included in dst_bytes
+        assert_eq!(summary.dst_bytes, 5);
+        assert!(
+            tokio::fs::read_to_string(&log_path).await?.is_empty(),
+            "expected no logged mismatches"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn is_subset_reports_dst_missing_different_and_type_mismatch() -> Result<()> {
+        let tmp_dir = setup_test_dirs(true).await?;
+        // 1. remove one file from dst -> DstMissing
+        tokio::fs::remove_file(tmp_dir.join("bar").join("bar").join("2.txt")).await?;
+        // 2. modify one file in dst -> Different
+        truncate_file(
+            tmp_dir
+                .join("bar")
+                .join("0.txt")
+                .to_str()
+                .expect("utf-8 path"),
+        )
+        .await?;
+        // 3. replace baz/ directory in dst with a regular file -> Dir Different (type mismatch)
+        tokio::fs::remove_dir_all(tmp_dir.join("bar").join("baz")).await?;
+        tokio::fs::write(tmp_dir.join("bar").join("baz"), "not a dir").await?;
+        // 4. add extra files in dst -> ignored in subset mode
+        tokio::fs::write(tmp_dir.join("bar").join("extra.txt"), "extra").await?;
+        tokio::fs::write(tmp_dir.join("bar").join("bar").join("extra2.txt"), "extra2").await?;
+        let log_path = tmp_dir.join("subset_diff.log");
+        let log =
+            LogWriter::new(Some(log_path.as_path()), false, crate::OutputFormat::Json).await?;
+        let compare_settings = Settings {
+            is_subset: true,
+            compare: enum_map! {
+                ObjType::File => filecmp::MetadataCmpSettings {
+                    size: true,
+                    mtime: true,
+                    ..Default::default()
+                },
+                ObjType::Dir => filecmp::MetadataCmpSettings::default(),
+                ObjType::Symlink => filecmp::MetadataCmpSettings {
+                    mtime: true,
+                    ..Default::default()
+                },
+                ObjType::Other => filecmp::MetadataCmpSettings::default(),
+            },
+            ..Default::default()
+        };
+        let summary = cmp(
+            &PROGRESS,
+            &tmp_dir.join("foo"),
+            &tmp_dir.join("bar"),
+            &log,
+            &compare_settings,
+        )
+        .await?;
+        log.finish().await?;
+        assert!(summary.has_differences());
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Same], 2); // bar/1.txt, bar/3.txt
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Different], 1); // 0.txt
+        assert_eq!(
+            summary.mismatch[ObjType::File][CompareResult::DstMissing],
+            1
+        ); // bar/2.txt
+        assert_eq!(summary.mismatch[ObjType::Dir][CompareResult::Same], 2); // root, bar/
+        assert_eq!(summary.mismatch[ObjType::Dir][CompareResult::Different], 1); // baz/ replaced by file
+        for (_, counts) in &summary.mismatch {
+            assert_eq!(counts[CompareResult::SrcMissing], 0);
+        }
+        let log_content = tokio::fs::read_to_string(&log_path).await?;
+        assert!(log_content.contains("\"result\":\"dst_missing\""));
+        assert!(log_content.contains("\"result\":\"different\""));
+        assert!(!log_content.contains("\"result\":\"src_missing\""));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn is_subset_expand_missing_expands_dst_missing_only() -> Result<()> {
+        let tmp_dir = setup_test_dirs(true).await?;
+        // remove bar/bar from dst -> DstMissing subtree (1 dir + 3 files)
+        tokio::fs::remove_dir_all(tmp_dir.join("bar").join("bar")).await?;
+        // add an extra subtree only in dst -> must be ignored even with expand_missing
+        let extra = tmp_dir.join("bar").join("dst_only_dir");
+        tokio::fs::create_dir(&extra).await?;
+        tokio::fs::write(extra.join("a.txt"), "a").await?;
+        tokio::fs::write(extra.join("b.txt"), "b").await?;
+        let compare_settings = Settings {
+            expand_missing: true,
+            is_subset: true,
+            ..Default::default()
+        };
+        let summary = cmp(
+            &PROGRESS,
+            &tmp_dir.join("foo"),
+            &tmp_dir.join("bar"),
+            &LogWriter::silent().await?,
+            &compare_settings,
+        )
+        .await?;
+        assert_eq!(summary.mismatch[ObjType::Dir][CompareResult::DstMissing], 1);
+        assert_eq!(
+            summary.mismatch[ObjType::File][CompareResult::DstMissing],
+            3
+        );
+        for (_, counts) in &summary.mismatch {
+            assert_eq!(counts[CompareResult::SrcMissing], 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn is_subset_does_not_read_dst_directories() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode {
+            path: std::path::PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+        let tmp_dir = setup_test_dirs(true).await?;
+        let dst_sub = tmp_dir.join("bar").join("bar");
+        tokio::fs::write(dst_sub.join("extra.txt"), "extra").await?;
+        // make dst/bar execute-only (0o111): lstat of known children succeeds, read_dir fails EACCES
+        tokio::fs::set_permissions(&dst_sub, std::fs::Permissions::from_mode(0o111)).await?;
+        let _restore = RestoreMode {
+            path: dst_sub.clone(),
+            mode: 0o755,
+        };
+        let subset_settings = Settings {
+            is_subset: true,
+            compare: enum_map! {
+                ObjType::File => filecmp::MetadataCmpSettings {
+                    size: true,
+                    mtime: true,
+                    ..Default::default()
+                },
+                ObjType::Dir => filecmp::MetadataCmpSettings::default(),
+                ObjType::Symlink => filecmp::MetadataCmpSettings {
+                    mtime: true,
+                    ..Default::default()
+                },
+                ObjType::Other => filecmp::MetadataCmpSettings::default(),
+            },
+            ..Default::default()
+        };
+        let summary = cmp(
+            &PROGRESS,
+            &tmp_dir.join("foo"),
+            &tmp_dir.join("bar"),
+            &LogWriter::silent().await?,
+            &subset_settings,
+        )
+        .await?;
+        assert!(!summary.has_differences());
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Same], 5);
+        // root bypasses 0o111 read restrictions, so only assert two-way EACCES when non-root
+        if !nix::unistd::geteuid().is_root() {
+            let full_settings = Settings {
+                is_subset: false,
+                ..subset_settings
+            };
+            let err = cmp(
+                &PROGRESS,
+                &tmp_dir.join("foo"),
+                &tmp_dir.join("bar"),
+                &LogWriter::silent().await?,
+                &full_settings,
+            )
+            .await
+            .expect_err("two-way cmp must fail reading an execute-only dst directory");
+            assert_eq!(
+                err.chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::PermissionDenied),
+                "unexpected error: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn is_subset_with_filter_skips_only_source_entries() -> Result<()> {
+        let tmp_dir = setup_test_dirs(true).await?;
+        // add an extra excluded file only in dst; subset mode should never see or count it
+        tokio::fs::write(tmp_dir.join("bar").join("dst_only.log"), "ignored").await?;
+        let mut filter = crate::filter::FilterSettings::new();
+        filter.add_exclude("bar/")?;
+        filter.add_exclude("*.log")?;
+        let compare_settings = Settings {
+            is_subset: true,
+            compare: enum_map! {
+                ObjType::File => filecmp::MetadataCmpSettings {
+                    size: true,
+                    ..Default::default()
+                },
+                ObjType::Dir => filecmp::MetadataCmpSettings::default(),
+                ObjType::Symlink => filecmp::MetadataCmpSettings::default(),
+                ObjType::Other => filecmp::MetadataCmpSettings::default(),
+            },
+            filter: Some(filter),
+            ..Default::default()
+        };
+        let summary = cmp(
+            &PROGRESS,
+            &tmp_dir.join("foo"),
+            &tmp_dir.join("bar"),
+            &LogWriter::silent().await?,
+            &compare_settings,
+        )
+        .await?;
+        assert!(!summary.has_differences());
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Same], 2);
+        // only src's bar/ is skipped (1 dir, not 2), and dst_only.log is never visited
+        assert_eq!(summary.skipped[ObjType::Dir], 1);
+        assert_eq!(summary.skipped[ObjType::File], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn is_subset_handles_root_shapes() -> Result<()> {
+        let tmp_dir = testutils::create_temp_dir().await?;
+        let subset_settings = Settings {
+            is_subset: true,
+            compare: enum_map! {
+                ObjType::File => filecmp::MetadataCmpSettings {
+                    size: true,
+                    ..Default::default()
+                },
+                ObjType::Dir => filecmp::MetadataCmpSettings::default(),
+                ObjType::Symlink => filecmp::MetadataCmpSettings::default(),
+                ObjType::Other => filecmp::MetadataCmpSettings::default(),
+            },
+            ..Default::default()
+        };
+        // 1. empty src dir is a subset of a non-empty dst dir
+        let empty_src = tmp_dir.join("empty_src");
+        let full_dst = tmp_dir.join("full_dst");
+        tokio::fs::create_dir(&empty_src).await?;
+        tokio::fs::create_dir(&full_dst).await?;
+        tokio::fs::write(full_dst.join("extra.txt"), "extra").await?;
+        let summary = cmp(
+            &PROGRESS,
+            &empty_src,
+            &full_dst,
+            &LogWriter::silent().await?,
+            &subset_settings,
+        )
+        .await?;
+        assert!(!summary.has_differences());
+        assert_eq!(summary.mismatch[ObjType::Dir][CompareResult::Same], 1);
+        assert_eq!(
+            summary.mismatch[ObjType::File][CompareResult::SrcMissing],
+            0
+        );
+        // 2. root file vs root file
+        let src_file = tmp_dir.join("src.txt");
+        let dst_file = tmp_dir.join("dst.txt");
+        tokio::fs::write(&src_file, "abc").await?;
+        tokio::fs::write(&dst_file, "abc").await?;
+        let summary = cmp(
+            &PROGRESS,
+            &src_file,
+            &dst_file,
+            &LogWriter::silent().await?,
+            &subset_settings,
+        )
+        .await?;
+        assert!(!summary.has_differences());
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Same], 1);
+        assert_eq!(summary.src_bytes, 3);
+        assert_eq!(summary.dst_bytes, 3);
+        // 3. root dst missing (without and with expand_missing)
+        let missing_src = tmp_dir.join("missing_src");
+        tokio::fs::create_dir(&missing_src).await?;
+        tokio::fs::write(missing_src.join("child.txt"), "hi").await?;
+        let missing_dst = tmp_dir.join("does_not_exist");
+        let summary = cmp(
+            &PROGRESS,
+            &missing_src,
+            &missing_dst,
+            &LogWriter::silent().await?,
+            &subset_settings,
+        )
+        .await?;
+        assert_eq!(summary.mismatch[ObjType::Dir][CompareResult::DstMissing], 1);
+        assert_eq!(
+            summary.mismatch[ObjType::File][CompareResult::DstMissing],
+            0
+        );
+        let expanded_summary = cmp(
+            &PROGRESS,
+            &missing_src,
+            &missing_dst,
+            &LogWriter::silent().await?,
+            &Settings {
+                expand_missing: true,
+                ..subset_settings.clone()
+            },
+        )
+        .await?;
+        assert_eq!(
+            expanded_summary.mismatch[ObjType::Dir][CompareResult::DstMissing],
+            1
+        );
+        assert_eq!(
+            expanded_summary.mismatch[ObjType::File][CompareResult::DstMissing],
+            1
+        );
+        // 4. root type mismatch (file vs dir)
+        let summary = cmp(
+            &PROGRESS,
+            &src_file,
+            &full_dst,
+            &LogWriter::silent().await?,
+            &subset_settings,
+        )
+        .await?;
+        assert!(summary.has_differences());
+        assert_eq!(summary.mismatch[ObjType::File][CompareResult::Different], 1);
         Ok(())
     }
 
@@ -1901,6 +2315,7 @@ mod cmp_tests {
                 fail_early: false,
                 exit_early: false,
                 expand_missing: false,
+                is_subset: false,
                 compare: enum_map::enum_map! {
                     ObjType::File => filecmp::MetadataCmpSettings { size: true, ..Default::default() },
                     ObjType::Dir => filecmp::MetadataCmpSettings::default(),
@@ -1957,6 +2372,7 @@ mod cmp_tests {
                 fail_early: false,
                 exit_early: false,
                 expand_missing: true,
+                is_subset: false,
                 compare: enum_map::enum_map! {
                     ObjType::File => filecmp::MetadataCmpSettings::default(),
                     ObjType::Dir => filecmp::MetadataCmpSettings::default(),

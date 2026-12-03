@@ -289,6 +289,7 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
             fail_early: true,
             exit_early: false,
             expand_missing: false,
+            is_subset: false,
             filter: None,
         };
         let summary = common::cmp::cmp(&PROGRESS, src, dst, &log, &settings)
