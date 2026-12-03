@@ -1226,17 +1226,18 @@ checks, not the priority for representative performance coverage.
 
 Keep three distinct budgets as coverage grows:
 
-| Lane                     | Purpose                                                                       | Next decision                                                                                                                                            |
-| ------------------------ | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| PR correctness/mechanism | Harness unit tests with cheap fixtures; fail broken copies/evidence           | Keep behavioral checks in `benchmark-test`; choose a new smoke budget before enabling any remote measurement lane                                        |
-| Paired numeric samples   | Candidate/base on the same workload with balanced order and verified outcomes | Choose a bounded subset of massive fresh, update and wide-directory/RTT workloads, a baseline pin policy and repeat budget before expanding the schedule |
-| Targeted diagnostics     | Explain a confirmed change with bounded evidence                              | Define one workload/role selection, timeout, byte/event cap, 90-day raw retention and durable numeric/provenance summary before automatic dispatch       |
+| Lane                     | Purpose                                                                       | Next decision                                                                                                                                                            |
+| ------------------------ | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| PR correctness/mechanism | Harness unit tests with cheap fixtures; fail broken copies/evidence           | Keep behavioral checks in `benchmark-test`; choose a new smoke budget before enabling any remote measurement lane                                                        |
+| Paired numeric samples   | Candidate/base on the same workload with balanced order and verified outcomes | Choose a bounded subset of massive fresh, update and wide-directory/RTT workloads, a baseline pin policy and repeat budget before expanding the schedule                 |
+| Targeted diagnostics     | Explain a confirmed change with bounded evidence                              | Traces are recorded per cell, bounded and kept 90 days; define a durable numeric/provenance summary and a comparison of two traces before anything reads them unattended |
 
-Dial9 belongs in the diagnostic lane once there is an automated consumer and a demonstrated question
-that existing `wait_rate`/admission/worker/execute scopes cannot answer. Its released API, root
-`block_on`, blocking-pool visibility and elapsed-scope correlation need a deliberate integration and
-overhead test. A runtime recorder alone would not provide this workflow. Detailed scopes and poll
-traces should not contaminate the paired numeric samples.
+Dial9 is in the diagnostic lane. A matrix run records each complete cell once more with it, as a run
+of its own after the measured ones ([Traced runs](#traced-runs)), so that no trace contaminates a
+numeric sample; the AWS suite `matrix-weekly-3` does so for every cell, bounded per process and per
+run, and keeps the traces for 90 days. A recorder alone is not a workflow: a durable summary of a
+trace, a comparison of two, and what recording costs a command on the benchmark worker are still to
+be worked out. Detailed scopes and poll traces stay out of the paired numeric samples.
 
 Use retained Depot measurements only as historical context. Calibrate future benchmark
 infrastructure with repeated same-commit pairs before comparing performance. A dedicated pair of

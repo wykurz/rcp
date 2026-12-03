@@ -44,6 +44,13 @@ NFS_PORT = 2049
 # tree that rlink makes of it
 MEMORY_BYTES = 64 * 1024 ** 3
 MEMORY_INODES = 24_000_000
+# where the traced runs of a suite that records traces leave them, and the room there: what a run
+# may leave before it records no more, what the last command may add to that, and some to spare
+TRACES = "traces"
+TRACE_BYTES = 5 * 1024 ** 3
+# who may open perf events, where the kernel says it, and the level a run that records needs
+PERF_PARANOID = Path("/proc/sys/kernel/perf_event_paranoid")
+PERF_PARANOID_LEVEL = 1
 # the two daemons a server for NFS 4 alone needs, as transient units. The client tracker has to
 # run before the server starts, or the first create waits out the server's grace period; mountd
 # answers the kernel's questions about exports and opens no socket of its own with the two old
@@ -159,6 +166,30 @@ def prepare_nfs(data, state, budget, execute, *, kernel=Kernel(), inventory=_mou
                 delay_microseconds=NFS_DELAY_MICROSECONDS, round_trip_seconds=seconds,
                 exports={side: str(path) for side, path in exports.items()},
                 mounts={side: str(path) for side, path in mounts.items()})
+
+
+def prepare_traces(data, budget, uid, gid, execute):
+    """Make room in memory for the traces of a run and let the benchmark account record them.
+
+    The traces are kept off the arrays, so that writing them costs a traced command no
+    input or output there. dial9 samples the stacks of a process through perf events. An account
+    without privileges may open those for its own processes from `kernel.perf_event_paranoid`
+    2 down, and the events that record a thread leaving the CPU from 1 down; the image has the
+    distribution's 4. The setting says who may observe, and costs a command that records nothing
+    nothing. A kernel that already allows more is left as it is.
+    """
+    mount = data / TRACES
+    require(not os.path.lexists(mount), "trace root already exists")
+    mount.mkdir()
+    execute(["mount", "-t", "tmpfs", "-o", f"size={TRACE_BYTES // 1024 ** 3}g,nosuid,nodev,noexec,mode=0755",
+             "tmpfs", str(mount)], budget)
+    os.chown(mount, uid, gid)
+    before = now = int(PERF_PARANOID.read_text())
+    if before > PERF_PARANOID_LEVEL:
+        execute(["sysctl", "--quiet", "--write", f"kernel.perf_event_paranoid={PERF_PARANOID_LEVEL}"], budget)
+        now = PERF_PARANOID_LEVEL
+    return dict(layout="tmpfs-traces-v1", size_bytes=TRACE_BYTES, mount=str(mount),
+                perf_event_paranoid=dict(before=before, now=now))
 
 
 def prepare_memory(data, budget, uid, gid, execute):

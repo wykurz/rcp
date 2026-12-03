@@ -2,13 +2,14 @@
 
 The full instance ARN remains in the object prefix so an IAM resource can use
 ${ec2:SourceInstanceArn} directly. Paths alone do not enforce access isolation;
-the production worker role must grant only that instance-origin prefix.
+the production worker role must grant only that instance-origin prefix and, for
+the traces of its run, the one key under the same instance ARN that `traces` names.
 """
 
 from dataclasses import dataclass
 import re
 
-from .common import KNOWN_BINARIES, REQUEST_KEY, RESULTS_KEY, STATUS_KEY, WINDOW_KEY, require
+from .common import KNOWN_BINARIES, REQUEST_KEY, RESULTS_KEY, STATUS_KEY, TRACES_KEY, WINDOW_KEY, require
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,12 @@ class MailboxPaths:
     @property
     def status(self):
         return self.prefix + STATUS_KEY
+
+    @property
+    def traces(self):
+        """Where the traces of the instance's run are kept: beside its mailbox, which is cleared in days."""
+        require(self.scoped, "traces need the mailbox of one instance")
+        return f"production/traces/arn:aws:ec2:{self.region}:{self.account}:instance/{self.instance_id}/{TRACES_KEY}"
 
     def binary(self, name):
         require(isinstance(name, str) and name in KNOWN_BINARIES, "unexpected mailbox binary")

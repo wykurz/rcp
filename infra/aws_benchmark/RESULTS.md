@@ -337,6 +337,12 @@ cells on:
 
 A run may have six file sets where earlier documents had at most four.
 
+A run of a suite that records traces (`matrix-weekly-3`, `matrix-commission-trace`) publishes the
+same record, and its companion is `rcp-public-resource-diagnostics-v7`: version 5 in which the
+phases of the run may be of one more kind. A `trace` phase is the window of a traced run, one more
+copy or tool run of a complete cell with rcp's dial9 recorder on, which is no trial of any cell.
+Nothing else of a trace is published: no figure of it, and not where it is kept.
+
 On the pages, a matrix run continues the trend of its file set: the change of method appears as a
 marked setup change (`Copy check`), not as a new line. The run page lists every cell with its result
 and, for anything not measured, what happened. A run that measured only some of its cells is shown
@@ -419,15 +425,16 @@ A run page says where the run's time went. Under *Where the time went* it gives 
 worker's harness recorded, split between the commands the run times and what it does around them,
 and a row for each kind of work with its time and its share of the run: each kind of copy, each
 tool, generating the file sets, emptying the page cache, removing the copies, removing the trees
-that `rlink` made, and removing each file set. The bars beside the shares are in proportion, the
-longest as long as its column. A run that times `rrm` has no row for removing its copies and says
-why: each copy is removed by a run of `rrm` that the run times. A matrix run also has a row for each
-file set. The list of runs on the AWS benchmarks page gives each run's total under *Took*. The times
-are those of the sampled phases in the resource diagnostics: a phase lasts from the moment the
-harness marks it to its next mark, so the phases cover the harness from its start to its end.
-Starting the machine and preparing its storage come before the harness and are not counted. A run
-that marked no phase has no such section, and one with a step that recorded none says that it took
-longer than its total. No record or diagnostics format changes.
+that `rlink` made, removing each file set, and, in a run that records traces, the runs recorded with
+dial9. The bars beside the shares are in proportion, the longest as long as its column. A run that
+times `rrm` has no row for removing its copies and says why: each copy is removed by a run of `rrm`
+that the run times. A matrix run also has a row for each file set. The list of runs on the AWS
+benchmarks page gives each run's total under *Took*. The times are those of the sampled phases in
+the resource diagnostics: a phase lasts from the moment the harness marks it to its next mark, so
+the phases cover the harness from its start to its end. Starting the machine and preparing its
+storage come before the harness and are not counted. A run that marked no phase has no such section,
+and one with a step that recorded none says that it took longer than its total. No record or
+diagnostics format changes.
 
 A table of figures keeps its identifiers whole: the name of a file set, a scenario or a commit is
 never broken to make a table fit, and the name of a suite breaks only between its parts. A table

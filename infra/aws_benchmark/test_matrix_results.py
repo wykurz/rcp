@@ -47,7 +47,18 @@ def matrix_record(suite, outcomes=None, **context_changes):
         context["storages"] = elsewhere
     if "reference_limit" in contract:
         context["reference_limit"] = contract["reference_limit"]
+    if "trace" in contract:
+        # what the runner says of a run that records traces: the suite's choices, and that its tools can record
+        context["trace"] = dict(
+            scopes=list(contract["trace"]["scopes"]), max_size_bytes=contract["trace"]["max_size"],
+            budget_bytes=contract["trace"]["budget"], limit=contract["trace"]["limit"],
+            grace_seconds=contract["trace"]["grace"],
+            tools=dict.fromkeys(("rcp", *(tool for tool in matrix.TOOL_RUNS if any(
+                matrix.TOOLS.get(scenario, {}).get("tool") == tool for _, scenario in contract["cells"]))), "enabled"))
     context.update(context_changes)
+    if context.get("trace") is None:
+        # a run that was given no place for traces records none and says nothing of them
+        context.pop("trace", None)
     # storage the run did not have: its cells were never started
     missing = {kind for kind, item in context.get("storages", {}).items() if "unavailable" in item}
     cells, file_sets, trial = [], [], 0
@@ -86,6 +97,15 @@ def matrix_record(suite, outcomes=None, **context_changes):
             cell_id=matrix.cell_id(cases[case_id], scenario, ran, context), outcome=outcome, copies=copies,
             summary=dict(unit="seconds", median=statistics.median(samples), minimum=min(samples),
                          maximum=max(samples), samples=samples) if outcome["status"] == "complete" else None))
+        if "trace" in context and reference is None:
+            # one more copy or run of a complete cell, with the recorder on, that is no measurement
+            cells[-1]["trace"] = dict(
+                status="ok", message=None, elapsed_seconds=700.0 + index, exit_codes=[0], timed_out=False, logs=[],
+                command=[ran["tool"], *ran["args"], "--dial9-trace=/mnt/rcp-benchmark/traces/d9",
+                         matrix.SUMMARY_FORMAT, "source", "destination"],
+                directories=[dict(name=f"d9-{ran['tool']}-host-{index}-2026-12-03T00-00-00Z", files=2, bytes=1000 + index)],
+                bytes=1000 + index) if outcome["status"] == "complete" else dict(
+                    status="not_run", message="the cell did not complete")
         if reference is not None:
             beside = next(cell for cell in cells if (cell["case_id"], cell["scenario"]) == (case_id, reference["beside"]))
             if beside["outcome"]["status"] == "complete" and copies:

@@ -130,6 +130,12 @@ Resources:
           ExpirationInDays: 90
           NoncurrentVersionExpiration: {NoncurrentDays: 1}
           AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+        - Id: BoundProductionTraces
+          Status: Enabled
+          Prefix: production/traces/
+          ExpirationInDays: 90
+          NoncurrentVersionExpiration: {NoncurrentDays: 1}
+          AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
         - Id: RemoveExpiredProductionDeleteMarkers
           Status: Enabled
           Prefix: production/
@@ -196,6 +202,8 @@ Resources:
             Resource:
             - {'Fn::Sub': 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/production/instances/${!ec2:SourceInstanceArn}/output/status.json'}
             - {'Fn::Sub': 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/production/instances/${!ec2:SourceInstanceArn}/output/results.zip'}
+            # the traces of a suite that records them: kept as long as a run's files, where the mailbox is cleared in days
+            - {'Fn::Sub': 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/production/traces/${!ec2:SourceInstanceArn}/traces.zip'}
             Condition:
               'Null': {'ec2:SourceInstanceArn': 'false'}
               ArnLike:

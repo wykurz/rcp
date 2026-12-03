@@ -27,7 +27,7 @@ from benchmarks.run import load_manifest
 from benchmarks import cache
 from benchmarks.verification import METADATA_POLICY
 
-from .common import (BINARIES, MAX_BINARY, MAX_RESULT, RESERVE, SUITES, Budget, admission_contract, clients,
+from .common import (BINARIES, MAX_BINARY, MAX_RESULT, MAX_TRACES, RESERVE, SUITES, Budget, admission_contract, clients,
                      DIRECT_PROTOCOL, FULL_FILE_SET_SUITE, durable_worker_reserve, durable_plan_contract,
                      archive_name_supported, completed_status, digest, error_code, get_bytes, get_json,
                      measurement_contract, verification_contract, put_json, require, retry_io, retryable_io, timestamp,
@@ -45,6 +45,12 @@ DATA = Path("/mnt/rcp-benchmark")
 UNIT = "rcp-measure"
 DURABLE_STATE = Path("/var/lib/rcp-benchmark")
 ASSIGNMENT_WAIT_SECONDS = 120
+# the traces of a run are read and sent only while this is left of its time: what the results and
+# the status had before there were traces to send first. A run that its allocation cut still has
+# two or three minutes for them
+TRACE_RESERVE = RESERVE
+# files and directories read below the trace root: a run leaves some hundreds of trace segments
+MAX_TRACE_ENTRIES = 4000
 # the instance role's credentials last about six hours, and the SDK renews them from the instance
 # metadata service when a request next needs them: for a longer run, at the upload of its results.
 # The SDK asks that service once unless told otherwise, and one failed read there would cost the
@@ -176,14 +182,18 @@ ENVIRONMENT = ("--setenv=PATH=/opt/rcp-benchmark/bin:/usr/bin:/bin", "--setenv=P
                "--setenv=LC_ALL=C", "--setenv=LANG=C")
 
 
-def sandbox(seconds, file_limit, *, loopback=False):
+def sandbox(seconds, file_limit, *, loopback=False, tracing=False):
     """Properties of the unprivileged measurement unit.
 
     The unit has a network of its own with nothing but a loopback device. A suite with remote
     cells may open IPv4 sockets on it, for a private sshd and for rcp's daemons; no other suite
-    may open any network socket.
+    may open any network socket. A run that records traces may lock the memory its recorder
+    maps: perf events have a buffer of two megabytes for each processor and each thread, far
+    more than a unit may lock unless it is told, and a recorder that is refused one records
+    less without saying so.
     """
     return {
+        **({"LimitMEMLOCK": "infinity"} if tracing else {}),
         "User": "rcp-benchmark", "Group": "rcp-benchmark", "Type": "exec",
         "RuntimeMaxSec": str(max(1, int(seconds))), "TimeoutStopSec": "10",
         "KillMode": "control-group", "SendSIGKILL": "yes", "NoNewPrivileges": "yes",
@@ -234,12 +244,17 @@ def unavailable(state):
     return "the worker could not prepare this storage: " + what
 
 
-def command(window, seconds, other=None):
-    """The measurement unit's command line. `other` is what `prepare_other_storage` returned."""
+def command(window, seconds, other=None, *, traces=False):
+    """The measurement unit's command line.
+
+    `other` is what `prepare_other_storage` returned, and `traces` whether the place for the
+    traces of a suite that records them was prepared: without it such a suite measures all the same.
+    """
     matrix = window["suite"] in MATRIX_SUITES
     contract = matrix_contract(window["suite"]) if matrix else measurement_contract(window["suite"])
     large = matrix or window["suite"] in LARGE_SUITES
     loopback = matrix and any(scenario == "remote" for _, scenario in contract["cells"])
+    tracing = bool(matrix and traces and "trace" in contract)
     file_limit, timeout = "536870912", str(max(1, int(seconds)))
     source_storage, destination_storage = "c5d-local-ext4-source", "c5d-local-ext4-destination"
     if large:
@@ -247,7 +262,7 @@ def command(window, seconds, other=None):
         source_storage, destination_storage = "c5d-raid0-ext4-source-v1", "c5d-raid0-ext4-destination-v1"
     argv = ["systemd-run", "--unit=" + UNIT, "--wait", "--quiet"]
     argv += ["--property=" + key + "=" + value
-             for key, value in sandbox(seconds, file_limit, loopback=loopback).items()]
+             for key, value in sandbox(seconds, file_limit, loopback=loopback, tracing=tracing).items()]
     argv += [*ENVIRONMENT,
              "--setenv=" + cache.WORKER_DEADLINE_ENV + "=" + str(time.monotonic_ns() + int(seconds * 1_000_000_000)),
              "--setenv=GITHUB_REPOSITORY=wykurz/rcp"]
@@ -269,6 +284,12 @@ def command(window, seconds, other=None):
         if "reference_limit" in contract:
             # the limit is the suite's, not the runner's default of the day
             argv += [*REFERENCE_TOOLS, "--reference-limit", str(contract["reference_limit"])]
+        if tracing:
+            # what a traced run records and may leave is the suite's to say, as the limit above is
+            recorded = contract["trace"]
+            argv += ["--trace-root", str(DATA / other_storage.TRACES), "--trace-scope", ",".join(recorded["scopes"]),
+                     "--trace-max-size", str(recorded["max_size"]), "--trace-budget", str(recorded["budget"]),
+                     "--trace-limit", str(recorded["limit"]), "--trace-grace", str(recorded["grace"])]
         # the storage beside the arrays that this suite measures on: where the supervisor put it,
         # or why there is none. Either way the cells there keep the names that identify them
         for kind in dict.fromkeys(matrix_storage(scenario) for _, scenario in contract["cells"]):
@@ -408,6 +429,138 @@ def collect(output, metadata, budget):
     return data
 
 
+class Bounded(io.BytesIO):
+    """The bytes of an upload, which can be read only while a share of the worker's time is left.
+
+    A request has no limit on how long it lasts while bytes keep moving, so a path to S3 that
+    trickles would take the time of whatever is sent after it. Reading into that share ends
+    the request with a TimeoutError instead.
+    """
+
+    def __init__(self, data, budget, reserve):
+        super().__init__(data)
+        self._budget, self._reserve = budget, reserve
+
+    def read(self, size=-1):
+        self._budget.left(self._reserve)
+        return super().read(size)
+
+    def read1(self, size=-1):
+        self._budget.left(self._reserve)
+        return super().read1(size)
+
+    def readinto(self, buffer):
+        self._budget.left(self._reserve)
+        return super().readinto(buffer)
+
+
+def collect_traces(root, budget):
+    """Archive what the traced runs left below the trace root; return the archive and what it holds.
+
+    The files are read as the results are: only after every process of the candidate is gone,
+    through held descriptors, and nothing is followed. A plain file with one name is taken, in
+    the order of the paths, until the archive would pass what one object holds; whatever is
+    left out is named. No more entries are read than a run could leave: a root with more is
+    read so far, and the listing says that it was cut. The segments are compressed already, so
+    they are stored as they are.
+    """
+    archive = io.BytesIO()
+    files = size = total = seen = omitted = 0
+    omissions, cut = [], False
+    # the end of an archive that has grown past four gigabytes
+    available = MAX_TRACES - 128
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def omit(name, bytes_):
+        nonlocal omitted
+        omitted += 1
+        if len(omissions) < 128:
+            omissions.append(dict(name=name.encode("utf-8", errors="backslashreplace").decode("utf-8")[:512], size=bytes_))
+
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as result:
+        def walk(fd, prefix):
+            nonlocal files, size, total, seen, cut
+            allowed = MAX_TRACE_ENTRIES - seen
+            with os.scandir(fd) as entries:
+                batch = list(itertools.islice(entries, allowed + 1))
+            if len(batch) > allowed:
+                # more than is read: which entries of the directory these are is the kernel's order
+                cut, batch = True, batch[:allowed]
+            seen += len(batch)
+            for entry in sorted(batch, key=lambda entry: entry.name):
+                budget.left(TRACE_RESERVE)
+                member = prefix + entry.name
+                observed = entry.stat(follow_symlinks=False)
+                if (not archive_name_supported(member)
+                        or not (stat.S_ISREG(observed.st_mode) or stat.S_ISDIR(observed.st_mode))):
+                    omit(member, observed.st_size)
+                    continue
+                try:
+                    child = os.open(entry.name, flags, dir_fd=fd)
+                except OSError as error:
+                    if error.errno not in (errno.ELOOP, errno.ENXIO):
+                        raise
+                    omit(member, observed.st_size)
+                    continue
+                try:
+                    info = os.fstat(child)
+                    if stat.S_ISDIR(info.st_mode):
+                        walk(child, member + "/")
+                        continue
+                    needed = info.st_size + 128 + 2 * len(member.encode("utf-8"))
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or total + needed > available:
+                        omit(member, info.st_size)
+                        continue
+                    with os.fdopen(os.dup(child), "rb") as stream, \
+                            result.open(zipfile.ZipInfo(member), "w", force_zip64=True) as stored:
+                        left = info.st_size
+                        while left:
+                            block = stream.read(min(left, 4 * 1024 * 1024))
+                            if not block:
+                                break
+                            stored.write(block)
+                            left -= len(block)
+                    files, size, total = files + 1, size + info.st_size - left, total + needed
+                finally:
+                    os.close(child)
+        try:
+            fd = os.open(root, flags | os.O_DIRECTORY)
+        except FileNotFoundError:
+            fd = None
+        if fd is not None:
+            try:
+                walk(fd, "")
+            finally:
+                os.close(fd)
+    listed = dict(files=files, file_bytes=size)
+    if omitted:
+        listed.update(omitted=omissions, omitted_count=omitted)
+    if cut:
+        listed["cut"] = True
+    data = archive.getvalue()
+    require(len(data) <= MAX_TRACES, "trace archive byte limit exceeded")
+    return data, listed
+
+
+def publish_traces(s3, bucket, root, budget, paths):
+    """Send the traces of a run as one object and say what was sent; a failure costs the traces alone.
+
+    They go before the results, whose metadata says what became of them, and only while the
+    time that the results and the status are given is still there: the upload itself is cut
+    when it reaches into that time.
+    """
+    try:
+        # a mailbox that is no instance's own has no place for traces: nothing is read for it
+        key = paths.traces
+        data, listed = collect_traces(root, budget)
+        if not listed["files"]:
+            return listed
+        put_report_object(s3, bucket, key, data, "application/zip", budget, paths, reserve=TRACE_RESERVE, bounded=True)
+        return dict(listed, key=key, bytes=len(data), sha256=digest(data))
+    except Exception as error:
+        return dict(error=error_detail(error))
+
+
 def stop_unit():
     # successful transient units can already have been unloaded by systemd
     subprocess.run(["systemctl", "stop", UNIT], timeout=30, check=False,
@@ -447,14 +600,18 @@ def error_detail(error):
     return result
 
 
-def put_report_object(s3, bucket, key, data, content_type, budget, paths, *, reserve=0):
-    """Preserve expected bytes after an ambiguous create; the collector proves delivery."""
+def put_report_object(s3, bucket, key, data, content_type, budget, paths, *, reserve=0, bounded=False):
+    """Preserve expected bytes after an ambiguous create; the collector proves delivery.
+
+    `bounded` also holds the sending of the bytes to the time outside `reserve`, for an object
+    large enough to take the time of what follows it.
+    """
     ambiguous = False
     checksum = {"ChecksumSHA256": base64.b64encode(bytes.fromhex(digest(data))).decode("ascii")} if paths.scoped else {}
     def put():
         nonlocal ambiguous
         try:
-            return s3.put_object(Bucket=bucket, Key=key, Body=data,
+            return s3.put_object(Bucket=bucket, Key=key, Body=Bounded(data, budget, reserve) if bounded else data,
                                  ContentType=content_type, **paths.write_conditions, **checksum)
         except Exception as error:
             if paths.scoped and ambiguous and error_code(error) in ("PreconditionFailed", "412"):
@@ -614,6 +771,8 @@ def run(s3, bucket, *, direct=False, production_account=None, region=None):
         metadata.update(guest_instance_id=identity, timing_basis=durable_plan_contract(window["plan"])["timing_basis"],
                         runtime_origin="attempt_started_at")
     stopped = True
+    # whether the place for the traces of a suite that records them was prepared
+    traced = False
     try:
         request = retry_io(lambda: get_json(s3, bucket, paths.request), budget, reserve=RESERVE)
         validate_request(request, window)
@@ -670,13 +829,21 @@ def run(s3, bucket, *, direct=False, production_account=None, region=None):
             other = prepare_other_storage(cells, budget, account.pw_uid, account.pw_gid)
             if other:
                 metadata["other_storage"] = other
+            if cells and "trace" in matrix_contract(window["suite"]):
+                # traces are an aid: a run that has no place for them measures all the same
+                try:
+                    metadata["trace_storage"] = other_storage.prepare_traces(
+                        DATA, budget, account.pw_uid, account.pw_gid, execute)
+                    traced = True
+                except Exception as error:
+                    metadata["trace_storage"] = {"error": error_detail(error)}
         else:
             admit_storage()
             metadata["disks"] = prepare_storage(budget, account.pw_uid, account.pw_gid)
         cache_server(budget, account.pw_uid, cache_history)
         try:
             stopped = False
-            argv = command(window, budget.left(RESERVE), other)
+            argv = command(window, budget.left(RESERVE), other, traces=traced)
             metadata["command_timeout_seconds"] = int(argv[argv.index("--timeout") + 1])
             completed = subprocess.run(argv, timeout=budget.left(RESERVE) + 15, check=False)
             status["success"] = completed.returncode == 0
@@ -696,6 +863,8 @@ def run(s3, bucket, *, direct=False, production_account=None, region=None):
     # Never read candidate-owned paths until all descendants are gone. Failed
     # teardown still reports the trusted outcome without touching those paths.
     metadata["cache_control"] = cache_history.snapshot()
+    if stopped and traced:
+        metadata["traces"] = publish_traces(s3, bucket, DATA / other_storage.TRACES, budget, paths)
     publish_report(s3, bucket, DATA / "output" if stopped else None, metadata, status, budget, paths=paths)
 
 

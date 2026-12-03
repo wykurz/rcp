@@ -97,14 +97,16 @@ class ReferenceSuiteTests(unittest.TestCase):
 
     def test_the_suites_are_appended_and_everything_before_them_is_what_it_was(self):
         self.assertEqual(common.MATRIX_REFERENCE_SUITES, (SUITE, COMMISSION))
-        self.assertEqual(common.DURABLE_SUITES[49:], (SUITE, COMMISSION))
+        # the suites that record traces follow (test_trace_suites.py)
+        self.assertEqual(common.DURABLE_SUITES[49:51], (SUITE, COMMISSION))
+        later = tuple(suite + "-plan-" for suite in (SUITE, COMMISSION, *common.MATRIX_TRACED_SUITES))
         earlier = {version: contract for version, contract in common._RECORDED_DURABLE_CONTRACTS.items()
-                   if not version.startswith((SUITE + "-plan-", COMMISSION + "-plan-"))}
-        self.assertEqual((len(earlier), len(common._RECORDED_DURABLE_CONTRACTS)), (52, 54))
+                   if not version.startswith(later)}
+        self.assertEqual((len(earlier), len(common._RECORDED_DURABLE_CONTRACTS)), (52, 56))
         self.assertEqual(digest(earlier), "5d8ed74262952849f0a68fcd8677a78a5b6b165628616c514afff11545ab31c5")
         suites = {suite: [common.MATRIX_SUITES[suite], common.durable_plan_for_suite(suite),
                           common.matrix_contract(suite)]
-                  for suite in common.MATRIX_SUITES if suite not in (SUITE, COMMISSION)}
+                  for suite in common.MATRIX_SUITES if suite not in (SUITE, COMMISSION, *common.MATRIX_TRACED_SUITES)}
         self.assertEqual(len(suites), 44)
         self.assertEqual(digest([list(common.DURABLE_SUITES[:49]), suites]),
                          "3535ce705f12f7b231b55d583d9a6464f66cde4c1cc72c4f5dded4e1ec5dedfb")

@@ -504,7 +504,8 @@ class ProductionStackTests(unittest.TestCase):
         self.assertEqual(markers[0]["Prefix"], "production/")
         self.assertNotIn("ExpirationInDays", markers[0])
         self.assertEqual({rule["Prefix"]: rule["ExpirationInDays"] for rule in rules},
-                         {"production/staging/": 7, "production/instances/": 7, "production/runs/": 90, "production/reports/": 90})
+                         {"production/staging/": 7, "production/instances/": 7, "production/runs/": 90, "production/reports/": 90,
+                          "production/traces/": 90})
         for rule in rules:
             self.assertEqual(rule["NoncurrentVersionExpiration"], {"NoncurrentDays": 1})
             self.assertEqual(rule["AbortIncompleteMultipartUpload"], {"DaysAfterInitiation": 1})

@@ -427,7 +427,11 @@ qualification and rollout.
   copies only. It runs as any suite with the tools and with cells on other storage does, in the
   eight-hour allocation. `matrix-weekly-1`, defined before it with sets twice as large (`…-400gb`,
   `tiny-1k-4096k`) and every tool after every copy, never ran and stays as it was recorded.
-  [The weekly suite](PRODUCTION.md#the-weekly-suite) says how both were sized.
+  [The weekly suite](PRODUCTION.md#the-weekly-suite) says how both were sized. `matrix-weekly-3` is
+  the second without its cells in memory, and each of its cells is run once more with rcp's dial9
+  recorder on; the worker keeps those traces in memory, under `traces` beside the arrays, and sends
+  them as one archive
+  ([The suites that record traces](PRODUCTION.md#the-suites-that-record-traces)).
 
 - **Remote cells.** A suite whose name has `remote` runs
   `rcp --force-remote --bind-ip=127.0.0.1 … 127.0.0.1:SOURCE 127.0.0.1:DESTINATION` for those cells.

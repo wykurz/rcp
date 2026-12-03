@@ -10,7 +10,7 @@ import re
 
 from benchmarks import nfs_rpc, work_progress
 from benchmarks.operations import expected_counts
-from .common import MATRIX_REFERENCE_LIMIT, digest, require
+from .common import MATRIX_REFERENCE_LIMIT, MATRIX_TRACED_SUITES, digest, require
 from .json_bytes import encoded
 
 SCHEMA = "rcp-public-resource-diagnostics-v1"
@@ -31,9 +31,14 @@ STORAGE_SCHEMA = "rcp-public-resource-diagnostics-v5"
 # tool reports any. `reference_tools` says which cp and which rsync the run had. The run always
 # says of its other storage what is known, as the version before does
 REFERENCE_SCHEMA = "rcp-public-resource-diagnostics-v6"
+# and for a run of a suite that also records traces (common.MATRIX_TRACED_SUITES): the document of
+# a run with cells on other storage, in which the run may have phases of one more kind. A `trace`
+# phase is the window of a traced run: one more copy or tool run of a complete cell with rcp's
+# dial9 recorder on, which is no trial of any cell. Nothing else of a trace is published
+TRACE_SCHEMA = "rcp-public-resource-diagnostics-v7"
 # the documents in which a trial carries `roles`, and those that describe the run's other storage
-ROLE_SCHEMAS = (REMOTE_SCHEMA, TOOLS_SCHEMA, STORAGE_SCHEMA, REFERENCE_SCHEMA)
-STORAGE_SCHEMAS = (STORAGE_SCHEMA, REFERENCE_SCHEMA)
+ROLE_SCHEMAS = (REMOTE_SCHEMA, TOOLS_SCHEMA, STORAGE_SCHEMA, REFERENCE_SCHEMA, TRACE_SCHEMA)
+STORAGE_SCHEMAS = (STORAGE_SCHEMA, REFERENCE_SCHEMA, TRACE_SCHEMA)
 MATRIX_VARIANT = "rcp-default"
 LOCAL = "local"
 REMOTE = "remote"
@@ -137,6 +142,8 @@ SIDE_FIELDS = {"filesystem", "mount_options", "layout", "member_count", "chunk_b
                "member_models", "member_bytes"}
 PHASES = frozenset({"setup", "generation", "initial_verification", "capacity", "preparation", "cache",
     "command", "timings", "destination", "summary", "metadata", "source", "cleanup", "unattributed"})
+# the phase that only a run of a suite that records traces has, and only outside its trials
+TRACE_PHASE = "trace"
 TELEMETRY_DESCRIPTOR = dict(policy="linux-bounded-system-sampling-v1", period_seconds=10,
     max_samples=4096, max_bytes=8 * 1024 * 1024, max_seconds=8 * 3600, max_phases=192,
     scope="host aggregate and current harness cgroup with descendants; logical mount-device IO; not per-process attribution")
@@ -322,8 +329,12 @@ def _phase_metric(key, value, *, public):
     return dict(status=status, delta=delta)
 
 
-def _system(value, *, public=False):
-    """Keep counter deltas and gauge bounds; raw repeated counters stay private."""
+def _system(value, *, public=False, traced=False):
+    """Keep counter deltas and gauge bounds; raw repeated counters stay private.
+
+    `traced` says that these are the run's own phases in a document that may hold the windows
+    of traced runs.
+    """
     unavailable = dict(status="unavailable", samples=0, phases=[])
     if not isinstance(value, dict) or value.get("status") not in {"complete", "partial", "unavailable", "truncated"} or \
             not number(value.get("samples"), integer=True, maximum=MAX_JOURNAL_SAMPLES):
@@ -333,7 +344,8 @@ def _system(value, *, public=False):
         return unavailable
     output = []
     for phase in phases:
-        if not isinstance(phase, dict) or phase.get("phase") not in PHASES or \
+        if not isinstance(phase, dict) or \
+                not (phase.get("phase") in PHASES or traced and phase.get("phase") == TRACE_PHASE) or \
                 phase.get("status") not in {"observed", "running", "interrupted"} or \
                 not number(phase.get("elapsed_seconds"), maximum=MAX_JOURNAL_SECONDS) or \
                 not number(phase.get("samples"), integer=True, maximum=MAX_JOURNAL_SAMPLES):
@@ -417,6 +429,9 @@ def _schema(record):
     scenarios = {cell["scenario"] for cell in record["cells"]}
     if scenarios & set(REFERENCE_CELLS):
         return REFERENCE_SCHEMA
+    # the suite says whether its runs record traces: no cell of a record does
+    if (record.get("identity") or {}).get("suite") in MATRIX_TRACED_SUITES:
+        return TRACE_SCHEMA
     if _other_kinds(record):
         return STORAGE_SCHEMA
     if scenarios & set(TOOL_VARIANTS):
@@ -432,13 +447,14 @@ def _other_kinds(record):
 
 def _process_scope(schema):
     return {REMOTE_SCHEMA: REMOTE_PROCESS_SCOPE, TOOLS_SCHEMA: TOOLS_PROCESS_SCOPE,
-            STORAGE_SCHEMA: STORAGE_PROCESS_SCOPE, REFERENCE_SCHEMA: REFERENCE_PROCESS_SCOPE}.get(schema, PROCESS_SCOPE)
+            STORAGE_SCHEMA: STORAGE_PROCESS_SCOPE, REFERENCE_SCHEMA: REFERENCE_PROCESS_SCOPE,
+            TRACE_SCHEMA: STORAGE_PROCESS_SCOPE}.get(schema, PROCESS_SCOPE)
 
 
 def _tool_cells(schema):
     """The tool cells a document of this version may hold: each with its tool and what that tool ran."""
     return {TOOLS_SCHEMA: TOOL_CELLS, STORAGE_SCHEMA: STORAGE_TOOL_CELLS,
-            REFERENCE_SCHEMA: STORAGE_TOOL_CELLS}.get(schema, {})
+            REFERENCE_SCHEMA: STORAGE_TOOL_CELLS, TRACE_SCHEMA: STORAGE_TOOL_CELLS}.get(schema, {})
 
 
 def _reference_cells(schema):
@@ -639,8 +655,10 @@ def _derive_matrix(record, archive, raw, worker):
     if any(key not in _cells(record) for key in ((cell["case_id"], cell["scenario"]) for cell in cells)):
         return unavailable(record, "not_matched")
     sampled = _sampled(raw["context"]) is not None
-    grouped, selected, phases = {}, [], _system(raw.get("system_telemetry") if sampled else None)["phases"]
     schema = _schema(record)
+    # what the sampler recorded of the run outside its trials
+    phases = _system(raw.get("system_telemetry") if sampled else None, traced=schema == TRACE_SCHEMA)["phases"]
+    grouped, selected = {}, []
     with_roles = schema in ROLE_SCHEMAS
     for cell in cells:
         for item in cell["copies"]:
@@ -703,7 +721,8 @@ def _assemble(record, archive, raw, worker, selected, cases, sampled):
         reason=None if selected else "not_recorded", process_scope=_process_scope(_schema(record)),
         system_scope=SYSTEM_SCOPE,
         setup=observed, setup_id=setup_id(observed), trials=selected, cases=cases,
-        system=_system(raw.get("system_telemetry") if sampled else None), limits=limits)
+        system=_system(raw.get("system_telemetry") if sampled else None, traced=_schema(record) == TRACE_SCHEMA),
+        limits=limits)
     if value["schema"] in STORAGE_SCHEMAS:
         value["other_storage"] = _other_storage(record, worker)
     if value["schema"] == REFERENCE_SCHEMA:
@@ -828,7 +847,9 @@ def validate(value, record):
     require(value["status"] == expected_status and
             (not value["trials"] or value["archive_sha256"] is not None and value["setup"] is not None),
             "diagnostic availability differs")
-    require(value["system"] is None or _system(value["system"], public=True) == value["system"], "invalid public run system summary")
+    require(value["system"] is None or
+            _system(value["system"], public=True, traced=value["schema"] == TRACE_SCHEMA) == value["system"],
+            "invalid public run system summary")
     if value["setup"] is None or value["setup"]["instrumentation"] is None:
         require((value["system"] is None or value["system"]["status"] == "unavailable") and
                 all(trial["system"]["status"] == "unavailable" for trial in value["trials"]),
@@ -1217,7 +1238,7 @@ def time_use(value, record):
     system = value["system"]
     for phase in system["phases"] if system is not None else ():
         index = phase["case_index"]
-        kind = {"generation": "generation", "cleanup": "file_sets"}.get(
+        kind = {"generation": "generation", "cleanup": "file_sets", TRACE_PHASE: "traces"}.get(
             phase["phase"], "checks" if phase["phase"] in _CHECKS else "other")
         count(around, kind, phase["elapsed_seconds"], order[index] if index is not None and index < len(order) else None,
               "generation" if kind == "generation" else "rest")

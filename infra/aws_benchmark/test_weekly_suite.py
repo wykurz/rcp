@@ -78,8 +78,9 @@ class WeeklySuiteTests(unittest.TestCase):
 
     def test_it_follows_the_suites_there_were(self):
         self.assertEqual(common.DURABLE_SUITES[47:49], (FIRST, WEEKLY))
-        # the suites with reference cells follow (test_reference_cells.py)
-        self.assertEqual(len(common.MATRIX_SUITES), 46)
+        # the suites with reference cells follow (test_reference_cells.py), and those that record traces
+        # (test_trace_suites.py)
+        self.assertEqual(len(common.MATRIX_SUITES), 48)
         self.assertEqual(common.MATRIX_WEEKLY, WEEKLY)
         # its cells never change: another choice of file sets or scenarios is another suite, with the next number
         self.assertRegex(WEEKLY, r"^matrix-weekly-[1-9][0-9]*$")

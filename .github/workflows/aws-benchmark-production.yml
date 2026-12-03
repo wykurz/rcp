@@ -74,6 +74,8 @@ on:
           - matrix-weekly-2
           - matrix-reference-1
           - matrix-commission-reference
+          - matrix-weekly-3
+          - matrix-commission-trace
         default: bulk-1g-metadata
         required: true
       revision:
