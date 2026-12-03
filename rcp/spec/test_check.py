@@ -1268,6 +1268,18 @@ class TestTransferReachability(unittest.TestCase):
     def test_full_file_admission_with_a_worker_waiting_for_the_only_stream(self) -> None:
         self.assertReachable("BoundedStreamMC.cfg", r"StreamPressure /\ SrcReserveHeld = 1")
 
+    def test_reserved_sibling_can_wait_on_the_last_local_descriptor(self) -> None:
+        self.assertReachable("DirectoryCreditMC.cfg", "LocalSiblingPressure")
+
+    def test_reserved_sibling_can_wait_on_the_peer_release(self) -> None:
+        self.assertReachable("DirectoryCreditMC.cfg", "PeerSiblingPressure")
+
+    def test_dereferenced_sibling_can_wait_for_a_held_peer_release(self) -> None:
+        self.assertReachable("DirectoryCreditPathMC.cfg", "PathSiblingPressure")
+
+    def test_dereferenced_sibling_can_reuse_credit_while_the_file_job_is_active(self) -> None:
+        self.assertReachable("DirectoryCreditPathMC.cfg", "PathSiblingReuse")
+
 
 class TestCheckCliHelpers(unittest.TestCase):
     def test_named_drain_workload_requires_both_results_after_done(self) -> None:
@@ -1304,6 +1316,9 @@ class TestCheckCliHelpers(unittest.TestCase):
             "RemoteSession": tla_check.SESSION_INVARIANTS,
             "RemoteTransferMC": tla_check.TRANSFER_INVARIANTS,
             "BoundedAdmissionMC": tla_check.ADMISSION_INVARIANTS + tla_check.TRANSFER_INVARIANTS,
+            "DirectoryCreditMC": (
+                tla_check.DIRECTORY_CREDIT_INVARIANTS + tla_check.ADMISSION_INVARIANTS + tla_check.TRANSFER_INVARIANTS
+            ),
         }
         for path, module in sorted(configs.items()):
             with self.subTest(config=path.name):

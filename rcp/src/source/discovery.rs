@@ -246,11 +246,13 @@ impl Registry {
             record.src == src,
             "directory release source mismatch: {src:?} -> {dst:?}"
         );
-        anyhow::ensure!(
-            record.credit.is_some(),
-            "duplicate directory release: {src:?} -> {dst:?}"
-        );
-        drop(record.credit.take());
+        let credit = record
+            .credit
+            .take()
+            .with_context(|| format!("duplicate directory release: {src:?} -> {dst:?}"))?;
+        #[cfg(test)]
+        credit.record(SourceEvent::RecvRelease);
+        drop(credit);
         if record.ready {
             state.lifetimes.remove(dst);
         }
@@ -554,6 +556,13 @@ impl DiscoveryContext {
     #[cfg(test)]
     fn observer(&self) -> Option<&SourceObserver> {
         self.hooks.as_ref().and_then(|hooks| hooks.observe.as_ref())
+    }
+    #[cfg(test)]
+    fn directory_observer(&self) -> Option<&SourceObserver> {
+        self.hooks
+            .as_ref()
+            .filter(|hooks| hooks.observe_directory_lifetimes)
+            .and_then(|hooks| hooks.observe.as_ref())
     }
     #[cfg(test)]
     fn observe(&self, dst: &Path, event: SourceEvent) {
@@ -908,7 +917,18 @@ async fn directory_body(
     let scan = common::timing_scope!("source.directory.scan");
     let pair = observation.pair;
     let admission = common::timing_scope!("source.directory.wait_resources")
-        .measure(context.directories.admit(scan_credit))
+        .measure(
+            context.directories.acquire(
+                scan_credit,
+                #[cfg(test)]
+                context
+                    .directory_observer()
+                    .map(|observer| resources::DirectoryObservation {
+                        dst: pair.dst.clone(),
+                        observer: observer.clone(),
+                    }),
+            ),
+        )
         .await
         .with_context(|| format!("failed admitting source directory {:?}", pair.src));
     let mut admission = match admission {
@@ -932,7 +952,7 @@ async fn directory_body(
     // root/-L tombstone with classification metadata and unknown ACLs
     let opened = match parent {
         Parent::Hardened(parent) => parent
-            .open_dir_admitted(&observation.name, admission.credit())
+            .open_dir_admitted(&observation.name, admission.descriptor_credit())
             .await
             .map(|dir| Parent::Hardened(Arc::new(dir))),
         Parent::Path => Ok(Parent::Path),
@@ -976,7 +996,7 @@ async fn directory_body(
                 let cursor = common::safedir::DirectoryCursor::open_following_symlinks( // rcp-toctou-allow: -L path (dereference, documented not hardened)
                     &pair.src,
                     common::Side::Source,
-                    admission.credit(),
+                    admission.descriptor_credit(),
                 )
                 .await
                 .with_context(|| format!("failed opening source directory cursor {:?}", pair.src));
@@ -1431,6 +1451,17 @@ pub(super) async fn run(
             streams,
         },
     );
+    #[cfg(test)]
+    if let Some(observer) = context.directory_observer() {
+        observer(
+            &root.dst,
+            SourceEvent::DirectoryLimits {
+                normal: context.directories.normal.available_permits(),
+                reserve: context.directories.reserve.available_permits(),
+                dereference: context.settings.dereference,
+            },
+        );
+    }
     {
         // serialize registration with publication: an acceptor can fail before discovery starts
         let primary = fatal.error.lock().unwrap();
@@ -2607,6 +2638,7 @@ mod tests {
 
     pub(super) struct Hooks {
         pub(super) observe: Option<SourceObserver>,
+        pub(super) observe_directory_lifetimes: bool,
         pub(super) events: std::sync::Mutex<Vec<(String, PathBuf, usize)>>,
         pub(super) callback: HookCallback,
     }
@@ -2623,6 +2655,7 @@ mod tests {
         ) -> Arc<Self> {
             Arc::new(Self {
                 observe: None,
+                observe_directory_lifetimes: false,
                 events: Default::default(),
                 callback: Box::new(callback),
             })

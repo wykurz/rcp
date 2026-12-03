@@ -57,8 +57,9 @@ Two specifications split the protocol along its natural architectural seam:
    `rcp/src/destination/resources.rs`, and `rcp/src/directory_tracker.rs`):
    - Negotiated `DirectoryLimits { normal, reserve }` and split-credit lifetime accounting across
      both endpoints. Source credit reuse requires `DirectoryEnd`, `DirectoryReleased` and closure of
-     the last local directory descriptor. The model abstracts that closure once child files have
-     been dispatched or the directory skipped. The destination retires a lifetime after both
+     the last local directory descriptor. Wire-only histories can infer that closure after child
+     dispatch or a skip. Source ownership histories observe it directly and require the permit to
+     return before its capacity is reused. The destination retires a lifetime after both
      `DirectoryEnd` and flushed `DirectoryReleased`.
    - Depth-first scanning within the reserve lane. A reserved directory finishes scanning its
      children before its own `DirectoryEnd`. An ended sibling can still hold credit while the next
@@ -133,6 +134,10 @@ specific protocol dimension:
 - `BoundedReadyMC.cfg` and `BoundedStreamMC.cfg` — three regular files at the bottom of a four-level
   tree. One or two file-job slots share one stream. Both configurations enter the reserve lane and
   require both endpoints to succeed under weak fairness when Ready delivery and I/O can progress.
+- `DirectoryCreditMC.cfg` and `DirectoryCreditPathMC.cfg` — two siblings share the last slot in a
+  two-credit reserve lane. Both owners of the first credit can release in either order. A hardened
+  file job pins its parent. With `--dereference`, the next sibling can use the returned credit while
+  the earlier file job is still running.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
@@ -166,9 +171,13 @@ of its wire replies. Each required copy workload must produce a passing trace.
 Bounded admission replay checks the same history against the wire protocol and the source's file and
 stream ownership. The required histories must reach a state in a reserved directory where the
 scanner is waiting for a file slot while workers are waiting for Ready or a held stream. These
-checks assume a preconnected stream pool. Source directory-descriptor drops have no trace event. For
-example, a destination release can arrive while a sender still holds its parent directory open.
-Replay cannot determine from that release when the source can admit a reserved sibling.
+checks assume a preconnected stream pool.
+
+Directory ownership histories also record when the source acquires a normal or reserve slot, closes
+its last local descriptor, receives the peer release and returns the permit. The source charges its
+own negotiated limits from acquisition, which can precede the wire Begin. A waiting sibling may
+reuse capacity only after the permit returns. Receiving `DestinationDone` can precede that return
+when a file job still holds the directory open.
 
 Some facts require observations at different boundaries:
 

@@ -1,16 +1,14 @@
 //! Real source and destination work while a reserved directory's Ready and a data stream are held.
 
-use super::{Hooks, run_copy};
+use super::{Hooks, run_copy, settings};
 use crate::tla_trace::SourceEvent;
 use anyhow::Context as _;
 use remote::protocol::DestinationMessage;
-use remote::streams::{BoxedRead, RecvStream, SendStream};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 const PARENT: &str = "a/b/c";
 const FILES: &[(&str, &[u8])] = &[
@@ -29,50 +27,26 @@ fn bounded_admission_waits_for_stream() -> turmoil::Result {
     run_bounded("bounded_admission_waits_for_stream", 2, 49)
 }
 
-async fn forward_replies(
-    mut from_peer: remote::streams::BoxedRecvStream,
-    to_source: tokio::io::DuplexStream,
-    gated_parent: PathBuf,
-    held: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-) -> anyhow::Result<()> {
-    let mut to_source = SendStream::new(to_source);
-    let mut gate = Some((held, release));
-    while let Some(reply) = from_peer.recv_object::<DestinationMessage>().await? {
-        if matches!(&reply, DestinationMessage::DirectoryReady { dst, .. } if dst == &gated_parent)
-        {
-            let (held, release) = gate.take().context("duplicate gated Ready")?;
-            held.send(()).expect("pressure driver is live");
-            release.await?;
-        }
-        to_source.send_control_message(&reply).await?;
-        if matches!(reply, DestinationMessage::DestinationDone) {
-            break;
-        }
-    }
-    to_source.close().await
-}
-
 fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Result {
     // both peers resolve P=4, W=1, E=1. The negotiated N=2 or 3 reduces Q to 1 or 2.
     let trace = run_copy(
         FILES,
+        settings(false),
         NonZeroUsize::MIN,
+        soft_limit,
         soft_limit,
         move |mut endpoint, mut flushes| async move {
             let parent = endpoint.root.dst.join(PARENT);
-            let (to_source, delayed) = tokio::io::duplex(4096);
-            let from_peer = std::mem::replace(
-                &mut endpoint.replies,
-                RecvStream::new(Box::new(delayed) as BoxedRead),
-            );
-            let (resume, release) = oneshot::channel();
-            let (held, reply_held) = oneshot::channel();
-            let forward = forward_replies(from_peer, to_source, parent.clone(), held, release);
+            let gated = parent.clone();
+            let (forward, reply_held) = endpoint.hold_first_reply(move |reply| match reply {
+                DestinationMessage::DirectoryReady { dst, .. } if dst == &gated => Some(dst),
+                _ => None,
+            });
             let (observed, mut events) = mpsc::unbounded_channel();
             let source_trace = endpoint.trace.clone();
             let done_trace = endpoint.trace.clone();
             let hooks = Arc::new(Hooks {
+                observe_directory_lifetimes: false,
                 events: Default::default(),
                 callback: Box::new(move |event, _, _| {
                     if event == "destination_done" {
@@ -115,7 +89,7 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
                     !waiting_ready.contains(&waiting_permit.unwrap()),
                     "unadmitted job waited for Ready"
                 );
-                reply_held
+                let (_, resume) = reply_held
                     .await
                     .context("peer never sent the gated Ready")?;
                 resume.send(()).expect("Ready relay is live");
