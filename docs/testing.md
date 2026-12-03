@@ -371,12 +371,13 @@ writes, and `readdir`/`readlink`/`lookup`/`mkdir`/`setattr`/`unlink`/`rmdir`/`li
 local and remote `rcp`, `rrm`, `rlink`, `rcmp`, `rchm`, and `filegen`. Each test mounts a disposable
 unprivileged `rcp_test_fuse` instance via `common/tests/support/fuse_faults.rs` with `--direct-io`
 (preventing page-cache coalescing from hiding offsets or short I/O), `--faults-file`, and
-`--fault-log`, and asserts positively that the intended fault rule fired. All tests stay `#[ignore]`
-so ordinary `just test`, Nix sandboxes, and Depot runs without `fuse3` are unaffected; GitHub's musl
-debug job runs them right after `just test-fs fuse`:
+`--fault-log`, and asserts positively that the intended fault rule fired. These tests run on hosts
+with FUSE. The GitHub musl debug job uses the second command below to also replay the copy summaries
+against the filesystem observations for metadata errors, close errors, and simultaneous failures.
 
 ```bash
 just test-fuse-faults
+just tla-fuse-traces
 ```
 
 **POSIX ACL tests** (`rcp/tests/cli/acls.rs`, `rlink/tests/acls.rs`, and unit tests in
@@ -711,7 +712,7 @@ are close proxies for the full hosted matrix; a few CI steps live outside them:
   mounts. All ten profiles are opt-in locally (`just test-fs <profile>` or `just test-fs-all`, with
   `fuse` runnable unprivileged via `fusermount3`) and live outside `just ci` and `just depot-ci`.
 
-- **Programmable FUSE fault injection.** The debug job runs `just test-fuse-faults` right after the
+- **Programmable FUSE fault injection.** The debug job runs `just tla-fuse-traces` right after the
   `fuse` profile. It runs unprivileged via `fusermount3` and lives outside `just ci` and
   `just depot-ci`.
 
@@ -831,8 +832,9 @@ peer's input closing. The tests also rebind the simulated listener that the inte
 `nix develop` provides `tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for
 invariants, design decisions, and non-Nix usage.
 
-Register required scenarios in `rcp/spec/check.py` and include their tests in `just tla-traces`. CI
-requires each named scenario to pass even when extra seeds bring the total trace count above the
+Register required scenarios in `rcp/spec/check.py`. Use `just tla-fuse-traces` for workloads that
+observe real filesystem faults and `just tla-traces` for the other Rust workloads. CI requires each
+named scenario in its suite to pass even when extra seeds bring the total trace count above the
 minimum.
 
 ## Chaos Testing

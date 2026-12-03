@@ -5,6 +5,8 @@
 //! (preventing page-cache coalescing from hiding exact offsets or short I/O) and declarative
 //! fault rules, asserts positively that the intended FUSE fault rule fired, and checks error
 //! propagation, summary accounting, and on-disk state through the mount's backing directory.
+//! File accounting traces pair those filesystem observations with the master's returned summary.
+//! Their per-file records describe the completed copy and can be replayed in any file order.
 //!
 //! All tests are `#[ignore]` so ordinary `just test`, Nix sandboxes, and Depot runs without
 //! `fuse3` are unaffected; run with:
@@ -26,6 +28,9 @@ use fuse_faults::{FaultFuseMount, FaultRule};
 #[path = "support/local_rcpd.rs"]
 mod local_rcpd;
 use local_rcpd::{RemoteCopyOptions, run_remote_copy, run_remote_copy_with_options};
+
+#[path = "support/tla_trace_output.rs"]
+mod tla_trace_output;
 
 static PROGRESS: LazyLock<progress::Progress> = LazyLock::new(progress::Progress::new);
 
@@ -155,6 +160,145 @@ fn write_mode_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
 }
 
 // ── Group 1: Checked close(2) (FUSE_FLUSH) ────────────────────────────────────
+
+#[test]
+#[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
+fn remote_file_accounting_matches_fuse_results() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    fn observed_errno(hits: &[fuse_faults::FaultHit], path: &str, op: &str) -> Option<i32> {
+        let mut calls = hits.iter().filter(|hit| hit.path == path && hit.op == op);
+        let first = calls
+            .next()
+            .unwrap_or_else(|| panic!("missing {op} on {path} in {hits:?}"));
+        assert!(
+            calls.all(|hit| hit.errno == first.errno),
+            "inconsistent {op} on {path}"
+        );
+        first.errno
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let inputs: [(&str, &[u8]); 2] = [
+        ("bad.bin", b"fully written before the injected fault"),
+        ("good.txt", b"healthy sibling"),
+    ];
+    let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    for (name, bytes) in inputs {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes)?;
+        filetime::set_file_mtime(path, mtime)?;
+    }
+    let mut preserve = preserve::preserve_none();
+    preserve.file.user_and_time.time = true;
+    let runtime = build_runtime()?;
+    for (scenario, metadata_error, close_error) in [
+        ("metadata_failure", true, false),
+        ("close_failure", false, true),
+        ("metadata_and_close_failure", true, true),
+    ] {
+        let mut mount = FaultFuseMount::builder();
+        if metadata_error {
+            mount = mount.rule(
+                FaultRule::errno("setattr", libc::EIO)
+                    .path("dst/bad.bin")
+                    .setattr_kind("time"),
+            );
+        }
+        if close_error {
+            mount = mount.rule(
+                FaultRule::errno("flush", libc::ENOSPC)
+                    .path("dst/bad.bin")
+                    .writable_only(),
+            );
+        }
+        // the first matching rule wins; record every other file's time update and writable close
+        let fuse = mount
+            .rule(
+                FaultRule::observe("setattr")
+                    .path_prefix("dst/")
+                    .setattr_kind("time"),
+            )
+            .rule(
+                FaultRule::observe("flush")
+                    .path_prefix("dst/")
+                    .writable_only(),
+            )
+            .mount()?;
+        let outcome = runtime.block_on(run_remote_copy(
+            tmp.path(),
+            &fuse.path().join("dst"),
+            false,
+            false,
+            preserve,
+        ))?;
+        let summary = match &outcome.result {
+            Ok(summary) => *summary,
+            Err(err) => remote_error_summary(err),
+        };
+
+        let hits = fuse.fault_hits();
+        let mut files = std::collections::BTreeMap::new();
+        let mut events = Vec::new();
+        let mut closed_files = 0;
+        let mut closed_bytes = 0;
+        for (name, payload) in inputs {
+            let path = format!("dst/{name}");
+            let backing = fuse.backing().join(&path);
+            assert_eq!(std::fs::read(&backing)?, payload, "{scenario}: {name}");
+            let metadata_errno = observed_errno(&hits, &path, "setattr");
+            let close_errno = observed_errno(&hits, &path, "flush");
+            assert_eq!(
+                metadata_errno,
+                (name == "bad.bin" && metadata_error).then_some(libc::EIO),
+                "{scenario}: {name}"
+            );
+            assert_eq!(
+                close_errno,
+                (name == "bad.bin" && close_error).then_some(libc::ENOSPC),
+                "{scenario}: {name}"
+            );
+            assert_eq!(
+                filetime::FileTime::from_last_modification_time(&std::fs::metadata(&backing)?)
+                    == mtime,
+                metadata_errno.is_none(),
+                "{scenario}: {name}"
+            );
+            if close_errno.is_none() {
+                closed_files += 1;
+                closed_bytes += payload.len() as u64;
+            }
+            files.insert(name, payload.len());
+            events.push(json!({
+                "op": "FileResult",
+                "file": name,
+                "metadata_ok": metadata_errno.is_none(),
+                "close_ok": close_errno.is_none(),
+            }));
+        }
+        events.push(json!({
+            "op": "CopyResult",
+            "ok": outcome.result.is_ok(),
+            "files_copied": summary.files_copied,
+            "bytes_copied": summary.bytes_copied,
+        }));
+        tla_trace_output::write_trace_if_enabled(
+            "file-accounting",
+            scenario,
+            &json!({
+                "spec": "FileAccounting",
+                "scenario": scenario,
+                "fault_file": "bad.bin",
+                "files": files,
+                "events": events,
+            }),
+        );
+        assert!(outcome.result.is_err(), "{scenario}");
+        assert_eq!(summary.files_copied, closed_files, "{scenario}");
+        assert_eq!(summary.bytes_copied, closed_bytes, "{scenario}");
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
