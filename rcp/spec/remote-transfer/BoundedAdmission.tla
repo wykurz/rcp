@@ -56,8 +56,13 @@ AcquireStream(e, ready) ==
 ReleaseStream(e) == jobPhase[e] = "usingStream" /\ Enter(e, "finishing")
 FinishJob(e) == jobPhase[e] = "finishing" /\ Enter(e, "done")
 
+(* A job submitted before its parent's manifest was ready can return without a stream. *)
+FinishUnchangedJob(e, ready) ==
+  /\ jobPhase[e] \in {"queued", "waitReady"} /\ FileParent[e] \in ready
+  /\ Enter(e, "unchanged")
+
 JobBounds(ready) ==
-  /\ jobPhase \in [Files -> ActivePhases \cup {"new", "waitPermit", "done"}]
+  /\ jobPhase \in [Files -> ActivePhases \cup {"new", "waitPermit", "done", "unchanged"}]
   /\ Cardinality(PendingJobs) <= PendingLimit
   /\ Cardinality(StreamHolders) <= StreamLimit
   /\ Cardinality(PermitWaiters) <= ScanLimit

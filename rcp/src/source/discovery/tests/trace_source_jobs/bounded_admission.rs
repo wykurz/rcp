@@ -1,6 +1,6 @@
 //! Real source and destination work while a reserved directory's Ready and a data stream are held.
 
-use super::{Hooks, run_copy, settings};
+use super::{ExpectedCopy, Hooks, ReplyAction, run_copy, settings};
 use crate::tla_trace::SourceEvent;
 use anyhow::Context as _;
 use remote::protocol::DestinationMessage;
@@ -35,6 +35,7 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
         NonZeroUsize::MIN,
         soft_limit,
         soft_limit,
+        ExpectedCopy::All,
         move |mut endpoint, mut flushes| async move {
             let parent = endpoint.root.dst.join(PARENT);
             let gated = parent.clone();
@@ -92,7 +93,9 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
                 let (_, resume) = reply_held
                     .await
                     .context("peer never sent the gated Ready")?;
-                resume.send(()).expect("Ready relay is live");
+                resume
+                    .send(ReplyAction::Forward)
+                    .expect("Ready relay is live");
                 let (owner, flush) = flushes
                     .recv()
                     .await

@@ -60,6 +60,30 @@ ReturnDirectory(d) ==
   /\ returned' = returned \cup {d}
   /\ UNCHANGED <<acquiredAs, descriptorsClosed, releaseReceived, waiter>>
 
+(* Cancelling the scanner drops its continuation. Registry destruction can
+   then dispose of locally closed lifetimes without a reply from the peer.
+   These disposals never become usable capacity in a running copy. *)
+CancelDirectoryWait ==
+  /\ waiter # {} /\ waiter' = {}
+  /\ UNCHANGED <<acquiredAs, descriptorsClosed, releaseReceived, returned>>
+
+DiscardDirectory(d, discarded) ==
+  /\ d \in descriptorsClosed \ (returned \cup discarded)
+  /\ discarded' = discarded \cup {d}
+  /\ UNCHANGED creditVars
+
+(* After this workload loses a sibling's release, the acquired sibling keeps
+   its completed file and the waiting sibling never starts. The replay and
+   exhaustive model supply their own observations of those file outcomes. *)
+SafeAfterDisconnect(discarded, interrupted, files, copied, untouched, done) ==
+  LET siblings == {FileParent[e] : e \in files} IN
+  /\ discarded \subseteq descriptorsClosed \ returned
+  /\ interrupted =>
+       /\ ~done /\ Cardinality(copied) = 1
+       /\ copied = {e \in files : FileParent[e] \in Acquired}
+       /\ untouched = files \ copied
+       /\ Cardinality(Acquired \cap siblings) = 1 /\ releaseReceived \cap siblings = {}
+
 DirectoryCreditSafety ==
   /\ acquiredAs \in [Dirs -> {"none", "Normal", "Reserve"}]
   /\ descriptorsClosed \cup releaseReceived \subseteq Acquired

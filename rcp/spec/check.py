@@ -35,8 +35,10 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "RemoteTransferMC", "SourceJobsMC.cfg"),
     ("remote-transfer", "BoundedAdmissionMC", "BoundedReadyMC.cfg"),
     ("remote-transfer", "BoundedAdmissionMC", "BoundedStreamMC.cfg"),
+    ("remote-transfer", "ManifestAdmissionMC", "ManifestAdmissionMC.cfg"),
     ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditMC.cfg"),
     ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditPathMC.cfg"),
+    ("remote-transfer", "DirectoryCreditDisconnectMC", "DirectoryCreditDisconnectMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
@@ -78,6 +80,7 @@ SOURCE_DRAIN_WORKLOADS = {
 BOUNDED_ADMISSION_WORKLOADS = {
     "RemoteTransfer:bounded_admission_waits_for_ready": (1, 1, "ready"),
     "RemoteTransfer:bounded_admission_waits_for_stream": (2, 1, "stream"),
+    "RemoteTransfer:ready_manifest_preserves_file_while_only_sender_is_blocked": (1, 1, "manifest"),
 }
 ADMISSION_INVARIANTS = ["AdmissionBounds", "TraceAccepted"]
 # The same JSON history supplies the wire, file-job and directory-ownership views.
@@ -93,6 +96,7 @@ DIRECTORY_CREDIT_WORKLOADS = {
     "RemoteTransfer:directory_credit_reuse_waits_for_local_close": "local",
     "RemoteTransfer:directory_credit_reuse_waits_for_peer_release": "peer",
     "RemoteTransfer:directory_credit_reuse_while_dereferenced_job_is_running": "path",
+    "RemoteTransfer:directory_credit_disconnect_while_sibling_waits": "disconnect",
 }
 DIRECTORY_CREDIT_INVARIANTS = ["DirectoryCreditSafety", "TraceAccepted"]
 DIRECTORY_CREDIT_LOCAL_EVENTS = {
@@ -100,7 +104,7 @@ DIRECTORY_CREDIT_LOCAL_EVENTS = {
     "SourceRecvRelease", "SourceReturnDirectory",
 }
 DIRECTORY_CREDIT_EVENTS = DIRECTORY_CREDIT_LOCAL_EVENTS | {
-    "DestSendLimits", "SourceRegisterBegin", "DestRecvBegin", "DestRecvEnd",
+    "ControlDestEOF", "DestSendLimits", "SourceRegisterBegin", "DestRecvBegin", "DestRecvEnd",
     "DestSendReady", "SourceRecvReady", "DestSendRelease", "SourceRecvDone", "SourceOutcome",
     "SourceWaitPermit", "SourceJobAdmit", "SourceJobResult",
 }
@@ -135,7 +139,20 @@ COPY_WORKLOADS = {
 }
 
 
+FALLBACK_CANCELLATION_WORKLOADS = {
+    "RemoteSession:three_host_source_timeout_cancels_fallback": "source_timeout",
+    "RemoteSession:three_host_destination_crash_cancels_fallback": "destination_crash",
+}
+
 VALID_SESSION_MODES = {"direct", "master_ssh", "auto_master"}
+
+
+def transfer_invariants(pressure: str) -> list[str]:
+    return TRANSFER_INVARIANTS + (["CopyOutcomes"] if pressure == "manifest" else [])
+
+
+def directory_credit_invariants(pressure: str) -> list[str]:
+    return DIRECTORY_CREDIT_INVARIANTS + (["DisconnectSafety"] if pressure == "disconnect" else [])
 
 
 def _jar_cmd(jar_path: Path) -> list[str]:
@@ -350,11 +367,14 @@ def generate_session_trace_module(work: Path, trace_data: dict) -> tuple[str, st
     events = trace_data["events"]
     if not isinstance(events, list) or not events:
         raise ValueError("RemoteSession trace must contain a non-empty events list")
+    scenario = f"RemoteSession:{trace_data.get('scenario')}"
+    cancellation = FALLBACK_CANCELLATION_WORKLOADS.get(scenario, "none")
     encoded_events = ",\n  ".join(tla_record(ev) for ev in events)
     tla_src = (
         "---- MODULE RunSessionTrace ----\n"
         "EXTENDS RemoteSessionTrace\n"
         f"RunMode == {tla_str(mode)}\n"
+        f"RunCancellation == {tla_str(cancellation)}\n"
         f"RunTrace == <<\n  {encoded_events}\n>>\n"
         "====\n"
     )
@@ -364,6 +384,7 @@ def generate_session_trace_module(work: Path, trace_data: dict) -> tuple[str, st
         "CHECK_DEADLOCK TRUE\n"
         "CONSTANTS\n"
         "  TraceMode <- RunMode\n"
+        "  RequiredCancellation <- RunCancellation\n"
         "  Trace <- RunTrace\n"
         + "".join(f"INVARIANT {inv}\n" for inv in SESSION_INVARIANTS)
     )
@@ -372,7 +393,7 @@ def generate_session_trace_module(work: Path, trace_data: dict) -> tuple[str, st
     return "RunSessionTrace", "RunSessionTrace.cfg"
 
 
-def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, str]:
+def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str = "none") -> tuple[str, str]:
     cfg = trace_data.get("config", {})
     dirs: list[str] = list(cfg.get("dirs", []))
     root_dir: str = cfg.get("root_dir", "NONE")
@@ -440,7 +461,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict) -> tuple[str, s
         "  StrictReserveEntry = FALSE\n"
         "  RejectedInTrace <- RunRejected\n"
         "  Trace <- RunTrace\n"
-        + "".join(f"INVARIANT {inv}\n" for inv in TRANSFER_INVARIANTS)
+        + "".join(f"INVARIANT {inv}\n" for inv in transfer_invariants(pressure))
     )
     (work / "RunTransferTrace.tla").write_text(tla_src, encoding="utf-8")
     (work / "RunTransferTrace.cfg").write_text(cfg_src, encoding="utf-8")
@@ -547,7 +568,7 @@ def generate_directory_credit_trace_module(
         f"  RootDir = {tla_str(config['root_dir'])}\n  Dereference = {tla_bool(config['dereference'])}\n"
         f"  NormalLimit = {limits[0]}\n  ReserveLimit = {limits[1]}\n"
         f"  RequiredPressure = {tla_str(pressure)}\n"
-        + "".join(f"INVARIANT {inv}\n" for inv in DIRECTORY_CREDIT_INVARIANTS),
+        + "".join(f"INVARIANT {inv}\n" for inv in directory_credit_invariants(pressure)),
         encoding="utf-8",
     )
     return module, f"{module}.cfg"
@@ -559,11 +580,16 @@ def required_admission_pressure(
     pending, streams, pressure = expected
     if limits != (pending, streams):
         raise ValueError(f"expected bounded workload limits Q={pending}, E={streams}; got {limits}")
-    if not all(
-        any(e["op"] == op and e["ok"] is True for e in data["events"])
-        for op in ("SourceOutcome", "DestOutcome")
-    ):
-        raise ValueError("bounded workload requires both endpoints to succeed")
+    events = data["events"]
+    success = pressure != "disconnect"
+    if not success:
+        cut = next((i for i, e in enumerate(events) if e["op"] == "ControlDestEOF"), None)
+        if cut is None or any(e["op"] in {"SourceOutcome", "DestOutcome"} for e in events[:cut]):
+            raise ValueError("the control disconnect must precede both endpoints' failure")
+    for op in ("SourceOutcome", "DestOutcome"):
+        outcomes = [e["ok"] for e in events if e["op"] == op]
+        if len(outcomes) != 1 or outcomes[0] is not success:
+            raise ValueError(f"bounded workload requires exactly one {op} with ok={success}")
     return pressure
 
 
@@ -585,8 +611,15 @@ def transfer_replays(work: Path, data: dict, required_workload: str | None) -> l
             raise ValueError(
                 f"directory credit workload requires two credits in each source pool and dereference={dereference}"
             )
-        file_witness = (1, 1, "none")
-    pressure = required_admission_pressure(data, admission, file_witness) if file_witness else "none"
+        file_witness = (1, 1, "disconnect" if last_owner == "disconnect" else "none")
+    if file_witness:
+        pressure = required_admission_pressure(data, admission, file_witness)
+    elif directories and any(e["op"] == "ControlDestEOF" for e in events):
+        if admission != (1, 1):
+            raise ValueError("bounded directory disconnect replay requires one file slot and one stream")
+        pressure = "disconnect"
+    else:
+        pressure = "none"
     if admission is None:
         return [(*generate_transfer_trace_module(work, data), len(events))]
 
@@ -596,9 +629,10 @@ def transfer_replays(work: Path, data: dict, required_workload: str | None) -> l
     if directories:
         local = local | DIRECTORY_CREDIT_LOCAL_EVENTS
     wire = [e for e in events if e["op"] not in local]
-    jobs = [e for e in events if e["op"] in ADMISSION_EVENTS]
+    jobs = [e for e in events if e["op"] in ADMISSION_EVENTS
+            or (e["op"] == "DestProcessLeaf" and e["outcome"] == "unchanged")]
     replays = [
-        (*generate_transfer_trace_module(work, {**data, "events": wire}), len(wire)),
+        (*generate_transfer_trace_module(work, {**data, "events": wire}, pressure), len(wire)),
         (*generate_admission_trace_module(work, config, jobs, admission, pressure), len(jobs)),
     ]
     if directories:
@@ -791,9 +825,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Minimum number of trace files required (default: 1)",
     )
     p_traces.add_argument(
-        "--require-copy-workloads",
+        "--require-workloads", "--require-copy-workloads",
         action="store_true",
-        help="Require the named copy protocol and DirectoryTracker workloads used by CI",
+        help="Require all named transfer, directory tracker and session workloads used by CI",
     )
 
     args = parser.parse_args(argv)
@@ -801,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
         tlc_cmd = resolve_tlc_cmd(args.tlc_jar, args.tlc_bin)
         if args.command == "check-models":
             return cmd_check_models(tlc_cmd, args.only, args.workers)
-        required = COPY_WORKLOADS if args.require_copy_workloads else set()
+        required = COPY_WORKLOADS.union(FALLBACK_CANCELLATION_WORKLOADS) if args.require_workloads else set()
         return cmd_validate_traces(tlc_cmd, args.paths, args.jobs, args.min_traces, required)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)

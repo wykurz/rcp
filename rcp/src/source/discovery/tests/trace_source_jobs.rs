@@ -2,6 +2,7 @@
 
 mod bounded_admission;
 mod directory_credit_reuse;
+mod manifest_admission;
 use super::trace_teardown::{TurmoilTraceListener, TurmoilTraceTransport};
 use super::{Fatal, HOOKS, Hooks, SrcDst, run, settings};
 use crate::tla_trace::{DataStreamDecoder, DataWireEvent, SourceEvent, TransferTraceRecorder};
@@ -70,7 +71,7 @@ impl AsyncWrite for FinalFlush {
 }
 
 #[test]
-fn admission_identifies_files_without_a_wire_record() {
+fn trace_identifies_watched_files_without_a_wire_record() {
     let root = PathBuf::from("/destination");
     let trace = TransferTraceRecorder::new(root.clone(), false, false, false);
     trace.observe_source_jobs(&["parent/file"]);
@@ -122,7 +123,12 @@ fn file_path(root: &Path, name: &str) -> PathBuf {
 }
 
 type Flushes = mpsc::UnboundedReceiver<(PathBuf, oneshot::Sender<io::Result<()>>)>;
-type HeldReply = oneshot::Receiver<(PathBuf, oneshot::Sender<()>)>;
+#[derive(Debug)]
+enum ReplyAction {
+    Forward,
+    Disconnect,
+}
+type HeldReply = oneshot::Receiver<(PathBuf, oneshot::Sender<ReplyAction>)>;
 
 struct SourceEndpoint {
     root: SrcDst,
@@ -151,6 +157,7 @@ impl SourceEndpoint {
             RecvStream::new(Box::new(delayed) as BoxedRead),
         );
         let (held, notification) = oneshot::channel();
+        let trace = self.trace.clone();
         let forward = async move {
             let mut to_source = SendStream::new(to_source);
             let mut held = Some(held);
@@ -161,7 +168,11 @@ impl SourceEndpoint {
                     let (resume, wait) = oneshot::channel();
                     held.send((path.to_owned(), resume))
                         .expect("control driver is live");
-                    wait.await?;
+                    if let ReplyAction::Disconnect = wait.await? {
+                        // closing this relay half delivers EOF in place of the held reply
+                        trace.record_control_dst_eof();
+                        break;
+                    }
                 }
                 to_source.send_control_message(&reply).await?;
                 if matches!(reply, DestinationMessage::DestinationDone) {
@@ -199,12 +210,23 @@ impl SourceEndpoint {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ExpectedCopy {
+    All,
+    Unchanged {
+        name: &'static str,
+        existing: &'static [u8],
+    },
+    DisconnectAfterSibling,
+}
+
 fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     files: &[(&str, &[u8])],
     settings: common::copy::Settings,
     streams: NonZeroUsize,
     source_soft_limit: u64,
     destination_soft_limit: u64,
+    expected: ExpectedCopy,
     drive: impl FnOnce(SourceEndpoint, Flushes) -> F + 'static,
 ) -> turmoil::Result<TransferTraceRecorder> {
     let temp = tempfile::tempdir()?;
@@ -301,8 +323,17 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     };
     sim.client("source", source_host);
     let dest_trace = trace.clone();
-    let file_count = files.len();
-    let byte_count: u64 = files.iter().map(|(_, data)| data.len() as u64).sum();
+    let transferred: BTreeMap<_, _> = files
+        .iter()
+        .copied()
+        .filter(
+            |(path, _)| !matches!(expected, ExpectedCopy::Unchanged { name, .. } if name == *path),
+        )
+        .collect();
+    let file_count = transferred.len();
+    let byte_count: u64 = transferred.values().map(|data| data.len() as u64).sum();
+    let manifest_max_entries = files.len();
+    let destination_root = dst.clone();
     sim.client("destination", async move {
         let (control, data) = listening.await?;
         let (master, _unused_master) = remote::stdio::daemon_control_channel();
@@ -315,7 +346,7 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
                 "source",
                 &settings,
                 false,
-                0,
+                manifest_max_entries,
                 &common::preserve::preserve_none(),
                 &remote::TcpConfig::default(),
                 concurrency,
@@ -333,7 +364,25 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
         .await;
         cleanup.finish();
         dest_trace.record_dest_result(&result);
+        if matches!(expected, ExpectedCopy::DisconnectAfterSibling) {
+            let error = result.expect_err("destination succeeded after incomplete discovery");
+            let copy = error.downcast::<common::copy::Error>()?;
+            assert_eq!(copy.summary.files_copied, 1, "{:#}", copy.source);
+            let [copied]: [String; 1] = dest_trace
+                .received_payloads()
+                .try_into()
+                .expect("one sibling reached the destination before disconnect");
+            assert_eq!(
+                copy.summary.bytes_copied,
+                std::fs::metadata(destination_root.join(copied))?.len()
+            );
+            return Ok(());
+        }
         let (_, summary) = result?;
+        assert_eq!(
+            summary.files_unchanged,
+            usize::from(matches!(expected, ExpectedCopy::Unchanged { .. }))
+        );
         assert_eq!(summary.files_copied, file_count);
         assert_eq!(summary.bytes_copied, byte_count);
         Ok(())
@@ -341,11 +390,30 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     sim.run()?;
     let mut delivered = trace.received_payloads();
     delivered.sort();
-    let mut expected: Vec<_> = files.iter().map(|(name, _)| *name).collect();
-    expected.sort_unstable();
-    assert_eq!(delivered, expected, "payload identities at destination");
+    if !matches!(expected, ExpectedCopy::DisconnectAfterSibling) {
+        assert_eq!(
+            delivered,
+            transferred.keys().copied().collect::<Vec<_>>(),
+            "payload identities at destination"
+        );
+    }
     for &(name, bytes) in files {
-        assert_eq!(std::fs::read(file_path(&dst, name))?, bytes, "{name}");
+        let path = file_path(&dst, name);
+        match expected {
+            ExpectedCopy::Unchanged {
+                name: unchanged,
+                existing,
+            } if name == unchanged => {
+                assert_eq!(std::fs::read(path)?, existing, "{name}");
+            }
+            ExpectedCopy::DisconnectAfterSibling if !delivered.iter().any(|file| file == name) => {
+                assert!(
+                    !path.parent().unwrap().try_exists()?,
+                    "blocked sibling directory exists"
+                );
+            }
+            _ => assert_eq!(std::fs::read(path)?, bytes, "{name}"),
+        }
     }
     Ok(trace)
 }
@@ -362,6 +430,7 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
         streams,
         1024,
         1024,
+        ExpectedCopy::All,
         move |endpoint, mut flushes| async move {
             let source_trace = endpoint.trace.clone();
             let done = Arc::new(Notify::new());

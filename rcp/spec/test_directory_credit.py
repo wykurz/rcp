@@ -84,6 +84,22 @@ def sibling_transfer(last_owner: str) -> dict:
     }
 
 
+def disconnected_siblings() -> dict:
+    trace = sibling_transfer("peer")
+    events = trace["events"]
+    # The first sibling has been copied and its last descriptor closed.
+    # The peer release is on the wire when the relay closes instead of delivering it.
+    del events[events.index(directory("SourceRecvRelease", "first")):]
+    events.append({"op": "ControlDestEOF"})
+    for name in ("lane", "normal", "root"):
+        events.append(directory("SourceDropDirectoryDescriptors", name))
+    for name in ("first", "lane", "normal", "root"):
+        events.append(directory("SourceReturnDirectory", name))
+    events.extend([{"op": "SourceOutcome", "ok": False}, {"op": "DestOutcome", "ok": False}])
+    trace["scenario"] = "directory_credit_disconnect_while_sibling_waits"
+    return trace
+
+
 WORKLOAD = {
     "local": "directory_credit_reuse_waits_for_local_close",
     "peer": "directory_credit_reuse_waits_for_peer_release",
@@ -110,6 +126,56 @@ class TestDirectoryCreditReplay(unittest.TestCase):
                     ok, detail = validate_payload(self.tlc, trace, required_scenarios={f"RemoteTransfer:{name}"})
                     self.assertEqual(ok, last == wanted, detail)
                     self.assertIn("RunDirectoryCreditTrace", detail)
+
+    def test_disconnect_cancels_a_waiter_without_delivering_the_release(self) -> None:
+        trace = disconnected_siblings()
+        events = trace["events"]
+        name = trace["scenario"]
+        required = {f"RemoteTransfer:{name}"}
+        ok, detail = validate_payload(self.tlc, trace, required_scenarios=required)
+        self.assertTrue(ok, detail)
+        # Dropping local permits at shutdown must never let the waiter spend one.
+        eof = events.index({"op": "ControlDestEOF"})
+        outcome = events.index({"op": "SourceOutcome", "ok": False})
+        for index, event in ((outcome, {"op": "SourceAcquireDirectory", "dir": "second", "class": "Reserve"}),
+                             (eof + 1, directory("SourceRecvRelease", "first")),
+                             (eof, directory("SourceReturnDirectory", "first"))):
+            with self.subTest(event=event):
+                bad = {**trace, "events": [*events[:index], event, *events[index:]]}
+                ok, detail = validate_payload(self.tlc, bad, required_scenarios=required)
+                self.assertFalse(ok, detail)
+                self.assertIn("RunDirectoryCreditTrace", detail)
+                self.assertIn("Deadlock reached", detail)
+        events.remove(directory("SourceWaitDirectory", "second"))
+        ok, detail = validate_payload(self.tlc, trace, required_scenarios=required)
+        self.assertFalse(ok, detail)
+        self.assertIn("RunDirectoryCreditTrace", detail)
+
+    def test_disconnect_must_cause_both_failures_and_cannot_witness_a_successful_copy(self) -> None:
+        trace = disconnected_siblings()
+        events = trace["events"]
+        required = {f"RemoteTransfer:{trace['scenario']}"}
+        for op in ("DestOutcome", "SourceOutcome"):
+            wrong_order = events.copy()
+            move_before(wrong_order, {"op": op, "ok": False}, {"op": "ControlDestEOF"})
+            ok, detail = validate_payload(self.tlc, {**trace, "events": wrong_order}, required_scenarios=required)
+            self.assertFalse(ok, detail)
+            self.assertIn("control disconnect must precede", detail)
+        for claimed in check.BOUNDED_ADMISSION_WORKLOADS:
+            with self.subTest(claimed=claimed):
+                mislabeled = {**trace, "scenario": claimed.split(":", 1)[1]}
+                ok, detail = validate_payload(self.tlc, mislabeled, required_scenarios={claimed})
+                self.assertFalse(ok, detail)
+                self.assertRegex(detail, "expected bounded workload limits|with ok=True")
+
+    def test_partial_copy_belongs_to_the_siblings_contending_for_credit(self) -> None:
+        for sibling in ("first", "second"):
+            with self.subTest(sibling=sibling):
+                trace = disconnected_siblings()
+                trace["config"]["file_parent"][f"{sibling}/file"] = "root"
+                if sibling == "first":
+                    next(e for e in trace["events"] if e["op"] == "DestRecvEnd")["count"] = 0
+                self.assertCreditRejected(trace)
 
     def test_both_owners_must_release_before_the_credit_is_returned(self) -> None:
         for last, op in (("local", "SourceDropDirectoryDescriptors"), ("peer", "SourceRecvRelease")):

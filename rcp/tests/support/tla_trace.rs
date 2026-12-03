@@ -416,33 +416,49 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TapStream<S> {
 /// Recorder for `RemoteSession.tla` traces emitted by `rcp/tests/turmoil_three_host.rs`.
 #[derive(Clone, Default)]
 pub struct SessionTraceRecorder {
-    events: Arc<Mutex<Vec<Value>>>,
+    events: Arc<Mutex<Vec<(tokio::time::Instant, Value)>>>,
 }
 
 impl SessionTraceRecorder {
+    fn push(&self, event: Value) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((tokio::time::Instant::now(), event));
+    }
+
     pub fn record(&self, op: &'static str) {
-        self.events.lock().unwrap().push(json!({ "op": op }));
+        self.push(json!({ "op": op }));
     }
 
     pub fn record_ok(&self, op: &'static str, ok: bool) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(json!({ "op": op, "ok": ok }));
+        self.push(json!({ "op": op, "ok": ok }));
     }
 
     pub fn record_result(&self, op: &'static str, ok: bool, peer: bool) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(json!({ "op": op, "ok": ok, "peer": peer }));
+        self.push(json!({ "op": op, "ok": ok, "peer": peer }));
+    }
+
+    /// Measures two observations on the same simulated host's clock.
+    pub fn elapsed_between(&self, first: &str, last: &str) -> std::time::Duration {
+        let events = self.events.lock().unwrap();
+        let mut events = events.iter();
+        let mut next_time = |op: &str| {
+            events
+                .find(|(_, ev)| ev["op"] == op)
+                .unwrap_or_else(|| panic!("missing or out-of-order session event {op}"))
+                .0
+        };
+        let start = next_time(first);
+        next_time(last) - start
     }
 
     pub fn write_if_enabled(&self, scenario: &str, mode: &str) {
         if trace_output_dir().is_none() {
             return;
         }
-        let events = self.events.lock().unwrap().clone();
+        let events = self.events.lock().unwrap();
+        let events: Vec<_> = events.iter().map(|(_, event)| event).collect();
         let payload = json!({
             "spec": "RemoteSession",
             "scenario": scenario,
@@ -923,8 +939,13 @@ impl TransferTraceRecorder {
 
     /// Select the source jobs whose local admission and result this fixture observes.
     pub fn observe_source_jobs(&self, files: &[&str]) {
-        self.inner.lock().unwrap().observed_source_jobs =
-            files.iter().map(|file| (*file).to_owned()).collect();
+        let mut s = self.inner.lock().unwrap();
+        for &file in files {
+            // the configured input includes files whose parent might never get a credit
+            let dst = s.dst_root.join(file);
+            s.register_leaf(file, &dst, file == ".", "file");
+        }
+        s.observed_source_jobs = files.iter().map(|file| (*file).to_owned()).collect();
     }
 
     pub fn record_source_event(&self, dst: &Path, event: SourceEvent) {
@@ -956,17 +977,19 @@ impl TransferTraceRecorder {
             SourceEvent::AcquireDirectory(class) => {
                 json!({ "op": "SourceAcquireDirectory", "dir": id, "class": class })
             }
-            SourceEvent::WaitDirectory => json!({ "op": "SourceWaitDirectory", "dir": id }),
+            SourceEvent::WaitDirectory => {
+                let parent = Self::parent_id(&s.dst_root, dst, false);
+                s.dirs.insert(id.clone());
+                s.parent.insert(id.clone(), parent);
+                json!({ "op": "SourceWaitDirectory", "dir": id })
+            }
             SourceEvent::DropDirectoryDescriptors => {
                 json!({ "op": "SourceDropDirectoryDescriptors", "dir": id })
             }
             SourceEvent::RecvRelease => json!({ "op": "SourceRecvRelease", "dir": id }),
             SourceEvent::ReturnDirectory => json!({ "op": "SourceReturnDirectory", "dir": id }),
             _ if !s.observed_source_jobs.contains(&id) => return,
-            SourceEvent::Admit => {
-                s.register_leaf(&id, dst, false, "file");
-                json!({ "op": "SourceJobAdmit", "file": id })
-            }
+            SourceEvent::Admit => json!({ "op": "SourceJobAdmit", "file": id }),
             SourceEvent::Result(ok) => json!({ "op": "SourceJobResult", "file": id, "ok": ok }),
             SourceEvent::WaitPermit => json!({ "op": "SourceWaitPermit", "file": id }),
             SourceEvent::WaitReady => json!({ "op": "SourceWaitReady", "file": id }),

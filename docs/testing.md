@@ -807,6 +807,11 @@ until the second worker waits for its stream. Both verify the bytes of every des
 both endpoint results. CI replays each history twice, checking the transfer protocol and the source
 resource limits, including that the waits actually coincide in the reserve lane.
 
+An overwrite workload compares files by size. The matching destination file contains different bytes
+from its source, so reading it back detects an unwanted overwrite. The test holds the changed
+sibling's only sender until the receiver sees `FileUnchanged`. It checks the payload identity, both
+files' contents, and the copied and unchanged counts.
+
 The directory-credit workloads put two siblings behind one available reserve slot. They hold the
 first sender's final flush or withhold the peer's `DirectoryReleased` until the next sibling is
 blocked. Replay checks both orders of the last local descriptor closing and the peer release
@@ -814,11 +819,21 @@ arriving. A third copy uses `--dereference` and keeps the first file job running
 sibling acquires its credit. Each workload checks both destination files and uses the smaller source
 budget negotiated with the peer.
 
+A disconnect workload withholds a sibling's release and cuts the control link after the next sibling
+blocks. Both endpoints must fail, the completed file must survive, and the waiting sibling's
+directory must never appear.
+
+Two three-host workloads interrupt SSH fallback setup. A source timeout must promptly close the
+destination's input. Losing the destination must give the source its grace period before closing its
+input. Each trace must show the failure that interrupted setup, cancellation, and the surviving
+peer's input closing. The tests also rebind the simulated listener that the interrupted setup owned.
+
 `nix develop` provides `tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for
 invariants, design decisions, and non-Nix usage.
 
-Register a required copy scenario in `COPY_WORKLOADS` in `rcp/spec/check.py` and include its test in
-`just tla-traces`.
+Register required scenarios in `rcp/spec/check.py` and include their tests in `just tla-traces`. CI
+requires each named scenario to pass even when extra seeds bring the total trace count above the
+minimum.
 
 ## Chaos Testing
 

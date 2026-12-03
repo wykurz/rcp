@@ -1312,13 +1312,15 @@ class TestCheckCliHelpers(unittest.TestCase):
         configs = {tla_check.SPEC_ROOT / subdir / cfg: module
                    for subdir, module, cfg in tla_check.MODEL_CONFIGS}
         self.assertEqual(set(configs), set(tla_check.SPEC_ROOT.glob("remote-*/*.cfg")))
+        transfer = tla_check.transfer_invariants("none")
+        bounded = tla_check.ADMISSION_INVARIANTS + transfer
         replay_invariants = {
             "RemoteSession": tla_check.SESSION_INVARIANTS,
-            "RemoteTransferMC": tla_check.TRANSFER_INVARIANTS,
-            "BoundedAdmissionMC": tla_check.ADMISSION_INVARIANTS + tla_check.TRANSFER_INVARIANTS,
-            "DirectoryCreditMC": (
-                tla_check.DIRECTORY_CREDIT_INVARIANTS + tla_check.ADMISSION_INVARIANTS + tla_check.TRANSFER_INVARIANTS
-            ),
+            "RemoteTransferMC": transfer,
+            "BoundedAdmissionMC": bounded,
+            "ManifestAdmissionMC": tla_check.ADMISSION_INVARIANTS + tla_check.transfer_invariants("manifest"),
+            "DirectoryCreditMC": tla_check.directory_credit_invariants("none") + bounded,
+            "DirectoryCreditDisconnectMC": tla_check.directory_credit_invariants("disconnect") + bounded,
         }
         for path, module in sorted(configs.items()):
             with self.subTest(config=path.name):
