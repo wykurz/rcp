@@ -807,6 +807,13 @@ until the second worker waits for its stream. Both verify the bytes of every des
 both endpoint results. CI replays each history twice, checking the transfer protocol and the source
 resource limits, including that the waits actually coincide in the reserve lane.
 
+The directory-credit workloads put two siblings behind one available reserve slot. They hold the
+first sender's final flush or withhold the peer's `DirectoryReleased` until the next sibling is
+blocked. Replay checks both orders of the last local descriptor closing and the peer release
+arriving. A third copy uses `--dereference` and keeps the first file job running while the second
+sibling acquires its credit. Each workload checks both destination files and uses the smaller source
+budget negotiated with the peer.
+
 `nix develop` provides `tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for
 invariants, design decisions, and non-Nix usage.
 

@@ -4,6 +4,9 @@ use remote::protocol::{DirectoryClass, DirectoryLimits};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[cfg(test)]
+use crate::tla_trace::{SourceEvent, SourceObserver};
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "reserved directory depth exceeds the negotiated capacity of {capacity} held levels within one reserved subtree, not the total source path depth; reduce --max-connections or --max-files-in-flight, or configure a higher inherited hard file limit on both endpoints (ulimit -H -n / SSH session limits)"
@@ -38,6 +41,56 @@ pub(super) struct ReservedScan {
 pub(super) struct DirectoryCredit {
     _permit: OwnedSemaphorePermit,
     _reserve: Option<Arc<OwnedSemaphorePermit>>,
+    #[cfg(test)]
+    observation: Option<DirectoryObservation>,
+}
+
+#[cfg(test)]
+pub(super) struct DirectoryObservation {
+    pub(super) dst: std::path::PathBuf,
+    pub(super) observer: SourceObserver,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for DirectoryObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.dst.fmt(f)
+    }
+}
+
+#[cfg(test)]
+impl DirectoryObservation {
+    fn record(&self, event: SourceEvent) {
+        (self.observer)(&self.dst, event);
+    }
+}
+
+#[cfg(test)]
+impl DirectoryCredit {
+    pub(super) fn record(&self, event: SourceEvent) {
+        if let Some(observation) = &self.observation {
+            observation.record(event);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DirectoryCredit {
+    fn drop(&mut self) {
+        self.record(SourceEvent::ReturnDirectory);
+    }
+}
+
+/// Only the filesystem's descriptor owners share this lease, including cursors and blocking work.
+#[cfg(test)]
+#[derive(Debug)]
+struct DescriptorLease(Arc<DirectoryCredit>);
+
+#[cfg(test)]
+impl Drop for DescriptorLease {
+    fn drop(&mut self) {
+        self.0.record(SourceEvent::DropDirectoryDescriptors);
+    }
 }
 
 pub(super) struct DirectoryAdmission {
@@ -100,6 +153,7 @@ impl DirectoryBudget {
         &self,
         owner: Arc<ReservedScan>,
         depth: usize,
+        #[cfg(test)] observation: Option<DirectoryObservation>,
     ) -> anyhow::Result<DirectoryAdmission> {
         let permit = match self.reserve.clone().try_acquire_owned() {
             Err(error @ tokio::sync::TryAcquireError::Closed) => return Err(error.into()),
@@ -113,8 +167,19 @@ impl DirectoryBudget {
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 // the inline traversal holds only depth - 1 ancestor credits. Other holders
                 // have ended and their files/replies can finish without this scanner advancing.
+                let acquire = self.reserve.clone().acquire_owned();
+                #[cfg(test)]
+                let acquire = crate::source::tests::on_contention(
+                    acquire,
+                    || self.reserve.available_permits() == 0,
+                    || {
+                        if let Some(observation) = &observation {
+                            observation.record(SourceEvent::WaitDirectory);
+                        }
+                    },
+                );
                 common::timing_scope!("source.directory.wait_release")
-                    .measure(self.reserve.clone().acquire_owned())
+                    .measure(acquire)
                     .await?
             }
         };
@@ -122,35 +187,76 @@ impl DirectoryBudget {
             credit: Arc::new(DirectoryCredit {
                 _permit: permit,
                 _reserve: Some(owner._lane.clone()),
+                #[cfg(test)]
+                observation,
             }),
             scan: Some(Scan::Reserve { owner, depth }),
         })
     }
 
-    pub(super) async fn admit(&self, scan: Scan) -> anyhow::Result<DirectoryAdmission> {
-        match scan {
-            Scan::Reserve { owner, depth } => self.reserve_level(owner, depth).await,
+    pub(super) async fn acquire(
+        &self,
+        scan: Scan,
+        #[cfg(test)] observation: Option<DirectoryObservation>,
+    ) -> anyhow::Result<DirectoryAdmission> {
+        let admission = match scan {
+            Scan::Reserve { owner, depth } => {
+                self.reserve_level(
+                    owner,
+                    depth,
+                    #[cfg(test)]
+                    observation,
+                )
+                .await
+            }
             Scan::Normal(scan) => {
                 // a reserve owner keeps its existing scan slot; it never waits for workers
                 // parked on normal directory credits to return one.
                 tokio::select! {
                     biased;
                     credit = self.normal.clone().acquire_owned() => Ok(DirectoryAdmission {
-                        credit: Arc::new(DirectoryCredit { _permit: credit?, _reserve: None }),
+                        credit: Arc::new(DirectoryCredit {
+                            _permit: credit?,
+                            _reserve: None,
+                            #[cfg(test)]
+                            observation,
+                        }),
                         scan: Some(Scan::Normal(scan)),
                     }),
                     lane = self.lane.clone().acquire_owned() => self.reserve_level(
                         Arc::new(ReservedScan { _lane: Arc::new(lane?), _scan: scan }), 1,
+                        #[cfg(test)]
+                        observation,
                     ).await,
                 }
             }
-        }
+        }?;
+        #[cfg(test)]
+        admission
+            .credit
+            .record(SourceEvent::AcquireDirectory(admission.class()));
+        Ok(admission)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn admit(&self, scan: Scan) -> anyhow::Result<DirectoryAdmission> {
+        self.acquire(scan, None).await
     }
 }
 
 impl DirectoryAdmission {
     pub(super) fn credit(&self) -> Arc<DirectoryCredit> {
         self.credit.clone()
+    }
+
+    /// Each opening mode takes this once. The opened directory or cursor owns the lease and
+    /// shares it with every descriptor alias.
+    pub(super) fn descriptor_credit(&self) -> Arc<dyn std::fmt::Debug + Send + Sync> {
+        #[cfg(test)]
+        if self.credit.observation.is_some() {
+            return Arc::new(DescriptorLease(self.credit()));
+        }
+        self.credit()
     }
 
     pub(super) fn class(&self) -> DirectoryClass {

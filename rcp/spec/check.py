@@ -35,6 +35,8 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "RemoteTransferMC", "SourceJobsMC.cfg"),
     ("remote-transfer", "BoundedAdmissionMC", "BoundedReadyMC.cfg"),
     ("remote-transfer", "BoundedAdmissionMC", "BoundedStreamMC.cfg"),
+    ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditMC.cfg"),
+    ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditPathMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
@@ -78,7 +80,7 @@ BOUNDED_ADMISSION_WORKLOADS = {
     "RemoteTransfer:bounded_admission_waits_for_stream": (2, 1, "stream"),
 }
 ADMISSION_INVARIANTS = ["AdmissionBounds", "TraceAccepted"]
-# The same JSON history supplies both views. Cross-endpoint observations belong to both.
+# The same JSON history supplies the wire, file-job and directory-ownership views.
 ADMISSION_LOCAL_EVENTS = {
     "SourceRegisterBegin", "SourceRecvReady", "SourceWaitPermit", "SourceWaitReady", "SourceWaitStream",
     "SourceAcquireStream", "SourceReleaseStream",
@@ -87,11 +89,27 @@ ADMISSION_EVENTS = ADMISSION_LOCAL_EVENTS | {
     "DestSendLimits", "DestRecvBegin", "DestSendReady", "SourceJobAdmit", "SourceJobResult", "SourceSendFile",
     "DestRecvFilePayload", "SourceRecvDone",
 }
+DIRECTORY_CREDIT_WORKLOADS = {
+    "RemoteTransfer:directory_credit_reuse_waits_for_local_close": "local",
+    "RemoteTransfer:directory_credit_reuse_waits_for_peer_release": "peer",
+    "RemoteTransfer:directory_credit_reuse_while_dereferenced_job_is_running": "path",
+}
+DIRECTORY_CREDIT_INVARIANTS = ["DirectoryCreditSafety", "TraceAccepted"]
+DIRECTORY_CREDIT_LOCAL_EVENTS = {
+    "SourceAcquireDirectory", "SourceWaitDirectory", "SourceDropDirectoryDescriptors",
+    "SourceRecvRelease", "SourceReturnDirectory",
+}
+DIRECTORY_CREDIT_EVENTS = DIRECTORY_CREDIT_LOCAL_EVENTS | {
+    "DestSendLimits", "SourceRegisterBegin", "DestRecvBegin", "DestRecvEnd",
+    "DestSendReady", "SourceRecvReady", "DestSendRelease", "SourceRecvDone", "SourceOutcome",
+    "SourceWaitPermit", "SourceJobAdmit", "SourceJobResult",
+}
 
 # Required by the CI workload corpus. Additional seeds or repeats of another
 # scenario cannot replace the workload that exercises a specific transition.
 COPY_WORKLOADS = {
     *BOUNDED_ADMISSION_WORKLOADS,
+    *DIRECTORY_CREDIT_WORKLOADS,
     *SOURCE_DRAIN_WORKLOADS,
     "DirectoryTracker:blocked_sibling_commit",
     "DirectoryTracker:cancelled_finalizer",
@@ -495,6 +513,46 @@ def generate_admission_trace_module(
     return module, f"{module}.cfg"
 
 
+def source_directory_limits(config: dict) -> tuple[int, int] | None:
+    observed = config.get("observe_directory_lifetimes", False)
+    if not isinstance(observed, bool):
+        raise ValueError("observe_directory_lifetimes must be a boolean")
+    if not observed:
+        if "source_normal_limit" in config or "source_reserve_limit" in config:
+            raise ValueError("source directory limits require observe_directory_lifetimes")
+        return None
+    for kind in ("normal_limit", "reserve_limit"):
+        source, offered = config.get(f"source_{kind}"), config.get(kind)
+        if type(source) is not int or type(offered) is not int or not 0 < source <= offered:
+            raise ValueError(f"source_{kind} must be a positive integer within the receiver's {kind}")
+    return config["source_normal_limit"], config["source_reserve_limit"]
+
+
+def generate_directory_credit_trace_module(
+    work: Path, config: dict, events: list[dict], limits: tuple[int, int], pressure: str
+) -> tuple[str, str]:
+    module = "RunDirectoryCreditTrace"
+    encoded = ",\n  ".join(tla_record(event) for event in events)
+    (work / f"{module}.tla").write_text(
+        f"---- MODULE {module} ----\nEXTENDS DirectoryCreditTrace\n"
+        f"RunDirs == {tla_set(config['dirs'])}\nRunParent == {tla_map(config['parent'])}\n"
+        f"RunFiles == {tla_set(config['files'])}\nRunFileParent == {tla_map(config['file_parent'])}\n"
+        f"RunTrace == <<\n  {encoded}\n>>\n====\n",
+        encoding="utf-8",
+    )
+    (work / f"{module}.cfg").write_text(
+        "INIT TraceInit\nNEXT TraceNext\nCHECK_DEADLOCK TRUE\nCONSTANTS\n"
+        "  Dirs <- RunDirs\n  Parent <- RunParent\n  Files <- RunFiles\n  FileParent <- RunFileParent\n"
+        "  Trace <- RunTrace\n"
+        f"  RootDir = {tla_str(config['root_dir'])}\n  Dereference = {tla_bool(config['dereference'])}\n"
+        f"  NormalLimit = {limits[0]}\n  ReserveLimit = {limits[1]}\n"
+        f"  RequiredPressure = {tla_str(pressure)}\n"
+        + "".join(f"INVARIANT {inv}\n" for inv in DIRECTORY_CREDIT_INVARIANTS),
+        encoding="utf-8",
+    )
+    return module, f"{module}.cfg"
+
+
 def required_admission_pressure(
     data: dict, limits: tuple[int, int] | None, expected: tuple[int, int, str]
 ) -> str:
@@ -507,6 +565,47 @@ def required_admission_pressure(
     ):
         raise ValueError("bounded workload requires both endpoints to succeed")
     return pressure
+
+
+def transfer_replays(work: Path, data: dict, required_workload: str | None) -> list[tuple[str, str, int]]:
+    config, events = data["config"], data["events"]
+    admission = source_admission_limits(config)
+    directories = source_directory_limits(config)
+    if directories:
+        if admission is None:
+            raise ValueError("directory lifetime replay requires the single-scanner source job observations")
+        if admission[0] + config["scan_limit"] > directories[0]:
+            raise ValueError("pending files and scanners exceed the negotiated source_normal_limit")
+
+    file_witness = BOUNDED_ADMISSION_WORKLOADS.get(required_workload)
+    last_owner = DIRECTORY_CREDIT_WORKLOADS.get(required_workload, "none")
+    if last_owner != "none":
+        dereference = last_owner == "path"
+        if directories != (2, 2) or config.get("dereference") is not dereference:
+            raise ValueError(
+                f"directory credit workload requires two credits in each source pool and dereference={dereference}"
+            )
+        file_witness = (1, 1, "none")
+    pressure = required_admission_pressure(data, admission, file_witness) if file_witness else "none"
+    if admission is None:
+        return [(*generate_transfer_trace_module(work, data), len(events))]
+
+    # Only strip a local event when another validator will consume it. An unknown
+    # event or a recording with its observation mode removed must still fail.
+    local = ADMISSION_LOCAL_EVENTS
+    if directories:
+        local = local | DIRECTORY_CREDIT_LOCAL_EVENTS
+    wire = [e for e in events if e["op"] not in local]
+    jobs = [e for e in events if e["op"] in ADMISSION_EVENTS]
+    replays = [
+        (*generate_transfer_trace_module(work, {**data, "events": wire}), len(wire)),
+        (*generate_admission_trace_module(work, config, jobs, admission, pressure), len(jobs)),
+    ]
+    if directories:
+        credits = [e for e in events if e["op"] in DIRECTORY_CREDIT_EVENTS]
+        module = generate_directory_credit_trace_module(work, config, credits, directories, last_owner)
+        replays.append((*module, len(credits)))
+    return replays
 
 
 def require_source_drain_witness(data: dict, expected: tuple[int, int, int]) -> None:
@@ -545,14 +644,14 @@ def validate_one_trace(
         spec = data.get("spec")
         scenario = data.get("scenario", "<unnamed>")
         label = f"{spec}:{scenario}"
-        if required_scenarios and label in required_scenarios and label in SOURCE_DRAIN_WORKLOADS:
-            require_source_drain_witness(data, SOURCE_DRAIN_WORKLOADS[label])
+        required = label if required_scenarios and label in required_scenarios else None
+        if required in SOURCE_DRAIN_WORKLOADS:
+            require_source_drain_witness(data, SOURCE_DRAIN_WORKLOADS[required])
         if spec == "RemoteSession":
             subdir = "remote-session"
             generator = generate_session_trace_module
         elif spec == "RemoteTransfer":
             subdir = "remote-transfer"
-            generator = generate_transfer_trace_module
         elif spec == "DirectoryTracker":
             subdir = "remote-transfer"
             generator = generate_tracker_trace_module
@@ -565,18 +664,10 @@ def validate_one_trace(
                 if src.suffix == ".tla":
                     shutil.copyfile(src, work / src.name)
             events = data["events"]
-            limits = source_admission_limits(data["config"]) if spec == "RemoteTransfer" else None
-            pressure = "none"
-            if required_scenarios and label in required_scenarios and label in BOUNDED_ADMISSION_WORKLOADS:
-                pressure = required_admission_pressure(data, limits, BOUNDED_ADMISSION_WORKLOADS[label])
-            if limits is None:
-                replays = [(*generator(work, data), len(events))]
+            if spec == "RemoteTransfer":
+                replays = transfer_replays(work, data, required)
             else:
-                wire = [e for e in events if e["op"] not in ADMISSION_LOCAL_EVENTS]
-                admission = [e for e in events if e["op"] in ADMISSION_EVENTS]
-                wire_module = generator(work, {**data, "events": wire})
-                admission_module = generate_admission_trace_module(work, data["config"], admission, limits, pressure)
-                replays = [(*wire_module, len(wire)), (*admission_module, len(admission))]
+                replays = [(*generator(work, data), len(events))]
             details = []
             for module, cfg_name, count in replays:
                 rc, output = run_tlc(tlc_cmd, work, cfg_name, module, workers="1")

@@ -434,21 +434,9 @@ SourceEndDir(d) ==
      \/ SrcStructuralChildrenDispatched(d)
   /\ SourceEndDirCount(d, SrcSealedCount(d))
 
-(* Source returns its directory lifetime credit ONLY when:
-   1. Source finished scanning and sent DirectoryEnd(d) (and FIFO guarantees
-      destination processed DirectoryEnd(d) before any reused-credit Begin),
-   2. The last locally held descriptor alias is released. Dispatch or skip
-      makes this abstract release eligible. Dereferenced jobs use paths and a
-      returned worker can drop its descriptor before the supervisor joins it.
-   3. DirectoryReleased(d) has arrived from destination. *)
-SourceReleaseCredit(d) ==
-  /\ ~srcFatal
-  /\ ~doneRecv
-  /\ srcOutcome = "running"
+ReturnEndedCredit(d) ==
   /\ srcDirCreditHeld[d]
   /\ srcDirState[d] = "ended"
-  /\ (srcDirSkippedSeen[d] \/ SrcNoPendingRegFilesIn(d))
-  /\ srcDirReleaseRecv[d]
   /\ dstDirEndRecv[d]
   /\ srcDirCreditHeld' = [srcDirCreditHeld EXCEPT ![d] = FALSE]
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
@@ -461,6 +449,15 @@ SourceReleaseCredit(d) ==
                  dstRootTerminal, dstLifeActive, dstLifeClass, dstLifeEnded,
                  dstLifeReleased, dstReservedRoot, srcCollectedErr,
                  dstCollectedErr, srcFatal, dstFatal, srcOutcome, dstOutcome>>
+
+(* The wire model may infer the final local descriptor drop after dispatch
+   or skip. The observed ownership model supplies the actual drop and can
+   follow the permit through the worker drain after DestinationDone. *)
+SourceReleaseCredit(d) ==
+  /\ ~srcFatal /\ ~doneRecv /\ srcOutcome = "running"
+  /\ srcDirReleaseRecv[d]
+  /\ (srcDirSkippedSeen[d] \/ SrcNoPendingRegFilesIn(d))
+  /\ ReturnEndedCredit(d)
 
 SourceSendSymlink(e) ==
   /\ ~DryRun

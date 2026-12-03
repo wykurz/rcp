@@ -8,6 +8,8 @@
 //! The destination result can additionally identify a final-chunk write failure on a single root file.
 //! Selected source jobs have local admission, result and Done-receipt observations. Bounded
 //! workloads also observe when a file actually waits, borrows a stream and returns it.
+//! Directory lifetime workloads observe both the last local descriptor lease and the peer
+//! release applied by the source, as well as the actual credit return.
 
 #![allow(dead_code)]
 
@@ -459,6 +461,16 @@ pub(crate) enum SourceEvent {
         scans: usize,
         streams: usize,
     },
+    DirectoryLimits {
+        normal: usize,
+        reserve: usize,
+        dereference: bool,
+    },
+    AcquireDirectory(DirectoryClass),
+    WaitDirectory,
+    DropDirectoryDescriptors,
+    RecvRelease,
+    ReturnDirectory,
     RegisterBegin,
     RecvReady,
     WaitPermit,
@@ -487,6 +499,7 @@ struct TransferTraceState {
     reserve_limit: usize,
     observed_source_jobs: BTreeSet<String>,
     source_limits: Option<(usize, usize, usize)>,
+    source_directory_limits: Option<(usize, usize, bool)>,
     dirs: BTreeSet<String>,
     root_dir: String,
     parent: BTreeMap<String, String>,
@@ -524,6 +537,7 @@ impl TransferTraceRecorder {
                 reserve_limit: 1,
                 observed_source_jobs: BTreeSet::new(),
                 source_limits: None,
+                source_directory_limits: None,
                 dirs: BTreeSet::new(),
                 root_dir: "NONE".to_owned(),
                 parent: BTreeMap::new(),
@@ -927,6 +941,27 @@ impl TransferTraceRecorder {
             }
             SourceEvent::RegisterBegin => json!({ "op": "SourceRegisterBegin", "dir": id }),
             SourceEvent::RecvReady => json!({ "op": "SourceRecvReady", "dir": id }),
+            SourceEvent::DirectoryLimits {
+                normal,
+                reserve,
+                dereference,
+            } => {
+                assert!(
+                    s.source_directory_limits
+                        .replace((normal, reserve, dereference))
+                        .is_none()
+                );
+                return;
+            }
+            SourceEvent::AcquireDirectory(class) => {
+                json!({ "op": "SourceAcquireDirectory", "dir": id, "class": class })
+            }
+            SourceEvent::WaitDirectory => json!({ "op": "SourceWaitDirectory", "dir": id }),
+            SourceEvent::DropDirectoryDescriptors => {
+                json!({ "op": "SourceDropDirectoryDescriptors", "dir": id })
+            }
+            SourceEvent::RecvRelease => json!({ "op": "SourceRecvRelease", "dir": id }),
+            SourceEvent::ReturnDirectory => json!({ "op": "SourceReturnDirectory", "dir": id }),
             _ if !s.observed_source_jobs.contains(&id) => return,
             SourceEvent::Admit => {
                 s.register_leaf(&id, dst, false, "file");
@@ -1011,6 +1046,12 @@ impl TransferTraceRecorder {
             snapshot["config"]["scan_limit"] = json!(scans);
             snapshot["config"]["pending_limit"] = json!(pending);
             snapshot["config"]["stream_limit"] = json!(streams);
+        }
+        if let Some((normal, reserve, dereference)) = s.source_directory_limits {
+            snapshot["config"]["observe_directory_lifetimes"] = json!(true);
+            snapshot["config"]["source_normal_limit"] = json!(normal);
+            snapshot["config"]["source_reserve_limit"] = json!(reserve);
+            snapshot["config"]["dereference"] = json!(dereference);
         }
         snapshot
     }

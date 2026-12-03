@@ -1,11 +1,12 @@
 //! Source file-job conformance under admission pressure and during the final drain.
 
 mod bounded_admission;
+mod directory_credit_reuse;
 use super::trace_teardown::{TurmoilTraceListener, TurmoilTraceTransport};
 use super::{Fatal, HOOKS, Hooks, SrcDst, run, settings};
 use crate::tla_trace::{DataStreamDecoder, DataWireEvent, SourceEvent, TransferTraceRecorder};
 use anyhow::Context as _;
-use remote::protocol::{DestinationTransport, DirectoryLimits, PeerAuth};
+use remote::protocol::{DestinationMessage, DestinationTransport, DirectoryLimits, PeerAuth};
 use remote::streams::{BoxedRead, BoxedWrite, RecvStream, SendStream};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -121,9 +122,11 @@ fn file_path(root: &Path, name: &str) -> PathBuf {
 }
 
 type Flushes = mpsc::UnboundedReceiver<(PathBuf, oneshot::Sender<io::Result<()>>)>;
+type HeldReply = oneshot::Receiver<(PathBuf, oneshot::Sender<()>)>;
 
 struct SourceEndpoint {
     root: SrcDst,
+    settings: common::copy::Settings,
     control: remote::streams::BoxedSharedSendStream,
     replies: remote::streams::BoxedRecvStream,
     pool: Arc<crate::source::AcceptingSendStreamPool>,
@@ -134,12 +137,48 @@ struct SourceEndpoint {
 }
 
 impl SourceEndpoint {
+    /// Relay real peer control frames in order, holding the first selected one until resumed.
+    fn hold_first_reply(
+        &mut self,
+        select: impl Fn(&DestinationMessage) -> Option<&Path> + Send + 'static,
+    ) -> (
+        futures::future::BoxFuture<'static, anyhow::Result<()>>,
+        HeldReply,
+    ) {
+        let (to_source, delayed) = tokio::io::duplex(4096);
+        let mut from_peer = std::mem::replace(
+            &mut self.replies,
+            RecvStream::new(Box::new(delayed) as BoxedRead),
+        );
+        let (held, notification) = oneshot::channel();
+        let forward = async move {
+            let mut to_source = SendStream::new(to_source);
+            let mut held = Some(held);
+            while let Some(reply) = from_peer.recv_object::<DestinationMessage>().await? {
+                if let Some(path) = select(&reply)
+                    && let Some(held) = held.take()
+                {
+                    let (resume, wait) = oneshot::channel();
+                    held.send((path.to_owned(), resume))
+                        .expect("control driver is live");
+                    wait.await?;
+                }
+                to_source.send_control_message(&reply).await?;
+                if matches!(reply, DestinationMessage::DestinationDone) {
+                    break;
+                }
+            }
+            to_source.close().await
+        };
+        (Box::pin(forward), notification)
+    }
+
     async fn copy(self, hooks: Arc<Hooks>) -> anyhow::Result<()> {
         let result = HOOKS
             .scope(
                 hooks,
                 run(
-                    settings(false),
+                    self.settings,
                     Default::default(),
                     self.root,
                     self.control,
@@ -162,8 +201,10 @@ impl SourceEndpoint {
 
 fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     files: &[(&str, &[u8])],
+    settings: common::copy::Settings,
     streams: NonZeroUsize,
-    soft_limit: u64,
+    source_soft_limit: u64,
+    destination_soft_limit: u64,
     drive: impl FnOnce(SourceEndpoint, Flushes) -> F + 'static,
 ) -> turmoil::Result<TransferTraceRecorder> {
     let temp = tempfile::tempdir()?;
@@ -174,7 +215,12 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
         std::fs::create_dir_all(file.parent().expect("a fixture file has a parent"))?;
         std::fs::write(file, bytes)?;
     }
-    let trace = TransferTraceRecorder::new(dst.clone(), false, false, false);
+    let trace = TransferTraceRecorder::new(
+        dst.clone(),
+        settings.dry_run.is_some(),
+        settings.fail_early,
+        settings.overwrite || settings.ignore_existing,
+    );
     trace.observe_source_jobs(&files.iter().map(|(name, _)| *name).collect::<Vec<_>>());
     let concurrency = remote::resolve_remote_concurrency(
         common::ConcurrencyLimit::Limited(streams),
@@ -182,13 +228,18 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
         NonZeroUsize::new(4).unwrap(),
     )?;
     let pending = concurrency.max_pending_files();
-    let admission = common::EndpointAdmission::Remote(common::RemoteResources::for_limits(
-        NonZeroU64::new(soft_limit),
-        streams,
-        streams,
-        pending,
-        0,
-    )?);
+    let admission = |soft_limit| {
+        common::RemoteResources::for_limits(
+            NonZeroU64::new(soft_limit),
+            streams,
+            streams,
+            pending,
+            0,
+        )
+        .map(common::EndpointAdmission::Remote)
+    };
+    let source_admission = admission(source_soft_limit)?;
+    let destination_admission = admission(destination_soft_limit)?;
     let (addresses, listening) = oneshot::channel();
     let mut sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(60))
@@ -198,6 +249,7 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
         .build();
     let source_trace = trace.clone();
     let dst_path = dst.clone();
+    let source_settings = settings.clone();
     let source_host = async move {
         let (control, control_addr) = TurmoilTraceListener::bind_source().await?;
         let (data, data_addr) = TurmoilTraceListener::bind_source().await?;
@@ -229,13 +281,14 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
         drop(waiting);
         let endpoint = SourceEndpoint {
             root: SrcDst { src, dst: dst_path },
+            settings: source_settings,
             control: Arc::new(tokio::sync::Mutex::new(SendStream::new(
                 Box::new(writer) as BoxedWrite
             ))),
             replies: control_rx,
             pool: Arc::new(crate::source::AcceptingSendStreamPool { recv, return_tx }),
             limits,
-            admission,
+            admission: source_admission,
             concurrency,
             trace: source_trace,
         };
@@ -260,13 +313,13 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
                 &control,
                 &[data],
                 "source",
-                &settings(false),
+                &settings,
                 false,
                 0,
                 &common::preserve::preserve_none(),
                 &remote::TcpConfig::default(),
                 concurrency,
-                admission,
+                destination_admission,
                 None,
                 &PeerAuth::None,
                 &DestinationTransport::Direct,
@@ -305,7 +358,9 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
     let streams = NonZeroUsize::new(files.len()).unwrap();
     let trace = run_copy(
         files,
+        settings(false),
         streams,
+        1024,
         1024,
         move |endpoint, mut flushes| async move {
             let source_trace = endpoint.trace.clone();
@@ -315,6 +370,7 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
             let job_trace = source_trace.clone();
             let (result_tx, mut job_results) = mpsc::unbounded_channel();
             let hooks = Arc::new(Hooks {
+                observe_directory_lifetimes: false,
                 events: Default::default(),
                 callback: Box::new(move |event, _, _| {
                     if event == "destination_done" {
