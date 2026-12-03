@@ -3,6 +3,10 @@
 //! `source` / `destination` pipelines, master-managed SSH fallback relays, watchdogs, teardown, and
 //! chaos across `"master"`, `"source"`, and `"destination"` over `turmoil::net` without SSH or
 //! Docker.
+//!
+//! The fallback cancellation tests measure the time from a daemon's failure to closure of the
+//! surviving daemon's input. The stalled opener holds a simulated listener, and the master rebinds
+//! its address after cancellation to verify that the listener was released.
 
 #[path = "support/tla_trace.rs"]
 mod tla_trace;

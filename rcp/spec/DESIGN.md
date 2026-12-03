@@ -134,17 +134,10 @@ specific protocol dimension:
 - `BoundedReadyMC.cfg` and `BoundedStreamMC.cfg` — three regular files at the bottom of a four-level
   tree. One or two file-job slots share one stream. Both configurations enter the reserve lane and
   require both endpoints to succeed under weak fairness when Ready delivery and I/O can progress.
-- `ManifestAdmissionMC.cfg` — a changed file holds the only sender until the destination receives
-  the matching sibling's unchanged outcome. Both endpoints must terminate successfully with the
-  correct outcome for each file. Routing every file through the full queue can deadlock this
-  configuration.
 - `DirectoryCreditMC.cfg` and `DirectoryCreditPathMC.cfg` — two siblings share the last slot in a
   two-credit reserve lane. Both owners of the first credit can release in either order. A hardened
   file job pins its parent. With `--dereference`, the next sibling can use the returned credit while
   the earlier file job is still running.
-- `DirectoryCreditDisconnectMC.cfg` — the release of the first reserved sibling is lost while the
-  scanner waits for the next one. Under weak fairness both endpoints must terminate with an error,
-  with exactly one sibling copied and no `DestinationDone`.
 - `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
   `FileSkipped`, and recoverable errors in collect-errors mode.
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
@@ -175,11 +168,6 @@ incomplete termination deadlocks TLC and fails CI.
 Tracker replay requires the destination's internal transitions to agree with the model independently
 of its wire replies. Each required copy workload must produce a passing trace.
 
-For the two interrupted SSH fallback workloads, replay also requires the master to observe the
-specific failure, cancel the in-progress opener and close the surviving daemon's input. The Rust
-workloads check the user-visible error, elapsed virtual time and release of a bound simulated
-listener. The session model checks event order.
-
 Bounded admission replay checks the same history against the wire protocol and the source's file and
 stream ownership. The required histories must reach a state in a reserved directory where the
 scanner is waiting for a file slot while workers are waiting for Ready or a held stream. These
@@ -190,11 +178,6 @@ its last local descriptor, receives the peer release and returns the permit. The
 own negotiated limits from acquisition, which can precede the wire Begin. A waiting sibling may
 reuse capacity only after the permit returns. Receiving `DestinationDone` can precede that return
 when a file job still holds the directory open.
-
-The exhaustive configurations and trace replay share the predicates for the two file outcomes.
-`ComparedFileOutcomes` checks which file the destination preserves and which it replaces.
-`SafeAfterDisconnect` ties the completed file to the sibling that acquired the last credit. The
-Turmoil workloads independently read the destination tree and check the returned copy summaries.
 
 Some facts require observations at different boundaries:
 

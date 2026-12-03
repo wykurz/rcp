@@ -1387,8 +1387,8 @@ DoneSoundness ==
            /\ dstDirEndRecv[d]
            /\ dstLifeReleased[d]
 
-(* A named manifest fixture checks both file identities against the receiver's
-   state at each step, including before directory completion is announced. *)
+(* The exhaustive manifest fixture and its wire replay check both file identities
+   against the receiver's state, including before directory completion is announced. *)
 ComparedFileOutcomes(kept, changed) ==
   /\ Files = {kept, changed}
   /\ dstFileOutcome[kept] \in {"none", "unchanged"}
