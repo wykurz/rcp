@@ -2156,3 +2156,61 @@ fn test_remote_transport_cli_flags_validation_and_help() {
         .assert()
         .failure();
 }
+
+#[test]
+fn test_remote_bandwidth_limit_cli_parsing_and_local_copy_passthrough() {
+    let help = Command::cargo_bin("rcp")
+        .unwrap()
+        .arg("--help")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let help_text = String::from_utf8(help).unwrap();
+    assert!(
+        help_text.contains("--remote-bandwidth-limit"),
+        "expected --remote-bandwidth-limit in `rcp --help` output"
+    );
+    // valid byte and bit rate spellings parse before --help
+    for valid in [
+        "0",
+        "100MiB/s",
+        "50MB",
+        "500KiB/s",
+        "1Gbps",
+        "500Mbps",
+        "100Mbit/s",
+    ] {
+        Command::cargo_bin("rcp")
+            .unwrap()
+            .args([&format!("--remote-bandwidth-limit={valid}"), "--help"])
+            .assert()
+            .success();
+    }
+    // invalid and sub-byte non-zero values are rejected at CLI parse time
+    for invalid in ["", "-10MB/s", "7bps", "0.5B/s", "100Mbps/s", "nonsense"] {
+        Command::cargo_bin("rcp")
+            .unwrap()
+            .args([
+                &format!("--remote-bandwidth-limit={invalid}"),
+                "/tmp/src",
+                "/tmp/dst",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("--remote-bandwidth-limit"));
+    }
+    // accepted and ignored on purely local copies (consistent with other remote copy options)
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.txt");
+    let dst = dir.path().join("dst.txt");
+    std::fs::write(&src, "local copy data").unwrap();
+    Command::cargo_bin("rcp")
+        .unwrap()
+        .args(["--remote-bandwidth-limit=10MiB/s"])
+        .args([&src, &dst])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"local copy data");
+}

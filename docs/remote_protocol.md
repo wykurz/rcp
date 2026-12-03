@@ -1196,6 +1196,10 @@ Both `rcp` and `rcpd` accept CLI arguments for TCP connection behavior:
 - `--pending-writes-multiplier=N` (default: 4) - Configured pending capacity P is effective streams
   × this multiplier; source admission reduces it to Q when directory headroom requires (§7.8)
 - `--network-profile=PROFILE` (default: datacenter) - Buffer sizing profile
+- `--remote-bandwidth-limit=RATE` (optional; `0` disables) - Aggregate source→destination
+  data-stream throughput cap propagated to `rcpd` as bytes/sec; paces only pooled data connections
+  so control messages, manifests, and liveness heartbeats stay unthrottled and skipped sparse holes
+  are not charged
 
 Old-version cleanup is idempotent, best-effort cache hygiene. Its deadline bounds the master's local
 SSH wait; a remote cleanup command that has already started may finish independently after that

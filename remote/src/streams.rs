@@ -21,6 +21,12 @@
 //!
 //! File I/O runs as blocking jobs that take the file and the buffer and hand both back, so there is
 //! one copy of the payload on each side and no buffering in between.
+//!
+//! When a session configures `--remote-bandwidth-limit`, source data connections share one
+//! [`throttle::BandwidthLimiter`] attached via [`SendStream::with_bandwidth_limiter`]. Enabled
+//! streams slice large payload writes into smooth pacing chunks and account for serialized data
+//! headers and transmitted sparse extents without charging skipped holes; when `None` (default and
+//! all control streams), writes take the direct unthrottled path with no slicing or locking.
 
 use anyhow::Context as _;
 use bytes::Buf;
@@ -165,6 +171,8 @@ pub struct SendStream<W = OwnedWriteHalf> {
     // initialized payload storage kept between files; its whole capacity fits the retention limit
     payload_buffer: Vec<u8>,
     payload_buffer_retention_limit: usize,
+    // optional shared data-stream bandwidth pacer (None on control streams and unthrottled runs)
+    bandwidth_limiter: Option<std::sync::Arc<throttle::BandwidthLimiter>>,
 }
 
 impl<W> std::fmt::Debug for SendStream<W> {
@@ -176,6 +184,7 @@ impl<W> std::fmt::Debug for SendStream<W> {
                 "payload_buffer_retention_limit",
                 &self.payload_buffer_retention_limit,
             )
+            .field("bandwidth_limited", &self.bandwidth_limiter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -190,7 +199,59 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
             framed,
             payload_buffer: Vec::new(),
             payload_buffer_retention_limit: 0,
+            bandwidth_limiter: None,
         }
+    }
+
+    /// Attach an optional shared bandwidth limiter to pace wire writes on this stream.
+    ///
+    /// Intended for source data connections only; control streams should leave this unset so
+    /// directory messages and liveness heartbeats are never throttled.
+    pub fn with_bandwidth_limiter(
+        mut self,
+        limiter: Option<std::sync::Arc<throttle::BandwidthLimiter>>,
+    ) -> Self {
+        self.bandwidth_limiter = limiter;
+        self
+    }
+
+    async fn write_raw_paced(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let Some(limiter) = self.bandwidth_limiter.as_ref() else {
+            return self.framed.get_mut().write_all(data).await;
+        };
+        let pacing_chunk = limiter.pacing_chunk();
+        for chunk in data.chunks(pacing_chunk) {
+            limiter.acquire(chunk.len() as u64).await;
+            self.framed.get_mut().write_all(chunk).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_sparse_extent_paced(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()> {
+        debug_assert!(!data.is_empty());
+        let Some(limiter) = self.bandwidth_limiter.as_ref() else {
+            return write_sparse_extent(self.framed.get_mut(), offset, data).await;
+        };
+        let mut header = [0u8; SPARSE_EXTENT_HEADER_LEN];
+        header[..8].copy_from_slice(&offset.to_le_bytes());
+        header[8..].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        let pacing_chunk = limiter.pacing_chunk();
+        let first_len = data.len().min(pacing_chunk);
+        limiter
+            .acquire((SPARSE_EXTENT_HEADER_LEN + first_len) as u64)
+            .await;
+        write_all_pair(self.framed.get_mut(), &header, &data[..first_len])
+            .await
+            .context("failed to write sparse extent")?;
+        for chunk in data[first_len..].chunks(pacing_chunk) {
+            limiter.acquire(chunk.len() as u64).await;
+            self.framed
+                .get_mut()
+                .write_all(chunk)
+                .await
+                .context("failed to write sparse extent")?;
+        }
+        Ok(())
     }
 
     /// Configure the largest initialized payload buffer this connection keeps between files.
@@ -220,6 +281,10 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
         &mut self,
         bytes: bytes::Bytes,
     ) -> anyhow::Result<()> {
+        if let Some(limiter) = self.bandwidth_limiter.as_ref() {
+            // LengthDelimitedCodec prepends a 4-byte length prefix to each frame
+            limiter.acquire(bytes.len().saturating_add(4) as u64).await;
+        }
         self.framed.send(bytes).await?;
         Ok(())
     }
@@ -320,9 +385,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
             }
             let count = read_result.context("failed to read source payload")?;
             if count != 0 {
-                self.framed
-                    .get_mut()
-                    .write_all(&buffer[..count])
+                self.write_raw_paced(&buffer[..count])
                     .await
                     .context("failed to write source payload")?;
                 sent += count as u64;
@@ -578,7 +641,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
                 SparseReadStep::Chunk { offset, len, next } => {
                     let write_result = match zero_scan {
                         SparseZeroScan::Disabled => {
-                            write_sparse_extent(self.framed.get_mut(), offset, &buffer[..len]).await
+                            self.write_sparse_extent_paced(offset, &buffer[..len]).await
                         }
                         SparseZeroScan::Blocks(block_size) => {
                             let mut res = Ok(());
@@ -587,12 +650,8 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
                                 &buffer[..len],
                                 block_size,
                             ) {
-                                if let Err(err) = write_sparse_extent(
-                                    self.framed.get_mut(),
-                                    run_offset,
-                                    run_bytes,
-                                )
-                                .await
+                                if let Err(err) =
+                                    self.write_sparse_extent_paced(run_offset, run_bytes).await
                                 {
                                     res = Err(err);
                                     break;
@@ -616,9 +675,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
             }
         }
         let terminator = [0u8; SPARSE_EXTENT_HEADER_LEN];
-        self.framed
-            .get_mut()
-            .write_all(&terminator)
+        self.write_raw_paced(&terminator)
             .await
             .context("failed to write sparse extent terminator")?;
         self.framed
@@ -1111,6 +1168,9 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
         // for TCP, we just let the stream drop - no special cleanup needed
     }
 }
+
+#[cfg(test)]
+mod bandwidth_tests;
 
 #[cfg(test)]
 mod coalescing_tests;

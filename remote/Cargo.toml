@@ -64,4 +64,5 @@ tokio-util = "0.7"
 tracing = "0.1"
 
 [dev-dependencies]
+tokio = { version = "1.54", features = ["full", "parking_lot", "tracing", "test-util"] }
 turmoil = "0.7.2"

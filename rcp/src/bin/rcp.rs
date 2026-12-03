@@ -403,6 +403,16 @@ struct Args {
     #[arg(long, value_name = "SIZE", help_heading = "Remote copy options")]
     remote_copy_buffer_retention_limit: Option<bytesize::ByteSize>,
 
+    /// Limit aggregate source→destination data-stream throughput for remote copies (0 = unlimited).
+    ///
+    /// Accepts byte rates with an optional `/s` suffix (e.g. "100MiB/s", "50MB", "500KiB/s", or
+    /// plain bytes/sec) as well as explicit bit-rate suffixes (`bps`, `bit`, `bit/s`, e.g.
+    /// "1Gbps", "500Mbps", "100Mbit/s"). `B`/`b` units are always bytes per second to stay
+    /// consistent with other size flags. Only file data connections are paced; control messages,
+    /// liveness heartbeats, and skipped sparse holes are not throttled. Ignored on local copies.
+    #[arg(long, value_name = "RATE", help_heading = "Remote copy options")]
+    remote_bandwidth_limit: Option<remote::BandwidthLimit>,
+
     /// Maximum concurrent data connections (default: 100)
     ///
     /// This separately configurable ceiling defaults to 100. Effective data streams are
@@ -684,6 +694,9 @@ fn build_master_remote_request(
     } else {
         args.port_ranges.clone()
     };
+    let bandwidth_limit = args
+        .remote_bandwidth_limit
+        .and_then(remote::BandwidthLimit::bytes_per_sec);
     let tcp = remote::TcpConfig {
         port_ranges: effective_port_ranges.clone(),
         conn_timeout_sec: args.remote_copy_conn_timeout_sec,
@@ -691,6 +704,7 @@ fn build_master_remote_request(
         buffer_size,
         buffer_retention_limit,
         keepalive_sec: args.remote_keepalive_sec,
+        bandwidth_limit,
     };
     let rcpd = remote::protocol::RcpdConfig {
         verbose: args.common.verbose,
@@ -756,6 +770,7 @@ fn build_master_remote_request(
         network_profile: args.network_profile,
         buffer_size,
         buffer_retention_limit,
+        bandwidth_limit,
         max_connections: configured_connections.get(),
         pending_writes_multiplier: args.pending_writes_multiplier.get(),
         chrome_trace_prefix: args.chrome_trace.clone(),
@@ -1076,6 +1091,13 @@ async fn async_main(
                 Err(error)
             }
         };
+    }
+    if args
+        .remote_bandwidth_limit
+        .and_then(remote::BandwidthLimit::bytes_per_sec)
+        .is_some()
+    {
+        tracing::debug!("--remote-bandwidth-limit is ignored for local copies");
     }
     // warn if paths had localhost: prefix but we're doing a local copy
     // (only check when not using --force-remote, since that's the opt-in for remote behavior)
@@ -2220,6 +2242,52 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             assert!(error.to_string().contains("--sparse-min-size"));
+        }
+    }
+
+    #[test]
+    fn master_propagates_remote_bandwidth_limit_to_tcp_and_rcpd_config() {
+        let files =
+            common::ResolvedFilesInFlight::explicit(std::num::NonZeroUsize::new(4).unwrap());
+        // omitted or 0 leaves bandwidth_limit unset
+        for options in [
+            vec![],
+            vec!["--remote-bandwidth-limit=0"],
+            vec!["--remote-bandwidth-limit=0Mbps"],
+        ] {
+            let args = master_args(&options);
+            let request = build_master_remote_request(&args, files).unwrap();
+            assert_eq!(request.tcp.bandwidth_limit, None, "{options:?}");
+            assert_eq!(request.rcpd.bandwidth_limit, None, "{options:?}");
+            let source = build_source_remote_config(&request);
+            assert!(
+                !source
+                    .to_args()
+                    .iter()
+                    .any(|arg| arg.starts_with("--remote-bandwidth-limit")),
+                "{options:?}"
+            );
+        }
+        // byte and bit rates resolve to canonical bytes/sec in TcpConfig and rcpd spawn args
+        for (input, expected_bytes) in [
+            ("100MiB/s", 100 * 1024 * 1024),
+            ("50MB", 50_000_000),
+            ("100Mbps", 12_500_000),
+            ("1Gbps", 125_000_000),
+        ] {
+            let arg = format!("--remote-bandwidth-limit={input}");
+            let args = master_args(&[arg.as_str()]);
+            let request = build_master_remote_request(&args, files).unwrap();
+            let expected = std::num::NonZeroU64::new(expected_bytes);
+            assert_eq!(request.tcp.bandwidth_limit, expected, "{input}");
+            assert_eq!(request.rcpd.bandwidth_limit, expected, "{input}");
+            let source = build_source_remote_config(&request);
+            let expected_arg = format!("--remote-bandwidth-limit={expected_bytes}");
+            assert!(
+                source.to_args().iter().any(|a| a == &expected_arg),
+                "{input}: expected {expected_arg} in {:?}",
+                source.to_args()
+            );
         }
     }
 }

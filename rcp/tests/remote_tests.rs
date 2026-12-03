@@ -14530,3 +14530,145 @@ fn test_remote_sparse_compressed_dense_and_min_size() {
         common::copy_data::InitialSparseProbe::Dense
     );
 }
+
+#[test]
+fn test_remote_bandwidth_limit_paces_multi_connection_transfer() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    // 4 files × 512 KiB = 2 MiB total, transferred across 4 concurrent data connections
+    let file_size = 512 * 1024usize;
+    let mut expected_contents = Vec::new();
+    for idx in 0..4usize {
+        let data: Vec<u8> = (0..file_size)
+            .map(|b| ((b + idx * 31) % 251) as u8)
+            .collect();
+        std::fs::write(src_dir.path().join(format!("file_{idx}.bin")), &data).unwrap();
+        expected_contents.push(data);
+    }
+    let src_spec = format!("localhost:{}", src_dir.path().to_str().unwrap());
+    // 2 MiB at 8Mbps (1_000_000 B/s) should take ~2.0 s across all 4 streams combined
+    let dst_throttled = dst_dir.path().join("throttled");
+    let dst_throttled_spec = format!("localhost:{}", dst_throttled.to_str().unwrap());
+    let start = std::time::Instant::now();
+    let out = run_rcp_with_args(&[
+        "--remote-bandwidth-limit=8Mbps",
+        "--max-connections=4",
+        "--max-files-in-flight=4",
+        "--remote-copy-buffer-size=1MiB",
+        &src_spec,
+        &dst_throttled_spec,
+    ]);
+    let elapsed = start.elapsed();
+    assert!(
+        out.status.success(),
+        "remote --remote-bandwidth-limit=8Mbps failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 2_097_152 bytes at 1_000_000 B/s = ~2.09 s; allow generous slack for burst/startup jitter
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1500),
+        "expected throttled 2 MiB copy at 8Mbps (~1 MB/s) to take >= 1.5s, finished in {elapsed:?}"
+    );
+    for (idx, expected) in expected_contents.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(dst_throttled.join(format!("file_{idx}.bin"))).unwrap(),
+            *expected,
+            "content mismatch for file_{idx}.bin"
+        );
+    }
+    // --remote-bandwidth-limit=0 disables throttling cleanly
+    let dst_zero = dst_dir.path().join("unlimited");
+    let dst_zero_spec = format!("localhost:{}", dst_zero.to_str().unwrap());
+    let out = run_rcp_with_args(&[
+        "--remote-bandwidth-limit=0",
+        "--max-connections=4",
+        &src_spec,
+        &dst_zero_spec,
+    ]);
+    assert!(
+        out.status.success(),
+        "remote --remote-bandwidth-limit=0 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (idx, expected) in expected_contents.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(dst_zero.join(format!("file_{idx}.bin"))).unwrap(),
+            *expected
+        );
+    }
+}
+
+#[test]
+fn test_remote_bandwidth_limit_does_not_charge_sparse_holes() {
+    use std::io::{Seek as _, Write as _};
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_file = src_dir.path().join("sparse.bin");
+    // 16 MiB logical file with only 64 KiB of actual data at 2 MiB-aligned offset 12 MiB
+    let logical_size: u64 = 16 * 1024 * 1024;
+    let data_offset: u64 = 12 * 1024 * 1024;
+    let data = vec![0x5cu8; 64 * 1024];
+    {
+        let mut f = std::fs::File::create(&src_file).unwrap();
+        f.set_len(logical_size).unwrap();
+        f.seek(std::io::SeekFrom::Start(data_offset)).unwrap();
+        f.write_all(&data).unwrap();
+        f.sync_all().unwrap();
+    }
+    // skip only if the test filesystem cannot preserve sparse holes at all
+    if !matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(&src_file).unwrap(),
+            logical_size,
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ) {
+        return;
+    }
+    let src_spec = format!("localhost:{}", src_file.to_str().unwrap());
+    let dst_file = dst_dir.path().join("sparse.bin");
+    let dst_spec = format!("localhost:{}", dst_file.to_str().unwrap());
+    // at 256 KiB/s, charging logical size (16 MiB) would take ~64 s; charging only transmitted
+    // sparse extents (~64 KiB) finishes in well under 15 s (typically < 1 s including SSH setup)
+    let start = std::time::Instant::now();
+    let out = run_rcp_with_args(&[
+        "--sparse=auto",
+        "--remote-bandwidth-limit=256KiB/s",
+        &src_spec,
+        &dst_spec,
+    ]);
+    let elapsed = start.elapsed();
+    assert!(
+        out.status.success(),
+        "remote sparse --remote-bandwidth-limit failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "sparse file should not be throttled by its 16 MiB logical hole size (elapsed {elapsed:?})"
+    );
+    assert!(matches!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(&dst_file).unwrap(),
+            logical_size,
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Sparse(_)
+    ));
+    let copied = std::fs::read(&dst_file).unwrap();
+    assert_eq!(copied.len() as u64, logical_size);
+    assert!(copied[..data_offset as usize].iter().all(|&b| b == 0));
+    assert_eq!(
+        &copied[data_offset as usize..data_offset as usize + data.len()],
+        data.as_slice()
+    );
+    assert!(
+        copied[data_offset as usize + data.len()..]
+            .iter()
+            .all(|&b| b == 0)
+    );
+}

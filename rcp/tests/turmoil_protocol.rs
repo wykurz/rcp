@@ -539,6 +539,7 @@ fn default_tcp_config(conn_timeout_sec: u64, keepalive_sec: u64) -> remote::TcpC
         buffer_size: Some(16 * 1024),
         buffer_retention_limit: None,
         keepalive_sec,
+        bandwidth_limit: None,
     }
 }
 
