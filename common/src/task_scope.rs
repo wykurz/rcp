@@ -85,6 +85,7 @@ impl Drop for TrackedTask {
 tokio::task_local! {
     static TASK_TRACKER: TaskTracker;
     static PROGRESS_SCOPE: Arc<crate::progress::Progress>;
+    static DRY_RUN_TRACING: bool;
 }
 
 /// Runs an operation with a task-scoped [`crate::progress::Progress`] instance that propagates
@@ -98,6 +99,24 @@ where
 
 pub(crate) fn scoped_progress() -> Option<Arc<crate::progress::Progress>> {
     PROGRESS_SCOPE.try_with(Arc::clone).ok()
+}
+
+/// Routes [`crate::dry_run`] output through `tracing::info!(target: DRY_RUN_TARGET, ...)` instead
+/// of raw `println!` for this task and all [`spawn_tracked`] descendants.
+///
+/// Remote `rcpd` daemons redirect process fd 1 to stderr once binary stdio framing starts, so
+/// dry-run preview lines must travel through the tracing channel to reach the master's stdout.
+pub async fn scope_dry_run_tracing<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    DRY_RUN_TRACING.scope(true, future).await
+}
+
+pub(crate) fn dry_run_uses_tracing() -> bool {
+    DRY_RUN_TRACING
+        .try_with(|&enabled| enabled)
+        .unwrap_or(false)
 }
 
 /// Runs an operation in a task scope and waits for cancelled descendants to finish dropping.
@@ -131,10 +150,23 @@ where
             _tracked: tracked,
         },
     );
-    if let Ok(progress) = PROGRESS_SCOPE.try_with(Arc::clone) {
-        join_set.spawn(PROGRESS_SCOPE.scope(progress, scoped));
-    } else {
-        join_set.spawn(scoped);
+    let use_dry_run_tracing = dry_run_uses_tracing();
+    match (
+        PROGRESS_SCOPE.try_with(Arc::clone).ok(),
+        use_dry_run_tracing,
+    ) {
+        (Some(progress), true) => {
+            join_set.spawn(PROGRESS_SCOPE.scope(progress, DRY_RUN_TRACING.scope(true, scoped)));
+        }
+        (Some(progress), false) => {
+            join_set.spawn(PROGRESS_SCOPE.scope(progress, scoped));
+        }
+        (None, true) => {
+            join_set.spawn(DRY_RUN_TRACING.scope(true, scoped));
+        }
+        (None, false) => {
+            join_set.spawn(scoped);
+        }
     }
 }
 

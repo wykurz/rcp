@@ -326,7 +326,7 @@ fn validate_preview_mode(
 ) -> anyhow::Result<()> {
     let preview = match hello {
         remote::protocol::MasterHello::Source { dry_run, .. } => dry_run.is_some(),
-        remote::protocol::MasterHello::Destination { dry_run, .. } => *dry_run,
+        remote::protocol::MasterHello::Destination { dry_run, .. } => dry_run.is_some(),
     };
     anyhow::ensure!(
         preview == preview_only,
@@ -584,7 +584,7 @@ pub struct DaemonSessionConfig {
     pub admission: common::EndpointAdmission,
     pub files_source: common::FilesInFlightSource,
     pub cert_key: Option<remote::tls::CertifiedKey>,
-    /// Base copy settings before applying `MasterHello::Source`'s `filter` and `dry_run`.
+    /// Base copy settings before applying `MasterHello`'s `filter` and `dry_run`.
     pub copy_settings_base: common::copy::Settings,
 }
 
@@ -663,24 +663,21 @@ where
                 preserve,
                 peer_auth,
                 dry_run,
+                filter,
                 transport: dest_transport,
             } => {
                 let cleanup = remote_cleanup.as_ref().context(
                     "destination rcpd was invoked without a RemoteCleanup supervisor (check --role)",
                 )?;
-                // destination doesn't use filter (filtering happens at source). Empty directory
-                // cleanup decisions are communicated per-directory via keep_if_empty in the
-                // Directory message
                 let mut settings = config.copy_settings_base;
-                settings.filter = None;
-                settings.dry_run = None;
+                settings.filter = filter;
+                settings.dry_run = dry_run;
                 tracing::info!("Starting destination");
                 destination::run_destination_with_transport(
                     &source_control_addr,
                     &source_data_addrs,
                     &server_name,
                     &settings,
-                    dry_run,
                     config.overwrite_manifest_max_entries,
                     &preserve,
                     &config.tcp_config,
@@ -794,7 +791,8 @@ mod tests {
                     server_name: "source".to_owned(),
                     preserve: Default::default(),
                     peer_auth: remote::protocol::PeerAuth::None,
-                    dry_run,
+                    dry_run: dry_run.then_some(common::DryRunMode::Brief),
+                    filter: None,
                     transport: Box::new(remote::protocol::DestinationTransport::Direct),
                 };
                 for hello in [&source, &destination] {

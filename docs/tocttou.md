@@ -274,14 +274,16 @@ By-name actions through pinned parents guarantee containment and syscall type, n
 compatible replacement may be affected. Point-in-time observations may still drive filtering,
 planning, dispatch, and accounting when documented as snapshots.
 
-`--delete` uses a no-follow, fd-relative source lookup before pruning a name omitted from the
+Local `--delete` uses a no-follow, fd-relative source lookup before pruning a name omitted from the
 completed traversal's selected-name collection. A currently selected source counterpart protects the
 destination; lookup errors leave that candidate untouched and are reported. These checks use the
 held source directories, including rlink's selected source/update trees, so replacing a source
 pathname does not redirect the lookup. They are still snapshots: a source name can appear after the
-lookup, and no syscall makes source absence atomic with destination removal. The destination action
-remains contained through its pinned parent; this check does not strengthen the two TOCTOU
-guarantees into snapshot consistency.
+lookup, and no syscall makes source absence atomic with destination removal. Remote `--delete` has
+no local source descriptor to re-stat and relies solely on the completed single-pass remote
+enumeration keep-set. In both local and remote modes, the destination action remains contained
+through its pinned parent; these checks do not strengthen the two TOCTOU guarantees into snapshot
+consistency.
 
 ### Out of scope — what we deliberately do not promise
 
@@ -737,13 +739,17 @@ The operand paths themselves — the one place the fd-based walk still consults 
   only from the source's directory/symlink messages (its own `MasterHello::Destination` carries no
   path), and opens the destination parent when it processes the root — so a symlinked prefix fails
   closed whenever an operand is actually accessed. **Residual:** whenever the destination `rcpd`
-  receives no create message — a remote **`--dry-run`** (which writes nothing by design), a copy
-  whose **source root is entirely filtered out**, or a **skipped root special** — it never opens
-  (hence never validates) its destination parent. Nothing is written through the prefix, so it is
-  benign, but unlike a local operation it does not separately fail closed on a symlinked destination
-  prefix. Validating the destination prefix in those no-message cases requires a remote-protocol
-  change that hands the destination operand to the destination `rcpd` up front, because neither the
-  master nor the source can open a path on the destination host.
+  receives no message carrying the destination path — a plain remote **`--dry-run`** (without
+  `--delete`, or `--dry-run --delete` on a non-directory / excluded root), a copy whose **source
+  root is entirely filtered out**, or a **skipped root special** — it never opens (hence never
+  validates) its destination parent. Nothing is read or written through the prefix, so it is benign,
+  but unlike a local operation it does not separately fail closed on a symlinked destination prefix.
+  By contrast, remote **`--dry-run --delete`** on an included directory streams `DryRunDelete*`
+  frames and opens the destination parent read-only through strict prefix resolution, so a symlinked
+  destination prefix fails closed there too. Validating the destination prefix in the remaining
+  no-message cases requires a remote-protocol change that hands the destination operand to the
+  destination `rcpd` up front, because neither the master nor the source can open a path on the
+  destination host.
 
 The switch is process-global, armed once by the linter before any filesystem work. Without the flag,
 operand prefixes use ordinary symlink-following resolution. Because strict mode opens source operand
@@ -907,17 +913,23 @@ descriptor.
 The following are fully TOCTOU-hardened on Linux, against both leaf-entry and intermediate-directory
 symlink/path swaps:
 
-| Tool / path                          | Notes                                                                                       |
-| ------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `rcp` local copy                     | Files, dirs, symlinks; overwrite uses contained name-slot semantics                         |
-| `rlink`                              | Hard-link walk incl. copy delegations; same overwrite name-slot semantics                   |
-| `rchm`                               | Recursive chmod/chgrp/chown                                                                 |
-| `rrm`                                | Recursive remove incl. read-only-dir relax; final empty-slot identity is not pinned         |
-| `--delete` pruning                   | fd-relative prune; by-name removal is contained but does not pin final-slot identity        |
-| `rcp` remote copy — source side      | One held, fd-relative directory cursor; data files opened through pinned parents            |
-| `rcp` remote copy — destination side | Owned directory records; overwrite has the same contained name-slot semantics as local copy |
+| Tool / path                          | Notes                                                                                  |
+| ------------------------------------ | -------------------------------------------------------------------------------------- |
+| `rcp` local copy                     | Files, dirs, symlinks; overwrite uses contained name-slot semantics                    |
+| `rlink`                              | Hard-link walk incl. copy delegations; same overwrite name-slot semantics              |
+| `rchm`                               | Recursive chmod/chgrp/chown                                                            |
+| `rrm`                                | Recursive remove incl. read-only-dir relax; final empty-slot identity is not pinned    |
+| `--delete` pruning                   | fd-relative prune; by-name removal is contained but does not pin final-slot identity   |
+| `rcp` remote copy — source side      | One held, fd-relative directory cursor; data files opened through pinned parents       |
+| `rcp` remote copy — destination side | Owned directory records; overwrite and `--delete` pruning run fd-relative on held dirs |
 
-Remote `--delete` is unsupported and is rejected by rcp before any operation begins.
+Remote `--delete` prunes reused destination directories through their held `O_NOFOLLOW` descriptor
+while strict-mode lockdown is still active and before final directory metadata restoration. Remote
+`--dry-run --delete` opens existing destination directories read-only through a pinned parent
+(`O_NOFOLLOW | O_DIRECTORY`) without mutating disk, failing closed on symlinked prefixes under
+`--require-toctou-safe` and treating a non-directory or final-component symlink as having nothing to
+prune. Unlike local `--delete`, remote `--delete` has no live destination-to-source re-stat RPC
+before unlinking and no [source/destination overlap check](#remote-sourcedestination-overlap).
 
 ### Trusted boundary
 
@@ -1260,7 +1272,7 @@ caller-provided option string.
 | `--delete` pruning                              | Hardened (Linux): fd-relative enumeration and removal                                                                                                                                                                                                                                                                                                     |
 | Remote copy (source side)                       | Hardened (Linux): one held cursor per directory and fd-relative data opens                                                                                                                                                                                                                                                                                |
 | Remote copy (destination side)                  | Hardened (Linux): typed directory records retain held fds and rollback ownership through finalization                                                                                                                                                                                                                                                     |
-| Remote `--delete`                               | Not supported (rejected before operation)                                                                                                                                                                                                                                                                                                                 |
+| Remote `--delete`                               | Hardened (Linux): fd-relative prune through held destination directory fd before metadata restoration; dry-run opens read-only `O_NOFOLLOW`; single-pass remote enumeration (no live source re-stat or overlap check)                                                                                                                                     |
 | `--dereference` / `-L`                          | **Not hardened** (follows symlinks by design)                                                                                                                                                                                                                                                                                                             |
 | Unsupported non-Linux builds                    | **Unsupported** (no compatibility or hardening guarantees)                                                                                                                                                                                                                                                                                                |
 | `rcmp`                                          | Out of scope (read-only; no mis-permissioning possible)                                                                                                                                                                                                                                                                                                   |

@@ -16,7 +16,7 @@ struct Fixtures {
 impl Fixtures {
     fn new(direction: Direction) -> Self {
         let text = match remote::version::WIRE_REVISION {
-            18 => include_str!("fixtures/wire-v18.txt"),
+            19 => include_str!("fixtures/wire-v19.txt"),
             revision => panic!(
                 "wire revision {revision} needs reviewed fixtures; see remote/tests/fixtures/README.md"
             ),
@@ -220,13 +220,14 @@ fn check_messages(direction: Direction) {
             },
         },
     };
-    for (name, peer_auth, dry_run, data_addrs, transport) in [
+    for (name, peer_auth, dry_run, dst_filter, data_addrs, transport) in [
         (
             "master-destination-tls",
             PeerAuth::Tls {
                 peer_fingerprint: std::array::from_fn(|i| 255 - i as u8),
             },
-            false,
+            None,
+            Some(filter.clone()),
             vec!["[2001:db8::1234]:3456".parse().unwrap()],
             DestinationTransport::Direct,
         ),
@@ -235,7 +236,8 @@ fn check_messages(direction: Direction) {
             PeerAuth::SshSharedSecret {
                 secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| i as u8)),
             },
-            false,
+            None,
+            None,
             vec![
                 "127.0.0.1:40001".parse().unwrap(),
                 "127.0.0.1:40002".parse().unwrap(),
@@ -245,7 +247,8 @@ fn check_messages(direction: Direction) {
         (
             "master-destination-preview",
             PeerAuth::None,
-            true,
+            Some(common::config::DryRunMode::Explain),
+            Some(filter.clone()),
             vec![],
             DestinationTransport::AutoMasterSsh {
                 probe_timeout_sec: 3,
@@ -256,7 +259,8 @@ fn check_messages(direction: Direction) {
             PeerAuth::SshSharedSecret {
                 secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| 128 ^ (i as u8))),
             },
-            false,
+            None,
+            None,
             vec![
                 "127.0.0.1:41001".parse().unwrap(),
                 "127.0.0.1:41002".parse().unwrap(),
@@ -285,7 +289,8 @@ fn check_messages(direction: Direction) {
                 peer_fingerprint: std::array::from_fn(|i| 0x20 + i as u8),
                 secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| 0xa0 + i as u8)),
             },
-            false,
+            None,
+            None,
             vec!["198.51.100.9:5678".parse().unwrap()],
             DestinationTransport::AutoDirectSsh {
                 probe_timeout_sec: 5,
@@ -316,6 +321,7 @@ fn check_messages(direction: Direction) {
                 preserve,
                 peer_auth,
                 dry_run,
+                filter: dst_filter,
                 transport: Box::new(transport),
             })),
         );
@@ -414,6 +420,35 @@ fn check_messages(direction: Direction) {
             src: "/src/d".into(),
             dst: "/dst/e".into(),
             entry_count: 65537,
+            delete_authorized: true,
+        },
+    );
+    fixtures.check(
+        "directory-extra-keep-names",
+        SourceMessage::DirectoryExtraKeepNames {
+            dst: "/dst/e".into(),
+            names: vec!["fifo1".into(), "sock2".into()],
+        },
+    );
+    fixtures.check(
+        "dry-run-delete-dir-begin",
+        SourceMessage::DryRunDeleteDirBegin {
+            dst: "/dst/e".into(),
+            is_root: true,
+        },
+    );
+    fixtures.check(
+        "dry-run-delete-keep-names",
+        SourceMessage::DryRunDeleteKeepNames {
+            dst: "/dst/e".into(),
+            names: vec!["α.rs".into(), "sub".into()],
+        },
+    );
+    fixtures.check(
+        "dry-run-delete-dir-end",
+        SourceMessage::DryRunDeleteDirEnd {
+            dst: "/dst/e".into(),
+            delete_authorized: true,
         },
     );
     fixtures.check(

@@ -911,7 +911,7 @@ fn build_daemon_session_config(
         local_copy_buffer_retention_limit: Default::default(),
         dereference: config.dereference,
         fail_early: config.fail_early,
-        overwrite: config.overwrite,
+        overwrite: config.overwrite || config.delete,
         overwrite_compare,
         overwrite_filter: None,
         ignore_existing: config.ignore_existing,
@@ -920,7 +920,9 @@ fn build_daemon_session_config(
         remote_copy_buffer_size: tcp_config.effective_buffer_size(),
         filter: None,
         dry_run: None,
-        delete: None,
+        delete: config.delete.then_some(common::copy::DeleteSettings {
+            delete_excluded: config.delete_excluded,
+        }),
     };
     let cert_key = if config.encryption {
         Some(generate_self_signed_cert()?)
@@ -1837,6 +1839,8 @@ struct PlanBuilder {
     no_encryption: bool,
     dry_run: Option<common::config::DryRunMode>,
     filter: Option<common::filter::FilterSettings>,
+    delete: Option<common::copy::DeleteSettings>,
+    skip_specials: bool,
     dereference: bool,
     fail_early: bool,
     conn_timeout_sec: u64,
@@ -1861,6 +1865,8 @@ impl PlanBuilder {
             no_encryption: false,
             dry_run: None,
             filter: None,
+            delete: None,
+            skip_specials: false,
             dereference: false,
             fail_early: false,
             conn_timeout_sec: 10,
@@ -1927,12 +1933,14 @@ impl PlanBuilder {
             sparse: common::copy_data::SparsePolicy::default(),
             dereference: self.dereference,
             require_toctou_safe: false,
-            overwrite: false,
+            overwrite: self.delete.is_some(),
             overwrite_compare: "size,mtime".to_owned(),
             overwrite_manifest_max_entries: 1024,
             overwrite_filter: None,
             ignore_existing: false,
-            skip_specials: false,
+            delete: self.delete.is_some(),
+            delete_excluded: self.delete.is_some_and(|d| d.delete_excluded),
+            skip_specials: self.skip_specials,
             debug_log_prefix: None,
             port_ranges: None,
             progress: false,
@@ -3661,5 +3669,109 @@ fn three_host_bandwidth_limit_paces_transfer_and_keeps_control_alive() {
             "{label}: expected 384 KiB at 64 KiB/s to take ~6 s in virtual time, got {:?}",
             run.elapsed
         );
+    }
+}
+
+#[test]
+fn three_host_delete_and_dry_run_delete_merge_rm_summary_and_protect_excludes() {
+    for (topology, transport, label) in [
+        (InitialTopology::ThreeHost, RemoteTransport::Tcp, "tcp"),
+        (InitialTopology::Download, RemoteTransport::Ssh, "ssh"),
+    ] {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("src");
+        let dst = dst_dir.path().join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("stale_dir")).unwrap();
+        std::fs::write(src.join("keep.txt"), b"hello").unwrap();
+        std::fs::write(src.join("sub/inside.txt"), b"nested").unwrap();
+        std::fs::write(dst.join("protected.log"), b"excluded").unwrap();
+        std::fs::write(dst.join("stale.txt"), b"remove-me").unwrap();
+        std::fs::write(dst.join("stale_dir/orphan.txt"), b"remove-me").unwrap();
+        let make_filter =
+            || common::filter::FilterSettings::from_args(None, &[], &["*.log".to_owned()]).unwrap();
+        // 1. --dry-run --delete --exclude '*.log': merges source copy counts + dest rm_summary
+        let mut dry_plan = PlanBuilder::new(src.clone(), dst.clone());
+        dry_plan.initial_topology = topology;
+        dry_plan.transport = transport;
+        dry_plan.dry_run = Some(common::config::DryRunMode::Brief);
+        dry_plan.filter = make_filter();
+        dry_plan.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let dry_run = run_three_host_sim(ThreeHostConfig::new(dry_plan.build()), |_, _, _| {});
+        assert_eq!(dry_run.active_daemons, 0, "{label}: dry-run leaked daemons");
+        assert_eq!(dry_run.active_tunnels, 0, "{label}: dry-run leaked tunnels");
+        let dry_summary = dry_run
+            .master_outcome
+            .unwrap()
+            .result
+            .unwrap_or_else(|err| panic!("{label}: dry-run --delete failed: {err:#}"));
+        assert_eq!(dry_summary.files_copied, 2, "{label}: dry-run files_copied");
+        assert_eq!(
+            dry_summary.rm_summary.files_removed, 2,
+            "{label}: dry-run rm_summary.files_removed (stale.txt + stale_dir/orphan.txt)"
+        );
+        assert_eq!(
+            dry_summary.rm_summary.directories_removed, 1,
+            "{label}: dry-run rm_summary.directories_removed (stale_dir)"
+        );
+        // disk untouched after dry-run
+        assert!(dst.join("stale.txt").exists());
+        assert!(dst.join("stale_dir/orphan.txt").exists());
+        assert!(dst.join("protected.log").exists());
+        // 2. real --delete --exclude '*.log': deletes extraneous entries, protects excluded
+        let mut del_plan = PlanBuilder::new(src.clone(), dst.clone());
+        del_plan.initial_topology = topology;
+        del_plan.transport = transport;
+        del_plan.filter = make_filter();
+        del_plan.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let del_run = run_three_host_sim(ThreeHostConfig::new(del_plan.build()), |_, _, _| {});
+        assert_eq!(del_run.active_daemons, 0, "{label}: delete leaked daemons");
+        assert_eq!(del_run.active_tunnels, 0, "{label}: delete leaked tunnels");
+        let del_summary = del_run
+            .master_outcome
+            .unwrap()
+            .result
+            .unwrap_or_else(|err| panic!("{label}: --delete failed: {err:#}"));
+        assert_eq!(del_summary.files_copied, 2, "{label}: delete files_copied");
+        assert_eq!(del_summary.rm_summary.files_removed, 2);
+        assert_eq!(del_summary.rm_summary.directories_removed, 1);
+        assert!(!dst.join("stale.txt").exists());
+        assert!(!dst.join("stale_dir").exists());
+        assert!(dst.join("keep.txt").exists());
+        assert!(dst.join("sub/inside.txt").exists());
+        assert!(
+            dst.join("protected.log").exists(),
+            "{label}: excluded file must survive --delete without --delete-excluded"
+        );
+        // 3. real --delete --delete-excluded --exclude '*.log': removes excluded file too
+        let mut excl_plan = PlanBuilder::new(src.clone(), dst.clone());
+        excl_plan.initial_topology = topology;
+        excl_plan.transport = transport;
+        excl_plan.filter = make_filter();
+        excl_plan.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: true,
+        });
+        let excl_run = run_three_host_sim(ThreeHostConfig::new(excl_plan.build()), |_, _, _| {});
+        assert_eq!(excl_run.active_daemons, 0);
+        assert_eq!(excl_run.active_tunnels, 0);
+        let excl_summary = excl_run
+            .master_outcome
+            .unwrap()
+            .result
+            .unwrap_or_else(|err| panic!("{label}: --delete-excluded failed: {err:#}"));
+        // 1 excluded file deleted plus any overwritten files (preserve_none does not align mtimes)
+        assert_eq!(
+            excl_summary.rm_summary.files_removed,
+            1 + excl_summary.files_copied
+        );
+        assert!(!dst.join("protected.log").exists());
+        assert!(dst.join("keep.txt").exists());
+        assert!(dst.join("sub/inside.txt").exists());
     }
 }

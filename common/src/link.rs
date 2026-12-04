@@ -4905,7 +4905,7 @@ mod link_tests {
             let mut settings = common_settings(false, true);
             settings.filter = Some(filter.clone());
             settings.copy_settings.filter = Some(filter);
-            settings.copy_settings.delete = Some(delete_settings.clone());
+            settings.copy_settings.delete = Some(delete_settings);
             let settings = Arc::new(settings);
             let decision = select_source_for_dispatch(
                 Some(EntryKind::Dir),
@@ -5055,7 +5055,7 @@ mod link_tests {
             };
             let mut settings = common_settings(false, true);
             settings.copy_settings.skip_specials = true;
-            settings.copy_settings.delete = Some(delete_settings.clone());
+            settings.copy_settings.delete = Some(delete_settings);
             let settings = Arc::new(settings);
             let decision = select_source_for_dispatch(
                 Some(EntryKind::Special),
@@ -5144,7 +5144,7 @@ mod link_tests {
             let mut settings = common_settings(false, true);
             settings.filter = Some(filter.clone());
             settings.copy_settings.filter = Some(filter);
-            settings.copy_settings.delete = Some(delete_settings.clone());
+            settings.copy_settings.delete = Some(delete_settings);
             let decision = select_exact_update_only_for_dispatch(
                 &update_dir,
                 std::ffi::OsStr::new("node"),

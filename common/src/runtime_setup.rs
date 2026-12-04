@@ -366,6 +366,8 @@ fn build_verbose_env_filter(verbose: u8) -> tracing_subscriber::EnvFilter {
         // forwarding layer, so one directive covers both ends of a remote copy: without it here,
         // an rcpd at the default verbosity would never even SEND the notice.
         .add_directive(format!("{NOTICE_TARGET}=warn").parse().unwrap())
+        // remote dry-run preview lines must pass rcpd's forwarding filter even at verbose == 0
+        .add_directive(format!("{}=info", crate::DRY_RUN_TARGET).parse().unwrap())
         .add_directive("tokio=info".parse().unwrap())
         .add_directive("runtime=info".parse().unwrap())
         .add_directive("quinn=warn".parse().unwrap())
@@ -3018,5 +3020,15 @@ mod timing_output_tests {
         let poll: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(poll).unwrap()).unwrap();
         assert!(poll.is_array() || poll["traceEvents"].is_array());
+    }
+
+    #[test]
+    fn build_verbose_env_filter_allows_dry_run_target_at_default_verbosity() {
+        let filter = super::build_verbose_env_filter(0);
+        let rendered = filter.to_string();
+        assert!(
+            rendered.contains("dry_run=info"),
+            "default verbosity filter must allow dry_run target at INFO: {rendered}"
+        );
     }
 }

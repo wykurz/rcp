@@ -14,7 +14,7 @@ use crate::safedir::Dir;
 /// Present (`Some`) only when `--delete` was requested. `None` means the
 /// destination is never enumerated and no pruning work is done, so the default
 /// copy path pays nothing for this feature.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeleteSettings {
     /// Also remove destination entries that match an exclude pattern
     /// (rsync `--delete-excluded`). When false, excluded entries are protected.
@@ -37,10 +37,12 @@ pub(crate) struct DeleteKeepSet<N> {
 /// The held directories whose selected children belong in this destination directory.
 ///
 /// Normal rlink updates use the union; exclusive updates use only the update directory.
+/// Remote `--delete` has no local source fd to re-stat and relies on the remote keep-set alone.
 #[derive(Clone, Copy)]
 pub(crate) enum DeleteSources<'a> {
     Single(&'a Arc<Dir>),
     Union(&'a Arc<Dir>, &'a Arc<Dir>),
+    Remote,
 }
 
 impl DeleteSources<'_> {
@@ -53,6 +55,7 @@ impl DeleteSources<'_> {
         let (first, second) = match self {
             Self::Single(dir) => (dir, None),
             Self::Union(first, second) => (first, Some(second)),
+            Self::Remote => return Ok(false),
         };
         for dir in std::iter::once(first).chain(second) {
             let kind = match dir.child_kind(name).await {
@@ -89,12 +92,12 @@ impl<'a> DeleteKeepSet<&'a [OsString]> {
     ) -> Option<Self> {
         processed
             .delete_names()
-            .map(|names| Self::from_complete(settings.clone(), names))
+            .map(|names| Self::from_complete(*settings, names))
     }
     /// Hash borrowed names only once a destination exists to prune.
     pub(crate) fn hashed(&self) -> DeleteKeepSet<std::collections::HashSet<&'a std::ffi::OsStr>> {
         DeleteKeepSet::from_complete(
-            self.settings.clone(),
+            self.settings,
             self.names.iter().map(OsString::as_os_str).collect(),
         )
     }
@@ -149,7 +152,7 @@ pub(crate) struct LinkChildOutcomes {
 impl LinkChildOutcomes {
     pub(crate) fn new(settings: Option<&DeleteSettings>) -> Self {
         Self {
-            inner: settings.map(|settings| (settings.clone(), std::collections::HashSet::new())),
+            inner: settings.map(|settings| (*settings, std::collections::HashSet::new())),
             errors: crate::error_collector::ErrorCollector::default(),
         }
     }
@@ -220,7 +223,7 @@ impl LinkChildOutcomes {
 /// enumeration races; it is not atomic with deletion or a snapshot of a concurrently changing tree.
 #[allow(clippy::too_many_arguments)]
 async fn prune_extraneous<K>(
-    prog_track: &'static progress::Progress,
+    prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,
     sources: DeleteSources<'_>,
     relative_dir: &std::path::Path,
@@ -258,6 +261,48 @@ where
         dry_run,
         entries,
         protection,
+    )
+    .await
+}
+
+/// Prune extraneous entries from an already-open remote destination directory using a completed
+/// remote keep-set (no live local source fd re-stat).
+///
+/// Runs entirely fd-relative through `dst_dir` (`O_NOFOLLOW`), honoring exclude-protection
+/// (`filter` + `delete_settings.delete_excluded`) and `dry_run` mode. In real mode (`dry_run` is
+/// `None`), `common::rm` updates `prog_track` removal counters as entries are removed; in dry-run
+/// mode, would-be removal counts are returned in [`crate::rm::Summary`] without touching disk.
+#[allow(clippy::too_many_arguments)]
+pub async fn prune_remote_directory<K>(
+    prog_track: impl Into<crate::ProgressRef>,
+    dst_dir: &Arc<Dir>,
+    relative_dir: &std::path::Path,
+    keep: &std::collections::HashSet<K>,
+    delete_settings: DeleteSettings,
+    filter: Option<&crate::filter::FilterSettings>,
+    fail_early: bool,
+    dry_run: Option<crate::config::DryRunMode>,
+) -> Result<crate::rm::Summary, crate::rm::Error>
+where
+    K: std::borrow::Borrow<std::ffi::OsStr> + Eq + std::hash::Hash + Sync,
+{
+    let entries = dst_dir
+        .read_entries()
+        .await
+        .with_context(|| "failed scanning destination directory for deletion".to_string())
+        .map_err(|err| crate::rm::Error::new(err, crate::rm::Summary::default()))?;
+    prune_entries(
+        prog_track,
+        dst_dir,
+        DeleteSources::Remote,
+        relative_dir,
+        keep,
+        filter,
+        &delete_settings,
+        fail_early,
+        dry_run,
+        entries,
+        None,
     )
     .await
 }
@@ -326,7 +371,7 @@ where
 /// inject stale and `DT_UNKNOWN` hints deterministically without requiring an NFS/FUSE fixture.
 #[allow(clippy::too_many_arguments)]
 async fn prune_entries<K>(
-    prog_track: &'static progress::Progress,
+    prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,
     sources: DeleteSources<'_>,
     relative_dir: &std::path::Path,
@@ -341,6 +386,7 @@ async fn prune_entries<K>(
 where
     K: std::borrow::Borrow<std::ffi::OsStr> + Eq + std::hash::Hash + Sync,
 {
+    let prog_track = prog_track.into();
     let mut summary = crate::rm::Summary::default();
     let errors = crate::error_collector::ErrorCollector::default();
     for (name, hint) in entries {
@@ -423,7 +469,7 @@ where
             match admitted_entry {
                 Some(entry) => {
                     crate::rm::rm_child_admitted_entry(
-                        prog_track,
+                        prog_track.clone(),
                         dst_dir,
                         &name,
                         &rel,
@@ -440,7 +486,7 @@ where
                     )
                     .await;
                     crate::rm::rm_child_admitted(
-                        prog_track,
+                        prog_track.clone(),
                         dst_dir,
                         &name,
                         &rel,

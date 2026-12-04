@@ -560,6 +560,7 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
                     src,
                     dst,
                     entry_count,
+                    ..
                 } if src == root.join("pending") => {
                     assert_eq!(entry_count, 1);
                     pending_end = true;
@@ -572,6 +573,7 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
                     src,
                     dst,
                     entry_count,
+                    ..
                 } if src == root.join("rejected") => {
                     assert_eq!(entry_count, 0);
                     rejected_end = true;
@@ -581,6 +583,7 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
                     src,
                     dst,
                     entry_count,
+                    ..
                 } => {
                     assert_eq!(src, root);
                     lifetimes.end(&dst);

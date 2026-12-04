@@ -345,7 +345,6 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
                 &[data],
                 "source",
                 &settings,
-                false,
                 manifest_max_entries,
                 &common::preserve::preserve_none(),
                 &remote::TcpConfig::default(),

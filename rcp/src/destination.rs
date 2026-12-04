@@ -838,7 +838,8 @@ async fn handle_file_stream(
             }
         })
         .await;
-        // track whether we need to close the stream and exit early
+        // track whether this file succeeded and whether we need to close the stream early
+        let file_ok = file_result.is_ok();
         let mut stream_corrupted = false;
         if let Err(e) = file_result {
             tracing::error!(
@@ -890,12 +891,13 @@ async fn handle_file_stream(
                     tracing::info!("Root file processed (success={})", !stream_corrupted);
                     directory_tracker.with_state(|state| state.set_root_complete());
                 } else {
-                    // get parent directory
-                    let parent_dir = file_header.dst.parent().ok_or_else(|| {
-                        anyhow::anyhow!("file {:?} has no parent directory", file_header.dst)
-                    })?;
+                    let (parent_dir, file_name) = destination_parent_and_name(&file_header.dst)?;
                     directory_tracker
-                        .process_file(parent_dir)
+                        .process_file_outcome(
+                            parent_dir,
+                            Some(file_name),
+                            file_ok && !stream_corrupted,
+                        )
                         .await
                         .context("Failed to update directory tracker after receiving file")?;
                 }
@@ -1351,11 +1353,8 @@ async fn create_symlink(
     }
 }
 
-/// Flush a directory's manifest and Ready contiguously, then evaluate finalization.
-/// Release the send lock before recording Ready and awaiting any resulting finalization.
-/// Finalization publishes logical completion for the control receiver's terminal send.
-async fn announce_directory_ready(
-    directory_tracker: &directory_tracker::SharedDirectoryTracker,
+/// Flush a directory's manifest chunks and `DirectoryReady` contiguously under the control send lock.
+async fn send_directory_ready(
     control_send: &remote::streams::BoxedSharedSendStream,
     data_pool: &DataConnectionPool,
     src: &std::path::Path,
@@ -1400,6 +1399,21 @@ async fn announce_directory_ready(
         dst,
         manifest_entries
     );
+    Ok(())
+}
+
+/// Flush a directory's manifest and Ready contiguously, then evaluate finalization.
+/// Release the send lock before recording Ready and awaiting any resulting finalization.
+/// Finalization publishes logical completion for the control receiver's terminal send.
+async fn announce_directory_ready(
+    directory_tracker: &directory_tracker::SharedDirectoryTracker,
+    control_send: &remote::streams::BoxedSharedSendStream,
+    data_pool: &DataConnectionPool,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    existing: Vec<remote::protocol::ExistingEntry>,
+) -> anyhow::Result<()> {
+    send_directory_ready(control_send, data_pool, src, dst, existing).await?;
     directory_tracker
         .mark_announced(dst)
         .await
@@ -1528,14 +1542,23 @@ async fn prepare_and_announce_directory(
             })?;
         drop(permit);
         if !was_created && (settings.overwrite || settings.ignore_existing) {
-            // one manifest is built at a time. The slot is held until this directory's chunks and
-            // Ready are sent and any finalization that follows from them has run
-            let _slot = common::timing_scope!("destination.manifest.wait_build")
-                .measure(build_slot.acquire_owned())
+            {
+                // one manifest is built and flushed at a time so manifest chunks for different
+                // directories never interleave before their DirectoryReady; release the slot
+                // before mark_announced so recursive --delete pruning does not block other
+                // manifests
+                let _slot = common::timing_scope!("destination.manifest.wait_build")
+                    .measure(build_slot.acquire_owned())
+                    .await
+                    .context("manifest build admission closed")?;
+                let existing =
+                    build_existing_manifest(&dir, manifest_cap, lookup_concurrency).await;
+                send_directory_ready(send, pool, src, dst, existing).await?;
+            }
+            tracker
+                .mark_announced(dst)
                 .await
-                .context("manifest build admission closed")?;
-            let existing = build_existing_manifest(&dir, manifest_cap, lookup_concurrency).await;
-            announce_directory_ready(tracker, send, pool, src, dst, existing).await?;
+                .context("Failed to complete announced directory")?;
         } else {
             announce_directory_ready(tracker, send, pool, src, dst, Vec::new()).await?;
         }
@@ -1629,6 +1652,218 @@ fn destination_done_eligible(
         && directory_lifetimes.is_none_or(resources::DirectoryLifetimes::is_empty)
 }
 
+struct DryRunDeleteFrame {
+    dst: std::path::PathBuf,
+    relative_dir: std::path::PathBuf,
+    dir: Option<Arc<Dir>>,
+    keep_names: std::collections::HashSet<std::ffi::OsString>,
+    seen_children: std::collections::HashSet<std::ffi::OsString>,
+    has_error: bool,
+}
+
+/// Depth-first state for `--dry-run --delete` preview on the destination.
+///
+/// Mirrors the source's `dry_run_traverse_fd` recursion stack: holds read-only `O_NOFOLLOW`
+/// destination directory descriptors (pinned to the trusted root parent) without modifying disk,
+/// collects source keep-names per directory, previews removals via
+/// [`common::delete::prune_remote_directory`], and propagates subtree errors upward so ancestors
+/// skip pruning.
+#[derive(Default)]
+struct DryRunDeleteState {
+    root_seen: bool,
+    stack: Vec<DryRunDeleteFrame>,
+}
+
+impl DryRunDeleteState {
+    async fn begin_dir(
+        &mut self,
+        dst: &std::path::Path,
+        is_root: bool,
+        fail_early: bool,
+        error_collector: &common::error_collector::ErrorCollector,
+    ) -> anyhow::Result<()> {
+        let (relative_dir, open_result) = if is_root {
+            anyhow::ensure!(
+                !self.root_seen && self.stack.is_empty(),
+                "unexpected root DryRunDeleteDirBegin for {dst:?}"
+            );
+            self.root_seen = true;
+            let (parent_path, name) = common::safedir::split_parent_and_name(dst)
+                .ok_or_else(|| anyhow::anyhow!("dry-run delete root {dst:?} has no parent/name"))?;
+            let open_result = match common::safedir::open_preview_operand_parent(
+                parent_path,
+                common::Side::Destination,
+            )
+            .await
+            {
+                Ok(parent) => common::safedir::open_preview_entry(&parent, name, true)
+                    .await
+                    .with_context(|| {
+                        format!("cannot open destination {dst:?} for --dry-run --delete")
+                    }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(common::safedir::PreviewEntry::Missing)
+                }
+                Err(error) => Err(anyhow::Error::new(error).context(format!(
+                    "cannot open destination parent {parent_path:?} for --dry-run --delete"
+                ))),
+            };
+            (std::path::PathBuf::new(), open_result)
+        } else {
+            let parent = self.stack.last_mut().ok_or_else(|| {
+                anyhow::anyhow!("non-root DryRunDeleteDirBegin for {dst:?} without open parent")
+            })?;
+            let (parent_path, name) = destination_parent_and_name(dst)?;
+            anyhow::ensure!(
+                parent_path == parent.dst.as_path(),
+                "DryRunDeleteDirBegin {dst:?} does not match active parent {:?}",
+                parent.dst
+            );
+            anyhow::ensure!(
+                parent.seen_children.insert(name.to_os_string()),
+                "duplicate DryRunDeleteDirBegin for {dst:?}"
+            );
+            let relative_dir = parent.relative_dir.join(name);
+            let open_result = match &parent.dir {
+                Some(parent_dir) => common::safedir::open_preview_entry(parent_dir, name, true)
+                    .await
+                    .with_context(|| {
+                        format!("cannot open destination {dst:?} for --dry-run --delete")
+                    }),
+                None => Ok(common::safedir::PreviewEntry::Missing),
+            };
+            (relative_dir, open_result)
+        };
+        let (dir, has_error) = match open_result {
+            Ok(common::safedir::PreviewEntry::Directory(preview)) => (preview.readable(), false),
+            Ok(
+                common::safedir::PreviewEntry::Missing
+                | common::safedir::PreviewEntry::NonDirectory
+                | common::safedir::PreviewEntry::Unavailable,
+            ) => (None, false),
+            Err(error) => {
+                tracing::error!("{error:#}");
+                if fail_early {
+                    return Err(error);
+                }
+                error_collector.push(error);
+                (None, true)
+            }
+        };
+        self.stack.push(DryRunDeleteFrame {
+            dst: dst.to_path_buf(),
+            relative_dir,
+            dir,
+            keep_names: std::collections::HashSet::new(),
+            seen_children: std::collections::HashSet::new(),
+            has_error,
+        });
+        Ok(())
+    }
+
+    fn record_keep_names(
+        &mut self,
+        dst: &std::path::Path,
+        names: &[std::path::PathBuf],
+    ) -> anyhow::Result<()> {
+        let frame = self.stack.last_mut().ok_or_else(|| {
+            anyhow::anyhow!("DryRunDeleteKeepNames for {dst:?} without active directory")
+        })?;
+        anyhow::ensure!(
+            frame.dst == dst,
+            "DryRunDeleteKeepNames for {dst:?} does not match active directory {:?}",
+            frame.dst
+        );
+        for name in names {
+            frame
+                .keep_names
+                .insert(directory_tracker::validate_keep_name(name)?);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn end_dir(
+        &mut self,
+        dst: &std::path::Path,
+        delete_authorized: bool,
+        delete_settings: common::copy::DeleteSettings,
+        dry_run_mode: common::config::DryRunMode,
+        settings: &common::copy::Settings,
+        directory_tracker: &directory_tracker::SharedDirectoryTracker,
+        error_collector: &common::error_collector::ErrorCollector,
+    ) -> anyhow::Result<()> {
+        let top = self.stack.last().ok_or_else(|| {
+            anyhow::anyhow!("DryRunDeleteDirEnd for {dst:?} without active directory")
+        })?;
+        anyhow::ensure!(
+            top.dst == dst,
+            "DryRunDeleteDirEnd for {dst:?} does not match active directory {:?}",
+            top.dst
+        );
+        let frame = self.stack.pop().expect("validated non-empty stack");
+        let mut prune_errored = false;
+        if delete_authorized && !frame.has_error {
+            if let Some(dir) = frame.dir {
+                // box the recursive rm/walk future so process_control_stream stays compact on
+                // debug thread stacks
+                let prune_result = Box::pin(common::task_scope::scope_dry_run_tracing(
+                    common::task_scope::scope_tasks(common::delete::prune_remote_directory(
+                        progress(),
+                        &dir,
+                        &frame.relative_dir,
+                        &frame.keep_names,
+                        delete_settings,
+                        settings.filter.as_ref(),
+                        settings.fail_early,
+                        Some(dry_run_mode),
+                    )),
+                ))
+                .await;
+                match prune_result {
+                    Ok(removed) => {
+                        directory_tracker.with_state(|state| state.add_dry_run_rm_summary(removed));
+                    }
+                    Err(err) => {
+                        directory_tracker
+                            .with_state(|state| state.add_dry_run_rm_summary(err.summary));
+                        let err = err.source.context(format!(
+                            "failed previewing --delete pruning in {:?}",
+                            frame.dst
+                        ));
+                        tracing::error!("{err:#}");
+                        if settings.fail_early {
+                            return Err(err);
+                        }
+                        error_collector.push(err);
+                        prune_errored = true;
+                    }
+                }
+            }
+        } else if frame.dir.is_some() {
+            tracing::warn!(
+                "skipping --delete pruning of {:?} because entry processing failed or did not provide complete exact names",
+                frame.dst
+            );
+        }
+        if let Some(parent) = self.stack.last_mut()
+            && (!delete_authorized || frame.has_error || prune_errored)
+        {
+            parent.has_error = true;
+        }
+        Ok(())
+    }
+
+    fn finish_discovery(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.stack.is_empty(),
+            "DiscoveryComplete with {} unclosed dry-run delete directories",
+            self.stack.len()
+        );
+        Ok(())
+    }
+}
+
 /// The control receiver of the destination.
 ///
 /// It handles the source's messages one at a time and is the only sender of `DestinationDone`
@@ -1669,6 +1904,9 @@ async fn process_control_stream(
         // finished tasks until reaped. Source credits alone do not bound post-Ready finalization.
         let mut directory_jobs = tokio::task::JoinSet::new();
         let mut directory_lifetimes = directory_limits.map(resources::DirectoryLifetimes::new);
+        let mut dry_run_delete =
+            (directory_limits.is_none() && settings.dry_run.is_some() && settings.delete.is_some())
+                .then(DryRunDeleteState::default);
         let preparation_slots = Arc::new(tokio::sync::Semaphore::new(
             manifest_lookup_concurrency.get(),
         ));
@@ -1750,6 +1988,10 @@ async fn process_control_stream(
                             is_root,
                             keep_if_empty,
                         } => {
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected DirectoryBegin during --dry-run"
+                            );
                             while directory_jobs.len() >= max_directory_jobs.get() {
                                 let joined = tokio::select! {
                                     biased;
@@ -1801,11 +2043,29 @@ async fn process_control_stream(
                             src,
                             dst,
                             entry_count,
+                            delete_authorized,
                         } => {
-                            directory_tracker.seal_directory(&dst, entry_count).await?;
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected DirectoryEnd during --dry-run"
+                            );
+                            directory_tracker
+                                .seal_directory_with_delete(&dst, entry_count, delete_authorized)
+                                .await?;
                             if let Some(lifetimes) = directory_lifetimes.as_mut() {
                                 lifetimes.ended(&src, &dst)?;
                             }
+                        }
+                        remote::protocol::SourceMessage::DirectoryExtraKeepNames {
+                            ref dst,
+                            ref names,
+                        } => {
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected DirectoryExtraKeepNames during --dry-run"
+                            );
+                            directory_tracker
+                                .with_state(|state| state.record_extra_keep_names(dst, names))?;
                         }
                         remote::protocol::SourceMessage::Symlink {
                             ref src,
@@ -1814,6 +2074,10 @@ async fn process_control_stream(
                             ref metadata,
                             is_root,
                         } => {
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected Symlink during --dry-run"
+                            );
                             directory_tracker.with_state(|state| {
                                 state.ensure_discovering()?;
                                 if is_root {
@@ -1835,9 +2099,10 @@ async fn process_control_stream(
                                     dst
                                 );
                                 // still count as a processed child entry for the parent
-                                if !is_root && let Some(parent) = dst.parent() {
+                                if !is_root {
+                                    let (parent, name) = destination_parent_and_name(dst)?;
                                     directory_tracker
-                                        .process_child_entry(parent)
+                                        .process_child_outcome(parent, Some(name), false)
                                         .await
                                         .context(
                                             "Failed to update parent tracker for skipped symlink",
@@ -1870,6 +2135,7 @@ async fn process_control_stream(
                                     Err(e.context("failed resolving destination parent directory"))
                                 }
                             };
+                            let symlink_ok = result.is_ok();
                             if let Err(e) = result {
                                 tracing::error!(
                                     "Failed to create symlink {:?} -> {:?}: {:#}",
@@ -1887,9 +2153,10 @@ async fn process_control_stream(
                                 directory_tracker.with_state(|state| state.set_root_complete());
                             }
                             // count this symlink as a processed child entry for its parent
-                            if !is_root && let Some(parent) = dst.parent() {
+                            if !is_root {
+                                let (parent, name) = destination_parent_and_name(dst)?;
                                 directory_tracker
-                                    .process_child_entry(parent)
+                                    .process_child_outcome(parent, Some(name), symlink_ok)
                                     .await
                                     .context("Failed to update parent tracker for symlink")?;
                             }
@@ -1899,21 +2166,29 @@ async fn process_control_stream(
                                 "Received DiscoveryComplete (has_root_item={})",
                                 has_root_item
                             );
+                            if let Some(state) = dry_run_delete.as_ref() {
+                                state.finish_discovery()?;
+                            }
                             directory_tracker
                                 .with_state(|state| state.finish_discovery(has_root_item))?;
                         }
                         remote::protocol::SourceMessage::FileSkipped { ref src, ref dst } => {
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected FileSkipped during --dry-run"
+                            );
                             tracing::info!("File was skipped by source: {:?} -> {:?}", src, dst);
-                            // get parent directory and update tracker
-                            let parent_dir = dst.parent().ok_or_else(|| {
-                                anyhow::anyhow!("skipped file {:?} has no parent", dst)
-                            })?;
+                            let (parent_dir, file_name) = destination_parent_and_name(dst)?;
                             directory_tracker
-                                .process_child_entry(parent_dir)
+                                .process_child_outcome(parent_dir, Some(file_name), false)
                                 .await
                                 .context("Failed to update tracker for skipped file")?;
                         }
                         remote::protocol::SourceMessage::FileUnchanged { ref src, ref dst } => {
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected FileUnchanged during --dry-run"
+                            );
                             tracing::info!(
                                 "File unchanged, source skipped transfer: {:?} -> {:?}",
                                 src,
@@ -1922,11 +2197,9 @@ async fn process_control_stream(
                             // destination is authoritative for files_unchanged (matches the drain path
                             // in process_single_file).
                             prog.files_unchanged.inc();
-                            let parent_dir = dst.parent().ok_or_else(|| {
-                                anyhow::anyhow!("unchanged file {:?} has no parent", dst)
-                            })?;
+                            let (parent_dir, file_name) = destination_parent_and_name(dst)?;
                             directory_tracker
-                                .process_child_entry(parent_dir)
+                                .process_child_outcome(parent_dir, Some(file_name), true)
                                 .await
                                 .context("Failed to update tracker for unchanged file")?;
                         }
@@ -1937,6 +2210,55 @@ async fn process_control_stream(
                                 );
                             }
                             tracing::debug!("Received DryRunReady from source");
+                        }
+                        remote::protocol::SourceMessage::DryRunDeleteDirBegin {
+                            ref dst,
+                            is_root,
+                        } => {
+                            directory_tracker.with_state(|state| state.ensure_discovering())?;
+                            let Some(state) = dry_run_delete.as_mut() else {
+                                anyhow::bail!(
+                                    "unexpected DryRunDeleteDirBegin outside --dry-run --delete"
+                                );
+                            };
+                            state
+                                .begin_dir(dst, is_root, settings.fail_early, &error_collector)
+                                .await?;
+                        }
+                        remote::protocol::SourceMessage::DryRunDeleteKeepNames {
+                            ref dst,
+                            ref names,
+                        } => {
+                            directory_tracker.with_state(|state| state.ensure_discovering())?;
+                            let Some(state) = dry_run_delete.as_mut() else {
+                                anyhow::bail!(
+                                    "unexpected DryRunDeleteKeepNames outside --dry-run --delete"
+                                );
+                            };
+                            state.record_keep_names(dst, names)?;
+                        }
+                        remote::protocol::SourceMessage::DryRunDeleteDirEnd {
+                            ref dst,
+                            delete_authorized,
+                        } => {
+                            directory_tracker.with_state(|state| state.ensure_discovering())?;
+                            let (Some(state), Some(delete_settings), Some(dry_run_mode)) =
+                                (dry_run_delete.as_mut(), settings.delete, settings.dry_run)
+                            else {
+                                anyhow::bail!(
+                                    "unexpected DryRunDeleteDirEnd outside --dry-run --delete"
+                                );
+                            };
+                            Box::pin(state.end_dir(
+                                dst,
+                                delete_authorized,
+                                delete_settings,
+                                dry_run_mode,
+                                settings,
+                                &directory_tracker,
+                                &error_collector,
+                            ))
+                            .await?;
                         }
                     }
                     anyhow::Ok(())
@@ -2328,7 +2650,6 @@ pub async fn run_destination(
     src_data_addrs: &[std::net::SocketAddr],
     src_server_name: &str,
     settings: &common::copy::Settings,
-    dry_run: bool,
     overwrite_manifest_max_entries: usize,
     preserve: &common::preserve::Settings,
     tcp_config: &remote::TcpConfig,
@@ -2349,7 +2670,6 @@ pub async fn run_destination(
         src_data_addrs,
         src_server_name,
         settings,
-        dry_run,
         overwrite_manifest_max_entries,
         preserve,
         tcp_config,
@@ -2377,7 +2697,6 @@ pub async fn run_destination_with_transport(
     src_data_addrs: &[std::net::SocketAddr],
     _src_server_name: &str,
     settings: &common::copy::Settings,
-    dry_run: bool,
     overwrite_manifest_max_entries: usize,
     preserve: &common::preserve::Settings,
     tcp_config: &remote::TcpConfig,
@@ -2392,6 +2711,7 @@ pub async fn run_destination_with_transport(
     peer_connected: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     transport_layer: Arc<dyn remote::transport::Transport>,
 ) -> anyhow::Result<(String, common::copy::Summary)> {
+    let dry_run = settings.dry_run.is_some();
     let admitted_ssh_tunnels = match admission {
         common::EndpointAdmission::Remote(resources) if resources.ssh_tunnels > 0 => {
             Some(resources.ssh_tunnels)
@@ -2491,6 +2811,10 @@ pub async fn run_destination_with_transport(
             *preserve,
             settings.fail_early,
             error_collector.clone(),
+        )
+        .with_delete(
+            (!dry_run).then_some(settings.delete).flatten(),
+            (!dry_run).then(|| settings.filter.clone()).flatten(),
         );
         // create a pool of data connections to source
         let data_pool = std::sync::Arc::new(
@@ -2569,15 +2893,19 @@ pub async fn run_destination_with_transport(
             symlinks_skipped: 0,
             directories_skipped: 0,
             specials_skipped: 0,
-            rm_summary: common::rm::Summary {
-                bytes_removed: prog.bytes_removed.get(),
-                files_removed: prog.files_removed.get() as usize,
-                symlinks_removed: prog.symlinks_removed.get() as usize,
-                directories_removed: prog.directories_removed.get() as usize,
-                // filtering is applied on the source side, so destination skipped counts are always 0
-                files_skipped: 0,
-                symlinks_skipped: 0,
-                directories_skipped: 0,
+            rm_summary: if dry_run {
+                directory_tracker.with_state(|state| state.dry_run_rm_summary())
+            } else {
+                common::rm::Summary {
+                    bytes_removed: prog.bytes_removed.get(),
+                    files_removed: prog.files_removed.get() as usize,
+                    symlinks_removed: prog.symlinks_removed.get() as usize,
+                    directories_removed: prog.directories_removed.get() as usize,
+                    // destination-side filter skips come from exclude-protected --delete pruning
+                    files_skipped: prog.files_skipped.get() as usize,
+                    symlinks_skipped: prog.symlinks_skipped.get() as usize,
+                    directories_skipped: prog.directories_skipped.get() as usize,
+                }
             },
         };
         // Choose the final result. Both futures have completed and the control stream + data pool were
@@ -3022,6 +3350,7 @@ mod teardown_tests {
                     src: path.to_owned(),
                     dst: path.to_owned(),
                     entry_count,
+                    delete_authorized: false,
                 })
                 .await
                 .unwrap();
@@ -3496,6 +3825,7 @@ mod teardown_tests {
                 src: root.clone(),
                 dst: root.clone(),
                 entry_count: 0,
+                delete_authorized: false,
             })
             .await
             .unwrap();
@@ -4587,6 +4917,7 @@ mod teardown_tests {
                     src: "/src".into(),
                     dst: "/dst".into(),
                     entry_count: 0,
+                    delete_authorized: false,
                 },
                 completes_before_rejection,
                 file_failed,
@@ -5465,6 +5796,7 @@ mod teardown_tests {
                 src: "/src".into(),
                 dst: root.clone(),
                 entry_count: 1,
+                delete_authorized: false,
             },
             remote::protocol::SourceMessage::DirectoryBegin {
                 admission: remote::protocol::DirectoryClass::Normal,
@@ -5478,6 +5810,7 @@ mod teardown_tests {
                 src: "/src/child".into(),
                 dst: child.clone(),
                 entry_count: 0,
+                delete_authorized: false,
             },
             remote::protocol::SourceMessage::DiscoveryComplete {
                 has_root_item: true,
@@ -5555,6 +5888,7 @@ mod teardown_tests {
                 src: "/src".into(),
                 dst: dst.clone(),
                 entry_count: 0,
+                delete_authorized: false,
             },
             remote::protocol::SourceMessage::Symlink {
                 src: "/src".into(),
@@ -6484,7 +6818,6 @@ mod ssh_transport_tests {
                 &[data_addr],
                 "test-source",
                 &testutils::copy_settings(),
-                false,
                 0,
                 &common::preserve::preserve_none(),
                 &tcp,
@@ -6548,7 +6881,6 @@ mod ssh_transport_tests {
                     &[data_addr],
                     "test-source",
                     &testutils::copy_settings(),
-                    false,
                     0,
                     &common::preserve::preserve_none(),
                     &tcp,
@@ -6634,7 +6966,6 @@ mod ssh_transport_tests {
                 &[data_addr],
                 "test-source",
                 &settings,
-                false,
                 0,
                 &common::preserve::preserve_none(),
                 &tcp,
@@ -6685,14 +7016,15 @@ mod ssh_transport_tests {
             });
             let (control_tx, writer_shutdown, writer) = spawn_dummy_master();
             let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut dry_settings = testutils::copy_settings();
+            dry_settings.dry_run = Some(common::config::DryRunMode::Brief);
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 run_destination(
                     &control_addr,
                     &[],
                     "test-source",
-                    &testutils::copy_settings(),
-                    true,
+                    &dry_settings,
                     0,
                     &common::preserve::preserve_none(),
                     &tcp,
@@ -6814,7 +7146,6 @@ mod ssh_transport_tests {
                     &[data_addr],
                     "test-source",
                     &testutils::copy_settings(),
-                    false,
                     0,
                     &common::preserve::preserve_none(),
                     &tcp,
@@ -6874,5 +7205,311 @@ mod ssh_transport_tests {
             "{report}"
         );
         assert!(!report.contains("AllowTcpForwarding"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_delete_state_rejects_malformed_stack_names_and_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dst");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let errors = common::error_collector::ErrorCollector::default();
+        let mut state = DryRunDeleteState::default();
+        // non-root Begin, KeepNames, and End without active frame must fail
+        assert!(
+            state
+                .begin_dir(&root.join("sub"), false, false, &errors)
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .record_keep_names(&root, &[std::path::PathBuf::from("a")])
+                .is_err()
+        );
+        let (send, _recv) = tokio::io::duplex(256);
+        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
+            Box::new(send) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        )));
+        let tracker = directory_tracker::SharedDirectoryTracker::new(
+            send,
+            common::preserve::preserve_none(),
+            false,
+            Arc::new(common::error_collector::ErrorCollector::default()),
+        );
+        let del = common::copy::DeleteSettings {
+            delete_excluded: false,
+        };
+        let mut settings = testutils::copy_settings();
+        settings.dry_run = Some(common::config::DryRunMode::Brief);
+        settings.delete = Some(del);
+        assert!(
+            state
+                .end_dir(
+                    &root,
+                    true,
+                    del,
+                    common::config::DryRunMode::Brief,
+                    &settings,
+                    &tracker,
+                    &errors,
+                )
+                .await
+                .is_err()
+        );
+        // open root
+        state.begin_dir(&root, true, false, &errors).await.unwrap();
+        // duplicate root Begin and unclosed DiscoveryComplete must fail
+        assert!(state.begin_dir(&root, true, false, &errors).await.is_err());
+        assert!(state.finish_discovery().is_err());
+        // mismatched parent Begin and mismatched KeepNames/End must fail
+        assert!(
+            state
+                .begin_dir(&tmp.path().join("other/sub"), false, false, &errors)
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .record_keep_names(&root.join("wrong"), &[std::path::PathBuf::from("a")])
+                .is_err()
+        );
+        assert!(
+            state
+                .end_dir(
+                    &root.join("wrong"),
+                    true,
+                    del,
+                    common::config::DryRunMode::Brief,
+                    &settings,
+                    &tracker,
+                    &errors,
+                )
+                .await
+                .is_err()
+        );
+        // invalid keep names (including trailing slash / dot segments) must fail
+        for invalid in ["..", ".", "a/b", "/abs", "", "foo/", "foo/."] {
+            assert!(
+                state
+                    .record_keep_names(&root, &[std::path::PathBuf::from(invalid)])
+                    .is_err(),
+                "invalid keep name {invalid:?} must be rejected"
+            );
+        }
+        // valid child Begin/End then duplicate child Begin in the same parent must fail
+        state
+            .begin_dir(&root.join("sub"), false, false, &errors)
+            .await
+            .unwrap();
+        state
+            .end_dir(
+                &root.join("sub"),
+                true,
+                del,
+                common::config::DryRunMode::Brief,
+                &settings,
+                &tracker,
+                &errors,
+            )
+            .await
+            .unwrap();
+        assert!(
+            state
+                .begin_dir(&root.join("sub"), false, false, &errors)
+                .await
+                .is_err(),
+            "duplicate child DryRunDeleteDirBegin must be rejected"
+        );
+        // close root -> finish_discovery succeeds, second root still rejected
+        state
+            .end_dir(
+                &root,
+                true,
+                del,
+                common::config::DryRunMode::Brief,
+                &settings,
+                &tracker,
+                &errors,
+            )
+            .await
+            .unwrap();
+        state.finish_discovery().unwrap();
+        assert!(
+            state.begin_dir(&root, true, false, &errors).await.is_err(),
+            "second root DryRunDeleteDirBegin after root closed must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_stream_rejects_dry_run_delete_outside_mode_and_mutations_during_dry_run() {
+        use remote::protocol::{DirectoryClass, Metadata, SourceMessage, WireAcls};
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        let dummy_meta = Metadata {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            atime: 0,
+            mtime: 0,
+            atime_nsec: 0,
+            mtime_nsec: 0,
+            acls: WireAcls::Unknown,
+        };
+        async fn feed_control(
+            settings: &common::copy::Settings,
+            directory_limits: Option<remote::protocol::DirectoryLimits>,
+            messages: Vec<SourceMessage>,
+        ) -> anyhow::Result<()> {
+            let (mut src_write, dst_read) = tokio::io::duplex(4096);
+            let (dst_write, _src_read) = tokio::io::duplex(4096);
+            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
+                Box::new(dst_write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+            )));
+            let recv = remote::streams::RecvStream::new(
+                Box::new(dst_read) as Box<dyn tokio::io::AsyncRead + Unpin + Send>
+            );
+            let errors = Arc::new(common::error_collector::ErrorCollector::default());
+            let tracker = directory_tracker::SharedDirectoryTracker::new(
+                send.clone(),
+                common::preserve::preserve_none(),
+                false,
+                errors.clone(),
+            );
+            let pool = Arc::new(DataConnectionPool::new(
+                vec![],
+                1,
+                &remote::TcpConfig::default(),
+                remote::tls::StreamConnector::Plaintext,
+                tracker.shutdown().clone(),
+            ));
+            let writer = tokio::spawn(async move {
+                let mut s = remote::streams::SendStream::new(&mut src_write);
+                for msg in messages {
+                    let _ = s.send_control_message(&msg).await;
+                }
+                let _ = s.close().await;
+            });
+            let res = common::task_scope::scope_progress(
+                Arc::new(common::progress::Progress::new()),
+                process_control_stream(
+                    directory_limits,
+                    settings,
+                    0,
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    &common::preserve::preserve_none(),
+                    recv,
+                    tracker,
+                    send,
+                    pool,
+                    errors,
+                ),
+            )
+            .await;
+            let _ = writer.await;
+            res
+        }
+
+        let limits = Some(remote::protocol::DirectoryLimits {
+            normal: std::num::NonZeroUsize::new(2).unwrap(),
+            reserve: std::num::NonZeroUsize::new(2).unwrap(),
+        });
+        // 1. DryRunDelete* frames rejected in normal copy and plain --dry-run (without --delete)
+        let normal_settings = testutils::copy_settings();
+        let mut plain_dry_run = testutils::copy_settings();
+        plain_dry_run.dry_run = Some(common::config::DryRunMode::Brief);
+        for (settings, dir_limits, label) in [
+            (&normal_settings, limits, "normal mode"),
+            (&plain_dry_run, None, "plain --dry-run"),
+        ] {
+            for msg in [
+                SourceMessage::DryRunDeleteDirBegin {
+                    dst: dst.clone(),
+                    is_root: true,
+                },
+                SourceMessage::DryRunDeleteKeepNames {
+                    dst: dst.clone(),
+                    names: vec![std::path::PathBuf::from("a")],
+                },
+                SourceMessage::DryRunDeleteDirEnd {
+                    dst: dst.clone(),
+                    delete_authorized: true,
+                },
+            ] {
+                let desc = format!("{msg:?}");
+                assert!(
+                    feed_control(settings, dir_limits, vec![msg]).await.is_err(),
+                    "{label} must reject {desc}"
+                );
+            }
+        }
+        // 2. DryRunDelete* frames rejected after DiscoveryComplete
+        let mut dry_delete = testutils::copy_settings();
+        dry_delete.dry_run = Some(common::config::DryRunMode::Brief);
+        dry_delete.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        assert!(
+            feed_control(
+                &dry_delete,
+                None,
+                vec![
+                    // has_root_item = true keeps the tracker open past DiscoveryComplete so the
+                    // control loop reads and rejects the illegal post-discovery frame
+                    SourceMessage::DiscoveryComplete {
+                        has_root_item: true,
+                    },
+                    SourceMessage::DryRunDeleteDirBegin {
+                        dst: dst.clone(),
+                        is_root: true,
+                    },
+                ],
+            )
+            .await
+            .is_err(),
+            "DryRunDeleteDirBegin after DiscoveryComplete must be rejected"
+        );
+        // 3. Real-mode structural/mutating frames rejected during --dry-run
+        for msg in [
+            SourceMessage::DirectoryBegin {
+                admission: DirectoryClass::Normal,
+                src: dst.clone(),
+                dst: dst.clone(),
+                metadata: dummy_meta.clone(),
+                is_root: true,
+                keep_if_empty: true,
+            },
+            SourceMessage::DirectoryEnd {
+                src: dst.clone(),
+                dst: dst.clone(),
+                entry_count: 0,
+                delete_authorized: true,
+            },
+            SourceMessage::DirectoryExtraKeepNames {
+                dst: dst.clone(),
+                names: vec![std::path::PathBuf::from("a")],
+            },
+            SourceMessage::Symlink {
+                src: dst.clone(),
+                dst: dst.clone(),
+                target: std::path::PathBuf::from("target"),
+                metadata: dummy_meta.clone(),
+                is_root: true,
+            },
+            SourceMessage::FileSkipped {
+                src: dst.join("a"),
+                dst: dst.join("a"),
+            },
+            SourceMessage::FileUnchanged {
+                src: dst.join("a"),
+                dst: dst.join("a"),
+            },
+        ] {
+            let desc = format!("{msg:?}");
+            assert!(
+                feed_control(&dry_delete, None, vec![msg]).await.is_err(),
+                "--dry-run must reject real-mode message {desc}"
+            );
+        }
     }
 }

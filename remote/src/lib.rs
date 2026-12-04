@@ -5060,6 +5060,8 @@ mod tests {
                 overwrite_manifest_max_entries: protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
                 overwrite_filter: None,
                 ignore_existing: false,
+                delete: false,
+                delete_excluded: false,
                 skip_specials: false,
                 debug_log_prefix: None,
                 port_ranges: None,

@@ -60,6 +60,11 @@ pub(crate) fn dispatch_message(
                 tracing::Level::WARN => {
                     tracing::warn!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
                 }
+                // remote dry-run preview lines print directly to master stdout regardless of
+                // verbosity, matching local `--dry-run` output.
+                tracing::Level::INFO if target == common::DRY_RUN_TARGET => {
+                    println!("{message}");
+                }
                 tracing::Level::INFO => {
                     tracing::info!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
                 }

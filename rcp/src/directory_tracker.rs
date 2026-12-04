@@ -18,15 +18,35 @@
 //!
 //! All child writes resolve through held parent descriptors. Metadata uses the held directory
 //! descriptor, while empty-directory cleanup acts by name through its held parent.
+//!
+//! When `--delete` is enabled, each admitted directory collects direct child names (from admitted
+//! child directories, files, symlinks, unchanged/skipped entries, and `DirectoryExtraKeepNames`)
+//! until creation resolves; newly created directories discard their keep-sets immediately, while
+//! reused directories retain them until finalization. Any error in a directory or its descendants
+//! marks `has_error` and propagates bottom-up on [`DirectoryTracker::complete_finalization`],
+//! ensuring [`common::delete::prune_remote_directory`] runs before metadata restoration only on
+//! reused directories that are both source-authorized (`delete_authorized == true`) and error-free.
 
 use crate::receiver_shutdown::ReceiverShutdown;
 use anyhow::Context as _;
 use common::safedir::Dir;
 use std::sync::Arc;
 #[cfg(test)]
+mod delete_trace;
+#[cfg(test)]
 mod tla_trace;
 #[cfg(test)]
 use tla_trace::Operation;
+
+pub(super) fn validate_keep_name(name: &std::path::Path) -> anyhow::Result<std::ffi::OsString> {
+    let mut components = name.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(os)), None) if os == name.as_os_str() => {
+            Ok(os.to_os_string())
+        }
+        _ => anyhow::bail!("invalid single-component keep name {name:?}"),
+    }
+}
 
 /// An accepted directory, with resource ownership transferred out during finalization.
 #[derive(Debug)]
@@ -62,6 +82,14 @@ struct DirectoryState {
     /// Direct-child directory names that entered finalization, retained only until this parent
     /// completes or discovery ends. They reject repeated Begins even if finalization failed.
     completed_directories: std::collections::HashSet<std::ffi::OsString>,
+    /// Direct child names kept for `--delete` pruning of a reused directory; `None` when
+    /// `--delete` is disabled or after `register_directory` determines `was_created == true`.
+    keep_names: Option<std::collections::HashSet<std::ffi::OsString>>,
+    /// Whether `DirectoryEnd` authorized `--delete` pruning for this directory.
+    source_delete_authorized: bool,
+    /// Whether any entry, metadata, prune, or descendant failure occurred in this directory
+    /// subtree; blocks `--delete` pruning here and propagates to ancestors on commit.
+    has_error: bool,
     phase: DirectoryPhase,
 }
 
@@ -138,7 +166,11 @@ pub(super) struct DirectoryTracker {
     #[cfg(test)]
     finalization_gate: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(test)]
+    fail_prune_for: Option<std::path::PathBuf>,
+    #[cfg(test)]
     tla_trace: Option<tla_trace::Trace>,
+    #[cfg(test)]
+    delete_trace: Option<delete_trace::SharedDeleteTrace>,
     root_observed: bool,
     /// Independent of rejected history, which DiscoveryComplete compacts before replies may flush.
     pending_acknowledgements: std::collections::HashSet<std::path::PathBuf>,
@@ -160,6 +192,12 @@ pub(super) struct DirectoryTracker {
     control_send_stream: remote::streams::BoxedSharedSendStream,
     /// preserve settings for applying metadata
     preserve: common::preserve::Settings,
+    /// `--delete` settings (`None` when pruning is disabled)
+    delete: Option<common::copy::DeleteSettings>,
+    /// filter forwarded by master for exclude-protection during `--delete` pruning
+    filter: Option<common::filter::FilterSettings>,
+    /// accumulated would-be removals during `--dry-run --delete` preview
+    dry_run_rm_summary: common::rm::Summary,
     /// whether to fail immediately on errors
     fail_early: bool,
     /// collects errors for final reporting
@@ -180,7 +218,11 @@ impl DirectoryTracker {
             #[cfg(test)]
             finalization_gate: None,
             #[cfg(test)]
+            fail_prune_for: None,
+            #[cfg(test)]
             tla_trace: None,
+            #[cfg(test)]
+            delete_trace: None,
             root_observed: false,
             pending_acknowledgements: std::collections::HashSet::new(),
             root_parent_dir: None,
@@ -191,9 +233,18 @@ impl DirectoryTracker {
             shutdown: ReceiverShutdown::default(),
             control_send_stream,
             preserve,
+            delete: None,
+            filter: None,
+            dry_run_rm_summary: common::rm::Summary::default(),
             fail_early,
             error_collector,
         }
+    }
+    pub fn add_dry_run_rm_summary(&mut self, summary: common::rm::Summary) {
+        self.dry_run_rm_summary = self.dry_run_rm_summary + summary;
+    }
+    pub fn dry_run_rm_summary(&self) -> common::rm::Summary {
+        self.dry_run_rm_summary
     }
     /// Check if any ancestor of the given path is a failed directory.
     pub fn has_failed_ancestor(&self, path: &std::path::Path) -> bool {
@@ -265,13 +316,21 @@ impl DirectoryTracker {
         let registration = registration
             .take()
             .expect("validated registration resources");
+        let was_created = registration.was_created;
+        if was_created {
+            // freshly created directories have no pre-existing entries to prune
+            state.keep_names = None;
+        }
         let dir = registration.dir.clone();
         state.phase = DirectoryPhase::Secured(registration);
         // the fd and unique rollback owner are installed before dependent work can proceed
         publication.send_replace(DirectoryCreation::Created(dir));
         claim.armed = false;
         #[cfg(test)]
-        self.record_trace(Operation::Secure, &dst);
+        {
+            self.record_trace(Operation::Secure, &dst);
+            self.record_delete_secure(&dst);
+        }
         Ok(())
     }
     /// Reject structural messages after the discovery marker.
@@ -291,6 +350,15 @@ impl DirectoryTracker {
         self.validate_directory_begin(dst, is_root)?;
         if is_root {
             self.observe_root()?;
+        } else if let Some(parent) = dst.parent()
+            && let Some(parent_state) = self
+                .directories
+                .get_mut(parent)
+                .and_then(DirectoryRecord::pending_mut)
+            && let Some(keep) = parent_state.keep_names.as_mut()
+            && let Some(name) = dst.file_name()
+        {
+            keep.insert(name.to_os_string());
         }
         let (publication, creation) = tokio::sync::watch::channel(DirectoryCreation::Pending);
         self.directories.insert(
@@ -300,6 +368,9 @@ impl DirectoryTracker {
                 creation,
                 entries_processed: 0,
                 completed_directories: std::collections::HashSet::new(),
+                keep_names: self.delete.map(|_| std::collections::HashSet::new()),
+                source_delete_authorized: false,
+                has_error: false,
                 phase: DirectoryPhase::Preparing,
             }),
         );
@@ -308,7 +379,10 @@ impl DirectoryTracker {
             self.root_directory = Some(dst.to_path_buf());
         }
         #[cfg(test)]
-        self.record_trace(Operation::Admit, dst);
+        {
+            self.record_trace(Operation::Admit, dst);
+            self.record_delete_admit(dst);
+        }
         Ok(DirectoryAdmission {
             dst: dst.to_path_buf(),
             is_root,
@@ -403,6 +477,8 @@ impl DirectoryTracker {
             "directory rejection after secured creation {dst:?}"
         );
         let sealed = matches!(state.discovery, DiscoveryState::Sealed { .. });
+        #[cfg(test)]
+        let had_error = state.has_error;
         self.directories.remove(&dst);
         let dst = dst.as_path();
         if !self.has_failed_ancestor(dst) {
@@ -415,26 +491,87 @@ impl DirectoryTracker {
         publication.send_replace(DirectoryCreation::Rejected);
         claim.armed = false;
         #[cfg(test)]
-        self.trace_settling(Operation::Reject, dst);
+        {
+            self.trace_settling(Operation::Reject, dst);
+            self.delete_trace_settling(
+                delete_trace::SettlingOp::Reject {
+                    has_error: had_error,
+                },
+                dst,
+            );
+        }
         if is_root {
             self.set_root_complete();
         } else if let Some(parent) = dst.parent() {
-            return self.process_child_entry(parent);
+            return self.process_child_outcome(parent, dst.file_name(), false);
         }
         Ok(None)
+    }
+    /// Record extra direct-child keep names (e.g., skipped specials under `--skip-specials`) for a
+    /// directory before its `DirectoryEnd` seals it.
+    pub(super) fn record_extra_keep_names(
+        &mut self,
+        dst: &std::path::Path,
+        names: &[std::path::PathBuf],
+    ) -> anyhow::Result<()> {
+        self.ensure_discovering()?;
+        anyhow::ensure!(
+            self.delete.is_some(),
+            "unexpected DirectoryExtraKeepNames when --delete is disabled"
+        );
+        let validated = names
+            .iter()
+            .map(|name| validate_keep_name(name))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if let Some(state) = self.rejected_directories.get(dst) {
+            anyhow::ensure!(
+                !state.sealed,
+                "DirectoryExtraKeepNames after DirectoryEnd for {dst:?}"
+            );
+            #[cfg(test)]
+            self.record_delete_extra_keep(dst, &validated);
+            return Ok(());
+        }
+        let state = self
+            .directories
+            .get_mut(dst)
+            .and_then(DirectoryRecord::pending_mut)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "DirectoryExtraKeepNames for unknown or completed directory {dst:?}"
+                )
+            })?;
+        anyhow::ensure!(
+            matches!(state.discovery, DiscoveryState::Discovering),
+            "DirectoryExtraKeepNames after DirectoryEnd for {dst:?}"
+        );
+        if let Some(keep) = state.keep_names.as_mut() {
+            keep.extend(validated.iter().cloned());
+        }
+        #[cfg(test)]
+        self.record_delete_extra_keep(dst, &validated);
+        Ok(())
     }
     /// Seal an accepted or rejected Begin with its final admitted-child count.
     fn seal_directory(
         &mut self,
         dst: &std::path::Path,
         expected: usize,
+        delete_authorized: bool,
     ) -> anyhow::Result<Option<DirectoryFinalization>> {
         self.ensure_discovering()?;
+        anyhow::ensure!(
+            !delete_authorized || self.delete.is_some(),
+            "DirectoryEnd authorized deletion when --delete is disabled"
+        );
         if let Some(state) = self.rejected_directories.get_mut(dst) {
             anyhow::ensure!(!state.sealed, "duplicate DirectoryEnd for {dst:?}");
             state.sealed = true;
             #[cfg(test)]
-            self.record_trace(Operation::End { count: expected }, dst);
+            {
+                self.record_trace(Operation::End { count: expected }, dst);
+                self.record_delete_end(dst, expected, delete_authorized);
+            }
             return Ok(None);
         }
         let state = self
@@ -452,23 +589,39 @@ impl DirectoryTracker {
             state.entries_processed <= expected,
             "DirectoryEnd count below completed children for {dst:?}"
         );
+        state.source_delete_authorized = delete_authorized;
+        if self.delete.is_some() && !delete_authorized {
+            state.has_error = true;
+        }
         state.discovery = DiscoveryState::Sealed { expected };
         let ready = state.ready_to_finalize();
         #[cfg(test)]
-        self.record_trace(Operation::End { count: expected }, dst);
+        {
+            self.record_trace(Operation::End { count: expected }, dst);
+            self.record_delete_end(dst, expected, delete_authorized);
+        }
         if ready {
             return self.claim_finalization(dst);
         }
         Ok(None)
     }
     /// Record one terminal child event, ignoring only known rejected-subtree traffic.
-    fn process_file(
+    fn process_file_outcome(
         &mut self,
         dst: &std::path::Path,
+        child_name: Option<&std::ffi::OsStr>,
+        ok: bool,
     ) -> anyhow::Result<Option<DirectoryFinalization>> {
         if self.in_rejected_subtree(dst) {
             #[cfg(test)]
-            self.trace_settled();
+            {
+                self.trace_settled();
+                if !self.delete_trace_settled()
+                    && let Some(name) = child_name
+                {
+                    self.record_delete_leaf(dst, name, ok);
+                }
+            }
             return Ok(None);
         }
         let state = self
@@ -479,10 +632,25 @@ impl DirectoryTracker {
                 anyhow::anyhow!("child outcome for unknown or completed directory {dst:?}")
             })?;
         state.record_child()?;
+        if let Some(name) = child_name
+            && let Some(keep) = state.keep_names.as_mut()
+        {
+            keep.insert(name.to_os_string());
+        }
+        if !ok {
+            state.has_error = true;
+        }
         let ready = state.ready_to_finalize();
         #[cfg(test)]
-        if !self.trace_settled() {
-            self.record_trace(Operation::Leaf, dst);
+        {
+            if !self.trace_settled() {
+                self.record_trace(Operation::Leaf, dst);
+            }
+            if !self.delete_trace_settled()
+                && let Some(name) = child_name
+            {
+                self.record_delete_leaf(dst, name, ok);
+            }
         }
         if ready {
             self.claim_finalization(dst)
@@ -491,11 +659,13 @@ impl DirectoryTracker {
         }
     }
     /// Record a terminal child outcome.
-    fn process_child_entry(
+    fn process_child_outcome(
         &mut self,
         dst: &std::path::Path,
+        child_name: Option<&std::ffi::OsStr>,
+        ok: bool,
     ) -> anyhow::Result<Option<DirectoryFinalization>> {
-        self.process_file(dst)
+        self.process_file_outcome(dst, child_name, ok)
     }
     /// Record Ready after releasing the send lock and evaluate the finalization gate.
     fn mark_announced(
@@ -521,7 +691,10 @@ impl DirectoryTracker {
         self.pending_acknowledgements.remove(dst);
         let ready = state.ready_to_finalize();
         #[cfg(test)]
-        self.record_trace(Operation::Ready, dst);
+        {
+            self.record_trace(Operation::Ready, dst);
+            self.record_delete_ready(dst);
+        }
         if ready {
             return self.claim_finalization(dst);
         }
@@ -571,18 +744,64 @@ impl DirectoryTracker {
         // finalizing records retain only identity. The creation receiver must release its
         // published descriptor alias along with the other pending bookkeeping.
         drop(state.creation);
+        let relative_dir = if is_root {
+            std::path::PathBuf::new()
+        } else if let Some(root) = &self.root_directory {
+            dst.strip_prefix(root)
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default()
+        } else {
+            std::path::PathBuf::new()
+        };
         #[cfg(test)]
-        self.record_trace(Operation::Claim, dst);
+        {
+            self.record_trace(Operation::Claim, dst);
+            self.record_delete_claim(
+                dst,
+                state.has_error,
+                registration.was_created,
+                state.keep_names.as_ref(),
+            );
+        }
+        #[cfg(test)]
+        let delete_shadow = delete_trace::DirShadow {
+            has_error: state.has_error,
+            ..Default::default()
+        };
+        #[cfg(test)]
+        let delete_cancel_hook =
+            self.delete_trace
+                .clone()
+                .map(|trace| delete_trace::FinalizerCancelHook {
+                    trace,
+                    shutdown: self.shutdown.clone(),
+                    dst: dst.to_path_buf(),
+                    shadow: delete_shadow,
+                    had_error: state.has_error,
+                    was_created: registration.was_created,
+                    armed: true,
+                });
         Ok(Some(DirectoryFinalization {
             #[cfg(test)]
             gate: self.finalization_gate.clone(),
             #[cfg(test)]
+            fail_prune_for: self.fail_prune_for.clone(),
+            #[cfg(test)]
             collected_metadata_error: false,
+            #[cfg(test)]
+            delete_trace: self.delete_trace.clone(),
+            #[cfg(test)]
+            delete_shadow,
+            #[cfg(test)]
+            pending_fail_early_op: None,
             claim: FinalizationClaim {
                 shutdown: self.shutdown.clone(),
                 armed: true,
             },
+            #[cfg(test)]
+            delete_cancel_hook,
             dst: dst.to_path_buf(),
+            relative_dir,
             registration,
             parent_dir: if is_root {
                 self.root_parent_dir.clone()
@@ -590,6 +809,11 @@ impl DirectoryTracker {
                 dst.parent().and_then(|parent| self.get_dir(parent))
             },
             preserve: self.preserve,
+            delete: self.delete,
+            filter: self.filter.clone(),
+            keep_names: state.keep_names,
+            source_delete_authorized: state.source_delete_authorized,
+            had_error: state.has_error,
             fail_early: self.fail_early,
             error_collector: self.error_collector.clone(),
         }))
@@ -598,6 +822,8 @@ impl DirectoryTracker {
     fn complete_finalization(
         &mut self,
         dst: &std::path::Path,
+        had_error: bool,
+        #[cfg(test)] delete_shadow: delete_trace::DirShadow,
     ) -> anyhow::Result<Option<DirectoryFinalization>> {
         anyhow::ensure!(
             matches!(self.directories.get(dst), Some(DirectoryRecord::Finalizing)),
@@ -605,7 +831,10 @@ impl DirectoryTracker {
         );
         self.directories.remove(dst);
         #[cfg(test)]
-        self.trace_settling(Operation::Commit, dst);
+        {
+            self.trace_settling(Operation::Commit, dst);
+            self.delete_trace_settling(delete_trace::SettlingOp::Commit(delete_shadow), dst);
+        }
         if self.root_directory.as_deref() == Some(dst) {
             self.set_root_complete();
             Ok(None)
@@ -613,7 +842,7 @@ impl DirectoryTracker {
             let parent = dst
                 .parent()
                 .ok_or_else(|| anyhow::anyhow!("finalized directory has no parent"))?;
-            self.process_child_entry(parent)
+            self.process_child_outcome(parent, None, !had_error)
         }
     }
     /// Mark the root item as complete.
@@ -621,7 +850,10 @@ impl DirectoryTracker {
         self.root_observed = true;
         self.root_complete = true;
         #[cfg(test)]
-        self.trace_settled();
+        {
+            self.trace_settled();
+            self.delete_trace_settled();
+        }
     }
     /// Validate discovery completion without waiting for Ready or file payloads.
     pub fn finish_discovery(&mut self, has_root_item: bool) -> anyhow::Result<()> {
@@ -658,6 +890,7 @@ impl DirectoryTracker {
         #[cfg(test)]
         if let Some(root) = self.root_directory.clone() {
             self.record_trace(Operation::Discover, &root);
+            self.record_delete_discover(&root);
         }
         Ok(())
     }
@@ -728,16 +961,33 @@ impl Drop for FinalizationClaim {
 
 /// Owns every filesystem resource until execution and bookkeeping have committed.
 struct DirectoryFinalization {
-    // drop the cancellation latch before any filesystem/ACL recovery resources
+    // drop the cancellation latch before any filesystem/ACL recovery resources (and before the
+    // test cancel hook so Drop observes real shutdown.is_cancelled())
     claim: FinalizationClaim,
+    #[cfg(test)]
+    delete_cancel_hook: Option<delete_trace::FinalizerCancelHook>,
     #[cfg(test)]
     gate: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(test)]
+    fail_prune_for: Option<std::path::PathBuf>,
+    #[cfg(test)]
     collected_metadata_error: bool,
+    #[cfg(test)]
+    delete_trace: Option<delete_trace::SharedDeleteTrace>,
+    #[cfg(test)]
+    delete_shadow: delete_trace::DirShadow,
+    #[cfg(test)]
+    pending_fail_early_op: Option<&'static str>,
     dst: std::path::PathBuf,
+    relative_dir: std::path::PathBuf,
     registration: DirectoryRegistration,
     parent_dir: Option<Arc<Dir>>,
     preserve: common::preserve::Settings,
+    delete: Option<common::copy::DeleteSettings>,
+    filter: Option<common::filter::FilterSettings>,
+    keep_names: Option<std::collections::HashSet<std::ffi::OsString>>,
+    source_delete_authorized: bool,
+    had_error: bool,
     fail_early: bool,
     error_collector: Arc<common::error_collector::ErrorCollector>,
 }
@@ -768,6 +1018,29 @@ impl DirectoryFinalization {
                     {
                         Ok(()) => {
                             tracing::info!("Removed empty directory: {:?}", dst);
+                            #[cfg(test)]
+                            {
+                                self.delete_shadow.metadata_state = "removed";
+                                if let Some(hook) = self.delete_cancel_hook.as_mut() {
+                                    hook.shadow = self.delete_shadow;
+                                    hook.had_error = self.had_error;
+                                }
+                                if let Some(handle) = &self.delete_trace {
+                                    handle
+                                        .lock()
+                                        .expect("delete trace mutex poisoned")
+                                        .record_finalizer_step(
+                                            "EmptyRemove",
+                                            dst,
+                                            None,
+                                            self.delete_shadow,
+                                            self.had_error,
+                                            was_created,
+                                            self.keep_names.as_ref(),
+                                            self.claim.shutdown.is_cancelled(),
+                                        );
+                                }
+                            }
                             // don't apply metadata or increment counter for removed directories
                             return Ok(());
                         }
@@ -795,6 +1068,143 @@ impl DirectoryFinalization {
         // increment counter now (if we created it)
         if was_created {
             common::current_progress().directories_created.inc();
+        }
+        // rsync-style --delete pruning on reused directories: runs fd-relative on the held
+        // descriptor BEFORE set_reused_dir_metadata_fd so strict-mode lockdown stays active
+        // during removals and final mtime/mode/ACL restoration is not clobbered by unlinks.
+        if let Some(delete_settings) = self.delete
+            && !was_created
+        {
+            if self.source_delete_authorized && !self.had_error {
+                let keep_names = self
+                    .keep_names
+                    .as_ref()
+                    .expect("reused directory with --delete retains keep_names until finalization");
+                // box the recursive rm/walk future so DirectoryFinalization does not bloat every
+                // caller's async state machine on debug stacks (matches common::copy::dir_post)
+                #[cfg(test)]
+                let injected_prune_err = self.fail_prune_for.as_deref() == Some(dst);
+                #[cfg(not(test))]
+                let injected_prune_err = false;
+                let prune_result = if injected_prune_err {
+                    Err(common::rm::Error::new(
+                        anyhow::anyhow!("injected prune failure for {dst:?}"),
+                        common::rm::Summary::default(),
+                    ))
+                } else {
+                    common::timing_scope!(trace, "destination.directory.finalize.delete")
+                        .measure(Box::pin(common::task_scope::scope_tasks(
+                            common::delete::prune_remote_directory(
+                                common::current_progress(),
+                                dir,
+                                &self.relative_dir,
+                                keep_names,
+                                delete_settings,
+                                self.filter.as_ref(),
+                                self.fail_early,
+                                None,
+                            ),
+                        )))
+                        .await
+                };
+                match prune_result {
+                    Ok(_) => {
+                        #[cfg(test)]
+                        {
+                            self.delete_shadow.prune_state = "pruned_ok";
+                            if let Some(hook) = self.delete_cancel_hook.as_mut() {
+                                hook.shadow = self.delete_shadow;
+                                hook.had_error = self.had_error;
+                            }
+                            if let Some(handle) = &self.delete_trace {
+                                handle
+                                    .lock()
+                                    .expect("delete trace mutex poisoned")
+                                    .record_finalizer_step(
+                                        "Prune",
+                                        dst,
+                                        Some(true),
+                                        self.delete_shadow,
+                                        self.had_error,
+                                        was_created,
+                                        self.keep_names.as_ref(),
+                                        self.claim.shutdown.is_cancelled(),
+                                    );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let err = err
+                            .source
+                            .context(format!("failed pruning extraneous entries in {:?}", dst));
+                        tracing::error!("{:#}", err);
+                        if self.fail_early {
+                            #[cfg(test)]
+                            {
+                                self.delete_shadow.prune_state = "pruned_err";
+                                // finish_finalization records the event AFTER drop(job) so closing
+                                // is sampled after FinalizationClaim::drop cancels shutdown.
+                                self.pending_fail_early_op = Some("Prune");
+                            }
+                            return Err(err);
+                        }
+                        self.error_collector.push(err);
+                        self.had_error = true;
+                        #[cfg(test)]
+                        {
+                            self.delete_shadow.prune_state = "pruned_err";
+                            self.delete_shadow.has_error = self.had_error;
+                            if let Some(hook) = self.delete_cancel_hook.as_mut() {
+                                hook.shadow = self.delete_shadow;
+                                hook.had_error = self.had_error;
+                            }
+                            if let Some(handle) = &self.delete_trace {
+                                handle
+                                    .lock()
+                                    .expect("delete trace mutex poisoned")
+                                    .record_finalizer_step(
+                                        "Prune",
+                                        dst,
+                                        Some(false),
+                                        self.delete_shadow,
+                                        self.had_error,
+                                        was_created,
+                                        self.keep_names.as_ref(),
+                                        self.claim.shutdown.is_cancelled(),
+                                    );
+                            }
+                        }
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    "skipping --delete pruning of {:?} because entry processing failed or did not provide complete exact names",
+                    dst
+                );
+                #[cfg(test)]
+                {
+                    self.delete_shadow.prune_state = "skipped";
+                    if let Some(hook) = self.delete_cancel_hook.as_mut() {
+                        hook.shadow = self.delete_shadow;
+                        hook.had_error = self.had_error;
+                    }
+                    if let Some(handle) = &self.delete_trace {
+                        handle
+                            .lock()
+                            .expect("delete trace mutex poisoned")
+                            .record_finalizer_step(
+                                "SkipPrune",
+                                dst,
+                                None,
+                                self.delete_shadow,
+                                self.had_error,
+                                was_created,
+                                self.keep_names.as_ref(),
+                                self.claim.shutdown.is_cancelled(),
+                            );
+                    }
+                }
+            }
         }
         // apply stored metadata through the directory's OWN held fd (fd-relative).
         // for a reused directory locked down under strict mode, put back the ACLs the
@@ -829,18 +1239,70 @@ impl DirectoryFinalization {
         match apply_result {
             Ok(()) => {
                 tracing::info!("Directory complete, metadata applied: {:?}", dst);
+                #[cfg(test)]
+                {
+                    self.delete_shadow.metadata_state = "ok";
+                    if let Some(hook) = self.delete_cancel_hook.as_mut() {
+                        hook.shadow = self.delete_shadow;
+                        hook.had_error = self.had_error;
+                    }
+                    if let Some(handle) = &self.delete_trace {
+                        handle
+                            .lock()
+                            .expect("delete trace mutex poisoned")
+                            .record_finalizer_step(
+                                "Metadata",
+                                dst,
+                                Some(true),
+                                self.delete_shadow,
+                                self.had_error,
+                                was_created,
+                                self.keep_names.as_ref(),
+                                self.claim.shutdown.is_cancelled(),
+                            );
+                    }
+                }
             }
             Err(e) => {
                 let err = anyhow::Error::new(e)
                     .context(format!("failed to set metadata on directory {:?}", dst));
                 tracing::error!("{:#}", err);
                 if self.fail_early {
+                    #[cfg(test)]
+                    {
+                        self.delete_shadow.metadata_state = "err";
+                        // finish_finalization records the event AFTER drop(job) so closing is
+                        // sampled after FinalizationClaim::drop cancels shutdown.
+                        self.pending_fail_early_op = Some("Metadata");
+                    }
                     return Err(err);
                 }
                 self.error_collector.push(err);
+                self.had_error = true;
                 #[cfg(test)]
                 {
                     self.collected_metadata_error = true;
+                    self.delete_shadow.metadata_state = "err";
+                    self.delete_shadow.has_error = self.had_error;
+                    if let Some(hook) = self.delete_cancel_hook.as_mut() {
+                        hook.shadow = self.delete_shadow;
+                        hook.had_error = self.had_error;
+                    }
+                    if let Some(handle) = &self.delete_trace {
+                        handle
+                            .lock()
+                            .expect("delete trace mutex poisoned")
+                            .record_finalizer_step(
+                                "Metadata",
+                                dst,
+                                Some(false),
+                                self.delete_shadow,
+                                self.had_error,
+                                was_created,
+                                self.keep_names.as_ref(),
+                                self.claim.shutdown.is_cancelled(),
+                            );
+                    }
                 }
             }
         }
@@ -904,6 +1366,22 @@ impl SharedDirectoryTracker {
             completion_ready: tokio_util::sync::CancellationToken::new(),
         }
     }
+    pub(super) fn with_delete(
+        self,
+        delete: Option<common::copy::DeleteSettings>,
+        filter: Option<common::filter::FilterSettings>,
+    ) -> Self {
+        {
+            let mut state = self.state.lock().expect("directory tracker poisoned");
+            debug_assert!(
+                state.directories.is_empty(),
+                "with_delete must be called before admitting directories"
+            );
+            state.delete = delete;
+            state.filter = filter;
+        }
+        self
+    }
     pub(super) fn shutdown(&self) -> &ReceiverShutdown {
         &self.shutdown
     }
@@ -942,40 +1420,116 @@ impl SharedDirectoryTracker {
         scope
             .measure(async {
                 while let Some(mut job) = work {
-                    job.execute().await?;
+                    if let Err(err) = Box::pin(job.execute()).await {
+                        #[cfg(test)]
+                        let fail_info = {
+                            // fail-early records its own Prune/Metadata failure below, not Cancel
+                            if let Some(hook) = job.delete_cancel_hook.as_mut() {
+                                hook.armed = false;
+                            }
+                            job.pending_fail_early_op.map(|op| {
+                                (
+                                    op,
+                                    job.dst.clone(),
+                                    job.delete_shadow,
+                                    job.had_error,
+                                    job.registration.was_created,
+                                    job.keep_names.clone(),
+                                )
+                            })
+                        };
+                        // drop job BEFORE sampling closing so FinalizationClaim::drop actually runs
+                        drop(job);
+                        #[cfg(test)]
+                        if let Some((op, dst, shadow, had_error, was_created, keep_names)) =
+                            fail_info
+                        {
+                            self.with_state(|state| {
+                                state.record_delete_finalizer_failed(
+                                    op,
+                                    &dst,
+                                    shadow,
+                                    had_error,
+                                    was_created,
+                                    keep_names.as_ref(),
+                                );
+                            });
+                        }
+                        return Err(err);
+                    }
                     work = self.with_state(|state| {
                         #[cfg(test)]
                         if job.collected_metadata_error {
                             state.record_trace(Operation::Collect, &job.dst);
                         }
-                        state.complete_finalization(&job.dst)
+                        state.complete_finalization(
+                            &job.dst,
+                            job.had_error,
+                            #[cfg(test)]
+                            delete_trace::DirShadow {
+                                has_error: job.had_error,
+                                ..job.delete_shadow
+                            },
+                        )
                     })?;
                     job.claim.armed = false;
+                    #[cfg(test)]
+                    if let Some(hook) = job.delete_cancel_hook.as_mut() {
+                        hook.armed = false;
+                    }
                 }
                 Ok(())
             })
             .await
     }
     /// Record a data worker's terminal file outcome.
-    pub(super) async fn process_file(&self, dst: &std::path::Path) -> anyhow::Result<()> {
-        let work = self.with_state(|state| state.process_file(dst))?;
+    pub(super) async fn process_file_outcome(
+        &self,
+        parent: &std::path::Path,
+        child_name: Option<&std::ffi::OsStr>,
+        ok: bool,
+    ) -> anyhow::Result<()> {
+        let work = self.with_state(|state| state.process_file_outcome(parent, child_name, ok))?;
         self.finish_finalization(work, FinalizationOrigin::Data)
             .await
     }
     /// Record a control message's terminal child outcome.
-    pub(super) async fn process_child_entry(&self, dst: &std::path::Path) -> anyhow::Result<()> {
-        let work = self.with_state(|state| state.process_child_entry(dst))?;
+    pub(super) async fn process_child_outcome(
+        &self,
+        parent: &std::path::Path,
+        child_name: Option<&std::ffi::OsStr>,
+        ok: bool,
+    ) -> anyhow::Result<()> {
+        let work = self.with_state(|state| state.process_child_outcome(parent, child_name, ok))?;
         self.finish_finalization(work, FinalizationOrigin::Control)
             .await
     }
+    #[cfg(test)]
+    pub(super) async fn process_file(&self, dst: &std::path::Path) -> anyhow::Result<()> {
+        self.process_file_outcome(dst, None, true).await
+    }
+    #[cfg(test)]
+    pub(super) async fn process_child_entry(&self, dst: &std::path::Path) -> anyhow::Result<()> {
+        self.process_child_outcome(dst, None, true).await
+    }
+    pub(super) async fn seal_directory_with_delete(
+        &self,
+        dst: &std::path::Path,
+        expected: usize,
+        delete_authorized: bool,
+    ) -> anyhow::Result<()> {
+        let work =
+            self.with_state(|state| state.seal_directory(dst, expected, delete_authorized))?;
+        self.finish_finalization(work, FinalizationOrigin::Control)
+            .await
+    }
+    #[cfg(test)]
     pub(super) async fn seal_directory(
         &self,
         dst: &std::path::Path,
         expected: usize,
     ) -> anyhow::Result<()> {
-        let work = self.with_state(|state| state.seal_directory(dst, expected))?;
-        self.finish_finalization(work, FinalizationOrigin::Control)
-            .await
+        self.seal_directory_with_delete(dst, expected, false).await
     }
     pub(super) async fn mark_announced(&self, dst: &std::path::Path) -> anyhow::Result<()> {
         let work = self.with_state(|state| state.mark_announced(dst))?;
@@ -1014,6 +1568,10 @@ impl SharedDirectoryTracker {
     #[cfg(test)]
     pub(super) fn gate_finalization(&self, gate: Arc<tokio::sync::Semaphore>) {
         self.with_state(|state| state.finalization_gate = Some(gate));
+    }
+    #[cfg(test)]
+    pub(super) fn fail_prune_for(&self, dst: std::path::PathBuf) {
+        self.with_state(|state| state.fail_prune_for = Some(dst));
     }
     pub(super) fn begin_close(&self) {
         self.shutdown.cancel();
@@ -1161,7 +1719,7 @@ mod tests {
             .with_state(|state| state.get_dir(tmp.path()))
             .unwrap();
         let job = tracker
-            .with_state(|state| state.seal_directory(tmp.path(), 0))
+            .with_state(|state| state.seal_directory(tmp.path(), 0, false))
             .unwrap()
             .unwrap();
         assert!(
@@ -1702,8 +2260,8 @@ mod tests {
             assert!(state.admit_directory(&first, false).is_err());
             assert!(state.admit_directory(&first.join("late"), false).is_err());
             assert!(state.mark_announced(&first).is_err());
-            assert!(state.seal_directory(&first, 0).is_err());
-            assert!(state.process_file(&first).is_err());
+            assert!(state.seal_directory(&first, 0, false).is_err());
+            assert!(state.process_file_outcome(&first, None, true).is_err());
             state.finish_discovery(true).unwrap();
         });
         tracker.process_file(&sibling).await.unwrap();
@@ -1730,7 +2288,11 @@ mod tests {
         assert!(tracker.with_state(|state| state.is_done()));
         assert!(
             tracker
-                .with_state(|state| state.complete_finalization(&first))
+                .with_state(|state| state.complete_finalization(
+                    &first,
+                    false,
+                    delete_trace::DirShadow::default()
+                ))
                 .is_err()
         );
         tracker.write_trace("blocked_sibling_commit");
@@ -2645,5 +3207,705 @@ mod tests {
         assert!(root.exists());
         t.seal_directory(&root, 0).await.unwrap();
         assert!(!root.exists());
+    }
+    struct RestoreMode {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+    #[tokio::test]
+    async fn delete_prunes_reused_dirs_keeps_children_and_extra_keep_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"stale").unwrap();
+        std::fs::write(a.join("fa"), b"keep").unwrap();
+        std::fs::write(a.join("sp"), b"special-counterpart").unwrap();
+        std::fs::write(a.join("a-stale.txt"), b"stale").unwrap();
+        std::fs::write(b.join("fb"), b"keep").unwrap();
+        std::fs::write(b.join("b-untouched.txt"), b"fresh-dir-never-prunes").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/a", "root/b"],
+                reused_dirs: vec!["root", "root/a"],
+                keep_if_empty_dirs: vec!["root", "root/a", "root/b"],
+                files: vec!["root/a/fa", "root/b/fb"],
+                extra_names: vec![("root/a", vec!["sp"])],
+            },
+        );
+        // root and a are reused (was_created = false); b is fresh (was_created = true) and
+        // arrives AFTER root's DirectoryEnd (testing late child Begin after parent End)
+        let root_adm = tracker
+            .with_state(|s| s.admit_directory(&root, true))
+            .unwrap();
+        tracker
+            .register_directory(root_adm, open_dir(&root).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&root).await.unwrap();
+        let a_adm = tracker
+            .with_state(|s| s.admit_directory(&a, false))
+            .unwrap();
+        tracker
+            .register_directory(a_adm, open_dir(&a).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&a).await.unwrap();
+        tracker
+            .with_state(|s| s.record_extra_keep_names(&a, &[std::path::PathBuf::from("sp")]))
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&a, 1, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 2, true)
+            .await
+            .unwrap();
+        let b_adm = tracker
+            .with_state(|s| s.admit_directory(&b, false))
+            .unwrap();
+        tracker
+            .register_directory(b_adm, open_dir(&b).await, meta(), true, true, None)
+            .unwrap();
+        tracker.mark_announced(&b).await.unwrap();
+        tracker
+            .seal_directory_with_delete(&b, 1, true)
+            .await
+            .unwrap();
+        tracker.with_state(|s| s.finish_discovery(true)).unwrap();
+        tracker
+            .process_file_outcome(&a, Some(std::ffi::OsStr::new("fa")), true)
+            .await
+            .unwrap();
+        tracker
+            .process_file_outcome(&b, Some(std::ffi::OsStr::new("fb")), true)
+            .await
+            .unwrap();
+        assert!(tracker.with_state(|s| s.is_done()));
+        assert!(!root.join("root-stale.txt").exists());
+        assert!(!a.join("a-stale.txt").exists());
+        assert!(a.join("fa").exists());
+        assert!(
+            a.join("sp").exists(),
+            "skipped special counterpart must be kept"
+        );
+        assert!(
+            b.join("b-untouched.txt").exists(),
+            "freshly created directory must never run --delete pruning"
+        );
+        tracker.write_delete_trace("happy_with_extra_keep");
+    }
+    #[tokio::test]
+    async fn delete_late_file_skipped_blocks_dir_and_ancestor_while_healthy_sibling_prunes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(a.join("a-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(b.join("fb"), b"keep").unwrap();
+        std::fs::write(b.join("b-stale.txt"), b"should-delete").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/a", "root/b"],
+                reused_dirs: vec!["root", "root/a", "root/b"],
+                keep_if_empty_dirs: vec!["root", "root/a", "root/b"],
+                files: vec!["root/a/fa", "root/b/fb"],
+                extra_names: vec![],
+            },
+        );
+        for (path, is_root) in [(&root, true), (&a, false), (&b, false)] {
+            let adm = tracker
+                .with_state(|s| s.admit_directory(path, is_root))
+                .unwrap();
+            tracker
+                .register_directory(adm, open_dir(path).await, meta(), false, true, None)
+                .unwrap();
+            tracker.mark_announced(path).await.unwrap();
+        }
+        // both siblings sealed with delete_authorized = true before leaf outcomes arrive
+        tracker
+            .seal_directory_with_delete(&a, 1, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&b, 1, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 2, true)
+            .await
+            .unwrap();
+        tracker.with_state(|s| s.finish_discovery(true)).unwrap();
+        // healthy sibling b finishes cleanly and prunes b-stale.txt
+        tracker
+            .process_file_outcome(&b, Some(std::ffi::OsStr::new("fb")), true)
+            .await
+            .unwrap();
+        assert!(!b.join("b-stale.txt").exists());
+        assert!(b.join("fb").exists());
+        // late FileSkipped arrives for a/fa -> blocks pruning on a AND propagates to root
+        tracker
+            .process_child_outcome(&a, Some(std::ffi::OsStr::new("fa")), false)
+            .await
+            .unwrap();
+        assert!(tracker.with_state(|s| s.is_done()));
+        assert!(
+            a.join("a-stale.txt").exists(),
+            "late FileSkipped must block pruning in the affected directory"
+        );
+        assert!(
+            root.join("root-stale.txt").exists(),
+            "descendant error must propagate upward and block ancestor pruning"
+        );
+        tracker.write_delete_trace("late_file_skipped_sibling_independent");
+    }
+    #[tokio::test]
+    async fn delete_unauthorized_tombstone_and_rejected_child_block_ancestor_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(a.join("a-stale.txt"), b"must-survive").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/a", "root/b"],
+                reused_dirs: vec!["root", "root/a"],
+                keep_if_empty_dirs: vec!["root", "root/a", "root/b"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        let root_adm = tracker
+            .with_state(|s| s.admit_directory(&root, true))
+            .unwrap();
+        tracker
+            .register_directory(root_adm, open_dir(&root).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&root).await.unwrap();
+        // a is a tombstone: End(0, delete_authorized = false)
+        let a_adm = tracker
+            .with_state(|s| s.admit_directory(&a, false))
+            .unwrap();
+        tracker
+            .register_directory(a_adm, open_dir(&a).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&a).await.unwrap();
+        // b is rejected during preparation, then receives a wire-racing End(0, true)
+        let b_adm = tracker
+            .with_state(|s| s.admit_directory(&b, false))
+            .unwrap();
+        tracker.reject_directory(b_adm, None).await.unwrap();
+        tracker.send_directory_skipped(&b, &b).await.unwrap();
+        tracker
+            .seal_directory_with_delete(&b, 0, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&a, 0, false)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 2, true)
+            .await
+            .unwrap();
+        tracker.with_state(|s| s.finish_discovery(true)).unwrap();
+        assert!(tracker.with_state(|s| s.is_done()));
+        assert!(a.join("a-stale.txt").exists());
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("unauthorized_and_rejected_block_root");
+    }
+    #[tokio::test]
+    async fn delete_child_metadata_failure_blocks_ancestor_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let mid = root.join("mid");
+        let leaf = mid.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(leaf.join("leaf-stale.txt"), b"leaf-pruned-before-metadata").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.with_state(|s| s.preserve.dir.user_and_time.time = true);
+        // 3-level chain: reused root -> fresh mid -> reused leaf (grandchild error propagates
+        // through a fresh intermediate directory to block reused root)
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/mid", "root/mid/leaf"],
+                reused_dirs: vec!["root", "root/mid/leaf"],
+                keep_if_empty_dirs: vec!["root", "root/mid", "root/mid/leaf"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        let root_adm = tracker
+            .with_state(|s| s.admit_directory(&root, true))
+            .unwrap();
+        tracker
+            .register_directory(root_adm, open_dir(&root).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&root).await.unwrap();
+        let mid_adm = tracker
+            .with_state(|s| s.admit_directory(&mid, false))
+            .unwrap();
+        tracker
+            .register_directory(mid_adm, open_dir(&mid).await, meta(), true, true, None)
+            .unwrap();
+        tracker.mark_announced(&mid).await.unwrap();
+        let leaf_adm = tracker
+            .with_state(|s| s.admit_directory(&leaf, false))
+            .unwrap();
+        let mut invalid_meta = meta();
+        invalid_meta.mtime_nsec = 1_000_000_000;
+        tracker
+            .register_directory(
+                leaf_adm,
+                open_dir(&leaf).await,
+                invalid_meta,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        tracker.mark_announced(&leaf).await.unwrap();
+        tracker
+            .seal_directory_with_delete(&leaf, 0, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&mid, 1, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 1, true)
+            .await
+            .unwrap();
+        tracker.with_state(|s| s.finish_discovery(true)).unwrap();
+        assert!(tracker.with_state(|s| s.is_done()));
+        assert!(tracker.with_state(|s| s.error_collector.has_errors()));
+        // leaf pruned BEFORE its own metadata failed; error propagated through fresh mid to root
+        assert!(!leaf.join("leaf-stale.txt").exists());
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("child_metadata_error_blocks_root");
+    }
+    #[tokio::test]
+    async fn delete_collect_errors_prune_failure_runs_metadata_and_blocks_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.fail_prune_for(child.clone());
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/child"],
+                reused_dirs: vec!["root", "root/child"],
+                keep_if_empty_dirs: vec!["root", "root/child"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        for (path, is_root) in [(&root, true), (&child, false)] {
+            let adm = tracker
+                .with_state(|s| s.admit_directory(path, is_root))
+                .unwrap();
+            tracker
+                .register_directory(adm, open_dir(path).await, meta(), false, true, None)
+                .unwrap();
+            tracker.mark_announced(path).await.unwrap();
+        }
+        tracker
+            .seal_directory_with_delete(&child, 0, true)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 1, true)
+            .await
+            .unwrap();
+        tracker.with_state(|s| s.finish_discovery(true)).unwrap();
+        assert!(tracker.with_state(|s| s.is_done()));
+        assert!(tracker.with_state(|s| s.error_collector.has_errors()));
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("collect_errors_prune_failure_blocks_root");
+    }
+    #[tokio::test]
+    async fn delete_fail_early_prune_failure_latches_closing_without_parent_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        let tracker = SharedDirectoryTracker::new(
+            mock_stream(),
+            common::preserve::preserve_none(),
+            true,
+            Arc::new(common::error_collector::ErrorCollector::default()),
+        )
+        .with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.fail_prune_for(child.clone());
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/child"],
+                reused_dirs: vec!["root", "root/child"],
+                keep_if_empty_dirs: vec!["root", "root/child"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        for (path, is_root) in [(&root, true), (&child, false)] {
+            let adm = tracker
+                .with_state(|s| s.admit_directory(path, is_root))
+                .unwrap();
+            tracker
+                .register_directory(adm, open_dir(path).await, meta(), false, true, None)
+                .unwrap();
+            tracker.mark_announced(path).await.unwrap();
+        }
+        tracker
+            .seal_directory_with_delete(&root, 1, true)
+            .await
+            .unwrap();
+        let err = tracker
+            .seal_directory_with_delete(&child, 0, true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("failed pruning extraneous entries"));
+        assert!(tracker.with_state(|s| s.is_closing()));
+        assert!(!tracker.with_state(|s| s.is_done()));
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("fail_early_prune_failure");
+    }
+    #[tokio::test]
+    async fn delete_fail_early_chmod_555_prune_failure_when_non_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(child.join("locked-stale.txt"), b"cannot-unlink").unwrap();
+        let _restore = RestoreMode {
+            path: child.clone(),
+            mode: 0o755,
+        };
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let cannot_unlink = std::fs::remove_file(child.join("nonexistent-probe"))
+            .err()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            || std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(child.join("write-probe"))
+                .is_err();
+        if !cannot_unlink {
+            let _ = std::fs::remove_file(child.join("write-probe"));
+            return;
+        }
+        let tracker = SharedDirectoryTracker::new(
+            mock_stream(),
+            common::preserve::preserve_none(),
+            true,
+            Arc::new(common::error_collector::ErrorCollector::default()),
+        )
+        .with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        for (path, is_root) in [(&root, true), (&child, false)] {
+            let adm = tracker
+                .with_state(|s| s.admit_directory(path, is_root))
+                .unwrap();
+            tracker
+                .register_directory(adm, open_dir(path).await, meta(), false, true, None)
+                .unwrap();
+            tracker.mark_announced(path).await.unwrap();
+        }
+        tracker
+            .seal_directory_with_delete(&root, 1, true)
+            .await
+            .unwrap();
+        let err = tracker
+            .seal_directory_with_delete(&child, 0, true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("failed pruning extraneous entries"));
+        assert!(tracker.with_state(|s| s.is_closing()));
+        assert!(!tracker.with_state(|s| s.is_done()));
+        assert!(child.join("locked-stale.txt").exists());
+        assert!(root.join("root-stale.txt").exists());
+    }
+    #[tokio::test]
+    async fn delete_fail_early_metadata_failure_latches_closing_after_prune() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(child.join("child-stale.txt"), b"pruned-before-meta").unwrap();
+        let mut preserve = common::preserve::preserve_none();
+        preserve.dir.user_and_time.time = true;
+        let tracker = SharedDirectoryTracker::new(
+            mock_stream(),
+            preserve,
+            true,
+            Arc::new(common::error_collector::ErrorCollector::default()),
+        )
+        .with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/child"],
+                reused_dirs: vec!["root", "root/child"],
+                keep_if_empty_dirs: vec!["root", "root/child"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        let root_adm = tracker
+            .with_state(|s| s.admit_directory(&root, true))
+            .unwrap();
+        tracker
+            .register_directory(root_adm, open_dir(&root).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&root).await.unwrap();
+        let child_adm = tracker
+            .with_state(|s| s.admit_directory(&child, false))
+            .unwrap();
+        let mut invalid_meta = meta();
+        invalid_meta.mtime_nsec = 1_000_000_000;
+        tracker
+            .register_directory(
+                child_adm,
+                open_dir(&child).await,
+                invalid_meta,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        tracker.mark_announced(&child).await.unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 1, true)
+            .await
+            .unwrap();
+        let err = tracker
+            .seal_directory_with_delete(&child, 0, true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("failed to set metadata"));
+        assert!(tracker.with_state(|s| s.is_closing()));
+        assert!(!child.join("child-stale.txt").exists());
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("fail_early_metadata_failure");
+    }
+    #[tokio::test]
+    async fn delete_empty_fresh_removal_and_pre_begin_child_dir_skipped_block_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/empty", "root/locked"],
+                reused_dirs: vec!["root"],
+                keep_if_empty_dirs: vec!["root", "root/locked"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        let root_adm = tracker
+            .with_state(|s| s.admit_directory(&root, true))
+            .unwrap();
+        tracker
+            .register_directory(root_adm, open_dir(&root).await, meta(), false, true, None)
+            .unwrap();
+        tracker.mark_announced(&root).await.unwrap();
+        // empty is fresh with keep_if_empty = false -> EmptyRemove on finalization
+        let empty_adm = tracker
+            .with_state(|s| s.admit_directory(&empty, false))
+            .unwrap();
+        tracker
+            .register_directory(empty_adm, open_dir(&empty).await, meta(), true, false, None)
+            .unwrap();
+        tracker.mark_announced(&empty).await.unwrap();
+        tracker
+            .seal_directory_with_delete(&empty, 0, true)
+            .await
+            .unwrap();
+        assert!(
+            !empty.exists(),
+            "empty traversal-only fresh dir must be removed"
+        );
+        // locked failed before DirectoryBegin -> source sent FileSkipped("locked")
+        tracker
+            .process_child_outcome(&root, Some(std::ffi::OsStr::new("locked")), false)
+            .await
+            .unwrap();
+        tracker
+            .seal_directory_with_delete(&root, 2, true)
+            .await
+            .unwrap();
+        tracker.with_state(|s| s.finish_discovery(true)).unwrap();
+        assert!(tracker.with_state(|s| s.is_done()));
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("empty_fresh_and_child_dir_skipped");
+    }
+    #[tokio::test]
+    async fn delete_cancelled_finalizer_latches_closing_without_parent_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("root-stale.txt"), b"must-survive").unwrap();
+        let tracker = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        tracker.gate_finalization(gate);
+        tracker.start_delete_trace(
+            &root,
+            delete_trace::DeleteTraceFixture {
+                dirs: vec!["root", "root/child"],
+                reused_dirs: vec!["root", "root/child"],
+                keep_if_empty_dirs: vec!["root", "root/child"],
+                files: vec![],
+                extra_names: vec![],
+            },
+        );
+        for (path, is_root) in [(&root, true), (&child, false)] {
+            let adm = tracker
+                .with_state(|s| s.admit_directory(path, is_root))
+                .unwrap();
+            tracker
+                .register_directory(adm, open_dir(path).await, meta(), false, true, None)
+                .unwrap();
+            tracker.mark_announced(path).await.unwrap();
+        }
+        tracker
+            .seal_directory_with_delete(&root, 1, true)
+            .await
+            .unwrap();
+        {
+            let mut fut = std::pin::pin!(tracker.seal_directory_with_delete(&child, 0, true));
+            assert!(fut.as_mut().now_or_never().is_none());
+            // dropping fut while gated abandons FinalizationClaim and records Cancel
+        }
+        assert!(tracker.with_state(|s| s.is_closing()));
+        assert!(root.join("root-stale.txt").exists());
+        tracker.write_delete_trace("cancelled_finalizer");
+    }
+    #[tokio::test]
+    async fn delete_protocol_rejects_unauthorized_or_late_extra_keep_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        // --delete disabled: reject delete_authorized = true and DirectoryExtraKeepNames
+        let non_delete = shared_tracker();
+        register_shared(&non_delete, &root, true).await;
+        assert!(
+            non_delete
+                .with_state(|s| s.record_extra_keep_names(&root, &[std::path::PathBuf::from("a")]))
+                .is_err()
+        );
+        assert!(
+            non_delete
+                .seal_directory_with_delete(&root, 0, true)
+                .await
+                .is_err()
+        );
+        // --delete enabled: reject traversal, trailing-slash, and extra keep names after End
+        let del = shared_tracker().with_delete(
+            Some(common::copy::DeleteSettings {
+                delete_excluded: false,
+            }),
+            None,
+        );
+        register_shared(&del, &root, true).await;
+        for invalid in ["..", ".", "a/b", "/abs", "", "foo/", "foo/."] {
+            assert!(
+                del.with_state(
+                    |s| s.record_extra_keep_names(&root, &[std::path::PathBuf::from(invalid)])
+                )
+                .is_err(),
+                "invalid keep name {invalid:?} must be rejected"
+            );
+        }
+        del.seal_directory_with_delete(&root, 0, true)
+            .await
+            .unwrap();
+        assert!(
+            del.with_state(|s| s.record_extra_keep_names(&root, &[std::path::PathBuf::from("a")]))
+                .is_err(),
+            "DirectoryExtraKeepNames after DirectoryEnd must be rejected"
+        );
     }
 }

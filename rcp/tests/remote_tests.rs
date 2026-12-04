@@ -14698,3 +14698,195 @@ fn test_remote_bandwidth_limit_does_not_charge_sparse_holes() {
             .all(|&b| b == 0)
     );
 }
+
+#[test]
+fn test_remote_delete_mirror_excludes_and_skip_specials() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src = src_dir.path().join("src");
+    let dst = dst_dir.path().join("dst");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(dst.join("sub")).unwrap();
+    std::fs::create_dir_all(dst.join("extra_dir")).unwrap();
+    create_test_file(&src.join("keep.txt"), "source-keep", 0o644);
+    create_test_file(&src.join("sub/nested.txt"), "source-nested", 0o644);
+    let _sock = std::os::unix::net::UnixListener::bind(src.join("sub/sock_item")).unwrap();
+    create_test_file(&dst.join("sub/sock_item"), "keep-skipped-special", 0o644);
+    create_test_file(&dst.join("protected.log"), "keep-excluded", 0o644);
+    create_test_file(&dst.join("root_stale.txt"), "remove-me", 0o644);
+    create_test_file(&dst.join("sub/sub_stale.txt"), "remove-me", 0o644);
+    create_test_file(&dst.join("extra_dir/orphan.txt"), "remove-me", 0o644);
+    let src_remote = format!("localhost:{}", src.display());
+    let dst_remote = format!("localhost:{}", dst.display());
+    let output = run_rcp_and_expect_success(&[
+        "--delete",
+        "--skip-specials",
+        "--exclude=*.log",
+        "--summary",
+        &src_remote,
+        &dst_remote,
+    ]);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("removed"),
+        "expected removal counts in --summary output:\n{combined}"
+    );
+    assert!(!dst.join("root_stale.txt").exists());
+    assert!(!dst.join("sub/sub_stale.txt").exists());
+    assert!(!dst.join("extra_dir").exists());
+    assert_eq!(get_file_content(&dst.join("keep.txt")), "source-keep");
+    assert_eq!(
+        get_file_content(&dst.join("sub/nested.txt")),
+        "source-nested"
+    );
+    assert!(
+        dst.join("sub/sock_item").exists(),
+        "--skip-specials must protect same-named destination entry during --delete"
+    );
+    assert!(
+        dst.join("protected.log").exists(),
+        "excluded destination file must survive --delete without --delete-excluded"
+    );
+    // re-run with --delete-excluded: now protected.log must be removed
+    run_rcp_and_expect_success(&[
+        "--delete",
+        "--delete-excluded",
+        "--skip-specials",
+        "--exclude=*.log",
+        &src_remote,
+        &dst_remote,
+    ]);
+    assert!(!dst.join("protected.log").exists());
+    assert!(dst.join("keep.txt").exists());
+}
+
+#[test]
+fn test_remote_delete_dry_run_default_verbosity_stdout_and_toctou_safety() {
+    require_local_ssh();
+    let fixture = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(fixture.path()).unwrap();
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(dst.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    create_test_file(&src.join("keep.txt"), "keep", 0o644);
+    create_test_file(&src.join("sub/inside.txt"), "inside", 0o644);
+    create_test_file(&dst.join("protected.log"), "keep-excluded", 0o644);
+    create_test_file(&dst.join("stale.txt"), "would-delete", 0o644);
+    create_test_file(&dst.join("sub/sub_stale.txt"), "would-delete", 0o644);
+    create_test_file(&outside.join("secret.txt"), "do-not-touch", 0o644);
+    let src_remote = format!("localhost:{}", src.display());
+    let dst_remote = format!("localhost:{}", dst.display());
+    // 1. Default verbosity (NO -v): preview lines for BOTH copy and remove reach stdout
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        "--dry-run=brief",
+        "--delete",
+        "--exclude=*.log",
+        &src_remote,
+        &dst_remote,
+    ]);
+    assert!(
+        output.status.success(),
+        "remote --dry-run --delete failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("would copy:") && stdout.contains("keep.txt"),
+        "default verbosity stdout must include source dry-run copy lines:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("would remove")
+            && stdout.contains("stale.txt")
+            && stdout.contains("sub_stale.txt"),
+        "default verbosity stdout must include destination dry-run delete lines:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("protected.log"),
+        "excluded destination entry must not be reported for deletion:\n{stdout}"
+    );
+    // destination must remain completely untouched
+    assert!(dst.join("stale.txt").exists());
+    assert!(dst.join("sub/sub_stale.txt").exists());
+    assert!(dst.join("protected.log").exists());
+    assert!(!dst.join("keep.txt").exists());
+    // 2. --require-toctou-safe --dry-run --delete onto a final symlink succeeds safely
+    #[cfg(target_os = "linux")]
+    if common::safedir::openat2_available() {
+        let final_link = base.join("final_dst_link");
+        std::os::unix::fs::symlink(&outside, &final_link).unwrap();
+        let final_link_remote = format!("localhost:{}", final_link.display());
+        let ok_out = run_rcp_with_args(&[
+            "--require-toctou-safe",
+            "--dry-run=brief",
+            "--delete",
+            &src_remote,
+            &final_link_remote,
+        ]);
+        assert!(
+            ok_out.status.success(),
+            "--require-toctou-safe --dry-run --delete onto final symlink must succeed:\n{}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&ok_out.stdout).contains("secret.txt"),
+            "--dry-run --delete onto final symlink must not inspect symlink target:\n{}",
+            String::from_utf8_lossy(&ok_out.stdout)
+        );
+        assert!(outside.join("secret.txt").exists());
+        // 3. --require-toctou-safe --dry-run --delete with a symlinked prefix fails closed
+        let prefix_link = base.join("prefix_link");
+        std::os::unix::fs::symlink(&outside, &prefix_link).unwrap();
+        let bad_dst_remote = format!("localhost:{}", prefix_link.join("nested").display());
+        let bad_out = run_rcp_with_args(&[
+            "--require-toctou-safe",
+            "--dry-run=brief",
+            "--delete",
+            &src_remote,
+            &bad_dst_remote,
+        ]);
+        assert!(
+            !bad_out.status.success(),
+            "--require-toctou-safe --dry-run --delete with symlinked dst prefix must fail closed"
+        );
+        assert!(outside.join("secret.txt").exists());
+    }
+}
+
+#[test]
+fn test_remote_delete_error_propagation_on_unreadable_source_dir() {
+    require_local_ssh();
+    if can_read_unreadable_dir() {
+        eprintln!("skipping: capability overrides bypass directory permissions");
+        return;
+    }
+    let (src_dir, dst_dir) = setup_test_env();
+    let src = src_dir.path().join("src");
+    let dst = dst_dir.path().join("dst");
+    std::fs::create_dir_all(src.join("locked")).unwrap();
+    std::fs::create_dir_all(src.join("healthy")).unwrap();
+    std::fs::create_dir_all(dst.join("locked")).unwrap();
+    std::fs::create_dir_all(dst.join("healthy")).unwrap();
+    create_test_file(&src.join("locked/hidden.txt"), "src", 0o644);
+    create_test_file(&src.join("healthy/keep.txt"), "src", 0o644);
+    create_test_file(&dst.join("locked/precious.txt"), "must-survive", 0o644);
+    create_test_file(&dst.join("root_stale.txt"), "must-survive", 0o644);
+    create_test_file(&dst.join("healthy/stale.txt"), "delete-me", 0o644);
+    std::fs::set_permissions(src.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let src_remote = format!("localhost:{}", src.display());
+    let dst_remote = format!("localhost:{}", dst.display());
+    let output = run_rcp_with_args(&["--delete", &src_remote, &dst_remote]);
+    std::fs::set_permissions(src.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(dst.join("locked/precious.txt").exists());
+    assert!(dst.join("root_stale.txt").exists());
+    assert!(!dst.join("healthy/stale.txt").exists());
+    assert!(dst.join("healthy/keep.txt").exists());
+}

@@ -71,6 +71,18 @@ struct Args {
     #[arg(long, conflicts_with = "overwrite", help_heading = "Copy options")]
     ignore_existing: bool,
 
+    /// Delete extraneous files from destination directories (mirror the source)
+    #[arg(
+        long,
+        conflicts_with_all = ["ignore_existing", "dereference"],
+        help_heading = "Copy options"
+    )]
+    delete: bool,
+
+    /// With --delete, also remove destination entries matching an exclude pattern
+    #[arg(long, requires = "delete", help_heading = "Copy options")]
+    delete_excluded: bool,
+
     /// Skip special files (sockets, FIFOs, devices) without error
     #[arg(long, help_heading = "Copy options")]
     skip_specials: bool,
@@ -406,7 +418,7 @@ impl Args {
             local_copy_buffer_retention_limit: Default::default(),
             dereference: self.dereference,
             fail_early: self.fail_early,
-            overwrite: self.overwrite,
+            overwrite: self.overwrite || self.delete,
             overwrite_compare,
             overwrite_filter: self.overwrite_filter,
             ignore_existing: self.ignore_existing,
@@ -415,7 +427,9 @@ impl Args {
             remote_copy_buffer_size: tcp_config.effective_buffer_size(),
             filter: None,
             dry_run: None,
-            delete: None,
+            delete: self.delete.then_some(common::copy::DeleteSettings {
+                delete_excluded: self.delete_excluded,
+            }),
         }
     }
 }
@@ -984,6 +998,8 @@ mod tests {
                 remote::protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
             sparse: common::copy_data::SparsePolicy::default(),
             ignore_existing: false,
+            delete: false,
+            delete_excluded: false,
             skip_specials: false,
             debug_log_prefix: None,
             port_ranges: None,
@@ -1017,5 +1033,73 @@ mod tests {
             parsed.to_tcp_config().bandwidth_limit,
             std::num::NonZeroU64::new(12_500_000)
         );
+    }
+
+    #[test]
+    fn daemon_round_trips_delete_flags_from_rcpd_config() {
+        for (delete, delete_excluded) in [(true, false), (true, true)] {
+            let config = remote::protocol::RcpdConfig {
+                verbose: 0,
+                fail_early: false,
+                preview_only: false,
+                max_workers: 0,
+                max_blocking_threads: 0,
+                files_in_flight: remote::protocol::RcpdFilesInFlight::Automatic,
+                ops_throttle: 0,
+                iops_throttle: 0,
+                chunk_size: 0,
+                auto_meta: None,
+                auto_meta_histogram: false,
+                auto_meta_histogram_log: None,
+                auto_meta_histogram_interval: std::time::Duration::from_secs(1),
+                dereference: false,
+                require_toctou_safe: false,
+                overwrite: true,
+                overwrite_compare: "size,mtime".to_string(),
+                overwrite_filter: None,
+                overwrite_manifest_max_entries:
+                    remote::protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
+                sparse: common::copy_data::SparsePolicy::default(),
+                ignore_existing: false,
+                delete,
+                delete_excluded,
+                skip_specials: false,
+                debug_log_prefix: None,
+                port_ranges: None,
+                progress: false,
+                progress_delay: None,
+                remote_copy_conn_timeout_sec: 30,
+                remote_keepalive_sec: remote::DEFAULT_REMOTE_KEEPALIVE_SEC,
+                network_profile: remote::NetworkProfile::default(),
+                buffer_size: None,
+                buffer_retention_limit: None,
+                bandwidth_limit: None,
+                max_connections: 4,
+                pending_writes_multiplier: 1,
+                chrome_trace_prefix: None,
+                timings_prefix: None,
+                timings_detail: false,
+                flamegraph_prefix: None,
+                profile_level: None,
+                tokio_console: false,
+                tokio_console_port: None,
+                dial9: None,
+                encryption: true,
+                ssh_tunnels: 0,
+            };
+            let mut argv = vec!["rcpd".to_string(), "--role=destination".to_string()];
+            argv.extend(config.to_args());
+            let parsed =
+                Args::try_parse_from(&argv).expect("rcpd must parse --delete from RcpdConfig");
+            let overwrite_compare =
+                common::parse_metadata_cmp_settings(&parsed.overwrite_compare).unwrap();
+            let tcp_config = parsed.to_tcp_config();
+            let settings = parsed.to_copy_settings_base(overwrite_compare, &tcp_config);
+            assert!(settings.overwrite);
+            assert_eq!(
+                settings.delete,
+                Some(common::copy::DeleteSettings { delete_excluded })
+            );
+        }
     }
 }

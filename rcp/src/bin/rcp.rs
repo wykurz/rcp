@@ -754,11 +754,13 @@ fn build_master_remote_request(
             .resolve(args.sparse_min_size, args.sparse_zero_block_size),
         dereference: args.dereference,
         require_toctou_safe: args.require_toctou_safe,
-        overwrite: args.overwrite,
+        overwrite: args.overwrite || args.delete,
         overwrite_compare: args.overwrite_compare.clone(),
         overwrite_manifest_max_entries: args.overwrite_manifest_max_entries,
         overwrite_filter: args.overwrite_filter.map(|f| f.to_string()),
         ignore_existing: args.ignore_existing,
+        delete: args.delete,
+        delete_excluded: args.delete_excluded,
         skip_specials: args.skip_specials,
         debug_log_prefix: args.rcpd_debug_log_prefix.clone(),
         port_ranges: effective_port_ranges,
@@ -1037,9 +1039,6 @@ async fn async_main(
             "Multiple sources are currently not supported when using remote paths!"
         )
         .into());
-    }
-    if has_remote_paths && args.delete {
-        return Err(anyhow!("--delete is not yet supported for remote copies").into());
     }
     // if any of the src/dst paths are remote, we'll be using the rcpd
     let remote_src_dst = if has_remote_paths {
@@ -2307,5 +2306,31 @@ mod tests {
                 source.to_args()
             );
         }
+    }
+
+    #[test]
+    fn master_propagates_delete_flags_and_implies_overwrite() {
+        let files =
+            common::ResolvedFilesInFlight::explicit(std::num::NonZeroUsize::new(4).unwrap());
+        let args = master_args(&["--delete"]);
+        let request = build_master_remote_request(&args, files).unwrap();
+        assert!(request.rcpd.delete);
+        assert!(!request.rcpd.delete_excluded);
+        assert!(request.rcpd.overwrite, "--delete must imply --overwrite");
+        let dest = build_destination_remote_config(&request, &readiness(files.limit(), 4)).unwrap();
+        let dest_args = dest.to_args();
+        assert!(dest_args.iter().any(|a| a == "--delete"));
+        assert!(dest_args.iter().any(|a| a == "--overwrite"));
+        assert!(!dest_args.iter().any(|a| a == "--delete-excluded"));
+
+        let args = master_args(&["--delete", "--delete-excluded"]);
+        let request = build_master_remote_request(&args, files).unwrap();
+        assert!(request.rcpd.delete);
+        assert!(request.rcpd.delete_excluded);
+        let dest_args = build_destination_remote_config(&request, &readiness(files.limit(), 4))
+            .unwrap()
+            .to_args();
+        assert!(dest_args.iter().any(|a| a == "--delete"));
+        assert!(dest_args.iter().any(|a| a == "--delete-excluded"));
     }
 }
