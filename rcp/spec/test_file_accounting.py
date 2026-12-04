@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from test_check import find_tlc_cmd, tla_check, validate_payload
+from test_delete_retry import partial_retry_trace
 
 
 def file_result(path: str, metadata_ok: bool, close_ok: bool) -> dict:
@@ -111,6 +112,11 @@ class TestFileAccounting(unittest.TestCase):
             for case in CASES:
                 (directory / f"{case[0]}.json").write_text(json.dumps(fault_trace(*case)))
             argv = ["validate-traces", "--require-accounting-workloads", str(directory)]
+            stderr = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(stderr):
+                self.assertEqual(tla_check.main(argv), 1)
+            self.assertIn("Missing passing workload traces: DeleteRetry:partial_child_prune_then_retry", stderr.getvalue())
+            (directory / "partial_retry.json").write_text(json.dumps(partial_retry_trace()))
             with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 self.assertEqual(tla_check.main(argv), 0)
             (directory / "metadata_and_close_failure.json").write_text(json.dumps(fault_trace(*CASES[1])))
