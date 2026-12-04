@@ -1089,6 +1089,11 @@ just benchmark-matrix --manifest benchmarks/matrix-cases.json \
   (`tokio,cpu,sched,process`). The command is the cell's own with the recorder's options added, a
   cache is dropped before it where one is before the measured ones, and a remote copy records in its
   two daemons as well.
+- **Whole stacks.** A stack is read by frame pointer, and the libc that Rust bundles for musl keeps
+  none. In a build of `just build-release` the stack of a thread that is inside libc therefore stops
+  there: a thread that waits for a lock shows the libc function it waits in and nothing of the code
+  that called it. `scripts/build-benchmark-binaries.sh` links the tools against a musl that keeps
+  frame pointers; the binaries of the AWS benchmark are built with it.
 - **What is left.** Each process leaves a directory of trace segments below the trace root, under
   the file set and the scenario, of at most `--trace-max-size` bytes. A run records no more once its
   traces come to `--trace-budget` bytes.

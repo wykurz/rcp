@@ -1176,8 +1176,11 @@ too. [Traced runs](../../docs/benchmarking.md#traced-runs) says how.
   went*. It gets three times what the slowest command of its cell took and two minutes more, so one
   that hangs costs the cells after it minutes and not their place in the allocation.
 - **What is recorded.** The scheduler's events, stacks on and off the CPU and what each process
-  used, for every process of the command: three for a remote copy. A process may leave 512 MiB of
-  trace, and a run records no more once its traces come to three gigabytes.
+  used, for every process of the command: three for a remote copy. The binaries are linked against a
+  libc that keeps frame pointers, so the stack of a waiting thread reaches the code that made it
+  wait; a `revision` from before that build is linked as it was then, and its waiting threads show
+  the libc function alone. A process may leave 512 MiB of trace, and a run records no more once its
+  traces come to three gigabytes.
 - **The kernel setting.** For such a run the worker sets `kernel.perf_event_paranoid` to 1, where
   the image has 4: dial9 reads the stacks through perf events, which the benchmark account may not
   open otherwise. The setting says who may observe a process, and costs a command that records

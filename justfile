@@ -46,6 +46,8 @@ lint: workflow-lint-test lint-workflows _lint-build _lint-targets
     ./scripts/test-depot-ci.sh
     @echo "🔍 Testing the filesystem mount helper..."
     python3 scripts/test-with-fs.py
+    @echo "🔍 Testing the frame-pointer musl helper..."
+    python3 scripts/test-frame-pointer-musl.py
     @echo "🔍 Testing the Docker helper..."
     ./scripts/test-docker-helpers.sh
     @echo "🔍 Testing the error logging linter..."

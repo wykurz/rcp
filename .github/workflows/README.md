@@ -99,6 +99,8 @@ that target another feature branch:
   required lint job
 - **documentation**: Builds documentation with strict warnings
 - **test**: Runs the full test suite using cargo-nextest
+- **benchmark binaries**: Builds the binaries of the AWS benchmark as `aws-benchmark-production.yml`
+  does, with the same script on the same runner, and checks that their libc keeps frame pointers
 - **POSIX filesystem matrix**: The debug job reruns capability-matched suites across disposable
   Btrfs (with subvolumes), Btrfs (`noacl`), Btrfs (`compress-force=zstd:3`), XFS, ext4, `tmpfs`,
   `overlayfs`, nonseekable FUSE, NFSv3, and NFSv4.2 mounts, with tests running as the ordinary

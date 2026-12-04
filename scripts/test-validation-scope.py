@@ -468,23 +468,43 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(checks[0]["run"], "just build-metadata-test")
 
     def test_expensive_jobs_skip_for_docs_and_verified_versions(self):
-        for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc", "nix"):
+        for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc",
+                     "build-benchmark-binaries", "nix"):
             with self.subTest(job=name):
                 self.assertFalse(self.job_runs(name, "docs"))
                 self.assertFalse(self.job_runs(name, "version"))
                 self.assertTrue(self.job_runs(name, "full"))
 
     def test_full_validation_starts_without_waiting_for_lint(self):
-        for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc", "nix"):
+        for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc",
+                     "build-benchmark-binaries", "nix"):
             for lint_result in ("queued", "in_progress", "failure"):
                 with self.subTest(job=name, lint=lint_result):
                     self.assertTrue(self.job_runs(name, "full", lint_result=lint_result))
 
     def test_expensive_jobs_do_not_run_when_scope_fails(self):
-        for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc", "nix"):
+        for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc",
+                     "build-benchmark-binaries", "nix"):
             for result in ("failure", "cancelled", "skipped"):
                 with self.subTest(job=name, scope=result):
                     self.assertFalse(self.job_runs(name, "full", result=result))
+
+    def test_pinned_validation_does_not_require_the_benchmark_build_script(self):
+        # a release can be cut from a commit that predates the script and its helper
+        job = self.flow["jobs"]["build-benchmark-binaries"]
+        helper = "Test the frame-pointer musl helper"
+        for event, ref, expected in (("pull_request", "", True), ("push", "", True),
+                                     ("workflow_dispatch", "older-release-commit", False)):
+            with self.subTest(event=event, ref=ref):
+                values = self.values(event=event, ref=ref)
+                self.assertEqual(REFS.Condition(job["if"], values, ["success"]).result(), expected)
+                names = {s.get("name") for s in self.steps("full", event=event, ref=ref)}
+                self.assertEqual(helper in names, expected)
+        for mode in ("docs", "version"):
+            with self.subTest(mode=mode):
+                self.assertNotIn(helper, {s.get("name") for s in self.steps(mode)})
+        step = next(s for s in self.steps("full") if s.get("name") == helper)
+        self.assertEqual(step["run"], "python3 scripts/test-frame-pointer-musl.py")
 
     def test_pinned_validation_does_not_require_optional_nix_cache_support(self):
         values = self.values(event="workflow_dispatch", ref="older-release-commit")
