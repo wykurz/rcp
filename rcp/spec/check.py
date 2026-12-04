@@ -21,6 +21,11 @@ import sys
 import tempfile
 import time
 
+if __package__:
+    from . import trace_schema
+else:
+    import trace_schema
+
 
 SPEC_ROOT = Path(__file__).resolve().parent
 
@@ -93,15 +98,6 @@ BOUNDED_ADMISSION_WORKLOADS = {
     "RemoteTransfer:ready_manifest_preserves_file_while_only_sender_is_blocked": (1, 1, "manifest"),
 }
 ADMISSION_INVARIANTS = ["AdmissionBounds", "TraceAccepted"]
-# The same JSON history supplies the wire, file-job and directory-ownership views.
-ADMISSION_LOCAL_EVENTS = {
-    "SourceRegisterBegin", "SourceRecvReady", "SourceWaitPermit", "SourceWaitReady", "SourceWaitStream",
-    "SourceAcquireStream", "SourceReleaseStream",
-}
-ADMISSION_EVENTS = ADMISSION_LOCAL_EVENTS | {
-    "DestSendLimits", "DestRecvBegin", "DestSendReady", "SourceJobAdmit", "SourceJobResult", "SourceSendFile",
-    "DestRecvFilePayload", "SourceRecvDone",
-}
 DIRECTORY_CREDIT_WORKLOADS = {
     "RemoteTransfer:directory_credit_reuse_waits_for_local_close": "local",
     "RemoteTransfer:directory_credit_reuse_waits_for_peer_release": "peer",
@@ -109,15 +105,12 @@ DIRECTORY_CREDIT_WORKLOADS = {
     "RemoteTransfer:directory_credit_disconnect_while_sibling_waits": "disconnect",
 }
 DIRECTORY_CREDIT_INVARIANTS = ["DirectoryCreditSafety", "TraceAccepted"]
-DIRECTORY_CREDIT_LOCAL_EVENTS = {
-    "SourceAcquireDirectory", "SourceWaitDirectory", "SourceDropDirectoryDescriptors",
-    "SourceRecvRelease", "SourceReturnDirectory",
-}
-DIRECTORY_CREDIT_EVENTS = DIRECTORY_CREDIT_LOCAL_EVENTS | {
-    "ControlDestEOF", "DestSendLimits", "SourceRegisterBegin", "DestRecvBegin", "DestRecvEnd",
-    "DestSendReady", "SourceRecvReady", "DestSendRelease", "SourceRecvDone", "SourceOutcome",
-    "SourceWaitPermit", "SourceJobAdmit", "SourceJobResult",
-}
+# The same JSON history supplies the wire, file-job and directory-ownership views.
+WIRE_EVENTS = trace_schema.transfer_ops("wire") | trace_schema.transfer_ops("drain")
+ADMISSION_EVENTS = trace_schema.transfer_ops("admission")
+DIRECTORY_CREDIT_EVENTS = trace_schema.transfer_ops("credit")
+ADMISSION_LOCAL_EVENTS = ADMISSION_EVENTS - WIRE_EVENTS
+DIRECTORY_CREDIT_LOCAL_EVENTS = DIRECTORY_CREDIT_EVENTS - WIRE_EVENTS - ADMISSION_EVENTS
 
 # The native FUSE lane emits independent filesystem observations for this corpus.
 ACCOUNTING_INVARIANTS = ["AccountingSafety", "TraceAccepted"]
@@ -270,10 +263,10 @@ def tla_record(fields: dict[str, object]) -> str:
             encoded = str(value)
         elif isinstance(value, str):
             encoded = tla_str(value)
-        elif key in {"processed", "parent_processed"} and value is None:
+        elif value is None and trace_schema.FIELD_TYPES.get(key) == "null or nonnegative integer":
             encoded = '"none"'
-        elif key in {"recoverable_files", "keep_set", "parent_keep_set", "present"} and isinstance(value, list):
-            if not all(isinstance(path, str) for path in value) or len(value) != len(set(value)):
+        elif isinstance(value, list) and trace_schema.FIELD_TYPES.get(key) == "array of distinct strings":
+            if not trace_schema.distinct_strings(value):
                 raise ValueError(f"{key} must contain distinct strings")
             encoded = tla_set(value)
         else:
@@ -402,8 +395,6 @@ def generate_session_trace_module(work: Path, trace_data: dict) -> tuple[str, st
             f"invalid RemoteSession config.mode {mode!r}; expected one of {sorted(VALID_SESSION_MODES)}"
         )
     events = trace_data["events"]
-    if not isinstance(events, list) or not events:
-        raise ValueError("RemoteSession trace must contain a non-empty events list")
     scenario = f"RemoteSession:{trace_data.get('scenario')}"
     cancellation = SESSION_CANCELLATION_WORKLOADS.get(scenario, "none")
     encoded_events = ",\n  ".join(tla_record(ev) for ev in events)
@@ -451,7 +442,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
     dry_run: bool = bool(cfg.get("dry_run", False))
     fail_early: bool = bool(cfg.get("fail_early", False))
     allow_manifests: bool = bool(cfg.get("allow_manifests", False))
-    delete_enabled: bool = bool(cfg.get("delete", False))
+    delete_enabled = trace_schema.delete_enabled(cfg)
     events = trace_data["events"]
     if not isinstance(events, list) or not events:
         raise ValueError("RemoteTransfer trace must contain a non-empty events list")
@@ -516,8 +507,6 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
 
 def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
     events = data["events"]
-    if not isinstance(events, list) or not events:
-        raise ValueError("DirectoryTracker trace must contain a non-empty events list")
     encoded = ",\n  ".join(tla_record(event) for event in events)
     module = "RunDirectoryTrackerTrace"
     (work / f"{module}.tla").write_text(
@@ -542,8 +531,6 @@ def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
 
 def generate_delete_trace_module(work: Path, data: dict) -> tuple[str, str]:
     events = data["events"]
-    if not isinstance(events, list) or not events:
-        raise ValueError("RemoteDelete trace must contain a non-empty events list")
     dirs = data["dirs"]
     if not isinstance(dirs, list) or not dirs:
         raise ValueError("RemoteDelete trace must contain a non-empty dirs list")
@@ -600,8 +587,6 @@ def generate_accounting_trace_module(work: Path, data: dict) -> tuple[str, str]:
     if not isinstance(sizes, dict) or not sizes or any(type(n) is not int or n < 0 for n in sizes.values()):
         raise ValueError(f"{spec} requires a nonempty map of file paths to nonnegative lengths")
     events = data["events"]
-    if not isinstance(events, list) or not events:
-        raise ValueError(f"{spec} requires a nonempty events list")
     scenario = data.get("scenario")
     required = f"{spec}:{scenario}" in ACCOUNTING_WORKLOADS
     if spec == "FileAccounting":
@@ -756,14 +741,13 @@ def transfer_replays(work: Path, data: dict, required_workload: str | None) -> l
     if admission is None:
         return [(*generate_transfer_trace_module(work, data), len(events))]
 
-    # Only strip a local event when another validator will consume it. An unknown
-    # event or a recording with its observation mode removed must still fail.
+    # Only strip a local event when another validator will consume it.
     local = ADMISSION_LOCAL_EVENTS
     if directories:
         local = local | DIRECTORY_CREDIT_LOCAL_EVENTS
     wire = [e for e in events if e["op"] not in local]
     jobs = [e for e in events if e["op"] in ADMISSION_EVENTS
-            or (e["op"] == "DestProcessLeaf" and e["outcome"] == "unchanged")]
+            and (e["op"] != "DestProcessLeaf" or e["outcome"] == "unchanged")]
     replays = [
         (*generate_transfer_trace_module(work, {**data, "events": wire}, pressure), len(wire)),
         (*generate_admission_trace_module(work, config, jobs, admission, pressure), len(jobs)),
@@ -905,6 +889,7 @@ def validate_one_trace(
         spec = data.get("spec")
         scenario = data.get("scenario", "<unnamed>")
         label = f"{spec}:{scenario}"
+        trace_schema.validate_events(data)
         required = label if required_scenarios and label in required_scenarios else None
         if required in SOURCE_DRAIN_WORKLOADS:
             require_source_drain_witness(data, SOURCE_DRAIN_WORKLOADS[required])
@@ -931,7 +916,7 @@ def validate_one_trace(
             subdir = "remote-transfer"
             generator = generate_accounting_trace_module
         else:
-            return label, False, time.monotonic() - started, f"unknown spec {spec!r} in {trace_path}"
+            raise ValueError(f"no replay configured for {spec!r}")
 
         with tempfile.TemporaryDirectory(prefix="rcp-tla-trace-") as tmp:
             work = Path(tmp)

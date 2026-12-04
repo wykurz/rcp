@@ -60,7 +60,10 @@ SnapshotMatches ==
   /\ e.has_error = hasError[d]
   /\ (e.op \in {"Reject", "Commit"} /\ d # Root => e.parent_has_error = hasError[Parent[d]])
   /\ ("keep_set" \in DOMAIN e => e.keep_set = keepSet[d])
-  /\ ("parent_keep_set" \in DOMAIN e /\ d # Root => e.parent_keep_set = keepSet[Parent[d]])
+  /\ (e.op = "Admit" /\ d # Root =>
+       IF IsPending(phase[Parent[d]])
+       THEN "parent_keep_set" \in DOMAIN e /\ e.parent_keep_set = keepSet[Parent[d]]
+       ELSE "parent_keep_set" \notin DOMAIN e)
   /\ ("was_created" \in DOMAIN e => e.was_created = wasCreated[d])
   /\ ("expected" \in DOMAIN e => e.expected = expected[d])
   /\ e.prune_state = pruneState[d]
