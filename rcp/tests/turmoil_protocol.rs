@@ -64,6 +64,12 @@ fn install_crypto_provider() {
 struct TurmoilLinkHealth {
     impaired: AtomicBool,
     lossy: bool,
+    /// Per-socket unacked byte window applied to source writes when reverse ACKs
+    /// (`destination -> source`) are blackholed. Turmoil's built-in `FlowControl` shares an
+    /// in-process `Arc` directly between `WriteHalf` and `ReadHalf` without sending ACK packets
+    /// over the simulated network, so a one-way `destination -> source` partition would otherwise
+    /// allow unlimited source writes without stalling.
+    source_unacked_write_limit: AtomicUsize,
 }
 
 impl TurmoilLinkHealth {
@@ -71,6 +77,7 @@ impl TurmoilLinkHealth {
         Arc::new(Self {
             impaired: AtomicBool::new(false),
             lossy: false,
+            source_unacked_write_limit: AtomicUsize::new(0),
         })
     }
 
@@ -78,11 +85,21 @@ impl TurmoilLinkHealth {
         Arc::new(Self {
             impaired: AtomicBool::new(false),
             lossy: true,
+            source_unacked_write_limit: AtomicUsize::new(0),
         })
     }
 
     fn set_impaired(&self, impaired: bool) {
         self.impaired.store(impaired, Ordering::Release);
+    }
+
+    fn set_source_unacked_write_limit(&self, bytes: usize) {
+        self.source_unacked_write_limit
+            .store(bytes, Ordering::Release);
+    }
+
+    fn source_unacked_write_limit(&self) -> usize {
+        self.source_unacked_write_limit.load(Ordering::Acquire)
     }
 
     fn can_ack_keepalive(&self) -> bool {
@@ -96,6 +113,7 @@ impl TurmoilLinkHealth {
 /// are flowing.
 struct TurmoilStream {
     inner: TcpStream,
+    host_name: &'static str,
     peer_ip_override: Option<std::net::IpAddr>,
     read_idle_timeout: Option<Duration>,
     write_idle_timeout: Option<Duration>,
@@ -103,11 +121,13 @@ struct TurmoilStream {
     write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     link_health: Arc<TurmoilLinkHealth>,
     on_write_bytes: Option<ByteHookFn>,
+    unacked_write_bytes: usize,
 }
 
 impl TurmoilStream {
     fn new(
         inner: TcpStream,
+        host_name: &'static str,
         peer_ip_override: Option<std::net::IpAddr>,
         idle_timeout: Option<Duration>,
         link_health: Arc<TurmoilLinkHealth>,
@@ -115,6 +135,7 @@ impl TurmoilStream {
     ) -> Self {
         Self {
             inner,
+            host_name,
             peer_ip_override,
             read_idle_timeout: idle_timeout,
             write_idle_timeout: idle_timeout,
@@ -122,6 +143,7 @@ impl TurmoilStream {
             write_sleep: None,
             link_health,
             on_write_bytes,
+            unacked_write_bytes: 0,
         }
     }
 
@@ -186,9 +208,30 @@ impl AsyncWrite for TurmoilStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        let unacked_limit = if self.host_name == "source" {
+            self.link_health.source_unacked_write_limit()
+        } else {
+            0
+        };
+        if unacked_limit > 0 && self.unacked_write_bytes >= unacked_limit {
+            let this = self.get_mut();
+            if let Some(err) = Self::poll_keepalive_timer(
+                &mut this.write_sleep,
+                this.write_idle_timeout,
+                &this.link_health,
+                cx,
+                "TCP_USER_TIMEOUT",
+            ) {
+                return Poll::Ready(Err(err));
+            }
+            return Poll::Pending;
+        }
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 self.write_sleep = None;
+                if unacked_limit > 0 {
+                    self.unacked_write_bytes = self.unacked_write_bytes.saturating_add(n);
+                }
                 if n > 0
                     && let Some(hook) = &self.on_write_bytes
                 {
@@ -283,6 +326,7 @@ impl TransportListener for TurmoilListener {
             Ok((
                 BoxedTransportStream::new(TurmoilStream::new(
                     stream,
+                    self.host_name,
                     self.peer_ip_override,
                     idle_timeout,
                     Arc::clone(&self.link_health),
@@ -308,6 +352,7 @@ impl TransportListener for TurmoilListener {
             Ok((
                 BoxedTransportStream::new(TurmoilStream::new(
                     stream,
+                    self.host_name,
                     self.peer_ip_override,
                     idle_timeout,
                     Arc::clone(&self.link_health),
@@ -447,6 +492,7 @@ impl Transport for TurmoilTransport {
                 (config.keepalive_sec > 0).then(|| Duration::from_secs(config.keepalive_sec));
             Ok(BoxedTransportStream::new(TurmoilStream::new(
                 stream,
+                self.host_name,
                 self.peer_ip_override,
                 idle_timeout,
                 Arc::clone(&self.link_health),
@@ -467,6 +513,7 @@ impl Transport for TurmoilTransport {
                 (keepalive_sec > 0).then(|| Duration::from_secs(keepalive_sec.saturating_mul(2)));
             Ok(BoxedTransportStream::new(TurmoilStream::new(
                 stream,
+                self.host_name,
                 self.peer_ip_override,
                 idle_timeout,
                 Arc::clone(&self.link_health),
@@ -1048,9 +1095,9 @@ fn simulated_asymmetric_oneway_blackhole_tears_down_both_directions() -> turmoil
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
-        // 24 × 64 KiB (1.5 MiB) exceeds Turmoil's per-socket flow-control window so blackholing
-        // destination -> source stalls source writes mid-transfer even while source -> destination
-        // remains open
+        // 24 × 64 KiB (1.5 MiB) exceeds the simulated per-socket unacked TCP send window across
+        // both concurrent data connections so blackholing destination -> source ACKs stalls source
+        // writes mid-transfer even while source -> destination remains open
         populate_sample_tree(&src, 24, 64 * 1024);
         let health = TurmoilLinkHealth::healthy();
         let health_hook = Arc::clone(&health);
@@ -1066,6 +1113,7 @@ fn simulated_asymmetric_oneway_blackhole_tears_down_both_directions() -> turmoil
                     turmoil::partition_oneway("source", "destination");
                 } else {
                     turmoil::partition_oneway("destination", "source");
+                    health_hook.set_source_unacked_write_limit(256 * 1024);
                 }
             }
         });
