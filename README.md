@@ -355,6 +355,9 @@ destination MUST have a trailing slash (`/`):
 - `rcp A B C D/` - copy `A`, `B` and `C` into `D` WITHOUT renaming i.e., the resulting paths will be
   `D/A`, `D/B` and `D/C`; if any of which exist fail immediately
 
+**Keep both trees stable.** Modifying the source or destination tree while a copy runs is not
+supported, for both local and remote copies. Directory enumeration is not a snapshot.
+
 ### Local copy acceleration (`--reflink`)
 
 `--reflink=auto|never` controls the local regular-file data path in `rcp` and copies performed by
@@ -890,29 +893,27 @@ on such destinations until this matching limitation is fixed; it affects both `r
 > rcp --delete src dst --progress --summary
 ```
 
-Excluded files are protected from deletion by default; pass `--delete-excluded` to remove them too.
-`--dry-run` previews deletions without performing them (printing preview lines to stdout at default
-verbosity for both local and remote runs). `--delete` is supported for both local and remote
-operations; keep remote source and destination disjoint, as remote copies have no overlap check.
+Excluded files are protected from pruning by default; pass `--delete-excluded` to prune them too.
+`--dry-run --delete` previews pruning of existing destination entries without removing them. Preview
+lines go to stdout at default verbosity. The preview skips overwrite checks, so it does not show
+removals caused by replacing a same-name entry of a different type.
+
+Keep remote source and destination trees disjoint: remote copies do not check for overlap.
 
 Exclude-protection applies to pruning *extraneous* entries — those with no source counterpart. When
 `--overwrite` (implied by `--delete`) replaces a destination entry whose source counterpart changed
 type — e.g. a directory that is now a file in the source — removing the old destination entry is
 part of that overwrite, not an exclude-filtered deletion.
 
-Pruning happens incrementally as the parallel copy proceeds, and a directory's extraneous entries
-are considered only once that directory's observed subtree has been processed without error. Before
-removing a name missing from the collected source names, rcp/rlink look it up through the held
-source directory and apply the source filter to its current type. A selected counterpart protects
-the destination even when enumeration omitted it; lookup errors leave that candidate untouched and
-are reported. Normal `rlink --update` checks both source and update directories;
-`--update-exclusive` checks only the update directory when one is present.
+Pruning happens incrementally. A directory is considered for pruning only after its observed subtree
+has been processed without error. Other subtrees can still be pruned if one fails.
 
-Directory enumeration is not a snapshot: concurrent rename replacements can be omitted even when
-enumeration succeeds, and a source name can appear after the final absence check. A changing source
-can therefore still produce an incomplete mirror. Unlike rsync, rcp/rlink do not cancel *all*
-deletions when a single error occurs elsewhere: subtrees that were processed cleanly are still
-mirrored.
+- **Local copies and `rlink`:** Before pruning a name that was not seen on the source, the tool
+  checks the source again. A matching entry selected by the filter, or an error checking for one,
+  prevents that removal. Normal `rlink --update` checks both the source and update directories;
+  `--update-exclusive` checks only the update directory when one is present.
+- **Remote copies:** The destination uses the names collected during source traversal. It does not
+  check the source again before pruning.
 
 ## Permissions and ownership (`rchm`)
 
