@@ -1240,3 +1240,78 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn data_pool_handshakes_accept_concurrently_without_stalled_peer_blocking()
+-> anyhow::Result<()> {
+    common::task_scope::scope_tasks(async {
+        let tcp_config = remote::TcpConfig {
+            conn_timeout_sec: 30,
+            ..Default::default()
+        };
+        let transport = remote::transport::tcp();
+        let listener = transport.bind_data(&tcp_config, Some("127.0.0.1")).await?;
+        let addr = listener.advertised_addr(Some("127.0.0.1"))?;
+        let secret = remote::protocol::SshAuthSecret::generate();
+        let peer_auth = remote::protocol::PeerAuth::SshSharedSecret {
+            secret: secret.clone(),
+        };
+        let acceptor = remote::tls::StreamAcceptor::SshAuth(secret);
+        let connector = remote::tls::StreamConnector::from_peer_auth(None, &peer_auth, true)?;
+        let shutdown = PoolShutdownToken::new();
+        let fatal = Arc::new(discovery::Fatal::new(shutdown.clone()));
+        let mut tasks = tokio::task::JoinSet::new();
+        let pool = AcceptingSendStreamPool::new(
+            listener,
+            2,
+            &tcp_config,
+            acceptor,
+            shutdown.clone(),
+            fatal,
+            &mut tasks,
+        );
+        // first client connects TCP and stalls without sending handshake bytes
+        let mut stalled = transport
+            .connect_data(addr, tcp_config.network_profile, tcp_config.keepalive_sec)
+            .await?;
+        // second client must complete its handshake and be borrowable well before the 30s timeout
+        let client_stream = transport
+            .connect_data(addr, tcp_config.network_profile, tcp_config.keepalive_sec)
+            .await?;
+        let (_client_connected, borrowed) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(
+                    remote::tls::connect_bounded(
+                        &connector,
+                        remote::tls::SERVER_NAME_SOURCE,
+                        client_stream,
+                        std::time::Duration::from_secs(5),
+                        remote::tls::StreamKind::Data,
+                        "data",
+                    ),
+                    pool.borrow(),
+                )
+            })
+            .await??;
+        drop(borrowed);
+        // cancel shutdown BEFORE dropping `pool` so the task exits via the cancellation arm and
+        // immediately drops the in-flight stalled handshake instead of waiting `conn_timeout_sec`
+        shutdown.cancel();
+        while let Some(res) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), tasks.join_next()).await?
+        {
+            res??;
+        }
+        let mut probe = [0u8; 1];
+        let read_result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stalled.read(&mut probe))
+                .await?;
+        assert!(
+            matches!(read_result, Ok(0) | Err(_)),
+            "stalled peer socket should be closed promptly on pool shutdown: {read_result:?}"
+        );
+        drop(pool);
+        Ok(())
+    })
+    .await
+}

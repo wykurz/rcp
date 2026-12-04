@@ -3,7 +3,7 @@ mod discovery;
 mod tests;
 use anyhow::Context;
 use async_recursion::async_recursion;
-use futures::TryFutureExt as _;
+use futures::{StreamExt as _, TryFutureExt as _};
 // trait-only import: brings FileMeta::size()/uid()/... into scope without shadowing std::fs::Metadata
 use common::preserve::Metadata as _;
 use common::safedir::Dir;
@@ -371,9 +371,12 @@ impl AcceptingSendStreamPool {
         let (return_tx, return_rx) =
             async_channel::bounded::<remote::streams::BoxedSendStream>(pool_size);
         let shutdown_token_clone = shutdown_token;
-        // bound each data-connection TLS accept: this handshake runs INLINE in the accept loop below,
-        // so a destination that connects TCP then stalls the handshake would otherwise block ALL
-        // further data connections (a hang, not just a lost connection).
+        // bound each data-connection accept handshake and run up to 16 handshakes concurrently so
+        // high-RTT startups don't serialize E round-trips (and one stalled peer cannot block other
+        // incoming connections or stream returns), while capping excess unauthenticated sockets
+        // well inside SUPPORT_DESCRIPTORS headroom.
+        const MAX_CONCURRENT_DATA_HANDSHAKES: usize = 16;
+        let max_handshakes = pool_size.clamp(1, MAX_CONCURRENT_DATA_HANDSHAKES);
         let (profile, keepalive_sec) = (tcp_config.network_profile, tcp_config.keepalive_sec);
         let accept_tls_timeout = std::time::Duration::from_secs(tcp_config.conn_timeout_sec);
         let payload_buffer_retention_limit = tcp_config.effective_buffer_retention_limit();
@@ -389,57 +392,132 @@ impl AcceptingSendStreamPool {
             // wrap the main loop so we can handle shutdown
             tokio::select! {
                 result = async {
+                    let stream_acceptor = &stream_acceptor;
+                    let mut handshakes = futures::stream::FuturesUnordered::new();
                     let mut accept_fut = data_listener.accept_data(profile, keepalive_sec);
+                    // keep at most one async channel send in flight so backpressure on a full
+                    // `send_tx` never parks the select loop and stalls other in-flight handshakes;
+                    // `accept_fut` pauses while backed up, bounding `overflow_ready` to at most
+                    // `max_handshakes` streams.
+                    type PendingSendFuture = std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<
+                                        (),
+                                        async_channel::SendError<remote::streams::BoxedSendStream>,
+                                    >,
+                                > + Send,
+                        >,
+                    >;
+                    let mut pending_send: Option<PendingSendFuture> = None;
+                    let mut overflow_ready = std::collections::VecDeque::new();
+                    let enqueue_stream =
+                        |stream: remote::streams::BoxedSendStream,
+                         send_tx: &async_channel::Sender<remote::streams::BoxedSendStream>,
+                         pending_send: &mut Option<PendingSendFuture>,
+                         overflow_ready: &mut std::collections::VecDeque<
+                            remote::streams::BoxedSendStream,
+                        >|
+                         -> bool {
+                            if pending_send.is_some() {
+                                overflow_ready.push_back(stream);
+                                return true;
+                            }
+                            match send_tx.try_send(stream) {
+                                Ok(()) => true,
+                                Err(async_channel::TrySendError::Full(stream)) => {
+                                    let tx = send_tx.clone();
+                                    *pending_send = Some(Box::pin(async move { tx.send(stream).await }));
+                                    true
+                                }
+                                Err(async_channel::TrySendError::Closed(_)) => false,
+                            }
+                        };
                     loop {
                         tokio::select! {
-                            // accept new connections from destination (the transport applies Data
-                            // socket options — no TCP_USER_TIMEOUT, see configure_tcp_socket)
-                            result = &mut accept_fut => {
+                            // accept new connections from destination while handshake capacity
+                            // remains and the pool channel is not backed up (the transport applies
+                            // Data socket options — no TCP_USER_TIMEOUT, see configure_tcp_socket)
+                            result = &mut accept_fut, if pending_send.is_none() && handshakes.len() + overflow_ready.len() < max_handshakes => {
                                 accept_fut = data_listener.accept_data(profile, keepalive_sec);
                                 match result {
                                     Ok((stream, addr)) => {
                                         tracing::debug!("Accepted data connection from {}", addr);
                                         // authenticate the data connection under the resolved
                                         // stream acceptor (TLS or SSH loopback HMAC-SHA256, or
-                                        // plaintext with `--no-encryption`). This handshake runs
-                                        // INLINE in the accept loop, so its bound is what stops
-                                        // one stalled peer from blocking every further data
-                                        // connection. Only the write half is kept (the destination
-                                        // never sends here), and a failure drops just this
-                                        // connection.
-                                        let send_stream = match remote::tls::accept_bounded(
-                                            &stream_acceptor,
-                                            stream,
-                                            accept_tls_timeout,
-                                            remote::tls::StreamKind::Data,
-                                            "data",
-                                        ).await {
-                                            Ok((send_stream, _recv_stream)) => send_stream
-                                                .with_payload_buffer_retention_limit(payload_buffer_retention_limit)
-                                                .with_bandwidth_limiter(bandwidth_limiter.clone()),
-                                            Err(e) => {
-                                                tracing::warn!("Dropping data connection: {:#}", &e);
-                                                continue;
-                                            }
-                                        };
-                                        if send_tx.send(send_stream).await.is_err() {
-                                            tracing::debug!("Pool closed, stopping accept loop");
-                                            break;
-                                        }
+                                        // plaintext with `--no-encryption`) concurrently with
+                                        // other incoming connections and stream returns. Only the
+                                        // write half is kept (the destination never sends here),
+                                        // and a failure drops just this connection.
+                                        handshakes.push(async move {
+                                            remote::tls::accept_bounded(
+                                                stream_acceptor,
+                                                stream,
+                                                accept_tls_timeout,
+                                                remote::tls::StreamKind::Data,
+                                                "data",
+                                            )
+                                            .await
+                                        });
                                     }
                                     Err(e) => {
                                         return Err(e.into());
                                     }
                                 }
                             }
-                            // re-queue returned streams for reuse
-                            result = return_rx.recv() => {
+                            // drive in-flight authentication handshakes even while `send_tx` is
+                            // full so they cannot spuriously hit `accept_tls_timeout`
+                            Some(result) = handshakes.next(), if !handshakes.is_empty() => {
+                                match result {
+                                    Ok((send_stream, _recv_stream)) => {
+                                        let send_stream = send_stream
+                                            .with_payload_buffer_retention_limit(payload_buffer_retention_limit)
+                                            .with_bandwidth_limiter(bandwidth_limiter.clone());
+                                        if !enqueue_stream(send_stream, &send_tx, &mut pending_send, &mut overflow_ready) {
+                                            tracing::debug!("Pool closed, stopping accept loop");
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Dropping data connection: {:#}", &e);
+                                    }
+                                }
+                            }
+                            // complete a backed-up send to `send_tx` and flush any overflow
+                            res = async {
+                                pending_send
+                                    .as_mut()
+                                    .expect("guarded by pending_send.is_some()")
+                                    .await
+                            }, if pending_send.is_some() => {
+                                pending_send = None;
+                                if res.is_err() {
+                                    tracing::debug!("Pool closed while sending stream");
+                                    break;
+                                }
+                                let mut closed = false;
+                                while let Some(stream) = overflow_ready.pop_front() {
+                                    if !enqueue_stream(stream, &send_tx, &mut pending_send, &mut overflow_ready) {
+                                        closed = true;
+                                        break;
+                                    }
+                                    if pending_send.is_some() {
+                                        break;
+                                    }
+                                }
+                                if closed {
+                                    tracing::debug!("Pool closed while flushing stream");
+                                    break;
+                                }
+                            }
+                            // re-queue returned streams for reuse once `send_tx` has capacity
+                            result = return_rx.recv(), if pending_send.is_none() => {
                                 match result {
                                     Ok(stream) => {
                                         // return stream to pool for reuse by another file transfer.
                                         // file boundaries are delimited by length-prefixed headers
                                         // and the size field, so streams can be safely reused.
-                                        if send_tx.send(stream).await.is_err() {
+                                        if !enqueue_stream(stream, &send_tx, &mut pending_send, &mut overflow_ready) {
                                             tracing::debug!("Pool closed while returning stream");
                                             break;
                                         }

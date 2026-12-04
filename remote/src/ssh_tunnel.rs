@@ -27,10 +27,13 @@ const MAX_MUX_PACKET_LEN: usize = 256 * 1024;
 const LOCAL_PORT_BIND_ATTEMPTS: usize = 16;
 const PRIMARY_FORWARD_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 // optional parallel tunnels (2..=K) only optimize throughput once tunnel #1 is ready; cap how long
-// one stalled or rate-limited extra tunnel can delay copy startup, and bound concurrent extra
-// opens so peak transient setup descriptors stay well within SUPPORT_DESCRIPTORS.
+// one stalled or rate-limited extra tunnel can delay copy startup. Bound concurrent `ssh -M -N`
+// opens below stock sshd's default `MaxStartups` threshold (10), and separately cap concurrent
+// mux/peer-identity probes so peak transient probe descriptors (5 FDs each) stay <= 20, well
+// within SUPPORT_DESCRIPTORS (32).
 const EXTRA_TUNNEL_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-const EXTRA_TUNNEL_OPEN_CONCURRENCY: usize = 4;
+const EXTRA_TUNNEL_OPEN_CONCURRENCY: usize = 8;
+const EXTRA_TUNNEL_MUX_CONCURRENCY: usize = 4;
 
 /// Address family configured for an SSH host in `~/.ssh/config` (`AddressFamily`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1597,11 +1600,13 @@ async fn open_primary_forwards_with_timeout(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_verify_extra_session(
     target_session: &crate::SshSession,
     options: crate::SshConnectOptions,
     expected_peer: Option<&crate::protocol::PeerIdentity>,
     preparation: &crate::PreparationContext,
+    mux_semaphore: &tokio::sync::Semaphore,
     budget: std::time::Duration,
     tunnel_index: usize,
     label: &str,
@@ -1641,6 +1646,27 @@ async fn connect_and_verify_extra_session(
             );
             return None;
         }
+        let Ok(_permit) = tokio::time::timeout(probe_remaining, mux_semaphore.acquire()).await
+        else {
+            tracing::debug!(
+                tunnel_index,
+                label,
+                "skipping extra SSH tunnel: deadline elapsed waiting for peer probe slot"
+            );
+            return None;
+        };
+        let probe_remaining = match attempt_deadline {
+            Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+            None => budget,
+        };
+        if probe_remaining.is_zero() {
+            tracing::debug!(
+                tunnel_index,
+                label,
+                "skipping extra SSH tunnel: deadline elapsed before peer verification"
+            );
+            return None;
+        }
         match crate::probe_peer_identity_and_endpoint(&session, probe_remaining).await {
             Ok((actual, _)) if actual.matches(expected) => {}
             Ok((actual, _)) => {
@@ -1667,6 +1693,118 @@ async fn connect_and_verify_extra_session(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn open_one_extra_data_tunnel(
+    idx: usize,
+    direction: ForwardDirection,
+    base_session: &crate::SshSession,
+    base_options: crate::SshConnectOptions,
+    pinned_candidate: Option<&(crate::SshSession, crate::SshConnectOptions)>,
+    pinned_failed: &std::sync::atomic::AtomicBool,
+    target_data: std::net::SocketAddr,
+    address_family: SshAddressFamily,
+    expected_peer: Option<&crate::protocol::PeerIdentity>,
+    extra_deadline: Option<tokio::time::Instant>,
+    cleanup: &crate::RemoteCleanup,
+    exclusions: &std::sync::Arc<[std::path::PathBuf]>,
+    mux_semaphore: &tokio::sync::Semaphore,
+) -> Option<(crate::ManagedSshSession, std::net::SocketAddr)> {
+    let remaining = match extra_deadline {
+        Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+        None => EXTRA_TUNNEL_MAX_WAIT,
+    };
+    if remaining.is_zero() {
+        tracing::debug!(
+            tunnel_index = idx + 2,
+            "skipping extra SSH tunnel: setup deadline already elapsed"
+        );
+        return None;
+    }
+    let preparation = crate::PreparationContext::uncancelled(cleanup.clone())
+        .with_control_directory_exclusions(exclusions.clone());
+    let mut extra_session = None;
+    if let Some((pinned_session, pinned_opts)) = pinned_candidate
+        && !pinned_failed.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        // bound speculative pinning so an unreachable internal NAT/VPC address or wrong
+        // peer never starves the configured target fallback
+        let pinned_budget = (remaining / 2).min(std::time::Duration::from_secs(2));
+        extra_session = connect_and_verify_extra_session(
+            pinned_session,
+            *pinned_opts,
+            expected_peer,
+            &preparation,
+            mux_semaphore,
+            pinned_budget,
+            idx + 2,
+            "pinned",
+        )
+        .await;
+        if extra_session.is_none() {
+            pinned_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let extra_session = match extra_session {
+        Some(session) => session,
+        None => {
+            let fallback_remaining = match extra_deadline {
+                Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+                None => EXTRA_TUNNEL_MAX_WAIT,
+            };
+            connect_and_verify_extra_session(
+                base_session,
+                base_options,
+                expected_peer,
+                &preparation,
+                mux_semaphore,
+                fallback_remaining,
+                idx + 2,
+                "configured",
+            )
+            .await?
+        }
+    };
+    let fwd_remaining = match extra_deadline {
+        Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+        None => EXTRA_TUNNEL_MAX_WAIT,
+    };
+    if fwd_remaining.is_zero() {
+        tracing::debug!(
+            tunnel_index = idx + 2,
+            "skipping extra SSH tunnel forward: setup deadline elapsed"
+        );
+        return None;
+    }
+    let control_path = extra_session.control_path();
+    match tokio::time::timeout(fwd_remaining, async {
+        let _permit = mux_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("extra SSH tunnel mux semaphore closed"))?;
+        let mut mux = MuxClient::connect(&control_path).await?;
+        mux.open_forward(direction, target_data, address_family)
+            .await
+    })
+    .await
+    {
+        Ok(Ok(addr)) => Some((extra_session, addr)),
+        Ok(Err(error)) => {
+            tracing::debug!(
+                tunnel_index = idx + 2,
+                "extra SSH tunnel port forward failed (degrading gracefully): {error:#}"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::debug!(
+                tunnel_index = idx + 2,
+                "extra SSH tunnel port forward timed out (degrading gracefully)"
+            );
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_extra_data_tunnels(
     direction: ForwardDirection,
     base_session: &crate::SshSession,
@@ -1681,6 +1819,9 @@ async fn open_extra_data_tunnels(
     local_operand_roots: &[std::path::PathBuf],
 ) -> Vec<(crate::ManagedSshSession, std::net::SocketAddr)> {
     use futures::stream::StreamExt as _;
+    if count == 0 {
+        return Vec::new();
+    }
     let extra_cap = checked_deadline(EXTRA_TUNNEL_MAX_WAIT);
     let extra_deadline = match (deadline, extra_cap) {
         (Some(overall), Some(cap)) => Some(overall.min(cap)),
@@ -1689,116 +1830,70 @@ async fn open_extra_data_tunnels(
         (None, None) => None,
     };
     let exclusions: std::sync::Arc<[std::path::PathBuf]> = local_operand_roots.to_vec().into();
-    let pinned_candidate = pinned_candidate.cloned();
-    let expected_peer = expected_peer.cloned();
     let pinned_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stream = futures::stream::iter((0..count).map(|idx| {
+    let mux_semaphore =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(EXTRA_TUNNEL_MUX_CONCURRENCY));
+    let mut results = Vec::with_capacity(count);
+    let mut start_idx = 0;
+    // when speculative pinning is present, probe it with a single tunnel first so an unreachable
+    // or slow pinned address never triggers a parallel pinned+fallback burst against sshd's
+    // `MaxStartups` limit.
+    if pinned_candidate.is_some() {
+        start_idx = 1;
+        if let Some(first) = open_one_extra_data_tunnel(
+            0,
+            direction,
+            base_session,
+            base_options,
+            pinned_candidate,
+            &pinned_failed,
+            target_data,
+            address_family,
+            expected_peer,
+            extra_deadline,
+            cleanup,
+            &exclusions,
+            &mux_semaphore,
+        )
+        .await
+        {
+            results.push(first);
+        }
+    }
+    let pinned_for_rest = (!pinned_failed.load(std::sync::atomic::Ordering::Relaxed))
+        .then(|| pinned_candidate.cloned())
+        .flatten();
+    let expected_peer = expected_peer.cloned();
+    let stream = futures::stream::iter((start_idx..count).map(|idx| {
         let base_session = base_session.clone();
-        let pinned_candidate = pinned_candidate.clone();
+        let pinned_candidate = pinned_for_rest.clone();
         let expected_peer = expected_peer.clone();
         let cleanup = cleanup.clone();
         let exclusions = exclusions.clone();
         let pinned_failed = pinned_failed.clone();
+        let mux_semaphore = mux_semaphore.clone();
         async move {
-            let remaining = match extra_deadline {
-                Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
-                None => EXTRA_TUNNEL_MAX_WAIT,
-            };
-            if remaining.is_zero() {
-                tracing::debug!(
-                    tunnel_index = idx + 2,
-                    "skipping extra SSH tunnel: setup deadline already elapsed"
-                );
-                return None;
-            }
-            let preparation = crate::PreparationContext::uncancelled(cleanup)
-                .with_control_directory_exclusions(exclusions);
-            let mut extra_session = None;
-            if let Some((pinned_session, pinned_opts)) = &pinned_candidate
-                && !pinned_failed.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                // bound speculative pinning so an unreachable internal NAT/VPC address or wrong
-                // peer never starves the configured target fallback
-                let pinned_budget = (remaining / 2).min(std::time::Duration::from_secs(2));
-                extra_session = connect_and_verify_extra_session(
-                    pinned_session,
-                    *pinned_opts,
-                    expected_peer.as_ref(),
-                    &preparation,
-                    pinned_budget,
-                    idx + 2,
-                    "pinned",
-                )
-                .await;
-                if extra_session.is_none() {
-                    pinned_failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let extra_session = match extra_session {
-                Some(session) => session,
-                None => {
-                    let fallback_remaining = match extra_deadline {
-                        Some(deadline) => {
-                            deadline.saturating_duration_since(tokio::time::Instant::now())
-                        }
-                        None => EXTRA_TUNNEL_MAX_WAIT,
-                    };
-                    connect_and_verify_extra_session(
-                        &base_session,
-                        base_options,
-                        expected_peer.as_ref(),
-                        &preparation,
-                        fallback_remaining,
-                        idx + 2,
-                        "configured",
-                    )
-                    .await?
-                }
-            };
-            let fwd_remaining = match extra_deadline {
-                Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
-                None => EXTRA_TUNNEL_MAX_WAIT,
-            };
-            if fwd_remaining.is_zero() {
-                tracing::debug!(
-                    tunnel_index = idx + 2,
-                    "skipping extra SSH tunnel forward: setup deadline elapsed"
-                );
-                return None;
-            }
-            let control_path = extra_session.control_path();
-            match tokio::time::timeout(fwd_remaining, async {
-                let mut mux = MuxClient::connect(&control_path).await?;
-                mux.open_forward(direction, target_data, address_family)
-                    .await
-            })
+            open_one_extra_data_tunnel(
+                idx,
+                direction,
+                &base_session,
+                base_options,
+                pinned_candidate.as_ref(),
+                &pinned_failed,
+                target_data,
+                address_family,
+                expected_peer.as_ref(),
+                extra_deadline,
+                &cleanup,
+                &exclusions,
+                &mux_semaphore,
+            )
             .await
-            {
-                Ok(Ok(addr)) => Some((extra_session, addr)),
-                Ok(Err(error)) => {
-                    tracing::debug!(
-                        tunnel_index = idx + 2,
-                        "extra SSH tunnel port forward failed (degrading gracefully): {error:#}"
-                    );
-                    None
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        tunnel_index = idx + 2,
-                        "extra SSH tunnel port forward timed out (degrading gracefully)"
-                    );
-                    None
-                }
-            }
         }
     }))
     .buffer_unordered(EXTRA_TUNNEL_OPEN_CONCURRENCY);
-    stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    results.extend(stream.collect::<Vec<_>>().await.into_iter().flatten());
+    results
 }
 
 #[cfg(test)]

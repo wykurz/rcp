@@ -2253,11 +2253,16 @@ where
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _stop_on_exit = StopSocketProbe(stopped.clone());
     run_disposable_blocking(cleanup.clone(), "rcp-ssh-control-inspect", move || {
+        // start with short sleeps so freshly created control sockets are noticed quickly without
+        // spinning, capping at 10ms for slow/high-RTT handshakes.
+        let mut poll_interval = std::time::Duration::from_millis(1);
+        const MAX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
         while !stopped.load(std::sync::atomic::Ordering::Acquire) {
             if inspect()? {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(poll_interval);
+            poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
         }
         Ok(())
     })
@@ -7602,6 +7607,46 @@ mod tests {
                 "malformed probe output must be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn peer_identity_probe_script_matches_local_identity_and_ssh_connection() {
+        let output = std::process::Command::new("sh")
+            .args(["-c", PEER_IDENTITY_PROBE_SCRIPT])
+            .env("SSH_CONNECTION", "192.0.2.1 54321 192.0.2.2 2222")
+            .output()
+            .expect("sh probe script should execute");
+        assert!(
+            output.status.success(),
+            "probe script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "probe script should not write stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (peer, endpoint) = parse_peer_identity_probe_output(&stdout).unwrap();
+        let (local, _) = protocol::PeerIdentity::current();
+        assert_eq!(peer.hostname, local.hostname);
+        assert_eq!(peer.boot_id, local.boot_id);
+        assert_eq!(peer.net_ns, local.net_ns);
+        assert_eq!(peer.ssh_server_port, Some(2222));
+        assert_eq!(endpoint, Some("192.0.2.2:2222".parse().unwrap()));
+        // verify fallback when SSH_CONNECTION is unset
+        let unset = std::process::Command::new("sh")
+            .args(["-c", PEER_IDENTITY_PROBE_SCRIPT])
+            .env_remove("SSH_CONNECTION")
+            .output()
+            .expect("sh probe script should execute without SSH_CONNECTION");
+        assert!(unset.status.success());
+        assert!(unset.stderr.is_empty());
+        let (peer_unset, endpoint_unset) =
+            parse_peer_identity_probe_output(&String::from_utf8(unset.stdout).unwrap()).unwrap();
+        assert_eq!(peer_unset.hostname, local.hostname);
+        assert_eq!(peer_unset.ssh_server_port, None);
+        assert_eq!(endpoint_unset, None);
     }
 
     #[test]
