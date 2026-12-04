@@ -83,19 +83,26 @@ def healthy_sibling_with_late_file_skipped_trace() -> dict:
         # Healthy sibling root/b completes cleanly and prunes
         ev("Leaf", file="root/b/fb", ok=True, phase="announced", keep_set=["root/b/fb"]),
         ev("Claim", "root/b", phase="finalizing", was_created=False, keep_set=["root/b/fb"]),
-        ev("Prune", "root/b", ok=True, phase="finalizing", prune_state="pruned_ok", keep_set=["root/b/fb"]),
-        ev("Metadata", "root/b", ok=True, phase="finalizing", prune_state="pruned_ok", metadata_state="ok"),
+        ev("Prune", "root/b", ok=True, phase="finalizing", prune_state="pruned_ok",
+           was_created=False, keep_set=["root/b/fb"]),
+        ev("Metadata", "root/b", ok=True, phase="finalizing", prune_state="pruned_ok", metadata_state="ok",
+           was_created=False, keep_set=["root/b/fb"]),
         ev("Commit", "root/b", phase="absent", prune_state="pruned_ok", metadata_state="ok", parent_has_error=False),
         # Late FileSkipped arrives for root/a/fa -> poisons root/a, blocks prune on root/a and root
         ev("Leaf", file="root/a/fa", ok=False, phase="announced", has_error=True, keep_set=["root/a/fa", "root/a/sp"]),
-        ev("Claim", "root/a", phase="finalizing", has_error=True, was_created=False),
-        ev("SkipPrune", "root/a", phase="finalizing", has_error=True, prune_state="skipped"),
-        ev("Metadata", "root/a", ok=True, phase="finalizing", has_error=True, prune_state="skipped", metadata_state="ok"),
+        ev("Claim", "root/a", phase="finalizing", has_error=True,
+           was_created=False, keep_set=["root/a/fa", "root/a/sp"]),
+        ev("SkipPrune", "root/a", phase="finalizing", has_error=True, prune_state="skipped",
+           was_created=False, keep_set=["root/a/fa", "root/a/sp"]),
+        ev("Metadata", "root/a", ok=True, phase="finalizing", has_error=True, prune_state="skipped",
+           metadata_state="ok", was_created=False, keep_set=["root/a/fa", "root/a/sp"]),
         ev("Commit", "root/a", phase="absent", has_error=True, prune_state="skipped", metadata_state="ok", parent_has_error=True),
         # Root inherits has_error from root/a and MUST skip pruning too
         ev("Claim", "root", phase="finalizing", has_error=True, was_created=False, keep_set=["root/a", "root/b"]),
-        ev("SkipPrune", "root", phase="finalizing", has_error=True, prune_state="skipped"),
-        ev("Metadata", "root", ok=True, phase="finalizing", has_error=True, prune_state="skipped", metadata_state="ok"),
+        ev("SkipPrune", "root", phase="finalizing", has_error=True, prune_state="skipped",
+           was_created=False, keep_set=["root/a", "root/b"]),
+        ev("Metadata", "root", ok=True, phase="finalizing", has_error=True, prune_state="skipped",
+           metadata_state="ok", was_created=False, keep_set=["root/a", "root/b"]),
         ev("Commit", "root", phase="absent", has_error=True, prune_state="skipped", metadata_state="ok", done=True),
     ]
     return trace
@@ -118,14 +125,20 @@ class TestRemoteDelete(unittest.TestCase):
     def test_pruning_after_late_file_skipped_is_rejected(self) -> None:
         trace = healthy_sibling_with_late_file_skipped_trace()
         idx = next(i for i, e in enumerate(trace["events"]) if e["op"] == "SkipPrune" and e["dir"] == "root/a")
-        trace["events"][idx] = ev("Prune", "root/a", ok=True, phase="finalizing", has_error=True, prune_state="pruned_ok")
+        trace["events"][idx].update(op="Prune", ok=True, prune_state="pruned_ok")
         self.assert_replay(trace, "Deadlock reached")
 
     def test_ancestor_pruning_after_descendant_error_is_rejected(self) -> None:
         trace = healthy_sibling_with_late_file_skipped_trace()
         idx = next(i for i, e in enumerate(trace["events"]) if e["op"] == "SkipPrune" and e["dir"] == "root")
-        trace["events"][idx] = ev("Prune", "root", ok=True, phase="finalizing", has_error=True, prune_state="pruned_ok")
+        trace["events"][idx].update(op="Prune", ok=True, prune_state="pruned_ok")
         self.assert_replay(trace, "Deadlock reached")
+
+    def test_child_admission_must_sample_a_pending_parents_keep_set(self) -> None:
+        trace = healthy_sibling_with_late_file_skipped_trace()
+        child = next(e for e in trace["events"] if e["op"] == "Admit" and e["dir"] == "root/a")
+        del child["parent_keep_set"]
+        self.assert_replay(trace, "TraceAccepted is violated")
 
     def test_pruning_without_delete_authorized_is_rejected(self) -> None:
         trace = base_trace(reused=["root"], extra_names={}, keep_if_empty=["root"])
@@ -135,27 +148,31 @@ class TestRemoteDelete(unittest.TestCase):
         trace["file_parent"] = {}
         trace["events"] = [
             ev("Admit", "root", phase="preparing"),
-            ev("Secure", "root", phase="secured", was_created=False),
-            ev("Ready", "root", phase="announced"),
-            ev("End", "root", delete_authorized=False, expected=0, phase="announced", has_error=True),
+            ev("Secure", "root", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root", phase="announced", was_created=False, keep_set=[]),
+            ev("End", "root", delete_authorized=False, expected=0, phase="announced", has_error=True, keep_set=[]),
             ev("Discover", "root", phase="announced", has_error=True),
-            ev("Claim", "root", phase="finalizing", has_error=True),
-            ev("Prune", "root", ok=True, phase="finalizing", has_error=True, prune_state="pruned_ok"),
+            ev("Claim", "root", phase="finalizing", has_error=True, was_created=False, keep_set=[]),
+            ev("Prune", "root", ok=True, phase="finalizing", has_error=True, prune_state="pruned_ok",
+               was_created=False, keep_set=[]),
         ]
         self.assert_replay(trace, "Deadlock reached")
 
     def test_skip_prune_when_authorized_and_error_free_is_rejected(self) -> None:
         trace = healthy_sibling_with_late_file_skipped_trace()
         idx = next(i for i, e in enumerate(trace["events"]) if e["op"] == "Prune" and e["dir"] == "root/b")
-        trace["events"][idx] = ev("SkipPrune", "root/b", phase="finalizing", prune_state="skipped")
+        prune = trace["events"][idx]
+        prune.update(op="SkipPrune", prune_state="skipped")
+        del prune["ok"]
         self.assert_replay(trace, "Deadlock reached")
 
     def test_metadata_before_prune_on_reused_dir_is_rejected(self) -> None:
         trace = healthy_sibling_with_late_file_skipped_trace()
         prune_i = next(i for i, e in enumerate(trace["events"]) if e["op"] == "Prune" and e["dir"] == "root/b")
-        meta_i = prune_i + 1
-        trace["events"][prune_i] = ev("Metadata", "root/b", ok=True, phase="finalizing", prune_state="none", metadata_state="ok")
-        trace["events"][meta_i] = ev("Prune", "root/b", ok=True, phase="finalizing", prune_state="pruned_ok", metadata_state="ok")
+        prune, metadata = trace["events"][prune_i:prune_i + 2]
+        trace["events"][prune_i:prune_i + 2] = [
+            dict(metadata, prune_state="none"), dict(prune, metadata_state="ok"),
+        ]
         self.assert_replay(trace, "Deadlock reached")
 
     def test_commit_before_metadata_is_rejected(self) -> None:
@@ -191,15 +208,16 @@ class TestRemoteDelete(unittest.TestCase):
         trace["file_parent"] = {"root/a/fa": "root/a"}
         trace["events"] = [
             ev("Admit", "root", phase="preparing"),
-            ev("Secure", "root", phase="secured"),
-            ev("Ready", "root", phase="announced"),
-            ev("Admit", "root/a", phase="preparing"),
-            ev("Secure", "root/a", phase="secured"),
-            ev("Ready", "root/a", phase="announced"),
-            ev("End", "root/a", delete_authorized=True, expected=1, phase="announced"),
-            ev("Leaf", file="root/a/fa", ok=True, phase="announced"),
-            ev("Claim", "root/a", phase="finalizing"),
-            ev("Prune", "root/a", ok=True, phase="finalizing", prune_state="pruned_ok"),
+            ev("Secure", "root", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root", phase="announced", was_created=False, keep_set=[]),
+            ev("Admit", "root/a", phase="preparing", parent_keep_set=["root/a"]),
+            ev("Secure", "root/a", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root/a", phase="announced", was_created=False, keep_set=[]),
+            ev("End", "root/a", delete_authorized=True, expected=1, phase="announced", keep_set=[]),
+            ev("Leaf", file="root/a/fa", ok=True, phase="announced", keep_set=["root/a/fa"]),
+            ev("Claim", "root/a", phase="finalizing", was_created=False, keep_set=["root/a/fa"]),
+            ev("Prune", "root/a", ok=True, phase="finalizing", prune_state="pruned_ok",
+               was_created=False, keep_set=["root/a/fa"]),
         ]
         self.assert_replay(trace, "Deadlock reached")
 
@@ -211,26 +229,29 @@ class TestRemoteDelete(unittest.TestCase):
         trace["file_parent"] = {}
         trace["events"] = [
             ev("Admit", "root", phase="preparing"),
-            ev("Secure", "root", phase="secured", was_created=False),
-            ev("Ready", "root", phase="announced"),
+            ev("Secure", "root", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root", phase="announced", was_created=False, keep_set=[]),
             ev("Admit", "root/fresh", phase="preparing", parent_keep_set=["root/fresh"]),
             ev("Secure", "root/fresh", phase="secured", was_created=True, keep_set=[]),
-            ev("Ready", "root/fresh", phase="announced"),
-            ev("End", "root/fresh", delete_authorized=True, expected=0, phase="announced"),
-            ev("End", "root", delete_authorized=True, expected=1, phase="announced"),
+            ev("Ready", "root/fresh", phase="announced", was_created=True, keep_set=[]),
+            ev("End", "root/fresh", delete_authorized=True, expected=0, phase="announced", keep_set=[]),
+            ev("End", "root", delete_authorized=True, expected=1, phase="announced", keep_set=["root/fresh"]),
             ev("Discover", "root", phase="announced"),
-            ev("Claim", "root/fresh", phase="finalizing", was_created=True),
-            ev("Metadata", "root/fresh", ok=False, phase="finalizing", has_error=True, metadata_state="err"),
+            ev("Claim", "root/fresh", phase="finalizing", was_created=True, keep_set=[]),
+            ev("Metadata", "root/fresh", ok=False, phase="finalizing", has_error=True, metadata_state="err",
+               was_created=True, keep_set=[]),
             ev("Commit", "root/fresh", phase="absent", has_error=True, metadata_state="err", parent_has_error=True),
-            ev("Claim", "root", phase="finalizing", has_error=True),
-            ev("SkipPrune", "root", phase="finalizing", has_error=True, prune_state="skipped"),
-            ev("Metadata", "root", ok=True, phase="finalizing", has_error=True, prune_state="skipped", metadata_state="ok"),
+            ev("Claim", "root", phase="finalizing", has_error=True, was_created=False, keep_set=["root/fresh"]),
+            ev("SkipPrune", "root", phase="finalizing", has_error=True, prune_state="skipped",
+               was_created=False, keep_set=["root/fresh"]),
+            ev("Metadata", "root", ok=True, phase="finalizing", has_error=True, prune_state="skipped",
+               metadata_state="ok", was_created=False, keep_set=["root/fresh"]),
             ev("Commit", "root", phase="absent", has_error=True, prune_state="skipped", metadata_state="ok", done=True),
         ]
         self.assert_replay(trace)
         bad = {**trace, "events": list(trace["events"])}
         claim_i = next(i for i, e in enumerate(bad["events"]) if e["op"] == "Claim" and e["dir"] == "root/fresh")
-        bad["events"].insert(claim_i + 1, ev("Prune", "root/fresh", ok=True, phase="finalizing", prune_state="pruned_ok"))
+        bad["events"].insert(claim_i + 1, dict(bad["events"][claim_i], op="Prune", ok=True, prune_state="pruned_ok"))
         self.assert_replay(bad, "Deadlock reached")
 
     def test_empty_fresh_remove_and_child_dir_skipped_block_root(self) -> None:
@@ -241,21 +262,23 @@ class TestRemoteDelete(unittest.TestCase):
         trace["file_parent"] = {}
         trace["events"] = [
             ev("Admit", "root", phase="preparing"),
-            ev("Secure", "root", phase="secured", was_created=False),
-            ev("Ready", "root", phase="announced"),
+            ev("Secure", "root", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root", phase="announced", was_created=False, keep_set=[]),
             # End(root) arrives BEFORE child Admit(root/empty) and ChildDirSkipped(root/locked)
             ev("End", "root", delete_authorized=True, expected=2, phase="announced", keep_set=[]),
             ev("Admit", "root/empty", phase="preparing", parent_keep_set=["root/empty"]),
             ev("Secure", "root/empty", phase="secured", was_created=True, keep_set=[]),
-            ev("Ready", "root/empty", phase="announced"),
-            ev("End", "root/empty", delete_authorized=True, expected=0, phase="announced"),
-            ev("Claim", "root/empty", phase="finalizing", was_created=True),
-            ev("EmptyRemove", "root/empty", phase="finalizing", metadata_state="removed"),
+            ev("Ready", "root/empty", phase="announced", was_created=True, keep_set=[]),
+            ev("End", "root/empty", delete_authorized=True, expected=0, phase="announced", keep_set=[]),
+            ev("Claim", "root/empty", phase="finalizing", was_created=True, keep_set=[]),
+            ev("EmptyRemove", "root/empty", phase="finalizing", metadata_state="removed", was_created=True, keep_set=[]),
             ev("Commit", "root/empty", phase="absent", metadata_state="removed", parent_has_error=False),
             ev("ChildDirSkipped", "root/locked", phase="announced", has_error=True, keep_set=["root/empty", "root/locked"]),
-            ev("Claim", "root", phase="finalizing", has_error=True, keep_set=["root/empty", "root/locked"]),
-            ev("SkipPrune", "root", phase="finalizing", has_error=True, prune_state="skipped"),
-            ev("Metadata", "root", ok=True, phase="finalizing", has_error=True, prune_state="skipped", metadata_state="ok"),
+            ev("Claim", "root", phase="finalizing", has_error=True, was_created=False, keep_set=["root/empty", "root/locked"]),
+            ev("SkipPrune", "root", phase="finalizing", has_error=True, prune_state="skipped",
+               was_created=False, keep_set=["root/empty", "root/locked"]),
+            ev("Metadata", "root", ok=True, phase="finalizing", has_error=True, prune_state="skipped",
+               metadata_state="ok", was_created=False, keep_set=["root/empty", "root/locked"]),
             ev("Commit", "root", phase="absent", has_error=True, prune_state="skipped", metadata_state="ok"),
             ev("Discover", "root", phase="absent", has_error=True, prune_state="skipped", metadata_state="ok", done=True),
         ]
@@ -269,19 +292,20 @@ class TestRemoteDelete(unittest.TestCase):
         trace["file_parent"] = {}
         trace["events"] = [
             ev("Admit", "root", phase="preparing"),
-            ev("Secure", "root", phase="secured"),
-            ev("Ready", "root", phase="announced"),
-            ev("Admit", "root/a", phase="preparing"),
-            ev("Secure", "root/a", phase="secured"),
-            ev("Ready", "root/a", phase="announced"),
-            ev("End", "root/a", delete_authorized=True, expected=0, phase="announced"),
-            ev("End", "root", delete_authorized=True, expected=1, phase="announced"),
-            ev("Claim", "root/a", phase="finalizing"),
-            ev("Prune", "root/a", ok=False, phase="finalizing", prune_state="pruned_err", closing=True),
+            ev("Secure", "root", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root", phase="announced", was_created=False, keep_set=[]),
+            ev("Admit", "root/a", phase="preparing", parent_keep_set=["root/a"]),
+            ev("Secure", "root/a", phase="secured", was_created=False, keep_set=[]),
+            ev("Ready", "root/a", phase="announced", was_created=False, keep_set=[]),
+            ev("End", "root/a", delete_authorized=True, expected=0, phase="announced", keep_set=[]),
+            ev("End", "root", delete_authorized=True, expected=1, phase="announced", keep_set=["root/a"]),
+            ev("Claim", "root/a", phase="finalizing", was_created=False, keep_set=[]),
+            ev("Prune", "root/a", ok=False, phase="finalizing", prune_state="pruned_err", closing=True,
+               was_created=False, keep_set=[]),
         ]
         self.assert_replay(trace)
         cancelled = {**trace, "events": list(trace["events"][:-1])}
-        cancelled["events"].append(ev("Cancel", "root/a", phase="finalizing", closing=True))
+        cancelled["events"].append(ev("Cancel", "root/a", phase="finalizing", closing=True, was_created=False))
         self.assert_replay(cancelled)
 
     def test_unknown_extra_names_dir_key_is_rejected(self) -> None:

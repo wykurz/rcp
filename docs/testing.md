@@ -853,6 +853,14 @@ after the master closes the source's input.
 `nix develop` provides `tlc` on `PATH`. See [rcp/spec/DESIGN.md](../rcp/spec/DESIGN.md) for
 invariants, design decisions, and non-Nix usage.
 
+When adding or renaming a trace event, update its Rust recorder, its entry in
+[`trace_events.json`](../rcp/spec/trace_events.json), and the matching `*Trace.tla` replay handler
+together. The schema lists fields by operation and, for transfer events, the replays that consume
+them. For example, `SourceSendFile` carries a file ID into both wire and bounded-admission replay.
+The validator checks every original Rust or Python fixture event before selecting a replay. A
+misspelled field fails even when the TLA+ action never reads its value. The validator tests also
+compare the schema's operation names with the dispatch guards in each replay.
+
 Register required scenarios in `rcp/spec/check.py`. Use `just tla-fuse-traces` for workloads that
 observe real filesystem faults and `just tla-traces` for the other Rust workloads. CI requires each
 named scenario in its suite to pass even when extra seeds bring the total trace count above the
