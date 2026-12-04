@@ -54,9 +54,36 @@ def validate_case(case):
             raise ValueError("partial requires a nonempty proper one-percent subset (at least 100 files)")
 
 
+def rcp_ssh_transport(variant):
+    if variant.get("tool") != "rcp":
+        return False
+    args = variant.get("args", ())
+    for index, arg in enumerate(args):
+        if arg == "--remote-transport=ssh":
+            return True
+        if arg == "--remote-transport" and index + 1 < len(args) and args[index + 1] == "ssh":
+            return True
+    return False
+
+
+def uses_remote_transport(variant):
+    if variant.get("tool") != "rcp":
+        return False
+    remote_flags = (
+        "--remote-transport",
+        "--ssh-tunnels",
+        "--ssh-forward-agent",
+        "--remote-direct-probe-timeout-sec",
+    )
+    return any(
+        any(arg == flag or arg.startswith(flag + "=") for flag in remote_flags)
+        for arg in variant.get("args", ())
+    )
+
+
 def summary_supported(variant):
     return variant["processes"] == 1 and (
-        (variant["tool"] == "rcp" and variant["args"] == ["--summary"])
+        (variant["tool"] == "rcp" and variant["args"] in (["--summary"], ["--summary", "--remote-transport=ssh"]))
         or (variant["tool"] == "rsync" and variant["args"] == ["-rp", "--stats"]))
 
 
@@ -64,7 +91,7 @@ def validate_variant(variant, operation):
     if operation not in ("fresh", "unchanged", "partial"):
         raise ValueError("unknown operation")
     if operation != "fresh" and not summary_supported(variant):
-        raise ValueError("update operation requires single-process rcp --summary or rsync -rp --stats")
+        raise ValueError("update operation requires single-process rcp --summary (optional --remote-transport=ssh) or rsync -rp --stats")
 
 
 def transfer_counts(operation, counts):

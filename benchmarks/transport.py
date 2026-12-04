@@ -42,12 +42,23 @@ class SourceEndpoint:
             raise ValueError('owned source endpoint requires its shaped address and absolute SSH launcher')
 
 
-def semantics(rtt):
+def needs_tcp_forwarding(variants):
+    return any(operations.rcp_ssh_transport(variant) for variant in variants)
+
+
+def semantics(rtt, *, tcp_forwarding=False):
     if type(rtt) is not int or rtt not in (0, 2, 10):
         raise ValueError('owned RTT must be 0, 2, or 10 ms')
+    if type(tcp_forwarding) is not bool:
+        raise ValueError('tcp_forwarding must be a boolean')
+    ssh_policy = (
+        'pinned private config/keys; strict host keys; local TCP forwarding only; no agent/proxy'
+        if tcp_forwarding else
+        'pinned private config/keys; strict host keys; no agent/proxy/forwarding'
+    )
     return dict(revision=REVISION, profile=PROFILE, lifetime='trial', requested_rtt_ms=rtt,
                 cache_order='runner cache preparation before per-trial setup',
-                ssh_policy='pinned private config/keys; strict host keys; no agent/proxy/forwarding',
+                ssh_policy=ssh_policy,
                 account_policy='private read-only passwd bind; caller home is owned trial directory; other fields preserved',
                 environment_policy='account HOME/USER/LOGNAME/SHELL, inherited PATH, private SSH first; LANG/LC_ALL=C; other variables cleared')
 
@@ -196,6 +207,8 @@ def validate_evidence(value, rtt):
         for key in ('launcher', 'binary', 'config', 'known_hosts'):
             if not Path(value['ssh'][key + '_path']).is_absolute() or not _hash(value['ssh'][key + '_sha256']):
                 raise ValueError('invalid SSH provenance')
+        if 'tcp_forwarding' in value['ssh'] and value['ssh']['tcp_forwarding'] is not True:
+            raise ValueError('invalid SSH forwarding flag')
         account=value['account']
         if account['home'] != str(Path(value['ssh']['config_path']).parent) or account['home_uid'] != isolation['uid'] or type(account['home_mode']) is not int or account['home_mode'] != 0o700 or any(account.get(key) is not True for key in ('passwd_readonly','nss_matches','other_fields_preserved')) or not _hash(account['passwd_sha256']):
             raise ValueError('invalid private account-home proof')
@@ -392,21 +405,27 @@ def stop_launcher(child, grace=TEARDOWN_SECONDS, failures=None):
                 failures.add('outer_teardown_cancellation', error)
 
 
-def qualify(inner, outer_code, host_audit, tool, tools, pins, minimum_payload_bytes, ssh_identity):
+def qualify(inner, outer_code, host_audit, tool, tools, pins, minimum_payload_bytes, ssh_identity,
+            *, expected_tcp_forwarding=None):
     failures = FailureLog()
     failures.merge(inner.get('errors', []))
     outcome = dict(inner.get('outcome') or dict(ok=False, elapsed_seconds=None, exit_codes=[], timed_out=False, logs=[], commands=[]))
     proof = dict(outer_exit_code=outer_code,
                  outer_waited=type(outer_code) is int, host_audit=host_audit, cleanup=inner.get('cleanup'))
     try:
+        if expected_tcp_forwarding is not None and type(expected_tcp_forwarding) is not bool:
+            raise ValueError('expected_tcp_forwarding must be a boolean')
         if not outcome.get('ok') or outcome.get('exit_codes') != [0] or outcome.get('timed_out'):
             raise ValueError('command did not complete successfully')
         raw = inner['preflight_raw']
         before = json.loads(raw)
-        proof['semantics'] = semantics(before['requested_rtt_ms'])
         proof.update(preflight_raw=raw, postflight=inner['postflight'], roles=inner['roles'],
                      pins_before=inner['pins_before'], pins_after=inner['pins_after'])
         proof['network'] = validate_pair(before, proof['postflight'], hashlib.sha256(raw.encode()).hexdigest(), minimum_payload_bytes)
+        tcp_forwarding = before['ssh'].get('tcp_forwarding') is True
+        if expected_tcp_forwarding is not None and tcp_forwarding != expected_tcp_forwarding:
+            raise ValueError('actual owned SSH forwarding policy differs from requested policy')
+        proof['semantics'] = semantics(before['requested_rtt_ms'], tcp_forwarding=tcp_forwarding)
         if before['ssh']['binary_path'] != ssh_identity['path'] or before['ssh']['binary_sha256'] != ssh_identity['sha256']:
             raise ValueError('actual owned SSH differs from runner-selected identity')
         proof['role_validation'] = validate_roles(proof['roles'], before, tool, tools)
@@ -419,7 +438,7 @@ def qualify(inner, outer_code, host_audit, tool, tools, pins, minimum_payload_by
             raise ValueError(f'actual namespace launcher exit was {outer_code}')
         if host_audit.get('ok') is not True:
             raise ValueError('host ownership audit changed or launcher remained')
-    except (KeyError, TypeError, ValueError) as error:
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
         failures.add('qualification', error)
     proof['ok'] = not failures.errors
     outcome.update(ok=proof['ok'], transport=proof, failure=failures.primary, diagnostics=failures.diagnostics)
@@ -448,9 +467,13 @@ def host_cleanup(before, child):
 
 
 def execute_trial(variant, source, destination, tools, log_dir, folder, timeout, rtt,
-                  operation, counts, timing_policy, timing_prefix, trial_index, *, expected_pins, ssh_identity):
+                  operation, counts, timing_policy, timing_prefix, trial_index, *, expected_pins, ssh_identity,
+                  tcp_forwarding=False):
     """Host entry; no result is accepted before the actual launcher has been reaped."""
     validate_request('loopback', rtt, [variant], os.environ)
+    semantics(rtt, tcp_forwarding=tcp_forwarding)
+    if operations.rcp_ssh_transport(variant) and not tcp_forwarding:
+        raise ValueError('SSH transport variant requires local TCP forwarding')
     if sys.platform != 'linux' or os.getuid() == 0:
         raise ValueError('owned transport requires Linux and the preserved nonzero caller UID')
     folder = Path(folder)
@@ -479,7 +502,7 @@ def execute_trial(variant, source, destination, tools, log_dir, folder, timeout,
                    source=str(source), destination=str(destination), tools=selected,
                    pins=pins, utility_pins={**utility_pins, 'python':digest(utilities['python'])}, utilities=utilities,
                    script_sha256=digest(SCRIPT), helper_pins=helper_pins(), host=host, variant=variant, timeout=timeout,
-                   rtt=rtt, operation=operation, counts=counts, folder=str(folder),
+                   rtt=rtt, tcp_forwarding=tcp_forwarding, operation=operation, counts=counts, folder=str(folder),
                    log_dir=str(log_dir), timing_policy=timing_policy, timing_prefix=str(timing_prefix))
     save(folder / 'request.json', request)
     command = [utilities['unshare'], '--user', '--map-current-user', '--keep-caps', '--net', '--mount',
@@ -515,7 +538,8 @@ def execute_trial(variant, source, destination, tools, log_dir, folder, timeout,
     except BaseException as error:
         inner['errors'].append(dict(stage='host_audit', type=type(error).__name__, message=str(error), time=time.monotonic()))
         audit = dict(ok=False)
-    result = qualify(inner, code, audit, variant['tool'], selected, pins, counts['bytes'] if operation == 'fresh' else 0, ssh_identity)
+    result = qualify(inner, code, audit, variant['tool'], selected, pins, counts['bytes'] if operation == 'fresh' else 0, ssh_identity,
+                     expected_tcp_forwarding=tcp_forwarding)
     result['transport']['artifacts'] = str(folder)
     result['diagnostic_artifacts'] = {name:str(folder/name) for name in ('request.json','launcher.stdout.log','launcher.stderr.log','copy.stdout.log','copy.stderr.log','copy-result.json','provisional.json','evidence-before.json','evidence-after.json')}
     save(folder / 'qualified.json', result)
@@ -730,11 +754,17 @@ class NamespaceTrial:
             names = [address,'127.0.0.1','localhost'] if role=='client' else [address]
             hosts.extend(f'[{name}]:2222 {public}' for name in names)
             config = folder/f'{role}.sshd_config'
+            forwarding_directives = (
+                ['AllowTcpForwarding local', 'AllowAgentForwarding no', 'AllowStreamLocalForwarding no',
+                 'X11Forwarding no', 'PermitTunnel no', 'GatewayPorts no', 'MaxSessions 100']
+                if self.request.get('tcp_forwarding') and role == 'source' else
+                ['DisableForwarding yes']
+            )
             config.write_text('\n'.join(['Port 2222', *[f'ListenAddress {name}' for name in names if name!='localhost'],
                 f'HostKey {ssh_config_path(key)}', f'PidFile {ssh_config_path(folder/(role+".sshd.pid"))}', 'AuthorizedKeysFile "%h/authorized_keys"',
                 f'AllowUsers {account.pw_name}', 'PasswordAuthentication no', 'KbdInteractiveAuthentication no',
                 'UsePAM no', 'AuthenticationMethods publickey', 'PermitRootLogin no', 'StrictModes yes',
-                'PermitUserEnvironment no', 'PermitUserRC no', 'DisableForwarding yes', 'UseDNS no',
+                'PermitUserEnvironment no', 'PermitUserRC no', *forwarding_directives, 'UseDNS no',
                 'PrintMotd no', 'LogLevel VERBOSE', 'MaxStartups 100:100:100'])+'\n')
             self.run(self.in_role(role,[*DROP_CAPS,self.request['utilities']['sshd'],'-t','-f',str(config)]))
             self.owned(self.in_role(role,[*DROP_CAPS,self.request['utilities']['sshd'],'-D','-e','-f',str(config)]),f'{role}.sshd.log')
@@ -772,6 +802,8 @@ class NamespaceTrial:
         ssh={}
         for key,path in dict(launcher=self.launcher,binary=self.request['utilities']['ssh'],config=self.folder/'ssh_config',known_hosts=self.folder/'known_hosts').items():
             ssh.update({key+'_path':str(path),key+'_sha256':digest(path)})
+        if self.request.get('tcp_forwarding'):
+            ssh['tcp_forwarding'] = True
         value=dict(schema_version=1,trial_id=self.request['trial_id'],requested_rtt_ms=self.request['rtt'],profile=PROFILE,lifetime='trial',
                    endpoints=self.endpoints,isolation=isolation,ssh=ssh,account=self.account_evidence(),launcher_script_sha256=digest(SCRIPT),
                    routes={role:json.loads(self.run(self.in_role(role,['ip','-j','route','get',ADDRESSES['source' if role=='client' else 'client']])).stdout) for role in ADDRESSES},

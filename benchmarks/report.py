@@ -162,7 +162,10 @@ def validate_result(value):
         raise ValueError("context.owned_transport is required for owned profile/trial records")
     if owned is not None:
         try:
-            expected_owned = transport.semantics(owned["requested_rtt_ms"])
+            expected_owned = transport.semantics(
+                owned["requested_rtt_ms"],
+                tcp_forwarding=transport.needs_tcp_forwarding(list(variants_by_id.values())),
+            )
             previous_owned = {key:value for key,value in expected_owned.items() if key != "account_policy"}
             failed_previous = owned == previous_owned and run["status"] == "failed" and all(trial.get("status") != "ok" for trial in trials)
             if context["topology"] != "loopback" or (owned != expected_owned and not failed_previous):

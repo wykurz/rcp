@@ -231,5 +231,12 @@ class SanitizedTests(unittest.TestCase):
             self.assertFalse((root/'conflict').exists())
             with self.assertRaises(FileExistsError):self.api().export_results(history/'a.json',root/'share')
 
+    def test_rcp_ssh_flags_project_cleanly(self):
+        n=self.api()
+        for flag in ('--remote-transport=ssh','--no-encryption','--bind-ip','127.0.0.1','--ssh-tunnels=8','--sparse=auto','--sparse-min-size=131072'):
+            self.assertEqual(n.safe_flag(flag),flag)
+        for private_or_invalid in ('10.0.0.5','--bind-ip=10.0.0.5','--bind-ip=127.0.0.1','--ssh-tunnels=bad','--ssh-tunnels','--remote-transport=tcp'):
+            self.assertIsNone(n.safe_flag(private_or_invalid))
+
 
 if __name__=='__main__':unittest.main()

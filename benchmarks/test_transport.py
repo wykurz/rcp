@@ -158,6 +158,97 @@ class TransportContractTests(unittest.TestCase):
         changed={**n.semantics(0),'lifetime':'block'}
         self.assertNotEqual(zero,run.series_id(*args,operation_revision=1,owned_transport=changed))
 
+    def test_ssh_transport_variant_enables_local_tcp_forwarding_and_separates_series(self):
+        n=self.transport()
+        ssh_variant=dict(id='rcp-ssh',tool='rcp',args=['--summary','--remote-transport=ssh'],processes=1)
+        default_variant=dict(id='rcp-default',tool='rcp',args=['--summary'],processes=1)
+        n.validate_request('loopback',2,[ssh_variant],{})
+        n.validate_request('loopback',2,[default_variant,ssh_variant],{})
+        self.assertTrue(n.needs_tcp_forwarding([ssh_variant]))
+        self.assertTrue(n.needs_tcp_forwarding([default_variant,ssh_variant]))
+        self.assertFalse(n.needs_tcp_forwarding([default_variant]))
+        without_fwd=n.semantics(2)
+        with_fwd=n.semantics(2,tcp_forwarding=True)
+        self.assertNotEqual(without_fwd['ssh_policy'],with_fwd['ssh_policy'])
+        case=dict(id='tiny',directory_widths=[1],files_per_leaf=100,file_size_bytes=1)
+        self.assertNotEqual(
+            run.series_id(case,default_variant,'source-verified','loopback','runner',{},{},operation_revision=1,owned_transport=without_fwd),
+            run.series_id(case,default_variant,'source-verified','loopback','runner',{},{},operation_revision=1,owned_transport=with_fwd),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with self.assertRaisesRegex(ValueError,'local TCP forwarding'):
+                n.execute_trial(ssh_variant,root/'source',root/'destination',dict(rcp='/candidate/rcp',rcpd='/candidate/rcpd',ssh='/tools/ssh'),
+                                root/'logs',root/'transport',1,2,'fresh',dict(bytes=100),'unsupported',root/'trace',0,
+                                expected_pins={'rcp':'a'*64,'rcpd':'a'*64},ssh_identity=dict(path='/tools/ssh',sha256='a'*64),
+                                tcp_forwarding=False)
+            with self.assertRaisesRegex(ValueError,'boolean'):
+                n.execute_trial(default_variant,root/'source',root/'destination',dict(rcp='/candidate/rcp',rcpd='/candidate/rcpd',ssh='/tools/ssh'),
+                                root/'logs',root/'transport',1,2,'fresh',dict(bytes=100),'unsupported',root/'trace',0,
+                                expected_pins={'rcp':'a'*64,'rcpd':'a'*64},ssh_identity=dict(path='/tools/ssh',sha256='a'*64),
+                                tcp_forwarding='false')
+        # preflight evidence with tcp_forwarding=True qualifies under tcp_forwarding semantics
+        before=evidence();before['ssh']['tcp_forwarding']=True
+        n.validate_evidence(before,2)
+        raw=json.dumps(before);sha=hashlib.sha256(raw.encode()).hexdigest()
+        after=copy.deepcopy(before);after['preflight_sha256']=sha
+        for q in after['qdiscs'].values():q[0].update(packets=100,bytes=15000)
+        inner=dict(outcome=dict(ok=True,elapsed_seconds=.25,exit_codes=[0],timed_out=False,logs=[],commands=[['/candidate/rcp']]),
+                   errors=[],preflight_raw=raw,postflight=after,roles=role_records(),
+                   pins_before={'rcp':'a'*64,'rcpd':'b'*64},pins_after={'rcp':'a'*64,'rcpd':'b'*64},
+                   cleanup=dict(ok=True,private_pid_namespace=True,remaining_pids=[],reaped=True))
+        qualified=n.qualify(inner,0,{'ok':True},'rcp',dict(rcp='/candidate/rcp',rcpd='/candidate/rcpd'),{'rcp':'a'*64,'rcpd':'b'*64},10000,dict(path='/tools/ssh',sha256='b'*64),expected_tcp_forwarding=True)
+        self.assertTrue(qualified['ok'])
+        self.assertEqual(qualified['transport']['semantics'],with_fwd)
+        mismatch=n.qualify(inner,0,{'ok':True},'rcp',dict(rcp='/candidate/rcp',rcpd='/candidate/rcpd'),{'rcp':'a'*64,'rcpd':'b'*64},10000,dict(path='/tools/ssh',sha256='b'*64),expected_tcp_forwarding=False)
+        self.assertFalse(mismatch['ok'])
+        self.assertIn('forwarding policy',mismatch['failure']['message'])
+        # malformed non-dict ssh section must fail inside qualify rather than raising AttributeError
+        malformed=copy.deepcopy(inner);bad_before=copy.deepcopy(before);bad_before['ssh']=None
+        malformed['preflight_raw']=json.dumps(bad_before)
+        malformed_result=n.qualify(malformed,0,{'ok':True},'rcp',dict(rcp='/candidate/rcp',rcpd='/candidate/rcpd'),{'rcp':'a'*64,'rcpd':'b'*64},10000,dict(path='/tools/ssh',sha256='b'*64),expected_tcp_forwarding=True)
+        self.assertFalse(malformed_result['ok'])
+        for invalid in (False,1,'true',None):
+            bad=copy.deepcopy(before);bad['ssh']['tcp_forwarding']=invalid
+            with self.subTest(invalid=invalid),self.assertRaisesRegex(ValueError,'forwarding'):
+                n.validate_evidence(bad,2)
+        mismatched_after=copy.deepcopy(after);mismatched_after['ssh'].pop('tcp_forwarding')
+        with self.assertRaisesRegex(ValueError,'network identity changed: ssh'):
+            n.validate_pair(before,mismatched_after,sha,10000)
+
+    def test_setup_ssh_toggles_local_tcp_forwarding_only_when_requested(self):
+        n=self.transport()
+        import pwd
+        for tcp_forwarding in (False,True):
+            with self.subTest(tcp_forwarding=tcp_forwarding),tempfile.TemporaryDirectory() as directory:
+                folder=Path(directory);folder.chmod(0o700)
+                account=pwd.struct_passwd(('owned','x',os.getuid(),os.getgid(),'Test User','/original/home','/bin/sh'))
+                effective=pwd.struct_passwd(('owned','x',os.getuid(),os.getgid(),'Test User',str(folder.resolve()),'/bin/sh'))
+                trial=n.NamespaceTrial(dict(folder=str(folder),host={},tcp_forwarding=tcp_forwarding,utilities={'nsenter':'nsenter','sshd':'sshd','ssh':'ssh'}))
+                trial.endpoints={role:dict(pid=10+index,netns=f'net:[{10+index}]') for index,role in enumerate(n.ADDRESSES)}
+                text=f'owned:x:{account.pw_uid}:{account.pw_gid}:Test User:/original/home:/bin/sh\n'
+                mounted=[]
+                def mount(argv):mounted.append(argv)
+                def lookup(_):return effective if mounted else account
+                def execute(argv):
+                    if argv[0]=='ssh-keygen':Path(argv[-1]+'.pub').write_text('synthetic public key\n')
+                def answer(argv,*args):
+                    role='source' if n.ADDRESSES['source'] in argv else 'client'
+                    return subprocess.CompletedProcess(argv,0,stdout='\n'.join([str(os.getuid()),str(os.getgid()),trial.endpoints[role]['netns'],*[f'{kind}:[2]' for kind in ('user','mnt','pid')]])+'\n')
+                real_read_text=Path.read_text
+                def read_text(path,*args,**kwargs):return text if str(path)=='/etc/passwd' else real_read_text(path,*args,**kwargs)
+                with mock.patch.object(n,'assert_isolated'),mock.patch.object(n.pwd,'getpwuid',side_effect=lookup),mock.patch.object(n.pwd,'getpwnam',side_effect=lookup),mock.patch.object(n.Path,'read_text',autospec=True,side_effect=read_text),mock.patch.object(trial,'mutate',side_effect=mount),mock.patch.object(trial,'run',side_effect=execute),mock.patch.object(trial,'account_evidence',return_value={}),mock.patch.object(trial,'owned'),mock.patch.object(n,'ready',side_effect=answer),mock.patch.object(n,'ns',side_effect=lambda kind:f'{kind}:[2]'):
+                    trial.setup_ssh()
+                for role in n.ADDRESSES:
+                    config=(folder/f'{role}.sshd_config').read_text()
+                    if tcp_forwarding and role=='source':
+                        for directive in ('AllowTcpForwarding local','AllowAgentForwarding no','AllowStreamLocalForwarding no','X11Forwarding no','PermitTunnel no','GatewayPorts no','MaxSessions 100'):
+                            self.assertIn(directive,config)
+                        self.assertNotIn('DisableForwarding yes',config)
+                    else:
+                        self.assertIn('DisableForwarding yes',config)
+                        self.assertNotIn('AllowTcpForwarding',config)
+
 
 
 class LifecycleGateTests(unittest.TestCase):
@@ -322,6 +413,59 @@ class RunnerTransportTests(unittest.TestCase):
                     with self.subTest(mutation=mutation),self.assertRaises(ValueError):report.validate_result(bad)
 
     def test_runner_admits_after_gate_and_report_recomputes_all_proofs(self):self.exercise()
+
+    def test_runner_admits_rcp_ssh_with_tcp_forwarding_and_rejects_mismatched_policy(self):
+        import shutil
+        from benchmarks import report
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);manifest=root/'manifest.json';output=root/'out';seen_forwarding=[]
+            default_variant=dict(id='rcp-default',tool='rcp',args=['--summary'],processes=1)
+            ssh_variant=dict(id='rcp-ssh',tool='rcp',args=['--summary','--remote-transport=ssh'],processes=1)
+            manifest.write_text(json.dumps(dict(schema_version=1,cases=[dict(id='tiny',directory_widths=[1],files_per_leaf=1,file_size_bytes=3)],variants=[default_variant,ssh_variant])))
+            def generate(command,**kwargs):
+                source=Path(command[1])/'filegen';(source/'leaf').mkdir(parents=True);(source/'leaf'/'file').write_bytes(b'abc')
+                return subprocess.CompletedProcess(command,0,'','')
+            def execute(variant,source,destination,tools,logs,folder,timeout,rtt,operation,counts,timing_policy,timing_prefix,trial_index,**kwargs):
+                seen_forwarding.append(kwargs.get('tcp_forwarding'))
+                shutil.copytree(source,destination)
+                logs.mkdir(parents=True);stdout=logs/'0.stdout.log';stderr=logs/'0.stderr.log';stdout.write_text('files copied: 1\nfiles unchanged: 0\n');stderr.write_text('')
+                before=evidence();before['ssh'].update(binary_path=kwargs['ssh_identity']['path'],binary_sha256=kwargs['ssh_identity']['sha256'])
+                if kwargs.get('tcp_forwarding'):before['ssh']['tcp_forwarding']=True
+                raw=json.dumps(before);sha=hashlib.sha256(raw.encode()).hexdigest();after=copy.deepcopy(before);after['preflight_sha256']=sha
+                for q in after['qdiscs'].values():q[0].update(packets=100,bytes=15000)
+                roles=role_records();roles['master']['binary']=tools['rcp'];roles['source']['binary']=roles['destination']['binary']=tools['rcpd']
+                inner=dict(outcome=dict(ok=True,elapsed_seconds=.25,exit_codes=[0],timed_out=False,logs=[dict(stdout=str(stdout),stderr=str(stderr))],commands=[[tools['rcp'],*variant['args'],f'192.0.2.2:{source}',str(destination)]]),
+                           errors=[],preflight_raw=raw,postflight=after,roles=roles,
+                           pins_before=kwargs['expected_pins'],pins_after=kwargs['expected_pins'],
+                           cleanup=dict(ok=True,private_pid_namespace=True,remaining_pids=[],reaped=True))
+                raw_before=dict(namespaces={kind:f'{kind}:[1]' for kind in run.transport.KINDS},uid=1001,gid=42,links=[],routes=[],qdiscs=[])
+                audit=dict(ok=True,launcher_reaped=True,launcher_pid=42,before=raw_before,after=raw_before)
+                return run.transport.qualify(inner,0,audit,'rcp',{key:tools[key] for key in ('rcp','rcpd')},kwargs['expected_pins'],counts['bytes'],kwargs['ssh_identity'],expected_tcp_forwarding=kwargs.get('tcp_forwarding'))
+            args=['--manifest',str(manifest),'--case','tiny','--variant','rcp-default','--variant','rcp-ssh','--mode','loopback','--rtt-ms','2','--source-root',str(root),'--destination-root',str(root),'--bin-dir','/candidate','--cache','source-verified','--no-timings','--repetitions','1','--output',str(output)]
+            with mock.patch.object(run,'_revision',return_value=dict(commit=None,branch=None,dirty=None)),mock.patch.object(run,'environment',return_value={}),mock.patch.object(run,'_tool',side_effect=lambda path,*args:dict(path=str(path),sha256='a'*64,version='test')),mock.patch.object(run,'_supports_timings',return_value=False),mock.patch.object(run.subprocess,'run',side_effect=generate),mock.patch.object(run.transport,'execute_trial',side_effect=execute),mock.patch.object(run.shutil,'which',return_value='/tools/ssh'):
+                run.main(args)
+            self.assertEqual(seen_forwarding,[True,True])
+            saved=json.loads((output/'results.json').read_text())
+            self.assertEqual(saved['status'],'complete')
+            self.assertEqual(saved['context']['owned_transport'],run.transport.semantics(2,tcp_forwarding=True))
+            report.validate_result(saved)
+            bad_context=copy.deepcopy(saved);bad_context['context']['owned_transport']=run.transport.semantics(2,tcp_forwarding=False)
+            with self.assertRaises(ValueError):report.validate_result(bad_context)
+            bad_trial=copy.deepcopy(saved)
+            preflight=json.loads(bad_trial['trials'][0]['transport']['preflight_raw']);preflight['ssh'].pop('tcp_forwarding')
+            raw=json.dumps(preflight);bad_trial['trials'][0]['transport']['preflight_raw']=raw
+            bad_trial['trials'][0]['transport']['postflight']['ssh'].pop('tcp_forwarding')
+            bad_trial['trials'][0]['transport']['postflight']['preflight_sha256']=hashlib.sha256(raw.encode()).hexdigest()
+            with self.assertRaises(ValueError):report.validate_result(bad_trial)
+            # failed rcp-ssh run after variant selection still persists consistent owned_transport
+            failed_out=root/'failed-out'
+            with mock.patch.object(run,'_revision',return_value=dict(commit=None,branch=None,dirty=None)),mock.patch.object(run,'environment',return_value={}),mock.patch.object(run,'_tool',side_effect=RuntimeError('missing binary')):
+                with self.assertRaisesRegex(RuntimeError,'missing binary'):
+                    run.main(['--manifest',str(manifest),'--case','tiny','--variant','rcp-ssh','--mode','loopback','--rtt-ms','2','--source-root',str(root),'--destination-root',str(root),'--bin-dir','/candidate','--cache','source-verified','--no-timings','--repetitions','1','--output',str(failed_out)])
+            failed_saved=json.loads((failed_out/'results.json').read_text())
+            self.assertEqual(failed_saved['status'],'failed')
+            self.assertEqual(failed_saved['context']['owned_transport'],run.transport.semantics(2,tcp_forwarding=True))
+            report.validate_result(failed_saved)
 
     def test_runner_never_admits_next_row_or_summary_after_failed_transport(self):
         for failure in ('postflight','cleanup','outer','host'):

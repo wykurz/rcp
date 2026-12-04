@@ -818,6 +818,74 @@ generate(pathlib.Path(sys.argv[1]) / 'filegen', 0)
                     process.kill()
                     process.wait()
 
+    def test_rcp_ssh_variant_is_opt_in_and_loopback_only(self):
+        from benchmarks import matrix
+        manifest = run.load_manifest(Path(run.__file__).with_name("cases.json"))
+        variants = {variant["id"]: variant for variant in manifest["variants"]}
+        self.assertIn("rcp-ssh", variants)
+        self.assertEqual(variants["rcp-ssh"]["args"], ["--summary", "--remote-transport=ssh"])
+        with self.assertRaisesRegex(ValueError, "loopback mode"):
+            run._validate_variant_mode(variants["rcp-ssh"], "local")
+        run._validate_variant_mode(variants["rcp-ssh"], "loopback")
+        tools = {"rcp": "/bin/rcp", "rcpd": "/bin/rcpd"}
+        for extra_args in (
+            ["--summary", "--remote-transport", "ssh"],
+            ["--summary", "--remote-transport=auto"],
+            ["--summary", "--ssh-tunnels=4"],
+            ["--summary", "--ssh-forward-agent"],
+            ["--summary", "--remote-direct-probe-timeout-sec=5"],
+        ):
+            custom = {"id": "custom", "tool": "rcp", "args": extra_args, "processes": 1}
+            with self.subTest(args=extra_args):
+                with self.assertRaisesRegex(ValueError, "loopback mode"):
+                    run._validate_variant_mode(custom, "local")
+                with self.assertRaisesRegex(ValueError, "loopback mode"):
+                    run.plan_commands(custom, Path("/src"), Path("/dst"), tools, "loopback", private_loopback=True)
+        # loopback and owned-RTT command planning work for fresh and update operations
+        planned = run.plan_commands(variants["rcp-ssh"], Path("/src"), Path("/dst"), tools, "loopback", "unchanged")
+        self.assertEqual(
+            planned,
+            [["/bin/rcp", "--summary", "--remote-transport=ssh", "--overwrite", "--force-remote", "--rcpd-path=/bin/rcpd", "localhost:/src", "/dst"]],
+        )
+        owned = run.plan_commands(
+            variants["rcp-ssh"],
+            Path("/src"),
+            Path("/dst"),
+            tools,
+            "loopback",
+            "fresh",
+            source_endpoint=run.transport.SourceEndpoint("192.0.2.2", Path("/tmp/ssh")),
+        )
+        self.assertEqual(
+            owned,
+            [["/bin/rcp", "--summary", "--remote-transport=ssh", "--force-remote", "--rcpd-path=/bin/rcpd", "192.0.2.2:/src", "/dst"]],
+        )
+        with tempfile.TemporaryDirectory() as root:
+            # default local and loopback runs omit opt-in rcp-ssh
+            for mode in ("local", "loopback"):
+                out = Path(root) / f"default-{mode}"
+                with mock.patch.object(run, "_revision", return_value=dict(commit=None, branch=None, dirty=None)), \
+                     mock.patch.object(run, "_tool", side_effect=RuntimeError("stop-at-tools")):
+                    with self.assertRaisesRegex(RuntimeError, "stop-at-tools"):
+                        run.main(["--case", "tiny-10k", "--mode", mode, "--source-root", root, "--destination-root", root, "--output", str(out)])
+                saved = json.loads((out / "results.json").read_text())
+                self.assertNotIn("rcp-ssh", [v["id"] for v in saved["variants"]])
+            out = Path(root) / "private-loopback"
+            with mock.patch.object(run, "_revision", return_value=dict(commit=None, branch=None, dirty=None)), \
+                 mock.patch.object(run, "_tool", side_effect=AssertionError("must reject before tools")):
+                with self.assertRaisesRegex(ValueError, "same-host operands"):
+                    run.main(["--case", "tiny-10k", "--variant", "rcp-ssh", "--mode", "loopback", "--output", str(out)],
+                             private_loopback=True)
+            # matrix.main rejects a custom rcp-default carrying --remote-transport=ssh at preflight
+            bad_manifest = Path(root) / "bad-matrix.json"
+            bad_manifest.write_text(json.dumps({
+                "schema_version": 1,
+                "cases": [manifest["cases"][0]],
+                "variants": [{"id": "rcp-default", "tool": "rcp", "args": ["--summary", "--remote-transport=ssh"], "processes": 1}],
+            }))
+            with self.assertRaisesRegex(ValueError, "exact transfer summary"):
+                matrix.main(["--manifest", str(bad_manifest), "--cell", f"{manifest['cases'][0]['id']}:local", "--bin-dir", root, "--source-root", root, "--destination-root", root, "--output", str(Path(root) / "matrix-out")])
+
 
 if __name__ == "__main__":
     unittest.main()
