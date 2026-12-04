@@ -657,7 +657,7 @@ def main(argv=None):
     manifest = run.load_manifest(args.manifest)
     planned = selection(manifest, args.cells)
     variant = next((item for item in manifest["variants"] if item["id"] == VARIANT), None)
-    if variant is None or not operations.summary_supported(variant):
+    if variant is None or not operations.summary_supported(variant) or operations.uses_remote_transport(variant):
         raise ValueError(f"the manifest needs a single-process {VARIANT} variant with an exact transfer summary")
     if args.repetitions <= 0 or args.repetitions > MAX_COPIES or not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError(f"repetitions must be 1..{MAX_COPIES} and timeout finite and positive")

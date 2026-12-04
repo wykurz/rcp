@@ -161,6 +161,8 @@ def _validate_variant_mode(variant, mode):
     tool = variant["tool"]
     if tool == "cp" and mode != "local":
         raise ValueError("cp variants require local mode")
+    if tool == "rcp" and mode != "loopback" and operations.uses_remote_transport(variant):
+        raise ValueError("remote-transport variants require loopback mode")
     if tool == "rsync" and mode == "loopback" and any(arg == "--rsync-path" or arg.startswith("--rsync-path=") for arg in variant["args"]):
         raise ValueError("custom --rsync-path is reserved in loopback mode")
 
@@ -809,6 +811,8 @@ def main(argv=None, *, private_loopback=False):
             _validate_variant_mode(variant, args.mode)
             if private_loopback and variant["tool"] != "rcp":
                 raise ValueError("private loopback requires rcp variants")
+            if private_loopback and operations.uses_remote_transport(variant):
+                raise ValueError("private loopback uses same-host operands and cannot exercise --remote-transport")
         if all_directory_files:
             if any(variant["processes"] > 1 for variant in variants):
                 raise ValueError("partitioned variants cannot copy files_per_directory cases with root files")
@@ -853,8 +857,11 @@ def main(argv=None, *, private_loopback=False):
                 capacity.validate_contract(case)
         if args.check_capacity:
             record["context"]["capacity_policy"] = args.capacity_policy
+        tcp_forwarding = transport.needs_tcp_forwarding(variants)
         record["cases"] = cases
         record["variants"] = variants
+        if args.rtt_ms is not None:
+            record["context"]["owned_transport"] = transport.semantics(args.rtt_ms, tcp_forwarding=tcp_forwarding)
         _persist(output, record, sampler=sampler)
         for root in (args.source_root, args.destination_root):
             if not root.is_dir():
@@ -1017,7 +1024,8 @@ def main(argv=None, *, private_loopback=False):
                             outcome = transport.execute_trial(variant, source, destination, selected_tools,
                                 output / "logs" / trial_path, Path(trial["transport_artifacts"]), args.timeout,
                                 args.rtt_ms, operation, source_scan["counts"], timing_policy, timing_prefix,
-                                len(record["trials"]) - 1, expected_pins=identities, ssh_identity=record["tools"]["ssh"])
+                                len(record["trials"]) - 1, expected_pins=identities, ssh_identity=record["tools"]["ssh"],
+                                tcp_forwarding=tcp_forwarding)
                             commands = outcome["commands"]
                         else:
                             options = {"resource_time": resource_time} if resource_time is not None else {}
@@ -1099,7 +1107,7 @@ def main(argv=None, *, private_loopback=False):
                     observations = [transport.series_observations(trial["transport"]) for trial in accepted]
                     if any(observation != observations[0] for observation in observations):
                         raise ValueError("owned role capacity/resource observations changed between repetitions; refusing to pool samples")
-                    owned_semantics = {**transport.semantics(args.rtt_ms), "observations": observations[0]}
+                    owned_semantics = {**transport.semantics(args.rtt_ms, tcp_forwarding=tcp_forwarding), "observations": observations[0]}
                 case_summaries.append({"series_id": series_id({key: value for key, value in case.items() if key not in ("fixture_digest", "realized_counts")}, variant, args.cache, args.mode, args.runner_label, endpoints, record["tools"], storage_ids, args.ssh_transport_profile, timing_collection[variant["id"]], timing_capability.get(variant["id"]), record["context"]["timing_request"], operation_revision=operations.CONTRACT_REVISION, owned_transport=owned_semantics, experiment=experiment, verification=record["context"].get("verification")), "case_id": case["id"], "variant_id": variant["id"], "unit": "seconds", "median": median, "minimum": min(samples), "maximum": max(samples), "stdev": statistics.stdev(samples) if len(samples) > 1 else 0.0, "samples": samples, "files_per_second": source_scan["counts"]["files"] / median if median else 0.0})
             record["summaries"].extend(case_summaries)
             _persist(output, record, sampler=sampler)
@@ -1110,6 +1118,8 @@ def main(argv=None, *, private_loopback=False):
         shutil.rmtree(destination_scratch)
     except BaseException as exc:
         record["status"] = "failed"
+        if args.rtt_ms is not None:
+            record["context"]["owned_transport"] = transport.semantics(args.rtt_ms, tcp_forwarding=transport.needs_tcp_forwarding(record["variants"]))
         if collect_costs:
             measurements.add_cost(record, "total", run_started)
         record["error"] = str(exc) or type(exc).__name__

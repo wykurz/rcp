@@ -138,11 +138,12 @@ def diagnostic(value, artifact_id):
 
 # command operands come from captured bindings, never guesses from path strings
 SAFE_FLAGS = {'--summary','--overwrite','--force-remote','-rp','--stats','-a','-aH','--server','--sender','.',
-              '--role','source','destination','--overwrite-compare=size,mtime','--network-profile=datacenter'}
+              '--role','source','destination','--overwrite-compare=size,mtime','--network-profile=datacenter',
+              '--remote-transport=ssh','--no-encryption','--sparse=auto','--bind-ip','127.0.0.1'}
 NUMBER_FLAGS = {'--max-connections','--max-files-in-flight','--max-open-files','--pending-writes-multiplier',
                 '--resolved-automatic-files-in-flight','--max-workers','--max-blocking-threads','--ops-throttle',
                 '--iops-throttle','--chunk-size','--overwrite-manifest-max-entries','--remote-copy-conn-timeout-sec',
-                '--remote-keepalive-sec'}
+                '--remote-keepalive-sec','--sparse-min-size','--ssh-tunnels'}
 BINDINGS = {'source','destination','folder','log_dir','timing_prefix','ssh_launcher','ssh_config','known_hosts',
             *('tool:'+key for key in TOOLS),*('wrapper:'+key for key in ('rcp','rcpd','rsync'))}
 PATH_FLAGS = {'--timings':'timing_prefix','--rcpd-path':'wrapper:rcpd','--rsync-path':'wrapper:rsync','--rsh':'ssh_launcher'}

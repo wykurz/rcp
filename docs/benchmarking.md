@@ -401,12 +401,13 @@ charts and comparison ratios. Raw measurements and validation results remain ava
 
 The default loopback comparison includes rcp with `--summary`, rsync with `-a`, and ten concurrent
 rsync processes on disjoint top-level directories. Local mode adds GNU `cp -a`. The optional
-`rcp-preserve` variant adds `--preserve-settings=all`. These preservation policies are deliberately
-named: default rcp does less metadata preservation than the archive variants; rcp's `all` also
-preserves access times. They are not claimed to have identical metadata semantics. Default
-validation checks tree structure, regular file paths, sizes and contents; explicit `metadata-size`
-mode omits payload checks and does not prove file content integrity. Neither mode certifies
-metadata-policy equivalence.
+`rcp-preserve` variant adds `--preserve-settings=all`, and the optional loopback-only `rcp-ssh`
+variant adds `--remote-transport=ssh` (tunneling file data over SSH instead of direct TCP). These
+preservation policies are deliberately named: default rcp does less metadata preservation than the
+archive variants; rcp's `all` also preserves access times. They are not claimed to have identical
+metadata semantics. Default validation checks tree structure, regular file paths, sizes and
+contents; explicit `metadata-size` mode omits payload checks and does not prove file content
+integrity. Neither mode certifies metadata-policy equivalence.
 
 Select a variant with repeatable `--variant` arguments. Adding another regular-file workload or flag
 combination requires a manifest entry rather than a runner change:
@@ -453,12 +454,12 @@ million case this selects ten files per leaf plus one in the first 240 leaves: 1
 cases require at least 100 files and files no larger than 1 KiB; there is no configurable mutation
 percentage.
 
-Update operations support only single-process `rcp --summary` and `rsync -rp --stats`. Custom
-arguments, concurrency sweeps, archive/cp and multi-process update variants fail before fixture
-work. Fresh cases support arbitrary variants. The planner adds `--overwrite` to rcp updates and
-keeps its destination operand without a trailing slash, so it updates that root. Single-process
-rsync uses source and destination trailing slashes. A supplied baseline uses its matching master and
-daemon with the same operation and seed procedure.
+Update operations support only single-process `rcp --summary` (optionally with
+`--remote-transport=ssh`) and `rsync -rp --stats`. Custom arguments, concurrency sweeps, archive/cp
+and multi-process update variants fail before fixture work. Fresh cases support arbitrary variants.
+The planner adds `--overwrite` to rcp updates and keeps its destination operand without a trailing
+slash, so it updates that root. Single-process rsync uses source and destination trailing slashes. A
+supplied baseline uses its matching master and daemon with the same operation and seed procedure.
 
 Before timing, seeds undergo full path/type/size/content, ordinary mode, exact mtime and
 independence proofs; source hardlinks, ACLs, special mode bits and foreign ownership are rejected.
@@ -500,9 +501,14 @@ replace slow samples.
 
 `--mode loopback --rtt-ms 0|2|10` opts into an internal rootless namespace executor for each trial.
 Omitted RTT keeps ordinary localhost behavior; explicit zero still selects isolation and a separate
-series. This path supports only single exact-summary rcp and matched rsync variants, including a
-supplied full baseline. Custom arguments, multi-process variants, concurrency sweeps, `RSYNC_RSH`
-and a custom `--ssh-transport-profile` fail before fixture/tool work.
+series. This path supports only single exact-summary rcp (`--summary`, optionally with
+`--remote-transport=ssh`) and matched rsync variants, including a supplied full baseline (which
+always baselines `rcp-default`). When an SSH-transport variant such as `rcp-ssh` is selected, the
+owned source `sshd` enables `AllowTcpForwarding local` (keeping client-side forwarding and all
+agent, stream-local, X11, tunnel, and gateway forwarding disabled) and records that distinct SSH
+policy in `owned_transport` so series do not pool with non-forwarding runs. Custom arguments,
+multi-process variants, concurrency sweeps, `RSYNC_RSH` and a custom `--ssh-transport-profile` fail
+before fixture/tool work.
 
 The host needs Linux, a nonzero caller UID, permitted user/network/mount/PID namespaces, and
 `unshare`, `nsenter`, `ip`, `tc`, `mount`, `setpriv`, `ssh`, `sshd`, `ssh-keygen` and `ping` on

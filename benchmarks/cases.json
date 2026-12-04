@@ -11,6 +11,7 @@
   ],
   "variants": [
     {"id": "rcp-default", "description": "rcp default copy", "tool": "rcp", "args": ["--summary"], "processes": 1},
+    {"id": "rcp-ssh", "description": "rcp copy over SSH tunnels (loopback only)", "tool": "rcp", "args": ["--summary", "--remote-transport=ssh"], "processes": 1},
     {"id": "rcp-preserve", "description": "rcp preserve all metadata", "tool": "rcp", "args": ["--summary", "--preserve-settings=all"], "processes": 1},
     {"id": "rsync-a", "description": "rsync archive copy", "tool": "rsync", "args": ["-a"], "processes": 1},
     {"id": "rsync-a-10", "description": "Ten rsync processes on disjoint top-level directories", "tool": "rsync", "args": ["-a"], "processes": 10},
