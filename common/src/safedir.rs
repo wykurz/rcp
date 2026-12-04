@@ -2278,7 +2278,7 @@ impl TrustedDir {
 /// enforced it), so a plain `parent()`/`file_name()` split is correct. Returns
 /// `None` when the path has no distinct parent+name (e.g. `/`), where there is
 /// nothing to probe fd-relative.
-pub(crate) fn split_parent_and_name(path: &Path) -> Option<(&Path, &OsStr)> {
+pub fn split_parent_and_name(path: &Path) -> Option<(&Path, &OsStr)> {
     let name = path.file_name()?;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -2293,7 +2293,7 @@ pub(crate) fn split_parent_and_name(path: &Path) -> Option<(&Path, &OsStr)> {
 /// `O_PATH` is load-bearing in default mode: a searchable-but-unreadable parent may contain an
 /// operand that is itself readable, and preview containment must not add a parent read-permission
 /// requirement. Strict mode applies the same flag through `openat2(RESOLVE_NO_SYMLINKS)`.
-pub(crate) async fn open_preview_operand_parent(
+pub async fn open_preview_operand_parent(
     path: &Path,
     side: congestion::Side,
 ) -> std::io::Result<Dir> {
@@ -2342,14 +2342,14 @@ impl std::error::Error for DirectoryStatError {
 
 /// A preview's held identity, with optional enumeration authority acquired at the same open.
 #[derive(Debug)]
-pub(crate) struct PreviewDirectory {
+pub struct PreviewDirectory {
     dir: Arc<Dir>,
     pub(crate) meta: FileMeta,
     readable: bool,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum PreviewEntry {
+pub enum PreviewEntry {
     Directory(Arc<PreviewDirectory>),
     Missing,
     NonDirectory,
@@ -2357,7 +2357,7 @@ pub(crate) enum PreviewEntry {
 }
 
 impl PreviewDirectory {
-    pub(crate) fn readable(&self) -> Option<Arc<Dir>> {
+    pub fn readable(&self) -> Option<Arc<Dir>> {
         self.readable.then(|| Arc::clone(&self.dir))
     }
 
@@ -2382,7 +2382,7 @@ pub(crate) async fn preview_from_readable(dir: Arc<Dir>) -> std::io::Result<Prev
 
 /// Resolve identity without read access; delete previews open readably through the same parent.
 /// Only opening can yield unavailable evidence. A failed fstat is always an error.
-pub(crate) async fn open_preview_entry(
+pub async fn open_preview_entry(
     parent: &Dir,
     name: &OsStr,
     readable: bool,

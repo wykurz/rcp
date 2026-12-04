@@ -253,12 +253,36 @@ pub fn chunk_manifest(entries: Vec<ExistingEntry>, byte_budget: usize) -> Vec<Ve
     let mut current_bytes = 0usize;
     for entry in entries {
         let size = estimate_entry_size(&entry);
-        if !current.is_empty() && current_bytes + size > byte_budget {
+        if !current.is_empty() && current_bytes.saturating_add(size) > byte_budget {
             chunks.push(std::mem::take(&mut current));
             current_bytes = 0;
         }
-        current_bytes += size;
+        current_bytes = current_bytes.saturating_add(size);
         current.push(entry);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Split a directory keep-name list into chunks estimated to stay well under the 8 MiB control
+/// frame limit, preserving every name without reordering.
+pub fn chunk_keep_names(
+    names: Vec<std::path::PathBuf>,
+    byte_budget: usize,
+) -> Vec<Vec<std::path::PathBuf>> {
+    let mut chunks: Vec<Vec<std::path::PathBuf>> = Vec::new();
+    let mut current: Vec<std::path::PathBuf> = Vec::new();
+    let mut current_bytes = 0usize;
+    for name in names {
+        let size = name.as_os_str().len().saturating_add(16);
+        if !current.is_empty() && current_bytes.saturating_add(size) > byte_budget {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(size);
+        current.push(name);
     }
     if !current.is_empty() {
         chunks.push(current);
@@ -342,6 +366,10 @@ pub enum SourceMessage {
         src: std::path::PathBuf,
         dst: std::path::PathBuf,
         entry_count: usize,
+        /// Whether `--delete` pruning of this directory is authorized by source discovery.
+        /// True only when `--delete` is enabled and source listed and classified every direct
+        /// child of this directory without error (always false on tombstones and non-delete runs).
+        delete_authorized: bool,
     },
     /// Create symlink with metadata.
     Symlink {
@@ -374,6 +402,30 @@ pub enum SourceMessage {
     /// Allows plaintext (`--no-encryption`) destinations to distinguish an active preview from a
     /// forward denied before reaching source.
     DryRunReady,
+    /// Carry additional source child names to keep during `--delete` that do not arrive as
+    /// admitted child entries (specifically special files skipped via `--skip-specials`).
+    /// Emitted in chunks well under the control frame limit before `DirectoryEnd`.
+    DirectoryExtraKeepNames {
+        dst: std::path::PathBuf,
+        names: Vec<std::path::PathBuf>,
+    },
+    /// Open one source directory for `--dry-run --delete` destination-side prune preview.
+    DryRunDeleteDirBegin {
+        dst: std::path::PathBuf,
+        is_root: bool,
+    },
+    /// Carry a chunk of source child names (included entries plus `--skip-specials` entries) to
+    /// protect during `--dry-run --delete` preview of `dst`.
+    DryRunDeleteKeepNames {
+        dst: std::path::PathBuf,
+        names: Vec<std::path::PathBuf>,
+    },
+    /// Finish `--dry-run --delete` preview for `dst`, authorizing dry-run pruning only when
+    /// source traversal of `dst` and its subtree succeeded without errors.
+    DryRunDeleteDirEnd {
+        dst: std::path::PathBuf,
+        delete_authorized: bool,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -473,6 +525,8 @@ pub struct RcpdConfig {
     pub overwrite_manifest_max_entries: usize,
     pub overwrite_filter: Option<String>,
     pub ignore_existing: bool,
+    pub delete: bool,
+    pub delete_excluded: bool,
     pub skip_specials: bool,
     pub debug_log_prefix: Option<String>,
     /// Port ranges for TCP connections (e.g., "8000-8999,9000-9999")
@@ -588,6 +642,12 @@ impl RcpdConfig {
         }
         if self.ignore_existing {
             args.push("--ignore-existing".to_string());
+        }
+        if self.delete {
+            args.push("--delete".to_string());
+            if self.delete_excluded {
+                args.push("--delete-excluded".to_string());
+            }
         }
         if self.skip_specials {
             args.push("--skip-specials".to_string());
@@ -1127,8 +1187,12 @@ pub enum MasterHello {
         preserve: common::preserve::Settings,
         /// Source↔Destination authentication and encryption policy.
         peer_auth: PeerAuth,
-        /// Preview-only operation; the source does not accept data connections.
-        dry_run: bool,
+        /// Preview-only mode; when `Some`, the source does not accept data connections and, with
+        /// `--delete`, streams directory keep-sets for read-only prune preview.
+        dry_run: Option<common::config::DryRunMode>,
+        /// Filter settings for destination-side exclude protection under `--delete` (present when
+        /// `--delete` is active without `--delete-excluded` and filters were configured).
+        filter: Option<common::filter::FilterSettings>,
         /// Transport and fallback strategy for reaching the source daemon.
         transport: Box<DestinationTransport>,
     },
@@ -1423,6 +1487,8 @@ mod tests {
             overwrite_compare: "size,mtime".to_string(),
             overwrite_filter: None,
             ignore_existing: false,
+            delete: false,
+            delete_excluded: false,
             skip_specials: false,
             debug_log_prefix: None,
             port_ranges: None,
@@ -1474,6 +1540,36 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--remote-bandwidth-limit=12500000")
         );
+    }
+
+    #[test]
+    fn to_args_propagates_delete_flags() {
+        let mut config = minimal_rcpd_config();
+        let args = config.to_args();
+        assert!(!args.iter().any(|arg| arg == "--delete"));
+        assert!(!args.iter().any(|arg| arg == "--delete-excluded"));
+        config.delete = true;
+        let args = config.to_args();
+        assert!(args.iter().any(|arg| arg == "--delete"));
+        assert!(!args.iter().any(|arg| arg == "--delete-excluded"));
+        config.delete_excluded = true;
+        let args = config.to_args();
+        assert!(args.iter().any(|arg| arg == "--delete"));
+        assert!(args.iter().any(|arg| arg == "--delete-excluded"));
+    }
+
+    #[test]
+    fn chunk_keep_names_splits_and_preserves_order() {
+        let names: Vec<std::path::PathBuf> = (0..10)
+            .map(|i| std::path::PathBuf::from(format!("entry_{i:02}")))
+            .collect();
+        // each entry is 8 + 16 = 24 bytes; budget 50 holds 2 entries per chunk
+        let chunks = chunk_keep_names(names.clone(), 50);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|chunk| chunk.len() == 2));
+        let reassembled: Vec<std::path::PathBuf> = chunks.into_iter().flatten().collect();
+        assert_eq!(reassembled, names);
+        assert!(chunk_keep_names(Vec::new(), 50).is_empty());
     }
 
     #[test]

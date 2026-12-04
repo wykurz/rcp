@@ -1253,7 +1253,8 @@ fn merge_summaries(
     dest: common::copy::Summary,
     is_dry_run: bool,
 ) -> common::copy::Summary {
-    // for copy/create/unchanged/remove: destination in normal mode, source in dry-run
+    // for copy/create/unchanged: destination in normal mode, source in dry-run.
+    // removal counts are always destination-owned (including --dry-run --delete).
     let primary = if is_dry_run { &source } else { &dest };
     common::copy::Summary {
         bytes_copied: primary.bytes_copied,
@@ -1269,13 +1270,13 @@ fn merge_summaries(
         directories_skipped: source.directories_skipped,
         specials_skipped: source.specials_skipped,
         rm_summary: common::rm::Summary {
-            bytes_removed: primary.rm_summary.bytes_removed,
-            files_removed: primary.rm_summary.files_removed,
-            symlinks_removed: primary.rm_summary.symlinks_removed,
-            directories_removed: primary.rm_summary.directories_removed,
-            files_skipped: primary.rm_summary.files_skipped,
-            symlinks_skipped: primary.rm_summary.symlinks_skipped,
-            directories_skipped: primary.rm_summary.directories_skipped,
+            bytes_removed: dest.rm_summary.bytes_removed,
+            files_removed: dest.rm_summary.files_removed,
+            symlinks_removed: dest.rm_summary.symlinks_removed,
+            directories_removed: dest.rm_summary.directories_removed,
+            files_skipped: dest.rm_summary.files_skipped,
+            symlinks_skipped: dest.rm_summary.symlinks_skipped,
+            directories_skipped: dest.rm_summary.directories_skipped,
         },
     }
 }
@@ -1624,6 +1625,11 @@ pub async fn run_master_session(
         effective_probe_timeout_sec,
     );
     let operation_result = async {
+        let dest_filter = if request.rcpd.delete && !request.rcpd.delete_excluded {
+            request.filter.clone()
+        } else {
+            None
+        };
         let filter = request.filter;
         let (source_peer_auth, destination_peer_auth) = plan_peer_auth(
             no_encryption,
@@ -1791,7 +1797,8 @@ pub async fn run_master_session(
                     None,
                 ),
             };
-        // send MasterHello to destination rcpd with stream authentication policy
+        // send MasterHello to destination rcpd with stream authentication policy.
+        // forward filter only when destination-side --delete exclude protection needs it.
         dest_stdin
             .as_ref()
             .expect("destination stdin remains open until operation teardown")
@@ -1801,7 +1808,8 @@ pub async fn run_master_session(
                 server_name: source_hello.server_name.clone(),
                 preserve,
                 peer_auth: destination_peer_auth,
-                dry_run: request.rcpd.preview_only,
+                dry_run,
+                filter: dest_filter,
                 transport: Box::new(dest_transport),
             })
             .instrument(tracing::trace_span!("send_master_hello_to_dest"))

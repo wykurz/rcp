@@ -165,6 +165,7 @@ pub use progress::{RcpdProgressPrinter, SerializableProgress};
 // Re-export the runtime-stat / trace-filename helpers that moved into
 // `runtime_setup` so downstream binaries keep reaching them as
 // `common::collect_runtime_stats`, etc.
+pub use dry_run::DRY_RUN_TARGET;
 pub use runtime_setup::{
     EndpointAdmission, NOTICE_TARGET, RemoteResources, collect_runtime_stats,
     generate_debug_log_filename, generate_trace_filename,

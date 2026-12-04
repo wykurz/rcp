@@ -699,7 +699,7 @@ async fn dry_run_traverse(
         if should_report {
             let size = src_metadata.len();
             tracing::info!(
-                target: "dry_run",
+                target: common::DRY_RUN_TARGET,
                 "{}: {:?} -> {:?} [file ({})]",
                 format_status(should_process, &skip_reason),
                 src,
@@ -734,7 +734,7 @@ async fn dry_run_traverse(
         };
         if should_report {
             tracing::info!(
-                target: "dry_run",
+                target: common::DRY_RUN_TARGET,
                 "{}: {:?} -> {:?} [symlink -> {:?}]",
                 format_status(should_process, &skip_reason),
                 src,
@@ -759,7 +759,7 @@ async fn dry_run_traverse(
         } else if settings.skip_specials {
             if should_report {
                 tracing::info!(
-                    target: "dry_run",
+                    target: common::DRY_RUN_TARGET,
                     "skip (special file): {:?} -> {:?} [type: {:?}]",
                     src,
                     dst,
@@ -784,7 +784,7 @@ async fn dry_run_traverse(
     // directory
     if should_report {
         tracing::info!(
-            target: "dry_run",
+            target: common::DRY_RUN_TARGET,
             "{}: {:?} -> {:?} [dir]",
             format_status(should_process, &skip_reason),
             src,
@@ -928,6 +928,12 @@ enum DryRunDirSource {
     Lazy(std::path::PathBuf),
 }
 
+/// Control-stream write failure during `--dry-run --delete` preview; always aborts traversal
+/// immediately instead of being collected as a per-entry filesystem error.
+#[derive(Debug, thiserror::Error)]
+#[error("failed sending dry-run delete message to destination")]
+struct DryRunControlSendError;
+
 /// Traverse and report dry-run entries via tracing, fd-relative — the default (non-`-L`) path.
 ///
 /// The hardened twin of [`dry_run_traverse`]: the entry is classified via its parent's held fd
@@ -937,6 +943,12 @@ enum DryRunDirSource {
 /// names, sizes, or targets from outside the source tree (the same shape as the real copy's
 /// hardened walk; this one only *reports*). The sole exception is the default-path root
 /// (see [`DryRunDirSource::Lazy`]). `src` is the display path for reporting/filters.
+///
+/// When `delete_stream` is `Some` (`--dry-run --delete`), streams depth-first
+/// `DryRunDeleteDirBegin` / `DryRunDeleteKeepNames` / `DryRunDeleteDirEnd` frames to the
+/// destination so it can preview deletions against its real filesystem. Returns `Ok(true)` if
+/// any collected error occurred inside this subtree (used to propagate `delete_authorized = false`
+/// to ancestor directories).
 #[async_recursion]
 #[allow(clippy::too_many_arguments)]
 async fn dry_run_traverse_fd(
@@ -950,7 +962,9 @@ async fn dry_run_traverse_fd(
     dry_run_mode: common::config::DryRunMode,
     summary: &mut common::copy::Summary,
     errors: &common::error_collector::ErrorCollector,
-) -> anyhow::Result<()> {
+    delete_stream: Option<&remote::streams::BoxedSharedSendStream>,
+    mut parent_keep_names: Option<&mut Vec<std::path::PathBuf>>,
+) -> anyhow::Result<bool> {
     // classify the entry: fd-relative via the held parent fd, or — for the default-path
     // root only (`Lazy`) — by path stat, so a root the filter excludes never requires
     // read permission on its parent
@@ -1031,7 +1045,7 @@ async fn dry_run_traverse_fd(
         common::walk::EntryKind::File => {
             if should_report {
                 tracing::info!(
-                    target: "dry_run",
+                    target: common::DRY_RUN_TARGET,
                     "{}: {:?} -> {:?} [file ({})]",
                     format_status(should_process, &skip_reason),
                     src,
@@ -1040,6 +1054,9 @@ async fn dry_run_traverse_fd(
                 );
             }
             if should_process {
+                if let Some(keep) = parent_keep_names.as_mut() {
+                    keep.push(std::path::PathBuf::from(name));
+                }
                 summary.files_copied += 1;
                 summary.bytes_copied += size;
             } else {
@@ -1048,7 +1065,7 @@ async fn dry_run_traverse_fd(
             }
             #[cfg(test)]
             maybe_run_dry_run_progress_hook().await;
-            Ok(())
+            Ok(false)
         }
         common::walk::EntryKind::Symlink => {
             // target read inode-exact off the classified handle (read-side fidelity); the
@@ -1078,7 +1095,7 @@ async fn dry_run_traverse_fd(
             };
             if should_report {
                 tracing::info!(
-                    target: "dry_run",
+                    target: common::DRY_RUN_TARGET,
                     "{}: {:?} -> {:?} [symlink -> {:?}]",
                     format_status(should_process, &skip_reason),
                     src,
@@ -1087,12 +1104,15 @@ async fn dry_run_traverse_fd(
                 );
             }
             if should_process {
+                if let Some(keep) = parent_keep_names.as_mut() {
+                    keep.push(std::path::PathBuf::from(name));
+                }
                 summary.symlinks_created += 1;
             } else {
                 summary.symlinks_skipped += 1;
                 progress().symlinks_skipped.inc();
             }
-            Ok(())
+            Ok(false)
         }
         common::walk::EntryKind::Special => {
             if !should_process {
@@ -1100,9 +1120,12 @@ async fn dry_run_traverse_fd(
                 summary.files_skipped += 1;
                 progress().files_skipped.inc();
             } else if settings.skip_specials {
+                if let Some(keep) = parent_keep_names.as_mut() {
+                    keep.push(std::path::PathBuf::from(name));
+                }
                 if should_report {
                     tracing::info!(
-                        target: "dry_run",
+                        target: common::DRY_RUN_TARGET,
                         "skip (special file): {:?} -> {:?}",
                         src,
                         dst
@@ -1121,14 +1144,14 @@ async fn dry_run_traverse_fd(
                 tracing::error!("{:#}", &err);
                 return Err(err);
             }
-            Ok(())
+            Ok(false)
         }
         common::walk::EntryKind::Dir => {
             // only symlink target reads need the classification handle after dispatch
             drop(handle);
             if should_report {
                 tracing::info!(
-                    target: "dry_run",
+                    target: common::DRY_RUN_TARGET,
                     "{}: {:?} -> {:?} [dir]",
                     format_status(should_process, &skip_reason),
                     src,
@@ -1142,7 +1165,7 @@ async fn dry_run_traverse_fd(
                     common::filter::FilterResult::ExcludedByPattern(_) => {
                         summary.directories_skipped += 1;
                         progress().directories_skipped.inc();
-                        return Ok(());
+                        return Ok(false);
                     }
                     // no include pattern matched - traverse only if could contain matches
                     common::filter::FilterResult::ExcludedByDefault => {
@@ -1162,18 +1185,23 @@ async fn dry_run_traverse_fd(
                             if !should_traverse {
                                 summary.directories_skipped += 1;
                                 progress().directories_skipped.inc();
-                                return Ok(());
+                                return Ok(false);
                             }
                             // will traverse looking for matches - defer created/skipped decision
                         } else {
                             summary.directories_skipped += 1;
                             progress().directories_skipped.inc();
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                     // included - will be processed, continue to recurse
                     common::filter::FilterResult::Included => {}
                 }
+            }
+            // traversed directories (included or searched for include matches) belong in the
+            // parent's keep-set, matching normal mode and local copy.
+            if !is_root && let Some(keep) = parent_keep_names.as_mut() {
+                keep.push(std::path::PathBuf::from(name));
             }
             // save current counts before recursing to detect if anything was added
             let before_files = summary.files_copied;
@@ -1201,35 +1229,87 @@ async fn dry_run_traverse_fd(
                     DryRunDirSource::Opened(_) => unreachable!("Opened sets opened_parent"),
                 },
             };
-            let enumeration = async {
-                let dir = Arc::new(dir?);
-                let mut cursor = dir.entries().await?;
-                let dir_source = DryRunDirSource::Opened(dir);
-                loop {
-                    let batch = cursor
-                        .next_batch(std::num::NonZeroUsize::new(64).unwrap())
-                        .await?;
-                    if batch.is_empty() {
+            let dir = match dir {
+                Ok(dir) => Arc::new(dir),
+                Err(error) => {
+                    let error: anyhow::Error = error.into();
+                    tracing::error!("Cannot enumerate directory {src:?}: {error:#}");
+                    return Err(error);
+                }
+            };
+            let mut cursor = match dir.entries().await {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    let error: anyhow::Error = error.into();
+                    tracing::error!("Cannot enumerate directory {src:?}: {error:#}");
+                    return Err(error);
+                }
+            };
+            // emit Begin only once the directory and cursor are open, so an open failure simply
+            // returns Err to the parent (marking the parent non-prunable) without leaving an
+            // unmatched Begin on the destination stack.
+            if let Some(stream) = delete_stream {
+                stream
+                    .lock()
+                    .await
+                    .send_control_message(&remote::protocol::SourceMessage::DryRunDeleteDirBegin {
+                        dst: dst.to_path_buf(),
+                        is_root,
+                    })
+                    .await
+                    .context(DryRunControlSendError)?;
+            }
+            let dir_source = DryRunDirSource::Opened(dir);
+            let mut dir_keep_names: Vec<std::path::PathBuf> = Vec::new();
+            let mut dir_had_error = false;
+            loop {
+                let batch = match cursor
+                    .next_batch(std::num::NonZeroUsize::new(64).unwrap())
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        let error: anyhow::Error = error.into();
+                        tracing::error!("Cannot enumerate directory {src:?}: {error:#}");
+                        dir_had_error = true;
+                        if settings.fail_early {
+                            return Err(error);
+                        }
+                        errors.push(error);
                         break;
                     }
-                    for entry in batch {
-                        let entry_src = src.join(&entry.name);
-                        let entry_dst = dst.join(&entry.name);
-                        if let Err(error) = dry_run_traverse_fd(
-                            settings,
-                            &dir_source,
-                            &entry.name,
-                            &entry_src,
-                            &entry_dst,
-                            source_root,
-                            false,
-                            dry_run_mode,
-                            summary,
-                            errors,
-                        )
-                        .await
-                        {
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for entry in batch {
+                    let entry_src = src.join(&entry.name);
+                    let entry_dst = dst.join(&entry.name);
+                    match dry_run_traverse_fd(
+                        settings,
+                        &dir_source,
+                        &entry.name,
+                        &entry_src,
+                        &entry_dst,
+                        source_root,
+                        false,
+                        dry_run_mode,
+                        summary,
+                        errors,
+                        delete_stream,
+                        delete_stream.is_some().then_some(&mut dir_keep_names),
+                    )
+                    .await
+                    {
+                        Ok(child_had_error) => {
+                            dir_had_error |= child_had_error;
+                        }
+                        Err(error) => {
+                            if error.chain().any(|e| e.is::<DryRunControlSendError>()) {
+                                return Err(error);
+                            }
                             tracing::error!("Failed to traverse {entry_src:?}: {error:#}");
+                            dir_had_error = true;
                             if settings.fail_early {
                                 return Err(error);
                             }
@@ -1237,12 +1317,34 @@ async fn dry_run_traverse_fd(
                         }
                     }
                 }
-                anyhow::Ok(())
             }
-            .await;
-            if let Err(error) = enumeration {
-                tracing::error!("Cannot enumerate directory {src:?}: {error:#}");
-                return Err(error);
+            drop(cursor);
+            drop(dir_source);
+            if let Some(stream) = delete_stream {
+                let mut guard = stream.lock().await;
+                if !dir_had_error && !dir_keep_names.is_empty() {
+                    for chunk in remote::protocol::chunk_keep_names(
+                        dir_keep_names,
+                        remote::protocol::MANIFEST_CHUNK_BYTE_BUDGET,
+                    ) {
+                        guard
+                            .send_batch_message(
+                                &remote::protocol::SourceMessage::DryRunDeleteKeepNames {
+                                    dst: dst.to_path_buf(),
+                                    names: chunk,
+                                },
+                            )
+                            .await
+                            .context(DryRunControlSendError)?;
+                    }
+                }
+                guard
+                    .send_control_message(&remote::protocol::SourceMessage::DryRunDeleteDirEnd {
+                        dst: dst.to_path_buf(),
+                        delete_authorized: !dir_had_error,
+                    })
+                    .await
+                    .context(DryRunControlSendError)?;
             }
             // after recursing, check if anything was added inside this directory.
             // if nothing was added AND this directory doesn't directly match an include pattern,
@@ -1273,7 +1375,7 @@ async fn dry_run_traverse_fd(
                     }
                 }
             }
-            Ok(())
+            Ok(dir_had_error)
         }
     }
 }
@@ -1352,6 +1454,10 @@ async fn handle_dry_run_connection(
     let outcome = {
         let traversal = async {
             if settings.dereference {
+                anyhow::ensure!(
+                    settings.delete.is_none(),
+                    "--delete cannot be combined with --dereference"
+                );
                 dry_run_traverse(
                     settings,
                     src,
@@ -1382,7 +1488,8 @@ async fn handle_dry_run_connection(
                 } else {
                     DryRunDirSource::Lazy(operand.parent.clone())
                 };
-                dry_run_traverse_fd(
+                let delete_stream = settings.delete.is_some().then_some(&control_send_stream);
+                let _had_error = dry_run_traverse_fd(
                     settings,
                     &parent,
                     &operand.name,
@@ -1393,6 +1500,8 @@ async fn handle_dry_run_connection(
                     dry_run_mode,
                     &mut summary,
                     &errors,
+                    delete_stream,
+                    None,
                 )
                 .await?;
             }
@@ -1436,7 +1545,7 @@ async fn handle_dry_run_connection(
             return Err(common::copy::Error { source, summary }.into());
         }
         DryRunTraversalOutcome::Completed(Err(source)) => {
-            if settings.fail_early {
+            if settings.fail_early || source.chain().any(|e| e.is::<DryRunControlSendError>()) {
                 return Err(common::copy::Error { source, summary }.into());
             }
             errors.push(source);
@@ -1474,9 +1583,8 @@ async fn handle_dry_run_connection(
     // close streams
     control_send_stream.lock().await.close().await.ok();
     tracing::info!("Dry-run complete");
-    // print summary
+    // log source-side dry-run summary (master prints the full merged summary when --summary is set)
     tracing::info!(
-        target: "dry_run",
         "Summary: {} files ({} bytes), {} directories, {} symlinks would be copied",
         summary.files_copied,
         summary.bytes_copied,
@@ -1551,6 +1659,10 @@ pub async fn run_source_with_transport(
     peer_connected: &std::sync::atomic::AtomicBool,
     transport: Arc<dyn remote::transport::Transport>,
 ) -> anyhow::Result<(String, common::copy::Summary)> {
+    anyhow::ensure!(
+        !(settings.dereference && settings.delete.is_some()),
+        "--delete cannot be combined with --dereference"
+    );
     let control_acceptor = remote::tls::ControlStreamAcceptor::from_peer_auth(cert_key, peer_auth)?;
     tracing::info!("Source stream security: {}", control_acceptor.description());
     // create listeners for control and data connections

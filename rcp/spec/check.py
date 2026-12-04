@@ -40,6 +40,9 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditPathMC.cfg"),
     ("remote-transfer", "DirectoryCreditDisconnectMC", "DirectoryCreditDisconnectMC.cfg"),
     ("remote-transfer", "FileAccountingMC", "FileAccountingMC.cfg"),
+    ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteMC.cfg"),
+    ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteFailEarlyMC.cfg"),
+    ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteChainMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
@@ -116,6 +119,18 @@ ACCOUNTING_WORKLOADS = {
     "FileAccounting:metadata_failure", "FileAccounting:close_failure",
     "FileAccounting:metadata_and_close_failure",
 }
+DELETE_INVARIANTS = ["DeleteSafety", "TraceAccepted"]
+DELETE_WORKLOADS = {
+    "RemoteDelete:cancelled_finalizer",
+    "RemoteDelete:child_metadata_error_blocks_root",
+    "RemoteDelete:collect_errors_prune_failure_blocks_root",
+    "RemoteDelete:empty_fresh_and_child_dir_skipped",
+    "RemoteDelete:fail_early_metadata_failure",
+    "RemoteDelete:fail_early_prune_failure",
+    "RemoteDelete:happy_with_extra_keep",
+    "RemoteDelete:late_file_skipped_sibling_independent",
+    "RemoteDelete:unauthorized_and_rejected_block_root",
+}
 
 # Required by the CI workload corpus. Additional seeds or repeats of another
 # scenario cannot replace the workload that exercises a specific transition.
@@ -123,14 +138,18 @@ COPY_WORKLOADS = {
     *BOUNDED_ADMISSION_WORKLOADS,
     *DIRECTORY_CREDIT_WORKLOADS,
     *SOURCE_DRAIN_WORKLOADS,
+    *DELETE_WORKLOADS,
     "DirectoryTracker:blocked_sibling_commit",
     "DirectoryTracker:cancelled_finalizer",
     "DirectoryTracker:collected_metadata_error",
     "DirectoryTracker:fatal_metadata_error",
     "DirectoryTracker:rejected_acknowledgement",
     "DirectoryTracker:secured_after_discovery",
+    "RemoteTransfer:delete_error_propagation_healthy_sibling",
+    "RemoteTransfer:delete_mirror_with_skip_specials_and_excludes",
     "RemoteTransfer:destination_write_failure_collect_errors",
     "RemoteTransfer:directory_write_failure_collect_errors",
+    "RemoteTransfer:dry_run_delete_preview",
     "RemoteTransfer:dry_run_preview",
     "RemoteTransfer:full_tree_happy",
     "RemoteTransfer:mid_transfer_partition",
@@ -243,9 +262,9 @@ def tla_record(fields: dict[str, object]) -> str:
             encoded = tla_str(value)
         elif key in {"processed", "parent_processed"} and value is None:
             encoded = '"none"'
-        elif key == "recoverable_files" and isinstance(value, list):
+        elif key in {"recoverable_files", "keep_set", "parent_keep_set"} and isinstance(value, list):
             if not all(isinstance(path, str) for path in value) or len(value) != len(set(value)):
-                raise ValueError("recoverable_files must contain distinct file paths")
+                raise ValueError(f"{key} must contain distinct strings")
             encoded = tla_set(value)
         else:
             raise ValueError(f"unsupported TLA+ trace value for {key}: {value!r}")
@@ -422,6 +441,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
     dry_run: bool = bool(cfg.get("dry_run", False))
     fail_early: bool = bool(cfg.get("fail_early", False))
     allow_manifests: bool = bool(cfg.get("allow_manifests", False))
+    delete_enabled: bool = bool(cfg.get("delete", False))
     events = trace_data["events"]
     if not isinstance(events, list) or not events:
         raise ValueError("RemoteTransfer trace must contain a non-empty events list")
@@ -465,6 +485,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
         f"  DryRun = {tla_bool(dry_run)}\n"
         f"  FailEarly = {tla_bool(fail_early)}\n"
         f"  AllowManifests = {tla_bool(allow_manifests)}\n"
+        f"  DeleteEnabled = {tla_bool(delete_enabled)}\n"
         "  RejectableDirs <- RunDirs\n"
         "  StrictReserveEntry = FALSE\n"
         "  RejectedInTrace <- RunRejected\n"
@@ -497,6 +518,60 @@ def generate_tracker_trace_module(work: Path, data: dict) -> tuple[str, str]:
         "CONSTANTS\n  Dirs <- RunDirs\n  Root <- RunRoot\n  Parent <- RunParent\n"
         f"  FailEarly = {tla_bool(data['fail_early'])}\n  Trace <- RunTrace\n"
         "INVARIANT TrackerSnapshotMatches\n",
+        encoding="utf-8",
+    )
+    return module, f"{module}.cfg"
+
+
+def generate_delete_trace_module(work: Path, data: dict) -> tuple[str, str]:
+    events = data["events"]
+    if not isinstance(events, list) or not events:
+        raise ValueError("RemoteDelete trace must contain a non-empty events list")
+    dirs = data["dirs"]
+    if not isinstance(dirs, list) or not dirs:
+        raise ValueError("RemoteDelete trace must contain a non-empty dirs list")
+    dir_set = set(dirs)
+    raw_extras = data.get("extra_names", {})
+    if not isinstance(raw_extras, dict):
+        raise ValueError("RemoteDelete extra_names must be a JSON object")
+    unknown_extra_dirs = set(raw_extras) - dir_set
+    if unknown_extra_dirs:
+        raise ValueError(f"RemoteDelete extra_names references unknown dirs: {sorted(unknown_extra_dirs)}")
+    reused_dirs = data["reused_dirs"]
+    if not isinstance(reused_dirs, list) or not set(reused_dirs).issubset(dir_set):
+        raise ValueError("RemoteDelete reused_dirs must be a subset of dirs")
+    keep_if_empty_dirs = data.get("keep_if_empty_dirs", dirs)
+    if not isinstance(keep_if_empty_dirs, list) or not set(keep_if_empty_dirs).issubset(dir_set):
+        raise ValueError("RemoteDelete keep_if_empty_dirs must be a subset of dirs")
+    extra_names = {d: raw_extras.get(d, []) for d in dirs}
+    encoded = ",\n  ".join(tla_record(event) for event in events)
+    module = "RunRemoteDeleteTrace"
+    (work / f"{module}.tla").write_text(
+        f"---- MODULE {module} ----\n"
+        "EXTENDS RemoteDeleteTrace\n"
+        f"RunDirs == {tla_set(dirs)}\n"
+        f"RunRoot == {tla_str(data['root'])}\n"
+        f"RunParent == {tla_map(data['parent'])}\n"
+        f"RunReusedDirs == {tla_set(reused_dirs)}\n"
+        f"RunKeepIfEmptyDirs == {tla_set(keep_if_empty_dirs)}\n"
+        f"RunFiles == {tla_set(data.get('files', []))}\n"
+        f"RunFileParent == {tla_map(data.get('file_parent', {}))}\n"
+        f"RunExtraNames == {tla_map(extra_names, tla_set)}\n"
+        f"RunTrace == <<\n  {encoded}\n>>\n"
+        "====\n",
+        encoding="utf-8",
+    )
+    (work / f"{module}.cfg").write_text(
+        "INIT TraceInit\nNEXT TraceNext\nCHECK_DEADLOCK TRUE\n"
+        "CONSTANTS\n"
+        "  Dirs <- RunDirs\n  Root <- RunRoot\n  Parent <- RunParent\n"
+        "  ReusedDirs <- RunReusedDirs\n"
+        "  KeepIfEmptyDirs <- RunKeepIfEmptyDirs\n"
+        "  Files <- RunFiles\n  FileParent <- RunFileParent\n"
+        "  ExtraNames <- RunExtraNames\n"
+        f"  FailEarly = {tla_bool(data['fail_early'])}\n"
+        "  Trace <- RunTrace\n"
+        + "".join(f"INVARIANT {inv}\n" for inv in DELETE_INVARIANTS),
         encoding="utf-8",
     )
     return module, f"{module}.cfg"
@@ -699,6 +774,100 @@ def require_source_drain_witness(data: dict, expected: tuple[int, int, int]) -> 
         raise ValueError("expected a successful destination in the source drain workload")
 
 
+def require_delete_workload_witness(data: dict, required: str) -> None:
+    """Keep each named RemoteDelete workload from passing if its target transition disappears."""
+    events = data["events"]
+    ops = {ev.get("op") for ev in events}
+    if required == "RemoteDelete:happy_with_extra_keep":
+        if not any(ev.get("op") == "ExtraKeep" for ev in events):
+            raise ValueError("happy_with_extra_keep must record an ExtraKeep event")
+        if not any(ev.get("op") == "Prune" and ev.get("ok") is True for ev in events):
+            raise ValueError("happy_with_extra_keep must record a successful Prune")
+        if not any(ev.get("op") == "Secure" and ev.get("was_created") is True for ev in events):
+            raise ValueError("happy_with_extra_keep must include a fresh directory")
+    elif required == "RemoteDelete:late_file_skipped_sibling_independent":
+        if not any(ev.get("op") == "Leaf" and ev.get("ok") is False for ev in events):
+            raise ValueError("late_file_skipped_sibling_independent must record a failed Leaf")
+        if not any(ev.get("op") == "Prune" and ev.get("ok") is True for ev in events):
+            raise ValueError("late_file_skipped_sibling_independent must prune the healthy sibling")
+        if not any(ev.get("op") == "SkipPrune" and ev.get("dir") == data["root"] for ev in events):
+            raise ValueError("late_file_skipped_sibling_independent must SkipPrune root")
+    elif required == "RemoteDelete:unauthorized_and_rejected_block_root":
+        if not any(ev.get("op") == "End" and ev.get("delete_authorized") is False for ev in events):
+            raise ValueError("unauthorized_and_rejected_block_root must record delete_authorized=false")
+        if "Reject" not in ops:
+            raise ValueError("unauthorized_and_rejected_block_root must record a Reject")
+        if not any(ev.get("op") == "SkipPrune" and ev.get("dir") == data["root"] for ev in events):
+            raise ValueError("unauthorized_and_rejected_block_root must SkipPrune root")
+    elif required == "RemoteDelete:child_metadata_error_blocks_root":
+        if not any(ev.get("op") == "Metadata" and ev.get("ok") is False for ev in events):
+            raise ValueError("child_metadata_error_blocks_root must record a failed Metadata")
+        if not any(ev.get("op") == "SkipPrune" and ev.get("dir") == data["root"] for ev in events):
+            raise ValueError("child_metadata_error_blocks_root must SkipPrune root")
+    elif required == "RemoteDelete:collect_errors_prune_failure_blocks_root":
+        if data.get("fail_early") is not False:
+            raise ValueError("collect_errors_prune_failure_blocks_root must run with fail_early=false")
+        if not any(ev.get("op") == "Prune" and ev.get("ok") is False for ev in events):
+            raise ValueError("collect_errors_prune_failure_blocks_root must record a failed Prune")
+        if not any(ev.get("op") == "SkipPrune" and ev.get("dir") == data["root"] for ev in events):
+            raise ValueError("collect_errors_prune_failure_blocks_root must SkipPrune root")
+    elif required == "RemoteDelete:fail_early_prune_failure":
+        if data.get("fail_early") is not True:
+            raise ValueError("fail_early_prune_failure must run with fail_early=true")
+        if not any(
+            ev.get("op") == "Prune" and ev.get("ok") is False and ev.get("closing") is True
+            for ev in events
+        ):
+            raise ValueError("fail_early_prune_failure must record Prune(ok=false, closing=true)")
+    elif required == "RemoteDelete:fail_early_metadata_failure":
+        if data.get("fail_early") is not True:
+            raise ValueError("fail_early_metadata_failure must run with fail_early=true")
+        if not any(
+            ev.get("op") == "Metadata" and ev.get("ok") is False and ev.get("closing") is True
+            for ev in events
+        ):
+            raise ValueError(
+                "fail_early_metadata_failure must record Metadata(ok=false, closing=true)"
+            )
+    elif required == "RemoteDelete:empty_fresh_and_child_dir_skipped":
+        if "EmptyRemove" not in ops:
+            raise ValueError("empty_fresh_and_child_dir_skipped must record an EmptyRemove")
+        if "ChildDirSkipped" not in ops:
+            raise ValueError("empty_fresh_and_child_dir_skipped must record a ChildDirSkipped")
+        if not any(ev.get("op") == "SkipPrune" and ev.get("dir") == data["root"] for ev in events):
+            raise ValueError("empty_fresh_and_child_dir_skipped must SkipPrune root")
+    elif required == "RemoteDelete:cancelled_finalizer":
+        if not any(ev.get("op") == "Cancel" and ev.get("closing") is True for ev in events):
+            raise ValueError("cancelled_finalizer must record Cancel(closing=true)")
+
+
+def require_transfer_delete_witness(data: dict, required: str) -> None:
+    """Ensure the remote --delete transfer workloads exercise their wire frames."""
+    events = data["events"]
+    if required == "RemoteTransfer:delete_mirror_with_skip_specials_and_excludes":
+        if not any(ev.get("op") == "DestRecvExtraKeep" for ev in events):
+            raise ValueError(
+                "delete_mirror_with_skip_specials_and_excludes must emit DestRecvExtraKeep"
+            )
+    elif required == "RemoteTransfer:delete_error_propagation_healthy_sibling":
+        if not any(
+            ev.get("op") == "DestRecvEnd" and ev.get("delete_authorized") is False
+            for ev in events
+        ):
+            raise ValueError(
+                "delete_error_propagation_healthy_sibling must emit DestRecvEnd(delete_authorized=false)"
+            )
+    elif required == "RemoteTransfer:dry_run_delete_preview":
+        ops = {ev.get("op") for ev in events}
+        for needed in (
+            "DestRecvDryRunDeleteBegin",
+            "DestRecvDryRunDeleteKeepNames",
+            "DestRecvDryRunDeleteEnd",
+        ):
+            if needed not in ops:
+                raise ValueError(f"dry_run_delete_preview must emit {needed}")
+
+
 def validate_one_trace(
     tlc_cmd: list[str], trace_path: Path, *, required_scenarios: set[str] | None = None
 ) -> tuple[str, bool, float, str]:
@@ -714,6 +883,14 @@ def validate_one_trace(
         required = label if required_scenarios and label in required_scenarios else None
         if required in SOURCE_DRAIN_WORKLOADS:
             require_source_drain_witness(data, SOURCE_DRAIN_WORKLOADS[required])
+        if required in DELETE_WORKLOADS:
+            require_delete_workload_witness(data, required)
+        if required in {
+            "RemoteTransfer:delete_mirror_with_skip_specials_and_excludes",
+            "RemoteTransfer:delete_error_propagation_healthy_sibling",
+            "RemoteTransfer:dry_run_delete_preview",
+        }:
+            require_transfer_delete_witness(data, required)
         if spec == "RemoteSession":
             subdir = "remote-session"
             generator = generate_session_trace_module
@@ -722,6 +899,9 @@ def validate_one_trace(
         elif spec == "DirectoryTracker":
             subdir = "remote-transfer"
             generator = generate_tracker_trace_module
+        elif spec == "RemoteDelete":
+            subdir = "remote-transfer"
+            generator = generate_delete_trace_module
         elif spec == "FileAccounting":
             subdir = "remote-transfer"
             generator = generate_accounting_trace_module

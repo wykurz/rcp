@@ -61,7 +61,10 @@ pub struct ProtocolVersion {
 /// Revision 17 adds the `--dial9-trace`, `--dial9-trace-scope`, `--dial9-max-size`,
 /// `--dial9-segment-size`, and `--dial9-cpu-frequency` rcpd spawn arguments.
 /// Revision 18 adds the `--remote-bandwidth-limit` rcpd spawn argument.
-pub const WIRE_REVISION: u32 = 18;
+/// Revision 19 adds remote `--delete` / `--delete-excluded` spawn arguments, `delete_authorized`
+/// on `SourceMessage::DirectoryEnd`, `DirectoryExtraKeepNames`, `DryRunDelete*` preview frames,
+/// and `filter` + `Option<DryRunMode>` on `MasterHello::Destination`.
+pub const WIRE_REVISION: u32 = 19;
 
 impl ProtocolVersion {
     /// Get the current protocol version

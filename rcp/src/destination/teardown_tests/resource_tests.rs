@@ -156,6 +156,7 @@ async fn empty_directory_frames(root: &std::path::Path) -> Vec<u8> {
             src: root.to_owned(),
             dst: root.to_owned(),
             entry_count: 0,
+            delete_authorized: false,
         })
         .await,
     );
@@ -240,6 +241,7 @@ async fn queued_directory_release_progresses_during_buffered_control_messages() 
                 src: child.clone(),
                 dst: child.clone(),
                 entry_count: 0,
+                delete_authorized: false,
             })
             .await,
         )
@@ -271,6 +273,7 @@ async fn queued_directory_release_progresses_during_buffered_control_messages() 
             src: root.clone(),
             dst: root.clone(),
             entry_count: 17,
+            delete_authorized: false,
         })
         .await,
     );
@@ -330,6 +333,7 @@ async fn queued_malformed_frame_prevents_done_after_the_last_directory_release()
                 src: root.clone(),
                 dst: root.clone(),
                 entry_count: 0,
+                delete_authorized: false,
             })
             .await,
         )

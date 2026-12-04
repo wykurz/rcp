@@ -511,6 +511,7 @@ struct TransferTraceState {
     dry_run: bool,
     fail_early: bool,
     allow_manifests: bool,
+    delete_enabled: bool,
     normal_limit: usize,
     reserve_limit: usize,
     observed_source_jobs: BTreeSet<String>,
@@ -549,6 +550,7 @@ impl TransferTraceRecorder {
                 dry_run,
                 fail_early,
                 allow_manifests,
+                delete_enabled: false,
                 normal_limit: 2,
                 reserve_limit: 1,
                 observed_source_jobs: BTreeSet::new(),
@@ -570,6 +572,12 @@ impl TransferTraceRecorder {
                 events: Vec::new(),
             })),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_delete(self, delete_enabled: bool) -> Self {
+        self.inner.lock().unwrap().delete_enabled = delete_enabled;
+        self
     }
 
     fn rel_id(dst_root: &Path, dst: &Path) -> String {
@@ -735,14 +743,21 @@ impl TransferTraceRecorder {
                 }));
             }
             SourceMessage::DirectoryEnd {
-                dst, entry_count, ..
+                dst,
+                entry_count,
+                delete_authorized,
+                ..
             } => {
                 let id = Self::rel_id(&dst_root, dst);
-                s.events.push(json!({
+                let mut event = json!({
                     "op": "DestRecvEnd",
                     "dir": id,
                     "count": *entry_count,
-                }));
+                });
+                if s.delete_enabled || *delete_authorized {
+                    event["delete_authorized"] = json!(*delete_authorized);
+                }
+                s.events.push(event);
             }
             SourceMessage::Symlink { dst, is_root, .. } => {
                 let id = Self::rel_id(&dst_root, dst);
@@ -778,6 +793,41 @@ impl TransferTraceRecorder {
             }
             SourceMessage::DryRunReady => {
                 s.events.push(json!({ "op": "DestRecvDryRunReady" }));
+            }
+            SourceMessage::DirectoryExtraKeepNames { dst, names } => {
+                let id = Self::rel_id(&dst_root, dst);
+                s.events.push(json!({
+                    "op": "DestRecvExtraKeep",
+                    "dir": id,
+                    "count": names.len(),
+                }));
+            }
+            SourceMessage::DryRunDeleteDirBegin { dst, is_root } => {
+                let id = Self::rel_id(&dst_root, dst);
+                s.events.push(json!({
+                    "op": "DestRecvDryRunDeleteBegin",
+                    "dir": id,
+                    "is_root": *is_root,
+                }));
+            }
+            SourceMessage::DryRunDeleteKeepNames { dst, names } => {
+                let id = Self::rel_id(&dst_root, dst);
+                s.events.push(json!({
+                    "op": "DestRecvDryRunDeleteKeepNames",
+                    "dir": id,
+                    "count": names.len(),
+                }));
+            }
+            SourceMessage::DryRunDeleteDirEnd {
+                dst,
+                delete_authorized,
+            } => {
+                let id = Self::rel_id(&dst_root, dst);
+                s.events.push(json!({
+                    "op": "DestRecvDryRunDeleteEnd",
+                    "dir": id,
+                    "delete_authorized": *delete_authorized,
+                }));
             }
         }
     }
@@ -1062,6 +1112,7 @@ impl TransferTraceRecorder {
                 "dry_run": s.dry_run,
                 "fail_early": s.fail_early,
                 "allow_manifests": s.allow_manifests,
+                "delete": s.delete_enabled,
             },
             "events": s.events,
         });

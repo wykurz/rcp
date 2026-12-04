@@ -146,6 +146,20 @@ specific protocol dimension:
 - `FailEarlyMC.cfg` — `--fail-early` abort semantics across recoverable errors, silent skips
   (`--ignore-existing`), and transport faults.
 
+### Focused Model-Checking Configurations for `RemoteDelete`
+
+`RemoteDeleteMC.tla` exhaustively checks the destination `--delete` safety and liveness model
+(`RemoteDelete.tla`) across three focused topologies:
+
+- `RemoteDeleteMC.cfg` — mixed reused and newly-created directories (`keep_if_empty` true and
+  false), `DirectoryExtraKeepNames`, late child `DirectoryBegin` after parent `DirectoryEnd`,
+  pre-`Begin` `ChildDirSkipped`, late leaf outcomes, rejections (including wire-racing
+  `delete_authorized = TRUE`), and collect-errors teardown.
+- `RemoteDeleteFailEarlyMC.cfg` — `--fail-early` abort semantics across leaf, preparation, prune,
+  and metadata failures while already-claimed sibling finalizers finish concurrently.
+- `RemoteDeleteChainMC.cfg` — three-level chain (`root -> mid -> leaf`) with a fresh intermediate
+  directory propagating grandchild errors up to a reused root.
+
 ### Replaying Rust Workloads
 
 Formal specifications go stale quickly if they are checked only in isolation from the code. To keep

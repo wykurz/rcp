@@ -805,7 +805,6 @@ fn run_simulated_pair(
                 &[hello.data_addr],
                 &hello.server_name,
                 &settings,
-                settings.dry_run.is_some(),
                 10_000,
                 &preserve,
                 &tcp_config,
@@ -2148,7 +2147,6 @@ fn simulated_source_host_crash_fails_destination_cleanly() -> turmoil::Result {
                 &[hello.data_addr],
                 &hello.server_name,
                 &settings,
-                false,
                 10_000,
                 &preserve,
                 &tcp_config,
@@ -2386,7 +2384,8 @@ fn run_traced_transfer_case(
         dry_run,
         settings.fail_early,
         allow_manifests,
-    );
+    )
+    .with_delete(settings.delete.is_some());
     let dst_transport: Arc<dyn Transport> = Arc::new(TransferTapTransport {
         inner: TurmoilTransport::direct("destination", health),
         recorder: recorder.clone(),
@@ -3035,6 +3034,878 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             "sparse-then-raw stream must not report ShortData"
         );
         assert!(rec.saw_op("DestSendDone"));
+    }
+    // 10. --delete mirror with --skip-specials, manifest-unchanged files, and exclude protection
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("stale_dir")).unwrap();
+        std::fs::write(src.join("keep.txt"), b"updated-content").unwrap();
+        std::fs::write(src.join("sub/same.txt"), b"unchanged").unwrap();
+        std::fs::write(dst.join("sub/same.txt"), b"unchanged").unwrap();
+        // align mtime so destination manifest skips transferring sub/same.txt via FileUnchanged
+        let same_mtime = std::fs::metadata(src.join("sub/same.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let dst_same = std::fs::File::options()
+            .write(true)
+            .open(dst.join("sub/same.txt"))
+            .unwrap();
+        dst_same.set_modified(same_mtime).unwrap();
+        drop(dst_same);
+        // source special file skipped via --skip-specials must protect same-named dst entry
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("sub/sock_keep")).unwrap();
+        std::fs::write(dst.join("sub/sock_keep"), b"protected-by-skip-specials").unwrap();
+        // excluded files are protected by default without --delete-excluded
+        std::fs::write(dst.join("keep.log"), b"excluded-protected").unwrap();
+        std::fs::write(dst.join("sub/nested.log"), b"excluded-protected").unwrap();
+        // extraneous entries that must be deleted (plus an extraneous dir containing an excluded
+        // file so common::rm skips the excluded file and increments rm_summary.files_skipped)
+        std::fs::create_dir_all(dst.join("extra_with_log")).unwrap();
+        std::fs::write(
+            dst.join("extra_with_log/keep.log"),
+            b"protected-in-extra-dir",
+        )
+        .unwrap();
+        std::fs::write(dst.join("extra_with_log/remove.txt"), b"delete-me").unwrap();
+        std::fs::write(dst.join("root-stale.txt"), b"delete-me").unwrap();
+        std::fs::write(dst.join("sub/sub-stale.txt"), b"delete-me").unwrap();
+        std::fs::write(dst.join("stale_dir/orphan.txt"), b"delete-me").unwrap();
+        let mut filter = common::filter::FilterSettings::new();
+        filter.add_exclude("*.log").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.skip_specials = true;
+        settings.filter = Some(filter);
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "delete_mirror_with_skip_specials_and_excludes",
+            src,
+            dst.clone(),
+            settings,
+            2,
+            None,
+            2010,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        let (_, dst_summary) = outcome
+            .destination_result
+            .expect("destination should succeed");
+        assert!(!dst.join("root-stale.txt").exists());
+        assert!(!dst.join("sub/sub-stale.txt").exists());
+        assert!(!dst.join("stale_dir").exists());
+        assert!(dst.join("keep.txt").exists());
+        assert!(dst.join("sub/same.txt").exists());
+        assert!(
+            dst.join("sub/sock_keep").exists(),
+            "--skip-specials must protect same-named destination entry via DirectoryExtraKeepNames"
+        );
+        assert!(dst.join("keep.log").exists());
+        assert!(dst.join("sub/nested.log").exists());
+        assert!(dst.join("extra_with_log/keep.log").exists());
+        assert!(!dst.join("extra_with_log/remove.txt").exists());
+        assert_eq!(dst_summary.rm_summary.files_removed, 4);
+        assert_eq!(dst_summary.rm_summary.directories_removed, 1);
+        assert_eq!(
+            dst_summary.rm_summary.files_skipped, 1,
+            "real-mode --delete must report exclude-protected skipped files inside pruned subtrees"
+        );
+        assert!(
+            rec.saw_leaf_outcome("unchanged"),
+            "sub/same.txt must exercise FileUnchanged manifest skipping with --delete"
+        );
+        assert!(rec.saw_op("DestRecvExtraKeep"));
+        assert!(rec.saw_op("DestSendDone"));
+    }
+    // 11. --delete collect-errors: failing dir + ancestor skip pruning while healthy sibling prunes
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("bad")).unwrap();
+        std::fs::create_dir_all(src.join("good")).unwrap();
+        std::fs::create_dir_all(dst.join("bad")).unwrap();
+        std::fs::create_dir_all(dst.join("good")).unwrap();
+        std::fs::write(src.join("good/ok.txt"), b"ok").unwrap();
+        // unsupported special file without --skip-specials causes delete_authorized = false on bad
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("bad/unsupported")).unwrap();
+        std::fs::write(dst.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(dst.join("bad/bad-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(dst.join("good/good-stale.txt"), b"should-delete").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "delete_error_propagation_healthy_sibling",
+            src,
+            dst.clone(),
+            settings,
+            2,
+            None,
+            2011,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(
+            outcome.source_result.is_err(),
+            "unsupported special file without --skip-specials must fail source"
+        );
+        let (_, dst_summary) = outcome
+            .destination_result
+            .expect("destination should complete cleanly in collect-errors mode");
+        assert!(!dst.join("good/good-stale.txt").exists());
+        assert!(dst.join("good/ok.txt").exists());
+        assert!(
+            dst.join("bad/bad-stale.txt").exists(),
+            "failing directory must skip pruning"
+        );
+        assert!(
+            dst.join("root-stale.txt").exists(),
+            "ancestor of failing directory must skip pruning"
+        );
+        assert_eq!(dst_summary.rm_summary.files_removed, 1);
+        assert!(rec.saw_op("DestSendDone"));
+    }
+    // 12. --dry-run --delete preview: reports removals without mutating destination or following links
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(src.join("replaced_dir")).unwrap();
+        std::fs::create_dir_all(src.join("link_dir")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("stale_dir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"do-not-touch").unwrap();
+        std::fs::write(src.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(src.join("sub/inside.txt"), b"keep").unwrap();
+        std::fs::write(src.join("replaced_dir/child.txt"), b"keep").unwrap();
+        std::fs::write(src.join("link_dir/child.txt"), b"keep").unwrap();
+        // destination has a regular file where source has a dir, and a symlink pointing outside
+        std::fs::write(dst.join("replaced_dir"), b"file-in-dst").unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("link_dir")).unwrap();
+        // excluded and extraneous entries
+        std::fs::write(dst.join("protected.log"), b"keep").unwrap();
+        std::fs::write(dst.join("root-stale.txt"), b"stale").unwrap();
+        std::fs::write(dst.join("sub/sub-stale.txt"), b"stale").unwrap();
+        std::fs::write(dst.join("stale_dir/orphan.txt"), b"stale").unwrap();
+        let mut filter = common::filter::FilterSettings::new();
+        filter.add_exclude("*.log").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.dry_run = Some(common::config::DryRunMode::Brief);
+        settings.filter = Some(filter);
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let (outcome, rec) = run_traced_transfer_case(
+            "dry_run_delete_preview",
+            src,
+            dst.clone(),
+            settings,
+            2,
+            None,
+            2012,
+            Arc::clone(&health),
+            TurmoilTransport::direct("source", health),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        let (_, dst_summary) = outcome
+            .destination_result
+            .expect("dry-run delete destination should succeed");
+        // disk must remain completely untouched
+        assert!(dst.join("root-stale.txt").exists());
+        assert!(dst.join("sub/sub-stale.txt").exists());
+        assert!(dst.join("stale_dir/orphan.txt").exists());
+        assert!(dst.join("protected.log").exists());
+        assert!(outside.join("secret.txt").exists());
+        // dry-run rm_summary reports exact would-be removals (root-stale, sub-stale, orphan + stale_dir)
+        assert_eq!(dst_summary.rm_summary.files_removed, 3);
+        assert_eq!(dst_summary.rm_summary.directories_removed, 1);
+        assert!(rec.saw_op("DestRecvDryRunReady"));
+        assert!(rec.saw_op("DestSendDone"));
+    }
+    Ok(())
+}
+
+struct RestoreMode {
+    path: PathBuf,
+    mode: u32,
+}
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[test]
+fn simulated_remote_delete_unreadable_child_dir_file_skipped_never_wipes_destination()
+-> turmoil::Result {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(src.join("locked")).unwrap();
+    std::fs::create_dir_all(src.join("healthy")).unwrap();
+    std::fs::create_dir_all(dst.join("locked")).unwrap();
+    std::fs::create_dir_all(dst.join("healthy")).unwrap();
+    std::fs::write(src.join("locked/inaccessible.txt"), b"src").unwrap();
+    std::fs::write(src.join("healthy/keep.txt"), b"src").unwrap();
+    std::fs::write(dst.join("locked/precious.txt"), b"must-survive").unwrap();
+    std::fs::write(dst.join("root-stale.txt"), b"must-survive").unwrap();
+    std::fs::write(dst.join("healthy/stale.txt"), b"delete-me").unwrap();
+    let _restore = RestoreMode {
+        path: src.join("locked"),
+        mode: 0o755,
+    };
+    std::fs::set_permissions(src.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(src.join("locked")).is_ok() {
+        return Ok(());
+    }
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.delete = Some(common::copy::DeleteSettings {
+        delete_excluded: false,
+    });
+    let health = TurmoilLinkHealth::healthy();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(3001)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src.clone(),
+        dst.clone(),
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    drop(_restore);
+    assert!(outcome.source_result.is_err());
+    assert!(outcome.destination_result.is_ok());
+    assert!(
+        dst.join("locked/precious.txt").exists(),
+        "unreadable child source dir (FileSkipped) must never wipe destination contents"
+    );
+    assert!(
+        dst.join("root-stale.txt").exists(),
+        "parent of skipped child dir must skip pruning"
+    );
+    assert!(
+        !dst.join("healthy/stale.txt").exists(),
+        "healthy sibling directory must still prune independently"
+    );
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_unreadable_root_dir_tombstone_never_wipes_destination() -> turmoil::Result
+{
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("hidden.txt"), b"src").unwrap();
+    std::fs::write(dst.join("precious.txt"), b"must-survive").unwrap();
+    let _restore_src = RestoreMode {
+        path: src.clone(),
+        mode: 0o755,
+    };
+    let _restore_dst = RestoreMode {
+        path: dst.clone(),
+        mode: 0o755,
+    };
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&src).is_ok() {
+        return Ok(());
+    }
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.delete = Some(common::copy::DeleteSettings {
+        delete_excluded: false,
+    });
+    let health = TurmoilLinkHealth::healthy();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(3011)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src.clone(),
+        dst.clone(),
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    // restore permissions before inspecting dst (tombstone metadata applies src's 0o000 mode)
+    drop(_restore_src);
+    drop(_restore_dst);
+    assert!(outcome.source_result.is_err());
+    let (_, dst_summary) = outcome
+        .destination_result
+        .expect("destination should complete cleanly after root tombstone");
+    assert_eq!(dst_summary.rm_summary.files_removed, 0);
+    assert!(
+        dst.join("precious.txt").exists(),
+        "unreadable root source dir tombstone (delete_authorized = false) must never wipe destination"
+    );
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_destination_write_error_blocks_ancestor_and_prunes_sibling()
+-> turmoil::Result {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(src.join("ro")).unwrap();
+    std::fs::create_dir_all(src.join("healthy")).unwrap();
+    std::fs::create_dir_all(dst.join("ro")).unwrap();
+    std::fs::create_dir_all(dst.join("healthy")).unwrap();
+    std::fs::write(src.join("ro/new.txt"), b"cannot-write").unwrap();
+    std::fs::write(src.join("healthy/keep.txt"), b"ok").unwrap();
+    std::fs::write(dst.join("ro/stale.txt"), b"must-survive").unwrap();
+    std::fs::write(dst.join("root-stale.txt"), b"must-survive").unwrap();
+    std::fs::write(dst.join("healthy/stale.txt"), b"delete-me").unwrap();
+    let _restore = RestoreMode {
+        path: dst.join("ro"),
+        mode: 0o755,
+    };
+    std::fs::set_permissions(dst.join("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(dst.join("ro/probe"))
+        .is_ok()
+    {
+        let _ = std::fs::remove_file(dst.join("ro/probe"));
+        return Ok(());
+    }
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.delete = Some(common::copy::DeleteSettings {
+        delete_excluded: false,
+    });
+    let health = TurmoilLinkHealth::healthy();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(3002)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst.clone(),
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    drop(_restore);
+    assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+    assert!(outcome.destination_result.is_err());
+    assert!(dst.join("ro/stale.txt").exists());
+    assert!(dst.join("root-stale.txt").exists());
+    assert!(!dst.join("healthy/stale.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_partition_mid_transfer_never_prunes_incomplete_directory()
+-> turmoil::Result {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    populate_sample_tree(&src, 6, 32 * 1024);
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(dst.join("must-survive-on-partition.txt"), b"keep").unwrap();
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.delete = Some(common::copy::DeleteSettings {
+        delete_excluded: false,
+    });
+    let health = TurmoilLinkHealth::healthy();
+    let health_hook = Arc::clone(&health);
+    let data_bytes = Arc::new(AtomicUsize::new(0));
+    let partitioned = Arc::new(AtomicBool::new(false));
+    let on_data_write: ByteHookFn = Arc::new(move |n| {
+        let total = data_bytes.fetch_add(n, Ordering::AcqRel) + n;
+        if total >= 24 * 1024 && !partitioned.swap(true, Ordering::AcqRel) {
+            health_hook.set_impaired(true);
+            turmoil::partition("source", "destination");
+        }
+    });
+    let src_transport: Arc<dyn Transport> = TurmoilTransport::with_hooks(
+        "source",
+        Arc::clone(&health),
+        None,
+        None,
+        None,
+        Some(on_data_write),
+    );
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(3003)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst.clone(),
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        src_transport,
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    assert!(outcome.source_result.is_err());
+    assert!(outcome.destination_result.is_err());
+    assert!(
+        dst.join("must-survive-on-partition.txt").exists(),
+        "an incomplete directory interrupted by a network partition must never be pruned"
+    );
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_excluded_removes_excluded_entries_and_subdirs() -> turmoil::Result {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(dst.join("extra_dir")).unwrap();
+    std::fs::write(src.join("keep.txt"), b"keep").unwrap();
+    std::fs::write(dst.join("ignored.log"), b"remove-me").unwrap();
+    std::fs::write(dst.join("extra_dir/nested.log"), b"remove-me").unwrap();
+    let mut filter = common::filter::FilterSettings::new();
+    filter.add_exclude("*.log").unwrap();
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.filter = Some(filter);
+    settings.delete = Some(common::copy::DeleteSettings {
+        delete_excluded: true,
+    });
+    let health = TurmoilLinkHealth::healthy();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(3004)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst.clone(),
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+    let (_, dst_summary) = outcome
+        .destination_result
+        .expect("destination should succeed");
+    assert!(!dst.join("ignored.log").exists());
+    assert!(!dst.join("extra_dir").exists());
+    assert!(dst.join("keep.txt").exists());
+    assert_eq!(dst_summary.rm_summary.files_removed, 2);
+    assert_eq!(dst_summary.rm_summary.directories_removed, 1);
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_dry_run_skips_pruning_on_source_error_and_propagates_to_root()
+-> turmoil::Result {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(src.join("bad")).unwrap();
+    std::fs::create_dir_all(src.join("good")).unwrap();
+    std::fs::create_dir_all(dst.join("bad")).unwrap();
+    std::fs::create_dir_all(dst.join("good")).unwrap();
+    std::fs::write(src.join("good/keep.txt"), b"keep").unwrap();
+    let _sock = std::os::unix::net::UnixListener::bind(src.join("bad/unsupported")).unwrap();
+    std::fs::write(dst.join("root-stale.txt"), b"skipped").unwrap();
+    std::fs::write(dst.join("bad/bad-stale.txt"), b"skipped").unwrap();
+    std::fs::write(dst.join("good/good-stale.txt"), b"would-delete").unwrap();
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.dry_run = Some(common::config::DryRunMode::Brief);
+    settings.delete = Some(common::copy::DeleteSettings {
+        delete_excluded: false,
+    });
+    let health = TurmoilLinkHealth::healthy();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(3005)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst.clone(),
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    assert!(outcome.source_result.is_err());
+    let (_, dst_summary) = outcome
+        .destination_result
+        .expect("dry-run destination should complete in collect-errors mode");
+    // only good/good-stale.txt should be previewed for deletion; bad and root must skip
+    assert_eq!(dst_summary.rm_summary.files_removed, 1);
+    assert_eq!(dst_summary.rm_summary.directories_removed, 0);
+    assert!(dst.join("good/good-stale.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_include_filter_and_empty_traversal_dir() -> turmoil::Result {
+    for (dry_run, delete_excluded, seed) in [
+        (true, false, 3020),
+        (false, false, 3021),
+        (false, true, 3022),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("empty_trav")).unwrap();
+        std::fs::create_dir_all(src.join("matched")).unwrap();
+        std::fs::create_dir_all(dst.join("matched/extra_dir")).unwrap();
+        // empty_trav only has a non-matching .txt file -> fresh traversal-only dir cleaned up
+        std::fs::write(src.join("empty_trav/skip.txt"), b"skip").unwrap();
+        std::fs::write(src.join("matched/keep.rs"), b"fn keep() {}").unwrap();
+        std::fs::write(dst.join("matched/old.rs"), b"fn old() {}").unwrap();
+        std::fs::write(dst.join("matched/notes.txt"), b"excluded-by-default").unwrap();
+        std::fs::write(
+            dst.join("matched/extra_dir/excluded.txt"),
+            b"excluded-in-dir",
+        )
+        .unwrap();
+        std::fs::write(dst.join("matched/extra_dir/old_sub.rs"), b"fn sub() {}").unwrap();
+        let mut filter = common::filter::FilterSettings::new();
+        filter.add_include("*.rs").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.dry_run = dry_run.then_some(common::config::DryRunMode::Brief);
+        settings.filter = Some(filter);
+        settings.delete = Some(common::copy::DeleteSettings { delete_excluded });
+        let health = TurmoilLinkHealth::healthy();
+        let sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(60))
+            .rng_seed(seed)
+            .build();
+        let outcome = run_simulated_pair(
+            sim,
+            src,
+            dst.clone(),
+            settings,
+            common::preserve::preserve_none(),
+            default_tcp_config(10, 3),
+            2,
+            SecurityMode::Plaintext,
+            TurmoilTransport::direct("source", Arc::clone(&health)),
+            TurmoilTransport::direct("destination", health),
+            EndpointHooks::default(),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        let (_, dst_summary) = outcome
+            .destination_result
+            .expect("destination should succeed");
+        if dry_run {
+            assert!(dst.join("matched/old.rs").exists());
+            assert!(dst.join("matched/notes.txt").exists());
+            assert!(dst.join("matched/extra_dir/excluded.txt").exists());
+            assert!(dst.join("matched/extra_dir/old_sub.rs").exists());
+            assert!(!dst.join("empty_trav").exists());
+            assert_eq!(dst_summary.rm_summary.files_removed, 2);
+            assert_eq!(dst_summary.rm_summary.files_skipped, 1);
+        } else if !delete_excluded {
+            assert!(
+                !dst.join("empty_trav").exists(),
+                "empty fresh traversal-only dir must be removed"
+            );
+            assert!(dst.join("matched/keep.rs").exists());
+            assert!(!dst.join("matched/old.rs").exists());
+            assert!(!dst.join("matched/extra_dir/old_sub.rs").exists());
+            assert!(
+                dst.join("matched/notes.txt").exists(),
+                "ExcludedByDefault file must be protected without --delete-excluded"
+            );
+            assert!(
+                dst.join("matched/extra_dir/excluded.txt").exists(),
+                "ExcludedByDefault file inside extraneous dir must be protected"
+            );
+            assert_eq!(dst_summary.rm_summary.files_removed, 2);
+            assert_eq!(dst_summary.rm_summary.files_skipped, 1);
+        } else {
+            assert!(!dst.join("empty_trav").exists());
+            assert!(dst.join("matched/keep.rs").exists());
+            assert!(!dst.join("matched/old.rs").exists());
+            assert!(!dst.join("matched/extra_dir").exists());
+            assert!(
+                !dst.join("matched/notes.txt").exists(),
+                "--delete-excluded must remove ExcludedByDefault destination files"
+            );
+            assert_eq!(dst_summary.rm_summary.files_removed, 4);
+            assert_eq!(dst_summary.rm_summary.directories_removed, 1);
+            assert_eq!(dst_summary.rm_summary.files_skipped, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_fail_early_real_and_dry_run() -> turmoil::Result {
+    for (dry_run, seed) in [(false, 3030), (true, 3031)] {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("bad")).unwrap();
+        std::fs::create_dir_all(dst.join("bad")).unwrap();
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("bad/unsupported")).unwrap();
+        std::fs::write(dst.join("root-stale.txt"), b"must-survive").unwrap();
+        std::fs::write(dst.join("bad/bad-stale.txt"), b"must-survive").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.fail_early = true;
+        settings.dry_run = dry_run.then_some(common::config::DryRunMode::Brief);
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(60))
+            .rng_seed(seed)
+            .build();
+        let outcome = run_simulated_pair(
+            sim,
+            src,
+            dst.clone(),
+            settings,
+            common::preserve::preserve_none(),
+            default_tcp_config(10, 3),
+            2,
+            SecurityMode::Plaintext,
+            TurmoilTransport::direct("source", Arc::clone(&health)),
+            TurmoilTransport::direct("destination", health),
+            EndpointHooks::default(),
+        )?;
+        assert!(
+            outcome.source_result.is_err(),
+            "fail_early (dry_run={dry_run}) must fail source"
+        );
+        assert!(
+            outcome.destination_result.is_err(),
+            "fail_early (dry_run={dry_run}) source abort must fail destination without hanging"
+        );
+        assert!(dst.join("root-stale.txt").exists());
+        assert!(dst.join("bad/bad-stale.txt").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> turmoil::Result {
+    use std::os::unix::fs::PermissionsExt as _;
+    // 1. --dry-run --delete --skip-specials protects same-named destination entry from preview
+    {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("sock_keep")).unwrap();
+        std::fs::write(dst.join("sock_keep"), b"keep-special").unwrap();
+        std::fs::write(dst.join("stale.txt"), b"would-delete").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.skip_specials = true;
+        settings.dry_run = Some(common::config::DryRunMode::Brief);
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(60))
+            .rng_seed(3040)
+            .build();
+        let outcome = run_simulated_pair(
+            sim,
+            src,
+            dst.clone(),
+            settings,
+            common::preserve::preserve_none(),
+            default_tcp_config(10, 3),
+            2,
+            SecurityMode::Plaintext,
+            TurmoilTransport::direct("source", Arc::clone(&health)),
+            TurmoilTransport::direct("destination", health),
+            EndpointHooks::default(),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        let (_, dst_summary) = outcome.destination_result.expect("dry-run should succeed");
+        assert_eq!(
+            dst_summary.rm_summary.files_removed, 1,
+            "only stale.txt should be previewed; sock_keep must be protected by --skip-specials"
+        );
+    }
+    // 2. --dry-run --delete with unreadable destination subdir (collect-errors and fail-early)
+    for (fail_early, seed) in [(false, 3041), (true, 3042)] {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("locked_dst")).unwrap();
+        std::fs::create_dir_all(src.join("healthy")).unwrap();
+        std::fs::create_dir_all(dst.join("locked_dst")).unwrap();
+        std::fs::create_dir_all(dst.join("healthy")).unwrap();
+        std::fs::write(src.join("healthy/keep.txt"), b"ok").unwrap();
+        std::fs::write(dst.join("root-stale.txt"), b"blocked-by-child-err").unwrap();
+        std::fs::write(dst.join("healthy/stale.txt"), b"would-delete").unwrap();
+        let _restore = RestoreMode {
+            path: dst.join("locked_dst"),
+            mode: 0o755,
+        };
+        std::fs::set_permissions(
+            dst.join("locked_dst"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        if std::fs::read_dir(dst.join("locked_dst")).is_ok() {
+            return Ok(());
+        }
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.fail_early = fail_early;
+        settings.dry_run = Some(common::config::DryRunMode::Brief);
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(60))
+            .rng_seed(seed)
+            .build();
+        let outcome = run_simulated_pair(
+            sim,
+            src,
+            dst.clone(),
+            settings,
+            common::preserve::preserve_none(),
+            default_tcp_config(10, 3),
+            2,
+            SecurityMode::Plaintext,
+            TurmoilTransport::direct("source", Arc::clone(&health)),
+            TurmoilTransport::direct("destination", health),
+            EndpointHooks::default(),
+        )?;
+        drop(_restore);
+        let dst_err = outcome
+            .destination_result
+            .expect_err("unreadable dst dir must fail dry-run destination");
+        if !fail_early {
+            assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+            let copy_err = dst_err
+                .downcast::<common::copy::Error>()
+                .expect("destination error should carry summary");
+            // healthy/stale.txt still previewed, while root-stale.txt was blocked by locked_dst error
+            assert_eq!(copy_err.summary.rm_summary.files_removed, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn simulated_remote_delete_root_file_real_and_dry_run() -> turmoil::Result {
+    for (dry_run, seed) in [(true, 3050), (false, 3051)] {
+        let tmp = tempfile::tempdir()?;
+        let src_file = tmp.path().join("src.txt");
+        let dst_parent = tmp.path().join("dst_parent");
+        std::fs::create_dir_all(&dst_parent).unwrap();
+        let dst_file = dst_parent.join("target.txt");
+        let sibling = dst_parent.join("sibling.txt");
+        std::fs::write(&src_file, b"new-root-file-updated").unwrap();
+        std::fs::write(&dst_file, b"old-root-file").unwrap();
+        std::fs::write(&sibling, b"sibling-untouched").unwrap();
+        let mut settings = default_copy_settings();
+        settings.overwrite = true;
+        settings.dry_run = dry_run.then_some(common::config::DryRunMode::Brief);
+        settings.delete = Some(common::copy::DeleteSettings {
+            delete_excluded: false,
+        });
+        let health = TurmoilLinkHealth::healthy();
+        let sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(60))
+            .rng_seed(seed)
+            .build();
+        let outcome = run_simulated_pair(
+            sim,
+            src_file,
+            dst_file.clone(),
+            settings,
+            common::preserve::preserve_none(),
+            default_tcp_config(10, 3),
+            2,
+            SecurityMode::Plaintext,
+            TurmoilTransport::direct("source", Arc::clone(&health)),
+            TurmoilTransport::direct("destination", health),
+            EndpointHooks::default(),
+        )?;
+        assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
+        assert!(
+            outcome.destination_result.is_ok(),
+            "{:?}",
+            outcome.destination_result
+        );
+        assert!(
+            sibling.exists(),
+            "root file --delete (dry_run={dry_run}) must never prune siblings in destination parent"
+        );
+        if dry_run {
+            assert_eq!(std::fs::read(&dst_file).unwrap(), b"old-root-file");
+        } else {
+            assert_eq!(std::fs::read(&dst_file).unwrap(), b"new-root-file-updated");
+        }
     }
     Ok(())
 }

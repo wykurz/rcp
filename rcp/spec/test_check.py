@@ -1322,6 +1322,7 @@ class TestCheckCliHelpers(unittest.TestCase):
             "DirectoryCreditMC": tla_check.directory_credit_invariants("none") + bounded,
             "DirectoryCreditDisconnectMC": tla_check.directory_credit_invariants("disconnect") + bounded,
             "FileAccountingMC": tla_check.ACCOUNTING_INVARIANTS,
+            "RemoteDeleteMC": tla_check.DELETE_INVARIANTS,
         }
         for path, module in sorted(configs.items()):
             with self.subTest(config=path.name):

@@ -3,7 +3,22 @@
 use crate::config::DryRunMode;
 use crate::filter::{FilterResult, TimeSkipReason};
 
-/// Reports a dry-run action (would copy/link/remove) to stdout.
+/// Dedicated tracing target for remote dry-run preview lines.
+///
+/// Allowed at `INFO` in every verbosity level so `rcpd` forwards preview lines to the master even
+/// without `-v`, matching local dry-run output on stdout.
+pub const DRY_RUN_TARGET: &str = "dry_run";
+
+fn emit_line(args: std::fmt::Arguments<'_>) {
+    if crate::task_scope::dry_run_uses_tracing() {
+        tracing::info!(target: DRY_RUN_TARGET, "{args}");
+    } else {
+        println!("{args}");
+    }
+}
+
+/// Reports a dry-run action (would copy/link/remove) to stdout (or `DRY_RUN_TARGET` tracing when
+/// running inside a remote daemon).
 /// When `dst` is `None`, prints only the source path (used by rm).
 pub fn report_action(
     verb: &str,
@@ -12,12 +27,12 @@ pub fn report_action(
     entry_type: &str,
 ) {
     match dst {
-        Some(dst) => println!("would {} {} {:?} -> {:?}", verb, entry_type, src, dst),
-        None => println!("would {} {} {:?}", verb, entry_type, src),
+        Some(dst) => emit_line(format_args!("would {verb} {entry_type} {src:?} -> {dst:?}")),
+        None => emit_line(format_args!("would {verb} {entry_type} {src:?}")),
     }
 }
 
-/// Reports a skipped entry during dry-run to stdout.
+/// Reports a skipped entry during dry-run to stdout (or `DRY_RUN_TARGET` tracing inside `rcpd`).
 /// Respects dry-run mode: Brief suppresses, All shows path, Explain shows reason.
 pub fn report_skip(
     path: &std::path::Path,
@@ -28,17 +43,18 @@ pub fn report_skip(
     match mode {
         DryRunMode::Brief => { /* brief mode doesn't show skipped files */ }
         DryRunMode::All => {
-            println!("skip {} {:?}", entry_type, path);
+            emit_line(format_args!("skip {entry_type} {path:?}"));
         }
         DryRunMode::Explain => match result {
             FilterResult::ExcludedByDefault => {
-                println!(
-                    "skip {} {:?} (no include pattern matched)",
-                    entry_type, path
-                );
+                emit_line(format_args!(
+                    "skip {entry_type} {path:?} (no include pattern matched)"
+                ));
             }
             FilterResult::ExcludedByPattern(pattern) => {
-                println!("skip {} {:?} (excluded by '{}')", entry_type, path, pattern);
+                emit_line(format_args!(
+                    "skip {entry_type} {path:?} (excluded by '{pattern}')"
+                ));
             }
             FilterResult::Included => { /* shouldn't happen */ }
         },
@@ -56,7 +72,8 @@ pub fn format_skip_reason(result: &FilterResult) -> Option<String> {
     }
 }
 
-/// Reports an entry skipped by a time filter during dry-run to stdout.
+/// Reports an entry skipped by a time filter during dry-run to stdout (or `DRY_RUN_TARGET` tracing
+/// inside `rcpd`).
 /// Respects dry-run mode: Brief suppresses, All shows path, Explain shows reason.
 pub fn report_time_skip(
     path: &std::path::Path,
@@ -67,7 +84,7 @@ pub fn report_time_skip(
     match mode {
         DryRunMode::Brief => { /* brief mode doesn't show skipped entries */ }
         DryRunMode::All => {
-            println!("skip {} {:?}", entry_type, path);
+            emit_line(format_args!("skip {entry_type} {path:?}"));
         }
         DryRunMode::Explain => {
             let reason_str = match reason {
@@ -75,7 +92,7 @@ pub fn report_time_skip(
                 TimeSkipReason::TooNewCreated => "btime is too recent",
                 TimeSkipReason::TooNewBoth => "mtime and btime are too recent",
             };
-            println!("skip {} {:?} ({})", entry_type, path, reason_str);
+            emit_line(format_args!("skip {entry_type} {path:?} ({reason_str})"));
         }
     }
 }

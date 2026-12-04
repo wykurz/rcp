@@ -39,13 +39,18 @@
 EXTENDS RemoteTransfer
 
 CONSTANTS
-  Trace,            \* Sequence of wire/outcome event records
-  RejectedInTrace,  \* SUBSET Dirs: dirs that emit DirectorySkipped in Trace
-  ObservedSourceJobs \* paths watched for actual admissions and returning workers
+  Trace,              \* Sequence of wire/outcome event records
+  RejectedInTrace,    \* SUBSET Dirs: dirs that emit DirectorySkipped in Trace
+  ObservedSourceJobs, \* paths watched for actual admissions and returning workers
+  DeleteEnabled       \* BOOLEAN: whether remote --delete is enabled
 
-VARIABLE pc
+VARIABLES
+  pc,
+  dryRunDeleteStack,
+  dryRunDeleteRootSeen
 
-traceVars == <<vars, pc>>
+dryRunDeleteVars == <<dryRunDeleteStack, dryRunDeleteRootSeen>>
+traceVars == <<vars, pc, dryRunDeleteStack, dryRunDeleteRootSeen>>
 
 CopyOutcomes == ComparedFileOutcomes("kept", "changed")
 
@@ -53,6 +58,8 @@ TraceInit ==
   /\ Init
   /\ ObservedSourceJobs \subseteq {e \in Files : FileKind[e] = "file"}
   /\ pc = 0
+  /\ dryRunDeleteStack = <<>>
+  /\ dryRunDeleteRootSeen = FALSE
 
 DestFailedInTrace ==
   \E i \in 1..Len(Trace) : Trace[i].op = "DestOutcome" /\ ~Trace[i].ok
@@ -156,12 +163,38 @@ ReturnTraceCredit ==
 UnobservedAdmissions(entries) ==
   {e \in entries \ ObservedSourceJobs : srcFileState[e] = "unseen" /\ srcJobs[e] = "none"}
 
+(* When --delete is active and a non-rejected directory ends with delete_authorized = FALSE
+   in collect-errors mode, the source recorded a scan/classification/special error while
+   scanning d. Record srcCollectedErr here instead of misattributing it to a sibling file job. *)
+SourceEndDirWithScanError(d, count) ==
+  /\ ~DryRun /\ ~FailEarly /\ ~srcFatal /\ ~discoverySent
+  /\ srcDirState[d] = "scanning"
+  /\ (srcDirSkippedSeen[d] \/ FilesSubmitted(d))
+  /\ Cardinality(AdmittedLeaves(d)) <= count
+  /\ (srcDirClass[d] = "Reserve" => MayEndScan(SrcReserveScans, d))
+  /\ srcDirState' = [srcDirState EXCEPT ![d] = "ended"]
+  /\ srcDirEndCount' = [srcDirEndCount EXCEPT ![d] = count]
+  /\ srcCollectedErr' = TRUE
+  /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
+                 discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
+                 ctrlSrcClosed, ctrlDstClosed, srcDirClass, srcDirCreditHeld,
+                 srcDirReadySeen, srcDirSkippedSeen, srcDirReleaseRecv,
+                 sourceLeaves, dstDirState, dstDirManifest, dstManifestOpen,
+                 dstDirReply, dstDirEndRecv, dstDirExpected, dstDirCompleted,
+                 dstDirSettledParent, dstFileOutcome, dstRootTerminal,
+                 dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
+                 dstReservedRoot, dstCollectedErr, srcFatal,
+                 dstFatal, srcOutcome, dstOutcome>>
+
 SendEndForTrace(ev) ==
   LET d == ev.dir
       submit == UnobservedAdmissions(ChildRegFiles(d))
   IN IF dstDirReply[d] = "skipped" /\ ~srcDirSkippedSeen[d] /\ ~HasFutureChildBegin(d, pc)
      THEN SourceRecvSkipped(d)
      ELSE IF ~srcDirSkippedSeen[d] /\ submit # {} THEN SourceJobAdmit(CHOOSE e \in submit : TRUE)
+     ELSE IF DeleteEnabled /\ ~FailEarly /\ "delete_authorized" \in DOMAIN ev
+             /\ ~ev.delete_authorized /\ ~srcDirSkippedSeen[d]
+     THEN SourceEndDirWithScanError(d, ev.count)
      ELSE SourceEndDirCount(d, ev.count)
 
 (* The source cannot send End or DiscoveryComplete after its fatal latch.
@@ -258,7 +291,7 @@ FinishForWire(d) ==
     \E err \in ErrorChoices(d \in ErrorEligibleDirs) : DestCommitFinalization(d, err)
   ELSE DestClaimFinalization(d)
 
-StepEvent(ev) ==
+StepTransferEvent(ev) ==
   CASE ev.op = "DestSendLimits" ->
          DestSendLimits /\ pc' = pc + 1
 
@@ -302,13 +335,21 @@ StepEvent(ev) ==
          ELSE
            DestSendSkipped(ev.dir) /\ pc' = pc + 1
 
+    [] ev.op = "DestRecvExtraKeep" ->
+         /\ DeleteEnabled /\ ~DryRun /\ ~discoveryRecv /\ ~dstFatal /\ ~doneSent
+         /\ ev.dir \in Dirs
+         /\ dstDirState[ev.dir] \in {"preparing", "secured", "announced", "rejected"}
+         /\ ~dstDirEndRecv[ev.dir]
+         /\ UNCHANGED vars /\ pc' = pc + 1
+
     [] ev.op = "DestRecvEnd" ->
-         IF srcDirState[ev.dir] = "scanning" THEN
-           SendEndForTrace(ev) /\ UNCHANGED pc
-         ELSE
-           /\ DestRecvEnd(ev.dir)
-           /\ dstDirExpected'[ev.dir] = ev.count
-           /\ pc' = pc + 1
+         /\ ("delete_authorized" \in DOMAIN ev => (ev.delete_authorized => DeleteEnabled))
+         /\ IF srcDirState[ev.dir] = "scanning" THEN
+              SendEndForTrace(ev) /\ UNCHANGED pc
+            ELSE
+              /\ DestRecvEnd(ev.dir)
+              /\ dstDirExpected'[ev.dir] = ev.count
+              /\ pc' = pc + 1
 
     [] ev.op = "SourceJobAdmit" ->
          LET p == FileParent[ev.file] IN
@@ -399,16 +440,17 @@ StepEvent(ev) ==
            DestSendRelease(ev.dir) /\ pc' = pc + 1
 
     [] ev.op = "DestRecvDiscoveryComplete" ->
-         IF ~DryRun /\ ~limitsRecv THEN
-           SourceRecvLimits /\ UNCHANGED pc
-         ELSE IF ~DryRun /\ RootDir = "NONE" /\ UnobservedAdmissions({e \in Files : FileKind[e] = "file"}) # {} THEN
-           SourceJobAdmit(CHOOSE e \in UnobservedAdmissions({f \in Files : FileKind[f] = "file"}) : TRUE) /\ UNCHANGED pc
-         ELSE IF ~discoverySent THEN
-           SourceSendDiscoveryComplete /\ UNCHANGED pc
-         ELSE
-           /\ DestRecvDiscoveryComplete
-           /\ hasRootItem = ev.has_root
-           /\ pc' = pc + 1
+         /\ Len(dryRunDeleteStack) = 0
+         /\ IF ~DryRun /\ ~limitsRecv THEN
+              SourceRecvLimits /\ UNCHANGED pc
+            ELSE IF ~DryRun /\ RootDir = "NONE" /\ UnobservedAdmissions({e \in Files : FileKind[e] = "file"}) # {} THEN
+              SourceJobAdmit(CHOOSE e \in UnobservedAdmissions({f \in Files : FileKind[f] = "file"}) : TRUE) /\ UNCHANGED pc
+            ELSE IF ~discoverySent THEN
+              SourceSendDiscoveryComplete /\ UNCHANGED pc
+            ELSE
+              /\ DestRecvDiscoveryComplete
+              /\ hasRootItem = ev.has_root
+              /\ pc' = pc + 1
 
     [] ev.op = "DestSendDone" ->
          IF UnsettledPayloads # {} THEN
@@ -464,6 +506,49 @@ StepEvent(ev) ==
 
     [] OTHER -> FALSE
 
+StepEvent(ev) ==
+  CASE ev.op = "DestRecvDryRunDeleteBegin" ->
+         /\ DryRun /\ DeleteEnabled /\ ~discoveryRecv /\ ~dstFatal /\ ~doneSent
+         /\ dryRunReadyRecv
+         /\ IF ev.is_root THEN
+              /\ ~dryRunDeleteRootSeen /\ Len(dryRunDeleteStack) = 0
+              /\ dryRunDeleteRootSeen' = TRUE
+              /\ dryRunDeleteStack' = <<ev.dir>>
+            ELSE
+              /\ Len(dryRunDeleteStack) > 0
+              /\ dryRunDeleteStack' = Append(dryRunDeleteStack, ev.dir)
+              /\ UNCHANGED dryRunDeleteRootSeen
+         /\ UNCHANGED vars /\ pc' = pc + 1
+    [] ev.op = "DestRecvDryRunDeleteKeepNames" ->
+         /\ DryRun /\ DeleteEnabled /\ ~discoveryRecv /\ ~dstFatal /\ ~doneSent
+         /\ Len(dryRunDeleteStack) > 0
+         /\ dryRunDeleteStack[Len(dryRunDeleteStack)] = ev.dir
+         /\ UNCHANGED <<vars, dryRunDeleteVars>> /\ pc' = pc + 1
+    [] ev.op = "DestRecvDryRunDeleteEnd" ->
+         /\ DryRun /\ DeleteEnabled /\ ~discoveryRecv /\ ~dstFatal /\ ~doneSent
+         /\ Len(dryRunDeleteStack) > 0
+         /\ dryRunDeleteStack[Len(dryRunDeleteStack)] = ev.dir
+         /\ dryRunDeleteStack' = SubSeq(dryRunDeleteStack, 1, Len(dryRunDeleteStack) - 1)
+         /\ UNCHANGED dryRunDeleteRootSeen
+         /\ IF ~ev.delete_authorized /\ ~FailEarly THEN
+              /\ srcCollectedErr' = TRUE
+              /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
+                             discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
+                             ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
+                             srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
+                             srcDirSkippedSeen, srcDirReleaseRecv, sourceLeaves,
+                             dstDirState, dstDirManifest, dstManifestOpen, dstDirReply,
+                             dstDirEndRecv, dstDirExpected, dstDirCompleted,
+                             dstDirSettledParent, dstFileOutcome, dstRootTerminal,
+                             dstLifeActive, dstLifeClass, dstLifeEnded, dstLifeReleased,
+                             dstReservedRoot, dstCollectedErr, srcFatal, dstFatal,
+                             srcOutcome, dstOutcome>>
+            ELSE UNCHANGED vars
+         /\ pc' = pc + 1
+    [] OTHER ->
+         /\ StepTransferEvent(ev)
+         /\ UNCHANGED dryRunDeleteVars
+
 (* Destination control handles a symlink inline. Wire observation can still
    see an independently driven Ready or a fatal EOF before its local result.
    A later source control frame, containing-directory Release, or Done proves
@@ -472,7 +557,7 @@ NeedsSymlinkBefore(e, ev) ==
   CASE ev.op = "DestProcessLeaf" ->
          ev.file # e /\ (FileKind[ev.file] = "symlink" \/ ev.outcome \in {"skipped", "unchanged"})
     [] ev.op = "DestSendRelease" -> FileParent[e] # "NONE" /\ IsAncestor(ev.dir, FileParent[e])
-    [] OTHER -> ev.op \in {"DestRecvBegin", "DestRecvEnd", "DestRecvSymlink", "DestRecvDiscoveryComplete", "DestSendDone"}
+    [] OTHER -> ev.op \in {"DestRecvBegin", "DestRecvExtraKeep", "DestRecvEnd", "DestRecvSymlink", "DestRecvDiscoveryComplete", "DestSendDone"}
 
 ReplayStep(ev) ==
   LET pending == {e \in SymlinksThrough(pc) : dstFileOutcome[e] = "none" /\ NeedsSymlinkBefore(e, ev)}
@@ -482,7 +567,7 @@ ReplayStep(ev) ==
           IN /\ e \notin ClassifiedLeaves
              /\ IF p # "NONE" /\ dstDirState[p] = "preparing" THEN ResolveSymlinkParent(p)
                 ELSE SettleWireLeaf(e, "symlink_ok")
-             /\ UNCHANGED pc
+             /\ UNCHANGED <<pc, dryRunDeleteVars>>
 
 TraceNext ==
   \/ (pc < Len(Trace) /\ ReplayStep(Trace[pc + 1]))

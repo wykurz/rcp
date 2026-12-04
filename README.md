@@ -891,8 +891,9 @@ on such destinations until this matching limitation is fixed; it affects both `r
 ```
 
 Excluded files are protected from deletion by default; pass `--delete-excluded` to remove them too.
-`--dry-run` previews deletions without performing them. `--delete` is supported for local operations
-(remote support is planned).
+`--dry-run` previews deletions without performing them (printing preview lines to stdout at default
+verbosity for both local and remote runs). `--delete` is supported for both local and remote
+operations; keep remote source and destination disjoint, as remote copies have no overlap check.
 
 Exclude-protection applies to pruning *extraneous* entries — those with no source counterpart. When
 `--overwrite` (implied by `--delete`) replaces a destination entry whose source counterpart changed

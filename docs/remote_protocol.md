@@ -49,10 +49,12 @@ forms are rejected) before spawning. Note the asymmetry: the source's `MasterHel
 both `src` and `dst`, so the source `rcpd` opens+validates its source parent up front, but
 `MasterHello::Destination` carries **no path** — the destination `rcpd` learns the destination only
 from the source's per-entry messages, so it validates its prefix only when it actually opens the
-destination to write (a `--dry-run` or fully-filtered source writes nothing and therefore does not
-separately validate it; see the strict-operand residual in [tocttou.md](tocttou.md)).
-Version-matched rcpd binaries (see binary discovery in [remote_copy.md](remote_copy.md)) understand
-the spawn argument.
+destination (a plain `--dry-run`, a `--dry-run --delete` whose source root is not an included
+directory, or a fully-filtered source sends no destination path and therefore does not separately
+validate it, whereas `--dry-run --delete` on an included directory streams `DryRunDelete*` frames
+and opens the destination prefix read-only; see the strict-operand residual in
+[tocttou.md](tocttou.md)). Version-matched rcpd binaries (see binary discovery in
+[remote_copy.md](remote_copy.md)) understand the spawn argument.
 
 **Source-owned file-work ceiling:** Let `F` be the logical file ceiling, `M` the configured
 `--max-connections`, and `E = min(F, M)`; an unlimited `F` gives `E = M`. When
@@ -322,16 +324,18 @@ do not establish semantic or daemon-spawn compatibility.
     - `accept_timeout_sec`: Seconds the source waits for destination's control connection, widened
       beyond `--remote-copy-conn-timeout-sec` when SSH tunnel bring-up or `auto` direct-TCP probing
       precedes destination connect.
-  - `Destination { source_control_addr, source_data_addrs, server_name, preserve, peer_auth, dry_run, transport }`:
+  - `Destination { source_control_addr, source_data_addrs, server_name, preserve, peer_auth, dry_run, filter, transport }`:
     Tells destination where and how to connect (control address, pooled data address list striped
     round-robin, `PeerAuth` policy, and `DestinationTransport` mode: `Direct`, `MasterSshTunnel`,
     `AutoMasterSsh`, `DirectSsh`, or `AutoDirectSsh`). Note: empty directory cleanup decisions are
     communicated per-directory via `keep_if_empty` in `DirectoryBegin` messages rather than a global
     flag.
-    - `dry_run`: The master's explicit preview-only policy. Destination starts no data workers and
-      waits for `DiscoveryComplete(false)` over control, then sends `DestinationDone`. Source must
-      receive that acknowledgement; premature control EOF is a failure. The data connection timeout
-      does not limit dry-run traversal.
+    - `dry_run`: Optional dry-run mode (`brief`, `all`, or `explain`). Destination starts no data
+      workers, handles any `--dry-run --delete` preview messages before `DiscoveryComplete(false)`,
+      and then sends `DestinationDone`. Source must receive that acknowledgement; premature control
+      EOF is a failure. The data connection timeout does not limit dry-run traversal.
+    - `filter`: Optional filter settings forwarded only when `--delete` is active without
+      `--delete-excluded`, so destination-side pruning protects excluded entries.
 
 **`RcpdToMaster`** (rcpd → Master, SSH `stdout` stream)
 
@@ -344,7 +348,8 @@ do not establish semantic or daemon-spawn compatibility.
   - `DirectConnectFailed { reason }`: Sent by destination `rcpd` when its `AutoMasterSsh` direct-TCP
     probe fails and it needs master-managed SSH tunnels.
   - `Result(RcpdResult)`: Final success/failure status and statistics.
-  - `Tracing(TracingMessage)`: Remote tracing logs, `rcp::notice` messages, and progress snapshots.
+  - `Tracing(TracingMessage)`: Remote tracing logs, `rcp::notice` messages, `dry_run` preview lines
+    (forwarded at default verbosity and printed directly to master stdout), and progress snapshots.
 
 **`RcpdResult`** (inside `RcpdToMaster::Result`)
 
@@ -382,11 +387,21 @@ future End or child outcome to release P.
 empty directories; a new directory traversed only to find filter matches can be pruned if empty
 after completion.
 
-**`DirectoryEnd { src, dst, entry_count }`** seals that directory's discovery. `entry_count` is the
-checked number of admitted direct-child obligations, including children that later fail. It excludes
-entries filtered or rejected before admission. End follows submission of all its direct children; an
-admitted child directory's Begin can arrive after its parent's End. End does not imply that file
-data or child directory finalization has finished.
+**`DirectoryEnd { src, dst, entry_count, delete_authorized }`** seals that directory's discovery.
+`entry_count` is the checked number of admitted direct-child obligations, including children that
+later fail. It excludes entries filtered or rejected before admission. End follows submission of all
+its direct children; an admitted child directory's Begin can arrive after its parent's End. End does
+not imply that file data or child directory finalization has finished. `delete_authorized` is true
+only when `--delete` is active and source listed and classified every direct child of `dst` cleanly
+without observing directory rejection (always false on tombstones, listing or classification errors,
+unsupported specials without `--skip-specials`, source-observed rejections, or non-delete transfers;
+a wire-racing `delete_authorized = true` for a directory the destination already rejected is
+ignored).
+
+**`DirectoryExtraKeepNames { dst, names }`** carries chunked single-component direct-child names
+that must be protected during `--delete` pruning even though they do not arrive as admitted child
+entries (specifically special files skipped via `--skip-specials`). Chunks are emitted before
+`DirectoryEnd` and rejected outside `--delete` or after `DirectoryEnd`.
 
 **`DiscoveryComplete { has_root_item }`** closes structural discovery after all directory workers
 have joined, every Begin has an End, and no worker can submit more directory or symlink messages.
@@ -412,6 +427,22 @@ for a successful skip; the destination records `files_unchanged`. No data is sen
 begins so plaintext (`--no-encryption`) destinations observe an end-to-end protocol frame and mark
 `peer_connected = true` before the preview walk starts. Receiving `DryRunReady` on a non-dry-run
 transfer is a protocol error.
+
+**`DryRunDeleteDirBegin { dst, is_root }`**, **`DryRunDeleteKeepNames { dst, names }`**, and
+**`DryRunDeleteDirEnd { dst, delete_authorized }`** stream depth-first directory scopes and source
+keep-names during `--dry-run --delete` before `DiscoveryComplete(false)`. The destination opens each
+existing destination directory read-only (`O_NOFOLLOW | O_DIRECTORY`), previews removals without
+mutating disk, and reports would-be removal counts in its result's `rm_summary`. Receiving these
+frames outside `--dry-run --delete`, out of depth-first nesting order, or leaving an unclosed scope
+at `DiscoveryComplete` is a protocol error.
+
+**Remote `--delete` pruning contract.** On a real `--delete` transfer, destination prunes extraneous
+entries from a reused directory strictly before restoring final directory metadata, and only when
+both `delete_authorized` is true and no error occurred in that directory or any descendant (late
+`FileSkipped`, failed file/symlink, rejected child directory, or child prune/metadata failure). Any
+error propagates bottom-up so ancestors skip pruning while healthy sibling subtrees still prune
+independently. Newly created directories never prune. Remote `--delete` relies on the completed
+single-pass remote enumeration keep-set without a live destination-to-source re-stat RPC.
 
 Control messages are serialized and flushed at progress boundaries (§7.4). Sibling directory
 discovery, file streams, and control replies may interleave. The source admits each child and
@@ -885,8 +916,11 @@ whose master has gone silent, or that could not deliver its result, closes at on
 The source discovers its tree in a single pass. It lists each directory once, classifies each name
 once, and uses that one observation for filtering, for dispatch and for the comparison with the
 destination's manifest. It keeps no map of the tree and never lists a directory again to find files.
-With `-L` the same pass follows symlinks, as that option asks. A dry run makes one pass to report,
-sends no Begin, End or file, and finishes with `DiscoveryComplete(false)`.
+With `-L` the same pass follows symlinks, as that option asks. A plain dry run makes one pass to
+report, sends no Begin, End, or file, and finishes with `DiscoveryComplete(false)`; with `--delete`
+it additionally streams depth-first `DryRunDeleteDirBegin` / `DryRunDeleteKeepNames` /
+`DryRunDeleteDirEnd` frames for traversed directories so the destination can preview pruning
+read-only before `DiscoveryComplete(false)`.
 
 **What an observation is good for.** Discovery metadata is a snapshot. It decides what is sent, but
 the size, mode, owner, timestamps and ACLs in a file's header come from the descriptor that the data
@@ -918,8 +952,9 @@ admitted, not an inventory of the source tree.
 ### 7.2 Root Item Handling
 
 Root entries have no parent count. Their file, symlink, or directory outcome makes root processing
-terminal. `DiscoveryComplete(false)` makes a filtered or dry-run root terminal without destination
-filesystem work. A root file header can arrive after `DiscoveryComplete(true)`. A root that cannot
+terminal. `DiscoveryComplete(false)` makes a filtered or dry-run root terminal (without destination
+writes, and without destination filesystem inspection except for `--dry-run --delete` read-only
+pruning previews). A root file header can arrive after `DiscoveryComplete(true)`. A root that cannot
 be classified, a failed root symlink target read, or a root-file pre-header failure aborts.
 
 ### 7.3 Rejected Directories
@@ -1015,12 +1050,16 @@ continues (unless `--fail-early`), and the directory still counts as complete fo
 The master merges source and destination summaries based on mode:
 
 - **Normal mode**: destination is authoritative for copy/create/unchanged/remove counts (it knows
-  what actually landed on disk). Source is authoritative for skip counts (filtered and special-file
-  skips happen before items reach the destination).
-- **Dry-run mode**: source is authoritative for all counts (destination is idle).
+  what actually landed on disk, including `rm_summary` removals and exclude-protected removal
+  skips). Source is authoritative for copy skip counts (filtered and special-file skips happen
+  before items reach the destination).
+- **Dry-run mode**: source is authoritative for copy/create/skip counts; destination is
+  authoritative for `rm_summary` (zero in plain `--dry-run`, populated from read-only pruning
+  previews in `--dry-run --delete`).
 
-Skip counts (`files_skipped`, `symlinks_skipped`, `directories_skipped`, `specials_skipped`) always
-come from the source regardless of mode.
+Copy skip counts (`files_skipped`, `symlinks_skipped`, `directories_skipped`, `specials_skipped`)
+always come from the source regardless of mode, while `rm_summary` always comes from the
+destination.
 
 ### 7.8 Backpressure and Task Ownership
 
@@ -1133,10 +1172,11 @@ modeled bound of `2(N + R) + O(1)` per endpoint. This startup model does not acc
 inherited support fds or later external limit changes and does not impose a fixed total process-fd
 or whole-tree memory ceiling.
 
-Recursive removal during `--overwrite` uses the shared removal walker when a destination directory
-must be replaced by a file or another entry type. Its directory descriptors are outside N/R lifetime
-admission. Low hard limits or extreme destination trees can therefore exhaust descriptors during
-recursive removal even when copy discovery stays within its modeled bound.
+Recursive removal during `--overwrite` or `--delete` pruning uses the shared removal walker when a
+destination directory must be replaced by a file/other entry type or pruned as extraneous. Its
+directory descriptors are outside N/R lifetime admission. Low hard limits or extreme destination
+trees can therefore exhaust descriptors during recursive removal even when copy discovery stays
+within its modeled bound.
 
 `--max-connections` defaults to 100 and `--pending-writes-multiplier` to 4. When
 `--max-files-in-flight` is omitted, the source chooses `max(available_parallelism(), 4)` and the

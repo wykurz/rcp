@@ -681,13 +681,19 @@ impl DiscoveryContext {
         admission: &resources::DirectoryAdmission,
     ) -> anyhow::Result<()> {
         self.begin(pair, metadata, is_root, true, admission).await?;
-        self.end(pair, 0).await
+        self.end(pair, 0, false).await
     }
-    async fn end(&self, pair: &SrcDst, count: usize) -> anyhow::Result<()> {
+    async fn end(
+        &self,
+        pair: &SrcDst,
+        count: usize,
+        delete_authorized: bool,
+    ) -> anyhow::Result<()> {
         self.send(SourceMessage::DirectoryEnd {
             src: pair.src.clone(),
             dst: pair.dst.clone(),
             entry_count: count,
+            delete_authorized,
         })
         .await
     }
@@ -1051,11 +1057,14 @@ async fn directory_body(
         .begin(&pair, metadata, is_root, keep_if_empty, &admission)
         .await?;
     let mut count = 0usize;
+    let mut delete_authorized = context.settings.delete.is_some();
+    let mut extra_keep_names: Vec<std::path::PathBuf> = Vec::new();
     loop {
         while let Some(result) = children.try_join_next() {
             result??;
         }
         if readiness.rejected() {
+            delete_authorized = false;
             break;
         }
         let names = match async {
@@ -1076,6 +1085,7 @@ async fn directory_body(
         {
             Ok(names) => names,
             Err(error) => {
+                delete_authorized = false;
                 context.recover(error.context(format!(
                     "failed enumerating source directory {:?}",
                     pair.src
@@ -1165,6 +1175,7 @@ async fn directory_body(
                 Ok(Some(observation)) => observation,
                 Ok(None) => continue,
                 Err(error) => {
+                    delete_authorized = false;
                     context.recover(error)?;
                     continue;
                 }
@@ -1179,7 +1190,11 @@ async fn directory_body(
             if observation.kind == EntryKind::Special {
                 if context.settings.skip_specials {
                     super::progress().specials_skipped.inc();
+                    if context.settings.delete.is_some() {
+                        extra_keep_names.push(std::path::PathBuf::from(&observation.name));
+                    }
                 } else {
+                    delete_authorized = false;
                     context.recover(anyhow::anyhow!(
                         "copy: {:?} -> {:?} failed, unsupported src file type",
                         observation.pair.src,
@@ -1275,7 +1290,22 @@ async fn directory_body(
     }
     drop(cursor);
     drop(opened);
-    context.end(&pair, count).await?;
+    unchanged.flush(&context.control).await?;
+    delete_authorized &= !readiness.rejected();
+    if delete_authorized && !extra_keep_names.is_empty() {
+        for chunk in remote::protocol::chunk_keep_names(
+            extra_keep_names,
+            remote::protocol::MANIFEST_CHUNK_BYTE_BUDGET,
+        ) {
+            context
+                .send(SourceMessage::DirectoryExtraKeepNames {
+                    dst: pair.dst.clone(),
+                    names: chunk,
+                })
+                .await?;
+        }
+    }
+    context.end(&pair, count, delete_authorized).await?;
     scan.finish();
     // lifetime credit stays with the registry and descriptor aliases after structural End.
     // a later reserved admission waits only if those ended siblings consume all spare credit.
@@ -3716,6 +3746,7 @@ mod tests {
                         src,
                         dst,
                         entry_count,
+                        ..
                     } => {
                         if src == temp.path().join("a") {
                             assert_eq!(entry_count, 0);
