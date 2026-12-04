@@ -50,7 +50,11 @@ VARIABLES
   dryRunDeleteRootSeen
 
 dryRunDeleteVars == <<dryRunDeleteStack, dryRunDeleteRootSeen>>
-traceVars == <<vars, pc, dryRunDeleteStack, dryRunDeleteRootSeen>>
+replayState == <<vars, dryRunDeleteVars>>
+traceVars == <<replayState, pc>>
+
+(* A passive observation consumes one event and preserves the entire replay state. *)
+ObserveEvent == UNCHANGED replayState /\ pc' = pc + 1
 
 CopyOutcomes == ComparedFileOutcomes("kept", "changed")
 
@@ -529,7 +533,7 @@ StepEvent(ev) ==
          /\ DryRun /\ DeleteEnabled /\ ~discoveryRecv /\ ~dstFatal /\ ~doneSent
          /\ Len(dryRunDeleteStack) > 0
          /\ dryRunDeleteStack[Len(dryRunDeleteStack)] = ev.dir
-         /\ UNCHANGED <<vars, dryRunDeleteVars>> /\ pc' = pc + 1
+         /\ ObserveEvent
     [] ev.op = "DestRecvDryRunDeleteEnd" ->
          /\ DryRun /\ DeleteEnabled /\ ~discoveryRecv /\ ~dstFatal /\ ~doneSent
          /\ Len(dryRunDeleteStack) > 0

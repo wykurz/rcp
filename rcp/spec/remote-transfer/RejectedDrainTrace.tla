@@ -52,8 +52,8 @@ DrainCopyResult(e) ==
 DrainTraceNext ==
   IF pc = Len(Trace) THEN BothTerminated /\ UNCHANGED traceVars
   ELSE LET e == Trace[pc + 1] IN
-    CASE e.op = "DestDrainProgress" -> DrainProgress(e) /\ UNCHANGED vars /\ pc' = pc + 1
-      [] e.op = "DrainCopyResult" -> DrainCopyResult(e) /\ UNCHANGED vars /\ pc' = pc + 1
+    CASE e.op = "DestDrainProgress" -> DrainProgress(e) /\ ObserveEvent
+      [] e.op = "DrainCopyResult" -> DrainCopyResult(e) /\ ObserveEvent
       [] OTHER -> StreamAllows(e) /\ ReplayStep(e)
 
 DrainAccepted == pc = Len(Trace) => Trace[pc].op = "DrainCopyResult"
