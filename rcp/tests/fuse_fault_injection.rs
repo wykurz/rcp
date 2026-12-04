@@ -7,6 +7,7 @@
 //! propagation, summary accounting, and on-disk state through the mount's backing directory.
 //! File accounting traces pair those filesystem observations with the master's returned summary.
 //! Their per-file records describe the completed copy and can be replayed in any file order.
+//! The delete retry trace records unlinks in order and snapshots the backing files after each run.
 //!
 //! All tests are `#[ignore]` so ordinary `just test`, Nix sandboxes, and Depot runs without
 //! `fuse3` are unaffected; run with:
@@ -31,6 +32,9 @@ use local_rcpd::{RemoteCopyOptions, run_remote_copy, run_remote_copy_with_option
 
 #[path = "support/tla_trace_output.rs"]
 mod tla_trace_output;
+
+#[path = "support/fuse_delete_retry.rs"]
+mod delete_retry;
 
 static PROGRESS: LazyLock<progress::Progress> = LazyLock::new(progress::Progress::new);
 

@@ -372,8 +372,15 @@ local and remote `rcp`, `rrm`, `rlink`, `rcmp`, `rchm`, and `filegen`. Each test
 unprivileged `rcp_test_fuse` instance via `common/tests/support/fuse_faults.rs` with `--direct-io`
 (preventing page-cache coalescing from hiding offsets or short I/O), `--faults-file`, and
 `--fault-log`, and asserts positively that the intended fault rule fired. These tests run on hosts
-with FUSE. The GitHub musl debug job uses the second command below to also replay the copy summaries
-against the filesystem observations for metadata errors, close errors, and simultaneous failures.
+with FUSE. The GitHub musl debug job uses the second command below to replay the master's copy
+summaries against filesystem observations for metadata errors, close errors, and simultaneous
+failures.
+
+The remote `--delete` workload fails the second of two stale-file unlinks in a reused child
+directory. It checks that the master's error counts the first removal and that the parent's stale
+file survives. A second copy against the same tree must remove the remaining stale files and report
+only those removals. Both runs check the excluded file's contents. TLC replays the observed unlinks,
+the surviving names on disk, and the master's file and byte counts together.
 
 ```bash
 just test-fuse-faults

@@ -1280,6 +1280,11 @@ class TestTransferReachability(unittest.TestCase):
     def test_dereferenced_sibling_can_reuse_credit_while_the_file_job_is_active(self) -> None:
         self.assertReachable("DirectoryCreditPathMC.cfg", "PathSiblingReuse")
 
+    def test_partial_child_prune_can_leave_either_sibling_for_retry(self) -> None:
+        for removed in ("child/a", "child/b"):
+            with self.subTest(removed=removed):
+                self.assertReachable("DeleteRetryMC.cfg", rf'runsFinished = 1 /\ runStart = (Files \ {{"{removed}"}})')
+
 
 class TestCheckCliHelpers(unittest.TestCase):
     def test_named_drain_workload_requires_both_results_after_done(self) -> None:
@@ -1322,6 +1327,7 @@ class TestCheckCliHelpers(unittest.TestCase):
             "DirectoryCreditMC": tla_check.directory_credit_invariants("none") + bounded,
             "DirectoryCreditDisconnectMC": tla_check.directory_credit_invariants("disconnect") + bounded,
             "FileAccountingMC": tla_check.ACCOUNTING_INVARIANTS,
+            "DeleteRetryMC": tla_check.DELETE_RETRY_INVARIANTS,
             "RemoteDeleteMC": tla_check.DELETE_INVARIANTS,
         }
         for path, module in sorted(configs.items()):

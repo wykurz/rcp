@@ -40,6 +40,7 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "DirectoryCreditMC", "DirectoryCreditPathMC.cfg"),
     ("remote-transfer", "DirectoryCreditDisconnectMC", "DirectoryCreditDisconnectMC.cfg"),
     ("remote-transfer", "FileAccountingMC", "FileAccountingMC.cfg"),
+    ("remote-transfer", "DeleteRetryMC", "DeleteRetryMC.cfg"),
     ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteMC.cfg"),
     ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteFailEarlyMC.cfg"),
     ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteChainMC.cfg"),
@@ -120,9 +121,11 @@ DIRECTORY_CREDIT_EVENTS = DIRECTORY_CREDIT_LOCAL_EVENTS | {
 
 # The native FUSE lane emits independent filesystem observations for this corpus.
 ACCOUNTING_INVARIANTS = ["AccountingSafety", "TraceAccepted"]
+DELETE_RETRY_INVARIANTS = ["DeleteRetrySafety", "TraceAccepted"]
 ACCOUNTING_WORKLOADS = {
     "FileAccounting:metadata_failure", "FileAccounting:close_failure",
     "FileAccounting:metadata_and_close_failure",
+    "DeleteRetry:partial_child_prune_then_retry",
 }
 DELETE_INVARIANTS = ["DeleteSafety", "TraceAccepted"]
 DELETE_WORKLOADS = {
@@ -269,7 +272,7 @@ def tla_record(fields: dict[str, object]) -> str:
             encoded = tla_str(value)
         elif key in {"processed", "parent_processed"} and value is None:
             encoded = '"none"'
-        elif key in {"recoverable_files", "keep_set", "parent_keep_set"} and isinstance(value, list):
+        elif key in {"recoverable_files", "keep_set", "parent_keep_set", "present"} and isinstance(value, list):
             if not all(isinstance(path, str) for path in value) or len(value) != len(set(value)):
                 raise ValueError(f"{key} must contain distinct strings")
             encoded = tla_set(value)
@@ -592,26 +595,34 @@ def generate_delete_trace_module(work: Path, data: dict) -> tuple[str, str]:
 
 
 def generate_accounting_trace_module(work: Path, data: dict) -> tuple[str, str]:
+    spec = data["spec"]
     sizes = data["files"]
     if not isinstance(sizes, dict) or not sizes or any(type(n) is not int or n < 0 for n in sizes.values()):
-        raise ValueError("FileAccounting requires a nonempty map of file paths to nonnegative input lengths")
+        raise ValueError(f"{spec} requires a nonempty map of file paths to nonnegative lengths")
     events = data["events"]
     if not isinstance(events, list) or not events:
-        raise ValueError("FileAccounting requires a nonempty events list")
+        raise ValueError(f"{spec} requires a nonempty events list")
     scenario = data.get("scenario")
-    required = f"FileAccounting:{scenario}" in ACCOUNTING_WORKLOADS
-    module = "RunFileAccountingTrace"
+    required = f"{spec}:{scenario}" in ACCOUNTING_WORKLOADS
+    if spec == "FileAccounting":
+        constants = (
+            f"  RequiredFault = {tla_str(scenario if required else 'none')}\n"
+            f"  FaultFile = {tla_str(data['fault_file'] if required else '')}\n"
+        )
+        invariants = ACCOUNTING_INVARIANTS
+    else:
+        constants = f"  RequirePartial = {tla_bool(required)}\n"
+        invariants = DELETE_RETRY_INVARIANTS
+    module = f"Run{spec}Trace"
     encoded = ",\n  ".join(tla_record(event) for event in events)
     (work / f"{module}.tla").write_text(
-        f"---- MODULE {module} ----\nEXTENDS FileAccountingTrace\n"
+        f"---- MODULE {module} ----\nEXTENDS {spec}Trace\n"
         f"RunSizes == {tla_map(sizes, str)}\nRunTrace == <<\n  {encoded}\n>>\n====\n", encoding="utf-8",
     )
     (work / f"{module}.cfg").write_text(
         "INIT TraceInit\nNEXT TraceNext\nCHECK_DEADLOCK TRUE\nCONSTANTS\n"
-        "  FileSizes <- RunSizes\n  Trace <- RunTrace\n"
-        f"  RequiredFault = {tla_str(scenario if required else 'none')}\n"
-        f"  FaultFile = {tla_str(data['fault_file'] if required else '')}\n"
-        + "".join(f"INVARIANT {inv}\n" for inv in ACCOUNTING_INVARIANTS), encoding="utf-8",
+        f"  FileSizes <- RunSizes\n  Trace <- RunTrace\n{constants}"
+        + "".join(f"INVARIANT {inv}\n" for inv in invariants), encoding="utf-8",
     )
     return module, f"{module}.cfg"
 
@@ -916,7 +927,7 @@ def validate_one_trace(
         elif spec == "RemoteDelete":
             subdir = "remote-transfer"
             generator = generate_delete_trace_module
-        elif spec == "FileAccounting":
+        elif spec in {"FileAccounting", "DeleteRetry"}:
             subdir = "remote-transfer"
             generator = generate_accounting_trace_module
         else:
@@ -1061,7 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_traces.add_argument(
         "--require-accounting-workloads", action="store_true",
-        help="Require the native FUSE metadata, close and combined-failure workloads",
+        help="Require the native FUSE file accounting and partial delete retry workloads",
     )
 
     args = parser.parse_args(argv)
