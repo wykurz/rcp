@@ -168,9 +168,14 @@ class ToolBinaryTests(unittest.TestCase):
                              Loader=yaml.BaseLoader)
         step = next(step for step in workflow["jobs"]["build"]["steps"]
                     if step.get("name") == "Build one immutable A/A artifact before admission")
-        # one artifact serves every suite; the client sends the part of it that the suite needs
-        self.assertEqual(re.search(r"for name in ([a-z ]+); do", step["run"])[1].split(), list(NAMES))
-        self.assertIn("just build-release\n", step["run"])
+        # the script that a validation job runs too, so a broken recipe fails a pull request first
+        self.assertIn('./scripts/build-benchmark-binaries.sh "$RUNNER_TEMP/binaries"\n', step["run"])
+        script = (ROOT / "scripts/build-benchmark-binaries.sh").read_text()
+        # one artifact serves every suite; the client sends the part of it that the suite needs.
+        # The step keeps the same build for a revision from before the script.
+        for source in (script, step["run"]):
+            self.assertEqual(re.findall(r"for name in ([a-z ]+); do", source), [" ".join(NAMES)])
+            self.assertIn("just build-release\n", source)
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["suite"]["options"],
                          list(common.DURABLE_SUITES))
 

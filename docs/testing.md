@@ -675,12 +675,15 @@ silently skipping validation.
 
 Full validation adds Rust formatting, Clippy and rustdoc, x86_64-musl debug/release tests and
 doctests, sudo-gated tests, regular multi-host Docker tests, and MSRV, glibc release, and Nix
-checks. The debug job also runs the multi-filesystem POSIX matrix (`btrfs`, `btrfs-noacl`,
-`btrfs-compress`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`). Pinned source
-calls skip workflow lint, the Git build-metadata regression, and the multi-filesystem helper/matrix
-steps because older sources may predate those helpers; Nix cache preparation is skipped, not Nix
-validation. See the [workflow README](../.github/workflows/README.md#rustyml) for exact eligibility
-and workflow details.
+checks. It also builds the binaries of the AWS benchmark with the script that its workflow runs
+(`scripts/build-benchmark-binaries.sh`), so a build that stopped working fails a pull request and
+not a scheduled run. The debug job also runs the multi-filesystem POSIX matrix (`btrfs`,
+`btrfs-noacl`, `btrfs-compress`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`).
+Pinned source calls skip workflow lint, the Git build-metadata regression, the build of the
+benchmark binaries, and the multi-filesystem helper/matrix steps because older sources may predate
+those helpers; Nix cache preparation is skipped, not Nix validation. See the
+[workflow README](../.github/workflows/README.md#rustyml) for exact eligibility and workflow
+details.
 
 **Docker job details**:
 

@@ -218,6 +218,11 @@ jobs:
       if: inputs.ref == ''
       run: python3 scripts/test-with-fs.py
 
+    # a pinned release source can predate this helper
+    - name: Test the frame-pointer musl helper
+      if: needs.scope.outputs.mode == 'full' && inputs.ref == ''
+      run: python3 scripts/test-frame-pointer-musl.py
+
     - name: Test benchmark harness
       if: needs.scope.outputs.mode == 'full'
       run: just benchmark-test
@@ -601,6 +606,38 @@ jobs:
 
     - name: Build all binaries (glibc)
       run: CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu ./scripts/cargo-host.sh build --workspace --release
+
+  # Build the binaries of the AWS benchmark as its workflow builds them: same runner, same
+  # packages, same script. A recipe that no longer builds, or that links the bundled libc again,
+  # fails here and not in a scheduled run. A pinned release source can predate the script.
+  build-benchmark-binaries:
+    runs-on: ubuntu-24.04
+    needs: scope
+    if: needs.scope.outputs.mode == 'full' && inputs.ref == ''
+    env:
+      PKG_CONFIG_ALLOW_CROSS: "1"
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref || github.sha }}
+
+    - name: Setup Rust
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      with:
+        target: x86_64-unknown-linux-musl
+        cache: false
+
+    - name: Install just
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      with:
+        tool: just
+
+    - name: Build the benchmark binaries
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y binutils gcc-9 make musl-tools pkg-config
+        sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
+        ./scripts/build-benchmark-binaries.sh "$RUNNER_TEMP/binaries"
 
   # Validate the Nix package, dev shell and source-owned sandbox test selection alongside Rust CI.
   nix:

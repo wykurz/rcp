@@ -136,16 +136,22 @@ jobs:
       - name: Build one immutable A/A artifact before admission
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils musl-tools pkg-config
+          sudo apt-get install -y binutils gcc-9 make musl-tools pkg-config
           sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
-          just build-release
-          mkdir -p "$RUNNER_TEMP/binaries"
-          for name in rcp rcpd filegen rcmp rlink rrm; do
-            install -m 0755 "target/x86_64-unknown-linux-musl/release/$name" "$RUNNER_TEMP/binaries/$name"
-            strip --strip-debug "$RUNNER_TEMP/binaries/$name"
-            size=$(stat -c %s "$RUNNER_TEMP/binaries/$name")
-            test "$size" -gt 0 && test "$size" -le 134217728
-          done
+          if [ -x scripts/build-benchmark-binaries.sh ]; then
+            ./scripts/build-benchmark-binaries.sh "$RUNNER_TEMP/binaries"
+          else
+            # the revision input may name a commit from before the script: it builds as it did
+            # then, against the libc that Rust bundles
+            just build-release
+            mkdir -p "$RUNNER_TEMP/binaries"
+            for name in rcp rcpd filegen rcmp rlink rrm; do
+              install -m 0755 "target/x86_64-unknown-linux-musl/release/$name" "$RUNNER_TEMP/binaries/$name"
+              strip --strip-debug "$RUNNER_TEMP/binaries/$name"
+              size=$(stat -c %s "$RUNNER_TEMP/binaries/$name")
+              if [ "$size" -le 0 ] || [ "$size" -gt 134217728 ]; then exit 1; fi
+            done
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-aa-binaries

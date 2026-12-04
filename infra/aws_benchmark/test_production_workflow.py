@@ -80,6 +80,80 @@ class ProductionWorkflowTests(unittest.TestCase):
         for forbidden in ("id-token", "secrets.", "configure-aws-credentials", "self-hosted"):
             self.assertNotIn(forbidden, text)
 
+    def test_validation_builds_the_candidate_the_same_way(self):
+        """A build recipe that stops working must fail a pull request, not a scheduled run."""
+        build = self.workflow["jobs"]["build"]
+        validation = yaml.load((ROOT / ".github/workflows/validate.yml").read_text(), Loader=yaml.BaseLoader)
+        rehearsal = validation["jobs"]["build-benchmark-binaries"]
+
+        def commands(job):
+            lines = (line.strip() for step in job["steps"] for line in step.get("run", "").splitlines())
+            return [line for line in lines if line]
+
+        def action(job, name):
+            step, = (step for step in job["steps"] if step.get("uses", "").startswith(name + "@"))
+            return step["uses"], {key: value for key, value in step.get("with", {}).items() if key != "ref"}
+
+        # the build runs the script of the revision it checked out; validation always has the script
+        script = './scripts/build-benchmark-binaries.sh "$RUNNER_TEMP/binaries"'
+        lines = commands(build)
+        choice = lines.index("if [ -x scripts/build-benchmark-binaries.sh ]; then")
+        self.assertEqual(lines[choice + 1:choice + 3], [script, "else"])
+        self.assertEqual(commands(rehearsal), lines[:choice] + [script])
+        self.assertEqual(rehearsal["runs-on"], build["runs-on"])
+        for name in ("actions-rust-lang/setup-rust-toolchain", "taiki-e/install-action"):
+            with self.subTest(action=name):
+                self.assertEqual(action(rehearsal, name), action(build, name))
+        # the flags and the settings that the script and the build under it read
+        self.assertEqual(validation["env"]["RUSTFLAGS"], build["env"]["RUSTFLAGS"])
+        self.assertEqual(rehearsal["env"]["PKG_CONFIG_ALLOW_CROSS"], build["env"]["PKG_CONFIG_ALLOW_CROSS"])
+        self.assertNotIn("RUSTFLAGS", rehearsal.get("env", {}))
+        # what validation builds is thrown away: only the benchmark workflow hands binaries on
+        self.assertFalse([step for step in rehearsal["steps"] if step.get("uses", "").startswith("actions/upload-")])
+
+    def test_a_revision_from_before_the_script_builds_as_it_did_then(self):
+        """The `revision` input may name a commit that has no build script: it must still build."""
+        step, = (step for step in self.workflow["jobs"]["build"]["steps"] if "apt-get install" in step.get("run", ""))
+        lines = [line.strip() for line in step["run"].splitlines() if line.strip()]
+        start = lines.index("else")
+        self.assertEqual(lines[-1], "fi")
+        earlier = [line for line in lines[start + 1:-1] if not line.startswith("#")]
+        self.assertEqual(earlier, [
+            "just build-release",
+            'mkdir -p "$RUNNER_TEMP/binaries"',
+            "for name in rcp rcpd filegen rcmp rlink rrm; do",
+            'install -m 0755 "target/x86_64-unknown-linux-musl/release/$name" "$RUNNER_TEMP/binaries/$name"',
+            'strip --strip-debug "$RUNNER_TEMP/binaries/$name"',
+            'size=$(stat -c %s "$RUNNER_TEMP/binaries/$name")',
+            'if [ "$size" -le 0 ] || [ "$size" -gt 134217728 ]; then exit 1; fi',
+            "done",
+        ])
+        # nothing of the script's own path is run for such a revision
+        self.assertFalse([line for line in earlier if "frame-pointer" in line or "build-benchmark" in line])
+
+    def test_candidate_is_linked_against_a_libc_with_frame_pointers_and_proved_so(self):
+        script = (ROOT / "scripts/build-benchmark-binaries.sh").read_text().splitlines()
+        lines = [line.strip() for line in script if line.strip() and not line.strip().startswith("#")]
+        libc = lines.index('python3 scripts/frame-pointer-musl.py build "$LIBC_DIR"')
+        release = lines.index('RUSTFLAGS="$RUSTFLAGS -L native=$LIBC_DIR" just build-release')
+        check = lines.index('python3 scripts/frame-pointer-musl.py check "${binaries[@]}"')
+        self.assertLess(libc, release)
+        # the check reads what the run would be sent: after the copy and after strip
+        self.assertEqual(check, len(lines) - 1)
+        strip = lines.index('strip --strip-debug "$OUTPUT/$name"')
+        self.assertLess(strip, check)
+        self.assertIn('binaries+=("$OUTPUT/$name")', lines)
+        # a binary that links and does not start would cost a run its day, so each one runs here
+        self.assertLess(strip, lines.index('"$OUTPUT/$name" --version > /dev/null'))
+
+    def test_the_build_installs_what_the_libc_is_compiled_with(self):
+        step, = (step for step in self.workflow["jobs"]["build"]["steps"] if "apt-get install" in step.get("run", ""))
+        install, = (line.split() for line in step["run"].splitlines() if "apt-get install" in line)
+        # gcc-9 is the series that compiled the libc of the pinned toolchain: the script asks for it
+        for package in ("binutils", "gcc-9", "make", "musl-tools"):
+            with self.subTest(package=package):
+                self.assertIn(package, install)
+
     def test_privileged_submit_checks_out_controller_and_never_executes_candidate(self):
         job = self.workflow["jobs"]["submit"]
         self.assertEqual(job["needs"], ["validate", "build"])
