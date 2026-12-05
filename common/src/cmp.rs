@@ -36,6 +36,8 @@ pub struct Settings {
     /// destination-only entries (`SrcMissing`).
     pub is_subset: bool,
     pub filter: Option<crate::filter::FilterSettings>,
+    /// Chunk size used to calculate IOPS tokens for content comparison reads (`0` disables).
+    pub chunk_size: u64,
 }
 
 pub type Mismatch = EnumMap<ObjType, EnumMap<CompareResult, u64>>;
@@ -606,6 +608,7 @@ async fn compare_file_contents(
     src_metadata: &std::fs::Metadata,
     dst: &std::path::Path,
     dst_metadata: &std::fs::Metadata,
+    chunk_size: u64,
     leaf_guard: Option<LeafGuard>,
 ) -> Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
@@ -627,6 +630,7 @@ async fn compare_file_contents(
             throttle::open_file_permit().await
         }
     };
+    throttle::get_file_iops_tokens(chunk_size, src_metadata.len()).await;
     let src_path = src.to_path_buf();
     let dst_path = dst.to_path_buf();
     let src_err_path = src_path.clone();
@@ -701,7 +705,8 @@ async fn compare_symlink_targets(src: &std::path::Path, dst: &std::path::Path) -
     )
     .await
     .with_context(|| format!("failed reading symlink {:?}", dst))?;
-    Ok(src_target == dst_target)
+    // compare raw OsStr bytes without PathBuf component normalization (`a/` != `a`, `a//b` != `a/b`)
+    Ok(src_target.as_os_str() == dst_target.as_os_str())
 }
 
 #[instrument(skip(prog_track, leaf_guard))]
@@ -807,8 +812,15 @@ async fn cmp_internal(
     } else {
         match src_obj_type {
             ObjType::File => {
-                compare_file_contents(src, &src_metadata, dst, &dst_metadata, leaf_guard.take())
-                    .await?
+                compare_file_contents(
+                    src,
+                    &src_metadata,
+                    dst,
+                    &dst_metadata,
+                    settings.chunk_size,
+                    leaf_guard.take(),
+                )
+                .await?
             }
             ObjType::Symlink => compare_symlink_targets(src, dst).await?,
             ObjType::Dir | ObjType::Other => true,
@@ -1198,6 +1210,7 @@ mod cmp_tests {
                 },
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1270,6 +1283,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1302,6 +1316,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1344,6 +1359,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1394,6 +1410,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1442,6 +1459,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         // compare test.txt vs test2.txt - should be filtered out (not *.rs)
         let summary = cmp(
@@ -1478,6 +1496,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         // compare foo vs bar - foo should be filtered out
         let summary = cmp(
@@ -1518,6 +1537,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1566,6 +1586,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1614,6 +1635,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1658,6 +1680,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1708,6 +1731,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1762,6 +1786,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1821,6 +1846,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1876,6 +1902,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1929,6 +1956,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1971,6 +1999,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -2473,6 +2502,7 @@ mod cmp_tests {
                     ObjType::Other => filecmp::MetadataCmpSettings::default(),
                 },
                 filter: None,
+                chunk_size: 0,
             };
             let summary = admission
                 .run_with_timeout(
@@ -2530,6 +2560,7 @@ mod cmp_tests {
                     ObjType::Other => filecmp::MetadataCmpSettings::default(),
                 },
                 filter: None,
+                chunk_size: 0,
             };
             let summary = admission
                 .run_with_timeout(

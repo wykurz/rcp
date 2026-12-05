@@ -1776,6 +1776,23 @@ async fn handle_content_hash_request(
                             Ok(remote::protocol::ContentHashOutcome::Mismatch)
                         }
                         common::copy::OverwriteSkipDecision::CheckContent => {
+                            let iops_ok = tokio::select! {
+                                biased;
+                                _ = pool.shutdown.cancelled() => false,
+                                _ = common::timing_scope!(trace, "destination.file.wait_iops")
+                                    .measure(
+                                        throttle::get_file_iops_tokens(settings.chunk_size, size)
+                                            .instrument(tracing::trace_span!("iops_throttle", size)),
+                                    ) => true,
+                            };
+                            if !iops_ok {
+                                let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                    drop(dst_file);
+                                    Ok(())
+                                })
+                                .await;
+                                return Err(anyhow::Error::from(ControlReplyDuringTeardown));
+                            }
                             let cancel_flag = hash_cancel.clone();
                             let mut hash_fut = std::pin::pin!(
                                 common::safedir::run_fd_admitted_blocking(move || {

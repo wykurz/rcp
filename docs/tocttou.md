@@ -863,11 +863,10 @@ so the security-relevant invariants each live in exactly one place:
   the admitted `O_PATH` handle as a point-in-time snapshot for dry-run accounting and the initial
   destination comparison. Dry runs and metadata-decided identical/newer/empty/same-inode skips
   return without an `O_RDONLY` payload open. Actionable `Vacant`, `Replace`, and non-empty
-  different-inode `--overwrite-compare=...content...` candidates open the current payload; if its
+  different-inode `--overwrite-compare=...content...` plans open the current payload; if its
   `(dev, ino)` or `size` differs from the admitted snapshot, the overwrite candidate is recomputed
-  from the payload fd's paired metadata before any mutation, and on a content mismatch the same open
-  source descriptor is rewound to offset 0 for the copy. A metadata-only skip may therefore accept a
-  later same-parent, same-type replacement. Exact inode freezing remains out of scope.
+  from the payload fd's paired metadata before any mutation. A metadata-only skip may therefore
+  accept a later same-parent, same-type replacement. Exact inode freezing remains out of scope.
 - **Cancellation boundary**: repository-owned blocking jobs share the canonical safedir runner. Its
   internal entry point attempts to upgrade a live ambient weak admission reference and retains it
   when present; the public entry point requires a borrowed OpenFile guard and acquires its lease

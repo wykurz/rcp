@@ -210,6 +210,7 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
             is_subset: args.is_subset,
             compare,
             filter,
+            chunk_size: args.chunk_size,
         },
     )
     .await;

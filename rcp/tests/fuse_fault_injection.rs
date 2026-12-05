@@ -108,6 +108,7 @@ fn default_cmp_settings(fail_early: bool) -> cmp::Settings {
             _ => default_compare_settings(),
         },
         filter: None,
+        chunk_size: 0,
     }
 }
 

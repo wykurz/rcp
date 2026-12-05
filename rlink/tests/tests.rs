@@ -1073,3 +1073,55 @@ fn overwrite_compare_content_controls_delegated_update_copy() {
     );
     assert_eq!(std::fs::read(dst.join("replace.bin")).unwrap(), b"upd-v2");
 }
+
+#[test]
+fn update_compare_content_respects_iops_throttle() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let update = dir.path().join("update");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&update).unwrap();
+    let old = 1_600_000_000;
+    let new = 1_700_000_000;
+    let payload = vec![0xA5u8; 100 * 1024];
+    for idx in 0..4 {
+        let name = format!("file_{idx}.bin");
+        std::fs::write(src.join(&name), &payload).unwrap();
+        std::fs::write(update.join(&name), &payload).unwrap();
+        set_file_mtime_secs(&src.join(&name), old);
+        set_file_mtime_secs(&update.join(&name), new);
+    }
+    // 4 files × 100 KiB / 1024 B = 400 tokens; at 1000 IOPS (100 tokens/100ms, initial 100),
+    // acquiring all 400 tokens requires at least 3 replenish intervals (~300ms).
+    let start = std::time::Instant::now();
+    let output = assert_cmd::Command::cargo_bin("rlink")
+        .unwrap()
+        .args([
+            "--update-compare=content",
+            "--preserve-settings=none",
+            "--chunk-size=1024",
+            "--iops-throttle=1000",
+            "--summary",
+            "--output-format=json",
+            "--update",
+        ])
+        .arg(&update)
+        .args([&src, &dst])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "rlink --update-compare=content --iops-throttle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["hard_links_created"], 4);
+    assert_eq!(summary["copy_summary"]["files_copied"], 0);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "expected rlink content comparison to wait on --iops-throttle (>= 250ms), finished in {elapsed:?}"
+    );
+}
