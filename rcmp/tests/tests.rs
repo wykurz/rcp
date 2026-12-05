@@ -532,3 +532,160 @@ fn is_subset_fails_on_missing_modified_or_type_mismatched_src_entries() -> anyho
     assert_eq!(summary["mismatch"]["file"]["src_missing"], 0);
     Ok(())
 }
+
+#[test]
+fn compare_file_content_detects_byte_diffs_and_ignores_mtime() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src)?;
+    std::fs::create_dir(&dst)?;
+    // 1. identical multi-chunk (> 64 KiB) content with different mtime -> Same
+    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(src.join("same.bin"), &payload)?;
+    std::fs::write(dst.join("same.bin"), &payload)?;
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_file_mtime(src.join("same.bin"), old)?;
+    filetime::set_file_mtime(dst.join("same.bin"), new)?;
+    // 2. 0-byte files with different mtimes -> Same
+    std::fs::write(src.join("empty.bin"), b"")?;
+    std::fs::write(dst.join("empty.bin"), b"")?;
+    filetime::set_file_mtime(src.join("empty.bin"), old)?;
+    filetime::set_file_mtime(dst.join("empty.bin"), new)?;
+    // 3. same-inode hard link -> Same
+    std::fs::write(src.join("hardlink.bin"), b"shared inode bytes")?;
+    std::fs::hard_link(src.join("hardlink.bin"), dst.join("hardlink.bin"))?;
+    // 4. same size + same mtime + single-byte diff at start, middle (>64 KiB), and end -> Different
+    for (name, offset) in [
+        ("diff_first.bin", 0usize),
+        ("diff_mid.bin", 70 * 1024),
+        ("diff_last.bin", payload.len() - 1),
+    ] {
+        let mut modified = payload.clone();
+        modified[offset] ^= 0xff;
+        std::fs::write(src.join(name), &payload)?;
+        std::fs::write(dst.join(name), &modified)?;
+        filetime::set_file_mtime(src.join(name), new)?;
+        filetime::set_file_mtime(dst.join(name), new)?;
+    }
+    // 5. different size -> Different (short-circuited)
+    std::fs::write(src.join("diff_size.bin"), b"short")?;
+    std::fs::write(dst.join("diff_size.bin"), b"longer")?;
+    let output = Command::cargo_bin("rcmp")?
+        .args(["--compare=f:content", "--summary"])
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output)?;
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let (summary, diffs) = rows.split_last().expect("expected summary line");
+    assert_eq!(summary["mismatch"]["file"]["same"], 3);
+    assert_eq!(summary["mismatch"]["file"]["different"], 4);
+    assert_eq!(diffs.len(), 4);
+    for diff in diffs {
+        assert_eq!(diff["result"], "different");
+    }
+    Ok(())
+}
+
+#[test]
+fn compare_file_mode_and_content_checks_both() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src)?;
+    std::fs::create_dir(&dst)?;
+    std::fs::write(src.join("a.bin"), b"identical")?;
+    std::fs::write(dst.join("a.bin"), b"identical")?;
+    std::fs::set_permissions(src.join("a.bin"), std::fs::Permissions::from_mode(0o644))?;
+    std::fs::set_permissions(dst.join("a.bin"), std::fs::Permissions::from_mode(0o600))?;
+    // content-only says Same
+    Command::cargo_bin("rcmp")?
+        .args(["--compare=f:content"])
+        .args([&src, &dst])
+        .assert()
+        .success();
+    // mode,content says Different
+    Command::cargo_bin("rcmp")?
+        .args(["--compare=f:mode,content"])
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"result\":\"different\""));
+    Ok(())
+}
+
+#[test]
+fn compare_symlink_content_checks_raw_target_without_dereferencing() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let targets = dir.path().join("targets");
+    std::fs::create_dir(&src)?;
+    std::fs::create_dir(&dst)?;
+    std::fs::create_dir(&targets)?;
+    let t1 = targets.join("t1.txt");
+    let t2 = targets.join("t2.txt");
+    std::fs::write(&t1, b"same file bytes")?;
+    std::fs::write(&t2, b"same file bytes")?;
+    // dangling symlinks with identical targets -> Same
+    std::os::unix::fs::symlink("nonexistent/target", src.join("dangling"))?;
+    std::os::unix::fs::symlink("nonexistent/target", dst.join("dangling"))?;
+    // symlinks to two files with identical bytes but different link paths -> Different
+    std::os::unix::fs::symlink(&t1, src.join("pointing"))?;
+    std::os::unix::fs::symlink(&t2, dst.join("pointing"))?;
+    let output = Command::cargo_bin("rcmp")?
+        .args(["--compare=l:content", "--summary"])
+        .args([&src, &dst])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output)?;
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let (summary, diffs) = rows.split_last().expect("expected summary line");
+    assert_eq!(summary["mismatch"]["symlink"]["same"], 1);
+    assert_eq!(summary["mismatch"]["symlink"]["different"], 1);
+    assert_eq!(diffs.len(), 1);
+    assert!(diffs[0]["src"].as_str().unwrap().ends_with("pointing"));
+    Ok(())
+}
+
+#[test]
+fn compare_file_content_unreadable_file_reports_error_exit_code_2() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src)?;
+    std::fs::create_dir(&dst)?;
+    let src_file = src.join("secret.bin");
+    let dst_file = dst.join("secret.bin");
+    std::fs::write(&src_file, b"secret")?;
+    std::fs::write(&dst_file, b"secret")?;
+    std::fs::set_permissions(&dst_file, std::fs::Permissions::from_mode(0o000))?;
+    // if root or capabilities bypass permissions (e.g. CAP_DAC_OVERRIDE in a container), skip
+    if std::fs::File::open(&dst_file).is_ok() {
+        std::fs::set_permissions(&dst_file, std::fs::Permissions::from_mode(0o644))?;
+        return Ok(());
+    }
+    let assert = Command::cargo_bin("rcmp")?
+        .args(["--compare=f:content"])
+        .args([&src, &dst])
+        .assert();
+    std::fs::set_permissions(&dst_file, std::fs::Permissions::from_mode(0o644))?;
+    assert.code(2);
+    Ok(())
+}

@@ -76,6 +76,7 @@ fn queued_group(context: &DiscoveryContext, count: usize) -> UnchangedGroup {
             SourceMessage::FileUnchanged {
                 src: src.clone(),
                 dst: format!("d/{index}").into(),
+                is_root: false,
             },
             Obligation::new(context.fatal.clone(), src),
         ));
@@ -99,7 +100,12 @@ async fn grouped_unchanged_finishes_only_after_the_whole_flush() -> anyhow::Resu
         let bytes = state.lock().unwrap().bytes.clone();
         let mut recv = remote::streams::RecvStream::new(bytes.as_slice());
         for index in 0..count {
-            let Some(SourceMessage::FileUnchanged { src, dst }) = recv.recv_object().await? else {
+            let Some(SourceMessage::FileUnchanged {
+                src,
+                dst,
+                is_root: false,
+            }) = recv.recv_object().await?
+            else {
                 panic!("missing unchanged frame");
             };
             assert_eq!(src, Path::new(&format!("s/{index}")));
@@ -295,7 +301,7 @@ async fn directory_skip_fixture(
             match &message {
                 SourceMessage::DirectoryBegin { src, dst, .. } => {
                     context.registry.manifest(dst, entries.clone())?;
-                    context.registry.resolve(src, dst, false)?;
+                    context.registry.resolve(src, dst, false, true)?;
                     ready.add_permits(1);
                 }
                 SourceMessage::FileUnchanged { .. } => {
@@ -543,13 +549,13 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
                     lifetimes.begin(&src, &dst);
                     lifetimes.ready(&dst);
                     context.registry.manifest(&dst, root_manifest.clone())?;
-                    context.registry.resolve(&src, &dst, false)?;
+                    context.registry.resolve(&src, &dst, false, true)?;
                     ready.add_permits(1);
                 }
                 SourceMessage::DirectoryBegin { src, dst, .. } if src == root.join("rejected") => {
                     lifetimes.begin(&src, &dst);
                     lifetimes.ready(&dst);
-                    context.registry.resolve(&src, &dst, true)?;
+                    context.registry.resolve(&src, &dst, true, false)?;
                     rejected.add_permits(1);
                 }
                 SourceMessage::DirectoryBegin { src, dst, .. } => {
@@ -567,7 +573,7 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
                     lifetimes.end(&dst);
                     lifetimes.ready(&dst);
                     context.registry.manifest(&dst, pending_manifest.clone())?;
-                    context.registry.resolve(&src, &dst, false)?;
+                    context.registry.resolve(&src, &dst, false, true)?;
                 }
                 SourceMessage::DirectoryEnd {
                     src,

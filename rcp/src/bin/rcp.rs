@@ -143,7 +143,8 @@ struct Args {
 
     /// File attributes to compare when deciding if files are identical (used with --overwrite)
     ///
-    /// Comma-separated list. Available: uid, gid, mode, size, mtime, ctime
+    /// Comma-separated list. Available: uid, gid, mode, size, mtime, ctime, content
+    /// (`content` implies a size pre-check and compares bytes locally or BLAKE3 digests remotely).
     #[arg(
         long,
         default_value = "size,mtime",

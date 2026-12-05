@@ -260,6 +260,7 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
                     size: true,
                     mtime: true,
                     ctime: false,
+                    content: false,
                 },
                 common::cmp::ObjType::Dir => common::filecmp::MetadataCmpSettings {
                     uid: true,
@@ -268,6 +269,7 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
                     size: false,
                     mtime: true,
                     ctime: false,
+                    content: false,
                 },
                 common::cmp::ObjType::Symlink => common::filecmp::MetadataCmpSettings {
                     uid: true,
@@ -276,6 +278,7 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
                     size: false,
                     mtime: true,
                     ctime: false,
+                    content: false,
                 },
                 common::cmp::ObjType::Other => common::filecmp::MetadataCmpSettings {
                     uid: false,
@@ -284,6 +287,7 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
                     size: false,
                     mtime: false,
                     ctime: false,
+                    content: false,
                 },
             },
             fail_early: true,

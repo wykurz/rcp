@@ -511,6 +511,7 @@ struct TransferTraceState {
     dry_run: bool,
     fail_early: bool,
     allow_manifests: bool,
+    allow_content_hash: bool,
     delete_enabled: bool,
     normal_limit: usize,
     reserve_limit: usize,
@@ -524,6 +525,7 @@ struct TransferTraceState {
     file_parent: BTreeMap<String, String>,
     file_kind: BTreeMap<String, String>,
     file_payload_modes: BTreeMap<String, FilePayloadMode>,
+    hash_request_files: BTreeMap<u64, String>,
     received_payloads: Vec<String>,
     data_streams_opened: usize,
     observing_drain: bool,
@@ -558,6 +560,7 @@ impl TransferTraceRecorder {
                 dry_run,
                 fail_early,
                 allow_manifests,
+                allow_content_hash: false,
                 delete_enabled: false,
                 normal_limit: 2,
                 reserve_limit: 1,
@@ -571,6 +574,7 @@ impl TransferTraceRecorder {
                 file_parent: BTreeMap::new(),
                 file_kind: BTreeMap::new(),
                 file_payload_modes: BTreeMap::new(),
+                hash_request_files: BTreeMap::new(),
                 received_payloads: Vec::new(),
                 data_streams_opened: 0,
                 observing_drain: false,
@@ -586,6 +590,11 @@ impl TransferTraceRecorder {
     #[allow(dead_code)]
     pub fn with_delete(self, delete_enabled: bool) -> Self {
         self.inner.lock().unwrap().delete_enabled = delete_enabled;
+        self
+    }
+
+    pub fn with_content_hash(self, allow_content_hash: bool) -> Self {
+        self.inner.lock().unwrap().allow_content_hash = allow_content_hash;
         self
     }
 
@@ -785,13 +794,30 @@ impl TransferTraceRecorder {
                     "outcome": "skipped",
                 }));
             }
-            SourceMessage::FileUnchanged { dst, .. } => {
+            SourceMessage::FileUnchanged { dst, is_root, .. } => {
                 let id = Self::rel_id(&dst_root, dst);
-                s.register_leaf(&id, dst, false, "file");
+                s.register_leaf(&id, dst, *is_root, "file");
                 s.events.push(json!({
                     "op": "DestProcessLeaf",
                     "file": id,
                     "outcome": "unchanged",
+                }));
+            }
+            SourceMessage::ContentHashRequest {
+                id: req_id,
+                dst,
+                is_root,
+                ..
+            } => {
+                let id = Self::rel_id(&dst_root, dst);
+                s.register_leaf(&id, dst, *is_root, "file");
+                assert!(
+                    s.hash_request_files.insert(*req_id, id.clone()).is_none(),
+                    "duplicate ContentHashRequest id {req_id} for {id:?}"
+                );
+                s.events.push(json!({
+                    "op": "DestRecvContentHashRequest",
+                    "file": id,
                 }));
             }
             SourceMessage::DiscoveryComplete { has_root_item } => {
@@ -877,6 +903,19 @@ impl TransferTraceRecorder {
                 s.events.push(json!({
                     "op": "DestSendRelease",
                     "dir": id,
+                }));
+            }
+            DestinationMessage::ContentHashResponse { id: req_id, .. } => {
+                // keep `req_id` mapped so duplicate or unsolicited responses are still emitted to
+                // the trace (and rejected by TLC) instead of being silently dropped.
+                let file_id = s
+                    .hash_request_files
+                    .get(req_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("<unknown-hash-request-{req_id}>"));
+                s.events.push(json!({
+                    "op": "DestSendContentHashResponse",
+                    "file": file_id,
                 }));
             }
         }
@@ -979,6 +1018,11 @@ impl TransferTraceRecorder {
         s.events
             .iter()
             .any(|ev| ev.get("op").and_then(Value::as_str) == Some(op))
+    }
+
+    pub fn saw_event(&self, expected: Value) -> bool {
+        let s = self.inner.lock().unwrap();
+        s.events.iter().any(|ev| ev == &expected)
     }
 
     pub fn event_position(&self, expected: Value) -> usize {
@@ -1131,6 +1175,7 @@ impl TransferTraceRecorder {
                 "dry_run": s.dry_run,
                 "fail_early": s.fail_early,
                 "allow_manifests": s.allow_manifests,
+                "allow_content_hash": s.allow_content_hash,
                 "delete": s.delete_enabled,
             },
             "events": s.events,

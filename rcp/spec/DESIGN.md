@@ -71,9 +71,10 @@ Two specifications split the protocol along its natural architectural seam:
      settles the parent slot. Metadata failure can be collected and committed. Fatal failure or
      cancellation of the claim leaves its slot outstanding. Other directories can progress during
      metadata work.
-   - Leaf outcomes (`File`, `Symlink`, `FileSkipped`, `FileUnchanged`), collect-errors vs.
-     `--fail-early`, dry-run preview (`DryRunReady -> DiscoveryComplete -> DestinationDone`), and
-     fatal short-data teardown closing control without `DestinationDone`.
+   - Leaf outcomes (`File`, `Symlink`, `FileSkipped`, `FileUnchanged`), on-demand content-hash
+     exchanges (`ContentHashRequest` / `ContentHashResponse`, including root files), collect-errors
+     vs. `--fail-early`, dry-run preview (`DryRunReady -> DiscoveryComplete -> DestinationDone`),
+     and fatal short-data teardown closing control without `DestinationDone`.
    - The source can receive `DestinationDone` while admitted file jobs are still running. Normal
      shutdown waits for every job. A late sender failure survives teardown and the destination can
      still succeed.
@@ -138,8 +139,11 @@ specific protocol dimension:
   two-credit reserve lane. Both owners of the first credit can release in either order. A hardened
   file job pins its parent. With `--dereference`, the next sibling can use the returned credit while
   the earlier file job is still running.
-- `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, `FileUnchanged`,
-  `FileSkipped`, and recoverable errors in collect-errors mode.
+- `TransferOutcomesMC.cfg` — files, symlinks, reused-directory manifests, on-demand content-hash
+  checks (`ContentHashRequest` / `ContentHashResponse`), `FileUnchanged`, `FileSkipped`, and
+  recoverable errors in collect-errors mode.
+- `ContentHashRootMC.cfg` — single root file with `ContentHashRequest` / `ContentHashResponse`
+  settling via root `FileUnchanged` or data transfer.
 - `FileAccountingMC.cfg` — fully written regular files can finish in any order. A metadata or close
   failure makes the copy fail. Each successful close contributes one file and its logical size to
   the reported totals, including when metadata preservation failed.
@@ -170,6 +174,7 @@ simulated transport streams in the following tests.
   (bootstrap faults, auto-fallback cancellations, watchdogs, and multi-edge chaos sweeps).
 - `rcp/tests/turmoil_protocol.rs` — emits `RemoteTransfer` JSON traces across full-tree copy,
   depth-first reserve scans with overlapping lifetimes, overwrite manifests and `FileUnchanged`,
+  on-demand `ContentHashRequest` / `ContentHashResponse` for both directories and single root files,
   rejected directory subtrees, reserve-depth exhaustion in collect-errors and `--fail-early` modes,
   dry-run preview, mid-transfer partition, a drained payload with a local write failure, and
   short-data teardown.
@@ -242,19 +247,19 @@ settlement after discovery and child publication before the parent's Ready.
 
 ### `RemoteTransfer`
 
-| Property                  | What it guarantees                                                                                                                                              |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TypeOK`                  | All state variables remain within their valid domains.                                                                                                          |
-| `CreditBounds`            | Held and active directory lifetimes never exceed `NormalLimit` or `ReserveLimit` on either endpoint.                                                            |
-| `ReserveLaneExclusivity`  | Active reserve scans form one ancestry chain. The reserved subtree contains every active reserved lifetime and excludes normal lifetimes.                       |
-| `ManifestPrecedesReady`   | A secured child has a secured parent. Manifest chunks follow publication and stay contiguous until Ready.                                                       |
-| `NoPrematureFinalization` | A claim requires Ready, End and exact counts. A claimed directory still owes its parent and retains its lifetime.                                               |
-| `BoundedChildAccounting`  | An accepted parent's counter equals the number of distinct settled direct children, including completed leaves and committed or rejected directories.           |
-| `ReleaseOrdering`         | `DirectoryReleased` is sent only after an accepted directory is finalized or a rejected directory has sent `DirectorySkipped`.                                  |
-| `DoneSoundness`           | Done requires discovery, a terminal root, retired lifetimes, and a terminal receiver outcome for each observed regular-file header. Fatal faults preclude Done. |
-| `SourceJobDrain`          | Normal source close requires Done and every job to return. A job failure is fatal. A terminal source has drained or cancelled all admitted jobs.                |
-| `NoFalseSourceSuccess`    | Source reports `ok` only after receiving `DestinationDone` with no fatal abort or collected errors.                                                             |
-| `EventualTermination`     | Under weak fairness of `ProgressNext`, both endpoints always reach terminal outcomes.                                                                           |
+| Property                  | What it guarantees                                                                                                                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TypeOK`                  | All state variables remain within their valid domains.                                                                                                                                           |
+| `CreditBounds`            | Held and active directory lifetimes never exceed `NormalLimit` or `ReserveLimit` on either endpoint.                                                                                             |
+| `ReserveLaneExclusivity`  | Active reserve scans form one ancestry chain. The reserved subtree contains every active reserved lifetime and excludes normal lifetimes.                                                        |
+| `ManifestPrecedesReady`   | A secured child has a secured parent. Manifest chunks follow publication and stay contiguous until Ready.                                                                                        |
+| `NoPrematureFinalization` | A claim requires Ready, End and exact counts. A claimed directory still owes its parent and retains its lifetime.                                                                                |
+| `BoundedChildAccounting`  | An accepted parent's counter equals the number of distinct settled direct children, including completed leaves and committed or rejected directories.                                            |
+| `ReleaseOrdering`         | `DirectoryReleased` is sent only after an accepted directory is finalized or a rejected directory has sent `DirectorySkipped`.                                                                   |
+| `DoneSoundness`           | Done requires discovery, a terminal root, retired lifetimes, no pending `ContentHashRequest`, and a terminal receiver outcome for each observed regular-file header. Fatal faults preclude Done. |
+| `SourceJobDrain`          | Normal source close requires Done and every job to return. A job failure is fatal. A terminal source has drained or cancelled all admitted jobs.                                                 |
+| `NoFalseSourceSuccess`    | Source reports `ok` only after receiving `DestinationDone` with no fatal abort or collected errors.                                                                                              |
+| `EventualTermination`     | Under weak fairness of `ProgressNext`, both endpoints always reach terminal outcomes.                                                                                                            |
 
 ## Diagnosing a TLC Failure
 

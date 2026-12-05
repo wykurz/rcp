@@ -220,6 +220,7 @@ fn truncated_data_does_not_close_the_control_stream() -> turmoil::Result {
             .send_control_message(&DestinationMessage::DirectoryReady {
                 src: "/src/other".into(),
                 dst: "/dst/other".into(),
+                manifest_complete: true,
             })
             .await?;
         Ok(())
@@ -404,6 +405,7 @@ fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_ti
             .send_control_message(&DestinationMessage::DirectoryReady {
                 src: "/src/dir".into(),
                 dst: "/dst/dir".into(),
+                manifest_complete: true,
             })
             .await?;
         let ack = ctrl_recv.recv_object::<File>().await?.expect("control ack");
@@ -582,6 +584,7 @@ fn auto_control_rejects_non_loopback_ssh_auth_and_accepts_simulated_loopback() -
             .send_control_message(&DestinationMessage::DirectoryReady {
                 src: "/src/hmac".into(),
                 dst: "/dst/hmac".into(),
+                manifest_complete: true,
             })
             .await?;
         let ack = ctrl_recv.recv_object::<File>().await?.expect("hmac ack");

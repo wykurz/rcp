@@ -500,6 +500,34 @@ impl Handle {
         let target = read_link_handle(self, side).await?;
         Ok((target, self.meta.clone()))
     }
+
+    /// Reopen a pinned regular-file handle for reading via `/proc/self/fd`, staying bound to the
+    /// exact inode this handle already pins.
+    ///
+    /// Rejects non-regular files with `EINVAL` (matching [`Dir::open_file_read`]). Requires
+    /// `/proc` mounted, the same precondition as [`chmod_via_proc_fd`] and
+    /// [`Dir::hard_link_handle_at`].
+    pub(crate) async fn open_file_read(
+        &self,
+        side: congestion::Side,
+    ) -> std::io::Result<std::fs::File> {
+        if self.kind != EntryKind::File {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let owned = self.fd.try_clone()?;
+        run_metadata_probed_blocking(side, congestion::MetadataOp::Stat, move || {
+            let flags = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+            let fd = proc_fd::ProcFd::new(owned.as_fd())
+                .open(flags)
+                .map_err(nix_to_io)?;
+            let st = fstat(&fd).map_err(nix_to_io)?;
+            if kind_from_stat(&st) != EntryKind::File {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            Ok(std::fs::File::from(fd))
+        })
+        .await
+    }
 }
 
 // ── Dir ───────────────────────────────────────────────────────────────────────
@@ -4429,7 +4457,7 @@ impl<F, R> Drop for BlockingJobWaiter<F, R> {
 }
 
 /// Internal entry point for work that inherits any live task-scoped admission.
-pub(crate) async fn run_fd_admitted_blocking<F, T>(f: F) -> std::io::Result<T>
+pub async fn run_fd_admitted_blocking<F, T>(f: F) -> std::io::Result<T>
 where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,
@@ -9505,5 +9533,36 @@ mod tests {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.raw_os_error() == Some(libc::ENOSPC))
         }));
+    }
+
+    #[tokio::test]
+    async fn handle_open_file_read_pins_inode_across_unlink_and_rejects_non_regular()
+    -> anyhow::Result<()> {
+        use std::io::Read as _;
+        let tmp = tempfile::tempdir()?;
+        let dir = Dir::open_root_dir(tmp.path(), false, congestion::Side::Source).await?;
+        let file_path = tmp.path().join("pinned.bin");
+        std::fs::write(&file_path, b"original-inode-bytes")?;
+        std::fs::create_dir(tmp.path().join("subdir"))?;
+        std::os::unix::fs::symlink("pinned.bin", tmp.path().join("link"))?;
+        let file_handle = dir.child(OsStr::new("pinned.bin")).await?;
+        // replace the directory entry after pinning: reopening via /proc/self/fd must read the
+        // originally pinned inode, not the replacement file.
+        std::fs::remove_file(&file_path)?;
+        std::fs::write(&file_path, b"replaced-inode-bytes")?;
+        let mut reopened = file_handle.open_file_read(congestion::Side::Source).await?;
+        let mut buf = Vec::new();
+        reopened.read_to_end(&mut buf)?;
+        assert_eq!(buf, b"original-inode-bytes");
+        // non-regular handles (directory and symlink) must be rejected with EINVAL
+        for non_regular in ["subdir", "link"] {
+            let handle = dir.child(OsStr::new(non_regular)).await?;
+            let err = handle
+                .open_file_read(congestion::Side::Source)
+                .await
+                .expect_err("non-regular handle must fail open_file_read");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        }
+        Ok(())
     }
 }

@@ -406,7 +406,8 @@ entries (specifically special files skipped via `--skip-specials`). Chunks are e
 **`DiscoveryComplete { has_root_item }`** closes structural discovery after all directory workers
 have joined, every Begin has an End, and no worker can submit more directory or symlink messages.
 Files can still be in flight. A dry run or filtered root sends `has_root_item=false`. A root file
-can send its data header after `DiscoveryComplete(true)`.
+can send its data header — or, under `content` comparison, its `ContentHashRequest` and
+`FileUnchanged { is_root: true }` — after `DiscoveryComplete(true)`.
 
 **`Symlink { src, dst, target, metadata, is_root }`** reports a discovered symlink. A nonroot
 outcome completes one admitted parent entry. A root outcome completes root processing. Target-read
@@ -420,8 +421,18 @@ whose file cannot be opened before a data header starts. This includes an admitt
 that cannot be opened or described. A root-file pre-header failure aborts. Once a file header may
 have started, a send failure is fatal and cannot be compensated by a skip.
 
-**`FileUnchanged { src, dst }`** completes one admitted file whose destination manifest entry calls
-for a successful skip; the destination records `files_unchanged`. No data is sent.
+**`FileUnchanged { src, dst, is_root }`** completes one admitted file whose destination manifest
+entry or content-hash check calls for a successful skip; the destination records `files_unchanged`.
+When `is_root` is true, it completes the root file item directly. No data is sent.
+
+**`ContentHashRequest { id, dst, size, metadata, is_root }`** asks the destination to check an
+existing file under `--overwrite --overwrite-compare=...content...` and reply with
+`ContentHashResponse { id, outcome }`. Sent only when both `--overwrite` and `content` comparison
+are active; for non-root files, sent only after the parent's `DirectoryReady`. At most one request
+is issued per file, and the source waits for its response before sending `File`, `FileUnchanged`, or
+`FileSkipped` for that file. Receiving `ContentHashRequest` outside content-comparison mode, during
+`--dry-run`, for an unknown or unprepared/unsecured parent, or for a root already observed is a
+protocol error.
 
 **`DryRunReady`** is sent immediately by source on a dry-run control connection before traversal
 begins so plaintext (`--no-encryption`) destinations observe an end-to-end protocol frame and mark
@@ -459,19 +470,24 @@ Dry runs omit this header and perform no directory lifetime admission.
 
 **`DirectoryManifestChunk { dst, entries }`** carries destination entries from a reused directory
 for unchanged-file comparison. Each chunk fits the 8 MiB framed-control limit. The chunks of a
-directory and its `DirectoryReady` are sent contiguously, so Ready means that the source has the
-complete manifest. Different directories may announce in any order. Entry order within a manifest
-can vary, and an entry the destination could not look up is omitted, so the source transfers it.
+directory and its `DirectoryReady` are sent contiguously, so Ready means that every manifest chunk
+for that directory has arrived (`DirectoryReady.manifest_complete` indicates whether the inventory
+is complete). Different directories may announce in any order. Entry order within a manifest can
+vary, and an entry the destination could not look up is omitted (clearing `manifest_complete`, so
+metadata-only overwrite transfers it while `content` comparison falls back to `ContentHashRequest`).
 Fresh directories, inactive comparison modes, and directories with more entries than
 `--overwrite-manifest-max-entries` (default 5,000,000) send no chunks. A directory job that fails
 ends the transfer: it cannot leave the source waiting for a Ready that never comes.
 
-**`DirectoryReady { src, dst }`** says the directory was created or reused and can receive file
-data. Its manifest chunks have already been flushed. File jobs wait for their own directory's Ready
-before comparison or data open; directory and symlink discovery can proceed without it. The
-destination does not consider a directory complete before its Ready is flushed, even if End and all
-children have already arrived. Ready returns the source's credit for an unacknowledged Begin, not
-its directory lifetime credit (§7.8).
+**`DirectoryReady { src, dst, manifest_complete }`** says the directory was created or reused and
+can receive file data. Its manifest chunks have already been flushed, and `manifest_complete` states
+whether those chunks authoritatively describe every pre-existing entry in the directory (true for
+fresh directories and complete inventories; false when the manifest was omitted, exceeded
+`--overwrite-manifest-max-entries`, or failed to look up an entry). File jobs wait for their own
+directory's Ready before comparison or data open; directory and symlink discovery can proceed
+without it. The destination does not consider a directory complete before its Ready is flushed, even
+if End and all children have already arrived. Ready returns the source's credit for an
+unacknowledged Begin, not its directory lifetime credit (§7.8).
 
 **`DirectorySkipped { src, dst }`** rejects a Begin whose creation failed, whose ancestor was
 rejected, or whose existing non-directory is retained by `--ignore-existing`. In a live session the
@@ -492,9 +508,18 @@ teardown may close control without sending outstanding releases. Local descripto
 retain their leases through closure; source admission gates close instead of waiting for those
 acknowledgements.
 
+**`ContentHashResponse { id, outcome }`** answers a `ContentHashRequest` with matching `id`.
+`outcome` is `Skip` (destination already matches without hashing, e.g. `--overwrite-filter=newer` or
+matching zero-byte regular file), `Digest([u8; 32])` (BLAKE3 digest of a regular file matching the
+compared metadata and `size`), or `Mismatch` (missing, non-regular, metadata/size mismatch,
+concurrent size drift, or unreadable). Responses never interleave inside a directory's manifest and
+`DirectoryReady` burst, and every pending response is flushed before `DestinationDone`. An unknown
+or duplicate `id` on the source is a protocol error.
+
 **`DestinationDone`** is sent once after valid discovery completion, terminal root processing, and
-completion of every accepted directory, with every admitted Begin's Ready or Skipped and every
-DirectoryReleased flushed. Done triggers source shutdown; a fatal error cannot be replaced by Done.
+completion of every accepted directory, with every admitted Begin's Ready or Skipped, every
+`ContentHashResponse`, and every DirectoryReleased flushed. Done triggers source shutdown; a fatal
+error cannot be replaced by Done.
 
 **Fatal connection and framing rules.** Before completion, clean data-header EOF and transport peer
 closure are fatal truncation, including TLS closure without `close_notify`; either is benign only
@@ -534,8 +559,8 @@ wire protocol.
 
 ### 2.5 Entry Metadata and POSIX ACLs
 
-Every message that describes an entry (`DirectoryBegin`, `Symlink`, `File`, and each `ExistingEntry`
-in a `DirectoryManifestChunk`) carries a `Metadata`:
+Every message that describes an entry (`DirectoryBegin`, `Symlink`, `File`, `ContentHashRequest`,
+and each `ExistingEntry` in a `DirectoryManifestChunk`) carries a `Metadata`:
 
 ```rust
 struct Metadata {
@@ -592,6 +617,7 @@ that restores the directory's ORIGINAL default ACL (the lockdown snapshot) — t
 | a committed directory that could not be OPENED at all (§7.1)         | `Unknown`                  | no fd to read them from and no honest answer to give: the destination leaves the destination directory's ACLs untouched             |
 | `Symlink`                                                            | nothing                    | the kernel has no symlink ACL; the settings parser rejects `l:acl`                                                                  |
 | `ExistingEntry` (manifest)                                           | `Unknown`                  | the manifest answers `--overwrite-compare`, which has no `acl` term — see the hole below                                            |
+| `ContentHashRequest`                                                 | `Unknown`                  | the content-hash check answers `--overwrite-compare` (metadata + bytes), which has no `acl` term — see the hole below               |
 
 Reading a source entry's ACL from the same fd as its payload is the same read-side fidelity rule the
 rest of the source walk follows (Guarantee 2 in [tocttou.md](tocttou.md)): a probe by path could be
@@ -654,9 +680,9 @@ default ACL of every directory it reuses, so nothing created beneath one inherit
 destination-local behavior driven by the mirrored flag, not by any message, and it applies whether
 or not `capture` asked the source for anything. See [acls.md](acls.md) and [tocttou.md](tocttou.md).
 
-**Known hole (unchanged by ACL transport):** a file the manifest shows as identical under
-`--overwrite-compare` (default `size,mtime`) is not transferred and keeps its old destination ACL.
-This is the same shape as `mode`, which the default comparison also ignores.
+**Known hole (unchanged by ACL transport):** a file skipped via manifest or content-hash comparison
+under `--overwrite-compare` (default `size,mtime`) is not transferred and keeps its old destination
+ACL. This is the same shape as `mode`, which the default comparison also ignores.
 
 See the [ACL user guide](acls.md) for permission hazards, options, and measured costs, and the
 [ACL component design](../common/DESIGN.md#posix-acls) for application ordering and containment.
@@ -666,12 +692,12 @@ This section is the reference for wire fields and failure accounting.
 
 The source sends a terminal message for each admitted child it can finish or skip safely.
 `FileSkipped` is the generic pre-header outcome for a child whose type cannot be asserted, including
-a failed nested-directory open. `FileUnchanged` records a successful manifest skip. A failure after
-a file header may have started corrupts that stream and aborts the session; there is no compensating
-skip. The source publishes the original error before stream cleanup. A lost child obligation, worker
-panic, canceled worker, invalid protocol state, or control-send failure is fatal. In `panic=abort`
-builds, a panic terminates the process; asynchronous cleanup applies to returned errors,
-cancellation, and caught unwind panics.
+a failed nested-directory open. `FileUnchanged` records a successful manifest or content-hash skip
+(including for a root file). A failure after a file header may have started corrupts that stream and
+aborts the session; there is no compensating skip. The source publishes the original error before
+stream cleanup. A lost child obligation, worker panic, canceled worker, invalid protocol state, or
+control-send failure is fatal. In `panic=abort` builds, a panic terminates the process; asynchronous
+cleanup applies to returned errors, cancellation, and caught unwind panics.
 
 The destination records file, symlink, and directory metadata errors locally and continues under
 collect-errors policy. Under `--fail-early` it aborts and promptly signals the source through
@@ -805,9 +831,9 @@ Ready-flushed. Incomplete discovery on connection loss is fatal; no count or met
 turn it into success. Duplicate discovery markers and structural messages after DiscoveryComplete
 are protocol errors. The marker can precede a pending Ready or file completion. A false
 `has_root_item` is invalid after an observed root; a true value still permits the root file header
-to arrive later. Root admission is exclusive across entry kinds and streams: a duplicate root is
-rejected before its filesystem work begins. A directory claims its root slot before creation or
-reuse.
+(or its `ContentHashRequest` and `FileUnchanged { is_root: true }`) to arrive later. Root admission
+is exclusive across entry kinds and streams: a duplicate root is rejected before its filesystem work
+begins. A directory claims its root slot before creation or reuse.
 
 The destination retains each accepted directory's held fd, source metadata, and strict-mode
 lockdown/default-ACL guard until finalization. A new directory stays private until its final
@@ -822,10 +848,10 @@ roots, explicit matches, reused directories, and ordinary unfiltered empty direc
 Destination files are created at `0o600` through their pinned parent and receive final mode only
 after every payload write has returned. The root is terminal after its own file, symlink, or
 directory outcome. `DestinationDone` is sent once only when discovery is valid, the root is
-terminal, no accepted directory is pending or finalizing, and all lifetime releases have flushed.
-Structural validation detects count and ordering errors but still relies on version-matched peers to
-produce one terminal event per admitted entry; the wire protocol has no per-file IDs or retry
-guarantee.
+terminal, no accepted directory is pending or finalizing, every pending `ContentHashResponse` has
+flushed, and all lifetime releases have flushed. Structural validation detects count and ordering
+errors but still relies on version-matched peers to produce one terminal event per admitted entry;
+the wire protocol has no per-file IDs or retry guarantee.
 
 ## 6. Connection Lifecycle
 
@@ -838,10 +864,11 @@ Shutdown is initiated by the protocol message and completed through stream closu
 <details>
 <summary>Text transcript</summary>
 
-When discovery is complete, the root item is done, no directory is pending and every directory
-release has been flushed, the destination sends `DestinationDone` and closes its control send
-stream. `DestinationDone` triggers source shutdown: the source lets the file tasks it has admitted
-finish, keeping any error they return, and then closes its data streams and its control send stream.
+When discovery is complete, the root item is done, no directory is pending, every
+`ContentHashResponse` has flushed, and every directory release has been flushed, the destination
+sends `DestinationDone` and closes its control send stream. `DestinationDone` triggers source
+shutdown: the source lets the file tasks it has admitted finish, keeping any error they return, and
+then closes its data streams and its control send stream.
 
 The end of the data streams and the end of the source's control stream reach the destination in no
 guaranteed order, and the destination does not wait to read the latter. There is no
@@ -863,9 +890,10 @@ teardown never replaces a known cause.
 - **Owner**: Destination connects to source's control port
 - **Lifetime**: Entire copy operation
 - **Usage**:
-  - Source → Destination: directory discovery, symlinks, skips, and completion marker
-  - Destination → Source: initial limits, manifests, Ready/Skipped responses, lifetime releases, and
-    Done
+  - Source → Destination: directory discovery, symlinks, skips/unchanged notifications,
+    `ContentHashRequest`, and completion marker
+  - Destination → Source: initial limits, manifests, Ready/Skipped responses, `ContentHashResponse`,
+    lifetime releases, and Done
 
 **Data Connections (Pooled TCP)**
 
@@ -954,8 +982,9 @@ admitted, not an inventory of the source tree.
 Root entries have no parent count. Their file, symlink, or directory outcome makes root processing
 terminal. `DiscoveryComplete(false)` makes a filtered or dry-run root terminal (without destination
 writes, and without destination filesystem inspection except for `--dry-run --delete` read-only
-pruning previews). A root file header can arrive after `DiscoveryComplete(true)`. A root that cannot
-be classified, a failed root symlink target read, or a root-file pre-header failure aborts.
+pruning previews). A root file header (or, under `content` comparison, its `ContentHashRequest` and
+`FileUnchanged { is_root: true }`) can arrive after `DiscoveryComplete(true)`. A root that cannot be
+classified, a failed root symlink target read, or a root-file pre-header failure aborts.
 
 ### 7.3 Rejected Directories
 
@@ -1121,6 +1150,7 @@ limit, remain startup errors.
 | Manifest child lookups     | Destination A and PendingMeta admission, within one directory builder.                |
 | Cursor batch               | At most 64 names per directory frame.                                                 |
 | File streams               | E; a stream is acquired before OpenFile admission A and the data-fd open.             |
+| Content-hash checks        | Q pending file jobs and endpoint OpenFile admission A; borrows no data stream E.      |
 
 ![Directory lifetime admission at both endpoints](assets/protocol_directory_resources.svg)
 
@@ -1199,19 +1229,30 @@ every Tokio filesystem operation elsewhere in the program or require a wire chan
 With `--overwrite` or `--ignore-existing`, a reused destination directory can send a fd-relative
 manifest of its existing entries. Chunks precede that directory's Ready, remain under the 8 MiB
 frame limit, and are omitted when the manifest exceeds `--overwrite-manifest-max-entries` (default
-5,000,000). The source compares each admitted file's classification snapshot with the completed
-manifest using `--overwrite-compare` (default `size,mtime`) and `--overwrite-filter=newer`. With
-`--ignore-existing`, any name collision skips regardless of entry type. A matching file sends
-`FileUnchanged`, completing one child entry and incrementing destination-owned `files_unchanged`
-without data transfer.
+5,000,000), in which case `DirectoryReady.manifest_complete` is false. The source compares each
+admitted file's classification snapshot with the completed manifest using `--overwrite-compare`
+(default `size,mtime`) and `--overwrite-filter=newer`. With `--ignore-existing`, any name collision
+skips regardless of entry type. A matching file sends `FileUnchanged`, completing one child entry
+and incrementing destination-owned `files_unchanged` without data transfer.
 
-The manifest and source classification are point-in-time observations. A skip leaves the destination
-entry untouched even if either side changes afterward. For a file that is sent, the source opens a
-data fd under its pinned parent, checks it as regular, and derives the header and ACLs from that
-same fd. The destination writes or removes through its pinned parent; a compatible final-component
-replacement may be affected, while containment and metadata fidelity remain. A single root-file copy
-has no parent-directory manifest, so it transfers the file and lets the destination drain or write
-it.
+When `content` is included in `--overwrite-compare` under `--overwrite`, `DirectoryManifestChunk`
+remains strictly metadata-only: default copies pay zero extra I/O, and unrelated destination files
+are never hashed. `content` implies a regular-file `size` pre-check, and `--overwrite-filter=newer`
+is evaluated before hashing so strictly newer destinations skip without reading bytes. For remaining
+regular-file candidates (non-empty same-size metadata-matching manifest entries, single root files,
+and files in directories where `manifest_complete` is false), the source opens its pinned file,
+sends `ContentHashRequest`, and computes BLAKE3 in parallel with the destination. If the destination
+replies `Skip` or a matching `Digest`, the source sends `FileUnchanged` (with `is_root: true` for a
+root file) without borrowing a data stream; otherwise the source streams the file normally and the
+destination replaces it.
+
+The manifest, content hash, and source classification are point-in-time observations. A skip leaves
+the destination entry untouched even if either side changes afterward. For a file that is sent, the
+source opens a data fd under its pinned parent, checks it as regular, and derives the header and
+ACLs from that same fd. The destination writes or removes through its pinned parent; a compatible
+final-component replacement may be affected, while containment and metadata fidelity remain. Without
+`content` comparison, a single root-file copy has no parent-directory manifest, so it transfers the
+file and lets the destination drain or write it.
 
 ## 8. TCP Configuration
 

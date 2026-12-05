@@ -861,10 +861,12 @@ so the security-relevant invariants each live in exactly one place:
   read-only.
 - **Copy planning**: after destination-only preflight, local regular-file copies use metadata from
   the admitted `O_PATH` handle as a point-in-time snapshot for dry-run accounting and the initial
-  destination comparison. Dry runs and identical/newer decisions return without an `O_RDONLY`
-  payload open. Only an actionable `Vacant` or `Replace` plan opens the current payload; if its
-  `(dev, ino)` differs from the admitted snapshot, the overwrite candidate is recomputed from the
-  payload fd's paired metadata before any mutation. A metadata-only skip may therefore accept a
+  destination comparison. Dry runs and metadata-decided identical/newer/empty/same-inode skips
+  return without an `O_RDONLY` payload open. Actionable `Vacant`, `Replace`, and non-empty
+  different-inode `--overwrite-compare=...content...` candidates open the current payload; if its
+  `(dev, ino)` or `size` differs from the admitted snapshot, the overwrite candidate is recomputed
+  from the payload fd's paired metadata before any mutation, and on a content mismatch the same open
+  source descriptor is rewound to offset 0 for the copy. A metadata-only skip may therefore accept a
   later same-parent, same-type replacement. Exact inode freezing remains out of scope.
 - **Cancellation boundary**: repository-owned blocking jobs share the canonical safedir runner. Its
   internal entry point attempts to upgrade a live ambient weak admission reference and retains it
@@ -1029,14 +1031,15 @@ fourth is an operational one the caller owes:
   pass, because the entry *is* that inode. This enables unauthorized reads, privileged chmod/chown
   of the aliased inode, and similar attacks (Scenario 4). No userspace scheme can defend against a
   missing `protected_hardlinks` guard. Verify with: `sysctl fs.protected_hardlinks`
-- **`/proc` mounted**: The `/proc/self/fd/<n>` magic links support held-file hard links in `rlink`,
-  descriptor-anchored chmod in `rchm` and removal, and metadata/ACL probes including
-  `--created-before` in `rchm` and `rrm`. Both tools can evaluate `--modified-before` alone from the
-  modification time already read on the held descriptor. Directory cursors and nonseekable listings
-  also use the magic links when reopening `.` fails with `EACCES`. These operations share
-  `safedir::proc_fd::ProcFd`, which borrows the descriptor through the synchronous operation inside
-  its existing owned blocking job. Its separate diagnostic readlink returns display text only; that
-  text is never used to select an inode. Standard on all Linux distributions.
+- **`/proc` mounted**: The `/proc/self/fd/<n>` magic links support held-file hard links and
+  `--update-compare=...content...` reads in `rlink`, descriptor-anchored chmod in `rchm` and
+  removal, and metadata/ACL probes including `--created-before` in `rchm` and `rrm`. Both tools can
+  evaluate `--modified-before` alone from the modification time already read on the held descriptor.
+  Directory cursors and nonseekable listings also use the magic links when reopening `.` fails with
+  `EACCES`. These operations share `safedir::proc_fd::ProcFd`, which borrows the descriptor through
+  the synchronous operation inside its existing owned blocking job. Its separate diagnostic readlink
+  returns display text only; that text is never used to select an inode. Standard on all Linux
+  distributions.
 - **Actor cannot create bind mounts or manipulate mount namespaces**: Requires privilege; an
   unprivileged actor cannot exploit this.
 - **A destination subtree has a single writer**: The reused-directory lockdown under

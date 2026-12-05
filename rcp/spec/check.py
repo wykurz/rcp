@@ -50,6 +50,7 @@ MODEL_CONFIGS: list[tuple[str, str, str]] = [
     ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteFailEarlyMC.cfg"),
     ("remote-transfer", "RemoteDeleteMC", "RemoteDeleteChainMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "TransferOutcomesMC.cfg"),
+    ("remote-transfer", "RemoteTransferMC", "ContentHashRootMC.cfg"),
     ("remote-transfer", "RemoteTransferMC", "FailEarlyMC.cfg"),
 ]
 
@@ -155,6 +156,8 @@ COPY_WORKLOADS = {
     "RemoteTransfer:dry_run_preview",
     "RemoteTransfer:full_tree_happy",
     "RemoteTransfer:mid_transfer_partition",
+    "RemoteTransfer:overwrite_content_compare_directory",
+    "RemoteTransfer:overwrite_content_compare_root_unchanged",
     "RemoteTransfer:overwrite_manifest_unchanged",
     "RemoteTransfer:rejected_subtree_collect_errors",
     "RemoteTransfer:reserve_depth_collect_errors",
@@ -442,6 +445,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
     dry_run: bool = bool(cfg.get("dry_run", False))
     fail_early: bool = bool(cfg.get("fail_early", False))
     allow_manifests: bool = bool(cfg.get("allow_manifests", False))
+    allow_content_hash: bool = bool(cfg.get("allow_content_hash", False))
     delete_enabled = trace_schema.delete_enabled(cfg)
     events = trace_data["events"]
     if not isinstance(events, list) or not events:
@@ -492,6 +496,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
         f"  DryRun = {tla_bool(dry_run)}\n"
         f"  FailEarly = {tla_bool(fail_early)}\n"
         f"  AllowManifests = {tla_bool(allow_manifests)}\n"
+        f"  AllowContentHash = {tla_bool(allow_content_hash)}\n"
         f"  DeleteEnabled = {tla_bool(delete_enabled)}\n"
         "  RejectableDirs <- RunDirs\n"
         "  StrictReserveEntry = FALSE\n"
@@ -877,6 +882,25 @@ def require_transfer_delete_witness(data: dict, required: str) -> None:
                 raise ValueError(f"dry_run_delete_preview must emit {needed}")
 
 
+def require_transfer_content_hash_witness(data: dict, required: str) -> None:
+    """Ensure the remote content-compare workloads exercise ContentHashRequest/Response."""
+    events = data["events"]
+    if not any(ev.get("op") == "DestRecvContentHashRequest" for ev in events):
+        raise ValueError(f"{required} must emit DestRecvContentHashRequest")
+    if not any(ev.get("op") == "DestSendContentHashResponse" for ev in events):
+        raise ValueError(f"{required} must emit DestSendContentHashResponse")
+    if required == "RemoteTransfer:overwrite_content_compare_root_unchanged":
+        if not any(
+            ev.get("op") == "DestProcessLeaf"
+            and ev.get("file") == "."
+            and ev.get("outcome") == "unchanged"
+            for ev in events
+        ):
+            raise ValueError(
+                f"{required} must emit DestProcessLeaf(file='.', outcome='unchanged')"
+            )
+
+
 def validate_one_trace(
     tlc_cmd: list[str], trace_path: Path, *, required_scenarios: set[str] | None = None
 ) -> tuple[str, bool, float, str]:
@@ -901,6 +925,11 @@ def validate_one_trace(
             "RemoteTransfer:dry_run_delete_preview",
         }:
             require_transfer_delete_witness(data, required)
+        if required in {
+            "RemoteTransfer:overwrite_content_compare_directory",
+            "RemoteTransfer:overwrite_content_compare_root_unchanged",
+        }:
+            require_transfer_content_hash_witness(data, required)
         if spec == "RemoteSession":
             subdir = "remote-session"
             generator = generate_session_trace_module

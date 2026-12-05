@@ -183,7 +183,7 @@ async fn directory_release_progresses_during_a_partial_control_frame() {
     receiver.consumed(frames.len() + 5).await;
     preparation.release();
     assert!(matches!(receiver.reply().await,
-        Some(DestinationMessage::DirectoryReady { src, dst }) if src == root && dst == root));
+        Some(DestinationMessage::DirectoryReady { src, dst, .. }) if src == root && dst == root));
     finalization.add_permits(1);
     // no further source bytes arrive until this asynchronous lifetime release is acknowledged
     assert!(matches!(receiver.reply().await,
@@ -321,7 +321,7 @@ async fn queued_malformed_frame_prevents_done_after_the_last_directory_release()
         .await
         .unwrap();
     assert!(matches!(receiver.reply().await,
-        Some(DestinationMessage::DirectoryReady { src, dst }) if src == root && dst == root));
+        Some(DestinationMessage::DirectoryReady { src, dst, .. }) if src == root && dst == root));
     let alias = receiver
         .tracker
         .with_state(|state| state.get_dir(&root))
@@ -408,7 +408,7 @@ async fn held_directory_alias_delays_release_and_done_after_logical_completion()
     .expect("secured directory was not published before Ready");
     drop(held_send);
     assert!(matches!(receiver.reply().await,
-        Some(DestinationMessage::DirectoryReady { src, dst }) if src == root && dst == root));
+        Some(DestinationMessage::DirectoryReady { src, dst, .. }) if src == root && dst == root));
     finalization.add_permits(1);
     tokio::time::timeout(TIMEOUT, receiver.tracker.wait_for_completion())
         .await
