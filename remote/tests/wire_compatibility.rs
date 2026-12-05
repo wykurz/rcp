@@ -16,7 +16,7 @@ struct Fixtures {
 impl Fixtures {
     fn new(direction: Direction) -> Self {
         let text = match remote::version::WIRE_REVISION {
-            19 => include_str!("fixtures/wire-v19.txt"),
+            20 => include_str!("fixtures/wire-v20.txt"),
             revision => panic!(
                 "wire revision {revision} needs reviewed fixtures; see remote/tests/fixtures/README.md"
             ),
@@ -485,6 +485,25 @@ fn check_messages(direction: Direction) {
         SourceMessage::FileUnchanged {
             src: "/src/f".into(),
             dst: "/dst/g".into(),
+            is_root: false,
+        },
+    );
+    fixtures.check(
+        "file-unchanged-root",
+        SourceMessage::FileUnchanged {
+            src: "/src/f".into(),
+            dst: "/dst/g".into(),
+            is_root: true,
+        },
+    );
+    fixtures.check(
+        "content-hash-request",
+        SourceMessage::ContentHashRequest {
+            id: 42,
+            dst: "/dst/g".into(),
+            size: 0x12345,
+            metadata: metadata(WireAcls::Unknown),
+            is_root: false,
         },
     );
     fixtures.check("dry-run-ready", SourceMessage::DryRunReady);
@@ -513,6 +532,7 @@ fn check_messages(direction: Direction) {
         DestinationMessage::DirectoryReady {
             src: "/src/d".into(),
             dst: "/dst/e".into(),
+            manifest_complete: true,
         },
     );
     fixtures.check(
@@ -530,6 +550,27 @@ fn check_messages(direction: Direction) {
         },
     );
     fixtures.check("destination-done", DestinationMessage::DestinationDone);
+    fixtures.check(
+        "content-hash-response-skip",
+        DestinationMessage::ContentHashResponse {
+            id: 7,
+            outcome: ContentHashOutcome::Skip,
+        },
+    );
+    fixtures.check(
+        "content-hash-response-digest",
+        DestinationMessage::ContentHashResponse {
+            id: 8,
+            outcome: ContentHashOutcome::Digest(std::array::from_fn(|i| i as u8)),
+        },
+    );
+    fixtures.check(
+        "content-hash-response-mismatch",
+        DestinationMessage::ContentHashResponse {
+            id: 9,
+            outcome: ContentHashOutcome::Mismatch,
+        },
+    );
     for (name, acls, is_root, payload_mode) in [
         (
             "file-acl",

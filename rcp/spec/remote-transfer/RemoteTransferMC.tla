@@ -48,6 +48,11 @@
  *      Two regular files in one directory. Queue admission, receiver
  *      settlement and local sender results interleave independently. Done can
  *      arrive with both jobs outstanding, including a subsequent fatal flush.
+ *
+ *  10. ContentHashRootMC.cfg:
+ *      Single root regular file with AllowContentHash=TRUE. Verifies on-demand
+ *      ContentHashRequest/ContentHashResponse, root FileUnchanged settlement,
+ *      mismatch transfer, and abort/disconnect teardown before DestinationDone.
  *)
 EXTENDS RemoteTransfer
 
@@ -116,6 +121,11 @@ DryDirs == {}
 DryRoot == "NONE"
 DryFiles == {}
 EmptyMap == [x \in {} |-> "NONE"]
+
+\* Config 10: Root regular file with ContentHashRequest/Response -> FileUnchanged or File
+CHRootFiles == {"root_file"}
+CHRootFileParent == [e \in CHRootFiles |-> "NONE"]
+CHRootFileKind == [e \in CHRootFiles |-> "file"]
 
 JobDirs == {"root"}
 JobFileParent == [e \in FEFiles |-> "root"]

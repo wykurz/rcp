@@ -766,6 +766,7 @@ fn erofs_read_operations_and_remote_copy_behave_cleanly() -> anyhow::Result<()> 
             expand_missing: false,
             is_subset: false,
             filter: None,
+            chunk_size: 0,
         };
         let cmp_summary = cmp::cmp(&PROGRESS, &ro_src, &local_out, &log, &cmp_settings).await?;
         for (_, counts) in &cmp_summary.mismatch {

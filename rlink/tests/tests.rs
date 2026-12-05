@@ -923,3 +923,205 @@ async fn json_progress_reports_completed_hard_links() {
         "{stderr}"
     );
 }
+
+fn set_file_mtime_secs(path: &std::path::Path, secs: u64) {
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+#[test]
+fn update_compare_content_links_identical_bytes_and_copies_differing_without_lossy_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let update = dir.path().join("update");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&update).unwrap();
+    let old = 1_600_000_000;
+    let new = 1_700_000_000;
+    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let mut modified = payload.clone();
+    modified[90 * 1024] ^= 0xff;
+    // 1. identical bytes + different mtime -> hard-linked from src
+    std::fs::write(src.join("same.bin"), &payload).unwrap();
+    std::fs::write(update.join("same.bin"), &payload).unwrap();
+    set_file_mtime_secs(&src.join("same.bin"), old);
+    set_file_mtime_secs(&update.join("same.bin"), new);
+    // 2. same size + same mtime + differing bytes -> copied from update
+    std::fs::write(src.join("diff.bin"), &payload).unwrap();
+    std::fs::write(update.join("diff.bin"), &modified).unwrap();
+    set_file_mtime_secs(&src.join("diff.bin"), new);
+    set_file_mtime_secs(&update.join("diff.bin"), new);
+    // 3. 0-byte identical -> hard-linked from src
+    std::fs::write(src.join("empty.bin"), b"").unwrap();
+    std::fs::write(update.join("empty.bin"), b"").unwrap();
+    set_file_mtime_secs(&src.join("empty.bin"), old);
+    set_file_mtime_secs(&update.join("empty.bin"), new);
+    // dry-run first: must succeed with --preserve-settings=none WITHOUT --allow-lossy-update
+    assert_cmd::Command::cargo_bin("rlink")
+        .unwrap()
+        .args([
+            "--update-compare=content",
+            "--preserve-settings=none",
+            "--dry-run=brief",
+            "--update",
+        ])
+        .arg(&update)
+        .args([&src, &dst])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("would link file"))
+        .stdout(predicates::str::contains("would copy"));
+    assert!(!dst.exists(), "dry-run must not create destination");
+    // real run: must succeed with --preserve-settings=none WITHOUT --allow-lossy-update
+    let output = assert_cmd::Command::cargo_bin("rlink")
+        .unwrap()
+        .args([
+            "--update-compare=content",
+            "--preserve-settings=none",
+            "--summary",
+            "--output-format=json",
+            "--update",
+        ])
+        .arg(&update)
+        .args([&src, &dst])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "rlink --update-compare=content failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["hard_links_created"], 2);
+    assert_eq!(summary["copy_summary"]["files_copied"], 1);
+    assert_eq!(
+        std::fs::metadata(dst.join("same.bin")).unwrap().ino(),
+        std::fs::metadata(src.join("same.bin")).unwrap().ino(),
+        "same.bin must be hard-linked to src"
+    );
+    assert_eq!(
+        std::fs::metadata(dst.join("empty.bin")).unwrap().ino(),
+        std::fs::metadata(src.join("empty.bin")).unwrap().ino(),
+        "empty.bin must be hard-linked to src"
+    );
+    assert_ne!(
+        std::fs::metadata(dst.join("diff.bin")).unwrap().ino(),
+        std::fs::metadata(src.join("diff.bin")).unwrap().ino(),
+        "diff.bin must be copied rather than hard-linked"
+    );
+    assert_eq!(std::fs::read(dst.join("diff.bin")).unwrap(), modified);
+}
+
+#[test]
+fn overwrite_compare_content_controls_delegated_update_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let update = dir.path().join("update");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&update).unwrap();
+    std::fs::create_dir(&dst).unwrap();
+    let old = 1_600_000_000;
+    let new = 1_700_000_000;
+    // update differs from src for both files so rlink delegates both to copy
+    std::fs::write(src.join("keep.bin"), b"src-v1").unwrap();
+    std::fs::write(update.join("keep.bin"), b"upd-v2").unwrap();
+    std::fs::write(dst.join("keep.bin"), b"upd-v2").unwrap();
+    set_file_mtime_secs(&update.join("keep.bin"), new);
+    set_file_mtime_secs(&dst.join("keep.bin"), old);
+    let keep_dst_ino = std::fs::metadata(dst.join("keep.bin")).unwrap().ino();
+    std::fs::write(src.join("replace.bin"), b"src-v1").unwrap();
+    std::fs::write(update.join("replace.bin"), b"upd-v2").unwrap();
+    std::fs::write(dst.join("replace.bin"), b"old-v2").unwrap();
+    set_file_mtime_secs(&update.join("replace.bin"), new);
+    set_file_mtime_secs(&dst.join("replace.bin"), new);
+    let output = assert_cmd::Command::cargo_bin("rlink")
+        .unwrap()
+        .args([
+            "--overwrite",
+            "--overwrite-compare=content",
+            "--update-compare=content",
+            "--preserve-settings=none",
+            "--summary",
+            "--output-format=json",
+            "--update",
+        ])
+        .arg(&update)
+        .args([&src, &dst])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "rlink --overwrite --overwrite-compare=content failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["copy_summary"]["files_unchanged"], 1);
+    assert_eq!(summary["copy_summary"]["files_copied"], 1);
+    assert_eq!(
+        std::fs::metadata(dst.join("keep.bin")).unwrap().ino(),
+        keep_dst_ino,
+        "keep.bin already matches update content and must stay untouched"
+    );
+    assert_eq!(std::fs::read(dst.join("replace.bin")).unwrap(), b"upd-v2");
+}
+
+#[test]
+fn update_compare_content_respects_iops_throttle() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let update = dir.path().join("update");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&update).unwrap();
+    let old = 1_600_000_000;
+    let new = 1_700_000_000;
+    let payload = vec![0xA5u8; 100 * 1024];
+    for idx in 0..4 {
+        let name = format!("file_{idx}.bin");
+        std::fs::write(src.join(&name), &payload).unwrap();
+        std::fs::write(update.join(&name), &payload).unwrap();
+        set_file_mtime_secs(&src.join(&name), old);
+        set_file_mtime_secs(&update.join(&name), new);
+    }
+    // 4 files × 100 KiB / 1024 B = 400 tokens; at 1000 IOPS (100 tokens/100ms, initial 100),
+    // acquiring all 400 tokens requires at least 3 replenish intervals (~300ms).
+    let start = std::time::Instant::now();
+    let output = assert_cmd::Command::cargo_bin("rlink")
+        .unwrap()
+        .args([
+            "--update-compare=content",
+            "--preserve-settings=none",
+            "--chunk-size=1024",
+            "--iops-throttle=1000",
+            "--summary",
+            "--output-format=json",
+            "--update",
+        ])
+        .arg(&update)
+        .args([&src, &dst])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "rlink --update-compare=content --iops-throttle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["hard_links_created"], 4);
+    assert_eq!(summary["copy_summary"]["files_copied"], 0);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "expected rlink content comparison to wait on --iops-throttle (>= 250ms), finished in {elapsed:?}"
+    );
+}

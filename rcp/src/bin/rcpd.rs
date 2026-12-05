@@ -40,7 +40,7 @@ struct Args {
 
     /// File attributes to compare when deciding if files are identical (used with --overwrite)
     ///
-    /// Comma-separated list. Available: uid, gid, mode, size, mtime, ctime
+    /// Comma-separated list. Available: uid, gid, mode, size, mtime, ctime, content
     #[arg(
         long,
         default_value = "size,mtime",

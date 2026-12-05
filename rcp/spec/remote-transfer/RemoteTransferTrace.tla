@@ -376,6 +376,19 @@ StepTransferEvent(ev) ==
             ELSE SendPayloadForTrace(ev.file)
                  /\ pc' = IF srcFileState'[ev.file] = "sent_file" THEN pc + 1 ELSE pc
 
+    [] ev.op = "DestRecvContentHashRequest" ->
+         LET p == FileParent[ev.file] IN
+         IF ~limitsRecv THEN SourceRecvLimits /\ UNCHANGED pc
+         ELSE IF srcJobs[ev.file] = "none" THEN
+           ev.file \notin ObservedSourceJobs /\ SourceJobAdmit(ev.file) /\ UNCHANGED pc
+         ELSE IF p # "NONE" /\ ~srcDirReadySeen[p] THEN
+           SourceRecvReady(p) /\ UNCHANGED pc
+         ELSE
+           SourceSendContentHashRequest(ev.file) /\ pc' = pc + 1
+
+    [] ev.op = "DestSendContentHashResponse" ->
+         DestSendContentHashResponse(ev.file) /\ pc' = pc + 1
+
     [] ev.op = "SourceJobResult" ->
          LET p == FileParent[ev.file]
              control == ControlFileOutcomes(ev.file)
@@ -567,7 +580,7 @@ NeedsSymlinkBefore(e, ev) ==
   CASE ev.op = "DestProcessLeaf" ->
          ev.file # e /\ (FileKind[ev.file] = "symlink" \/ ev.outcome \in {"skipped", "unchanged"})
     [] ev.op = "DestSendRelease" -> FileParent[e] # "NONE" /\ IsAncestor(ev.dir, FileParent[e])
-    [] OTHER -> ev.op \in {"DestRecvBegin", "DestRecvExtraKeep", "DestRecvEnd", "DestRecvSymlink", "DestRecvDiscoveryComplete", "DestSendDone"}
+    [] OTHER -> ev.op \in {"DestRecvBegin", "DestRecvExtraKeep", "DestRecvEnd", "DestRecvSymlink", "DestRecvContentHashRequest", "DestRecvDiscoveryComplete", "DestSendDone"}
 
 ReplayStep(ev) ==
   LET pending == {e \in SymlinksThrough(pc) : dstFileOutcome[e] = "none" /\ NeedsSymlinkBefore(e, ev)}

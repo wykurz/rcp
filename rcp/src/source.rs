@@ -105,6 +105,389 @@ fn probe_source_payload_plan(
     }
 }
 
+/// Outcome of an on-demand remote content-hash check (`--overwrite-compare=...content...`).
+enum RemoteContentOutcome {
+    /// Destination matches (or was skipped by `--overwrite-filter=newer`); caller sends
+    /// `FileUnchanged`.
+    Unchanged,
+    /// Source must transfer the file over a data stream via [`send_file_tcp`].
+    Transfer,
+    /// Reading the source failed in collect-errors mode and `FileSkipped` was already sent.
+    SourceFailedAndSkipped,
+}
+
+/// Sets a blocking-hash cancellation flag on every exit path, including `JoinSet::abort_all()`.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn report_source_file_read_error(
+    settings: &common::copy::Settings,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    is_root: bool,
+    err: std::io::Error,
+    error_collector: &std::sync::Arc<common::error_collector::ErrorCollector>,
+    control_send_stream: &remote::streams::BoxedSharedSendStream,
+) -> anyhow::Result<()> {
+    tracing::error!("Failed to read file {src:?} for sending: {err:#}");
+    // for root file copies, failing to open/read the file is a fatal error -
+    // there's nothing else to transfer and the protocol would hang
+    let error =
+        anyhow::Error::from(err).context(format!("failed to read source file {src:?} for sending"));
+    if is_root || settings.fail_early {
+        return Err(error);
+    }
+    let skip_msg = remote::protocol::SourceMessage::FileSkipped {
+        src: src.to_path_buf(),
+        dst: dst.to_path_buf(),
+    };
+    if let Err(skip_error) = control_send_stream
+        .lock()
+        .await
+        .send_control_message(&skip_msg)
+        .await
+    {
+        return Err(error.context(format!(
+            "failed to report skipped source file {src:?}: {skip_error:#}"
+        )));
+    }
+    // destination completion drains this task before the collector is inspected, so its
+    // owned filesystem cause survives a failed skip without borrowing an older error.
+    error_collector.push(error);
+    Ok(())
+}
+
+/// Verify whether a candidate file matches the destination by hashing both endpoints in parallel
+/// with BLAKE3 over held descriptors, without borrowing a data stream.
+///
+/// Drops its open descriptor and `open_file_permit` before returning so any subsequent
+/// [`send_file_tcp`] preserves the canonical `stream_pool.borrow()` -> `open_file_permit()`
+/// acquisition order.
+#[instrument(skip(
+    settings,
+    file_read,
+    manifest_entry,
+    control_send_stream,
+    hash_requests,
+    error_collector,
+    fatal
+))]
+#[allow(clippy::too_many_arguments)]
+async fn check_remote_content(
+    settings: &common::copy::Settings,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    is_root: bool,
+    file_read: &FileRead,
+    manifest_entry: Option<&remote::protocol::ExistingEntry>,
+    control_send_stream: &remote::streams::BoxedSharedSendStream,
+    hash_requests: &discovery::ContentHashRegistry,
+    error_collector: &std::sync::Arc<common::error_collector::ErrorCollector>,
+    fatal: &discovery::Fatal,
+) -> anyhow::Result<RemoteContentOutcome> {
+    let open_file_guard = tokio::select! {
+        biased;
+        _ = fatal.cancelled() => anyhow::bail!("content hash check cancelled"),
+        guard = common::timing_scope!(trace, "source.file.wait_open")
+            .measure(throttle::open_file_permit().instrument(tracing::trace_span!("open_file_permit"))) => guard,
+    };
+    let admission = open_file_guard.admission();
+    let mut open_file_guard = Some(open_file_guard);
+    common::safedir::with_fd_admission(admission, async {
+        let open_result = match file_read {
+            FileRead::Hardened(dir, name) => dir
+                .open_file_read(name)
+                .instrument(tracing::trace_span!("file_open"))
+                .await
+                .map(|(file, meta)| {
+                    let size = meta.size();
+                    (file, size, remote::protocol::Metadata::from(&meta))
+                }),
+            FileRead::Path => {
+                let src = src.to_owned();
+                common::safedir::run_metadata_probed_blocking(
+                    common::Side::Source,
+                    common::MetadataOp::Stat,
+                    move || {
+                        let file = std::fs::File::open(src)?; // rcp-toctou-allow: -L path (dereference, documented not hardened)
+                        let metadata = file.metadata()?;
+                        if !metadata.is_file() {
+                            return Err(std::io::Error::other(
+                                "source data descriptor is not a regular file",
+                            ));
+                        }
+                        let size = metadata.len();
+                        Ok((file, size, remote::protocol::Metadata::from(&metadata)))
+                    },
+                )
+                .instrument(tracing::trace_span!("file_open"))
+                .await
+            }
+        };
+        let (file, actual_size, actual_metadata) = match open_result {
+            Ok(opened) => opened,
+            Err(err) => {
+                drop(open_file_guard.take());
+                report_source_file_read_error(
+                    settings,
+                    src,
+                    dst,
+                    is_root,
+                    err,
+                    error_collector,
+                    control_send_stream,
+                )
+                .await?;
+                return Ok(RemoteContentOutcome::SourceFailedAndSkipped);
+            }
+        };
+        // re-check the opened descriptor's paired metadata against the manifest before spending
+        // a control round-trip or hashing bytes in case the source changed since classification.
+        if let Some(existing) = manifest_entry {
+            let source_meta = remote::protocol::FileMetadata {
+                metadata: &actual_metadata,
+                size: actual_size,
+            };
+            let dst_meta = remote::protocol::FileMetadata {
+                metadata: &existing.metadata,
+                size: existing.size,
+            };
+            match common::copy::classify_overwrite_skip(
+                &settings.overwrite_compare,
+                settings.overwrite_filter,
+                settings.ignore_existing,
+                &source_meta,
+                Some(common::copy::ExistingDst {
+                    meta: &dst_meta,
+                    is_file: existing.is_file,
+                }),
+            ) {
+                common::copy::OverwriteSkipDecision::Skip => {
+                    let _ = common::safedir::run_fd_admitted_blocking(move || {
+                        drop(file);
+                        Ok(())
+                    })
+                    .await;
+                    drop(open_file_guard.take());
+                    return Ok(RemoteContentOutcome::Unchanged);
+                }
+                common::copy::OverwriteSkipDecision::Transfer => {
+                    let _ = common::safedir::run_fd_admitted_blocking(move || {
+                        drop(file);
+                        Ok(())
+                    })
+                    .await;
+                    drop(open_file_guard.take());
+                    return Ok(RemoteContentOutcome::Transfer);
+                }
+                common::copy::OverwriteSkipDecision::CheckContent => {}
+            }
+        }
+        let (req_id, mut resp_rx, _hash_guard) = hash_requests.register();
+        let req_msg = remote::protocol::SourceMessage::ContentHashRequest {
+            id: req_id,
+            dst: dst.to_path_buf(),
+            size: actual_size,
+            metadata: actual_metadata,
+            is_root,
+        };
+        if let Err(err) = control_send_stream
+            .lock()
+            .await
+            .send_control_message(&req_msg)
+            .await
+        {
+            let _ = common::safedir::run_fd_admitted_blocking(move || {
+                drop(file);
+                Ok(())
+            })
+            .await;
+            drop(open_file_guard.take());
+            return Err(err.context(format!("failed sending ContentHashRequest for {dst:?}")));
+        }
+        let cancel_hash = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(cancel_hash.clone());
+        let mut remote_outcome: Option<remote::protocol::ContentHashOutcome> = None;
+        let mut local_result: Option<std::io::Result<Option<[u8; 32]>>>;
+        let mut local_hash_fut = if actual_size == 0 {
+            // empty files have a constant digest (and destination replies Skip or Mismatch);
+            // close the descriptor and release OpenFile before awaiting the remote response.
+            let _ = common::safedir::run_fd_admitted_blocking(move || {
+                drop(file);
+                Ok(())
+            })
+            .await;
+            drop(open_file_guard.take());
+            local_result = Some(Ok(Some(common::filecmp::blake3_empty_digest())));
+            None
+        } else {
+            // reserve IOPS tokens before hashing locally while still watching for cancellation or
+            // an early Skip/Mismatch reply from the destination so we never waste tokens or reads.
+            let mut skip_local_hash = false;
+            if settings.chunk_size > 0 {
+                let mut iops_fut = std::pin::pin!(
+                    common::timing_scope!(trace, "source.file.wait_iops").measure(
+                        throttle::get_file_iops_tokens(settings.chunk_size, actual_size)
+                            .instrument(tracing::trace_span!("iops_throttle", size = actual_size)),
+                    )
+                );
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = fatal.cancelled() => {
+                            let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                drop(file);
+                                Ok(())
+                            })
+                            .await;
+                            drop(open_file_guard.take());
+                            anyhow::bail!("content hash check cancelled");
+                        }
+                        _ = &mut iops_fut => break,
+                        resp = &mut resp_rx, if remote_outcome.is_none() => {
+                            let outcome = match resp {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                        drop(file);
+                                        Ok(())
+                                    })
+                                    .await;
+                                    drop(open_file_guard.take());
+                                    return Err(err).context("content hash response channel closed");
+                                }
+                            };
+                            let needs_digest = matches!(
+                                outcome,
+                                remote::protocol::ContentHashOutcome::Digest(_)
+                            );
+                            remote_outcome = Some(outcome);
+                            if !needs_digest {
+                                skip_local_hash = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if skip_local_hash {
+                let _ = common::safedir::run_fd_admitted_blocking(move || {
+                    drop(file);
+                    Ok(())
+                })
+                .await;
+                drop(open_file_guard.take());
+                local_result = Some(Ok(None));
+                None
+            } else {
+                let cancel_clone = cancel_hash.clone();
+                local_result = None;
+                Some(Box::pin(common::safedir::run_fd_admitted_blocking(
+                    move || {
+                        let mut file = file;
+                        let res = common::filecmp::blake3_file_sync(
+                            &mut file,
+                            actual_size,
+                            Some(&cancel_clone),
+                        );
+                        drop(file);
+                        res
+                    },
+                )))
+            }
+        };
+        // always await BOTH the local blocking hash (so `file` closes before `open_file_guard`
+        // drops) AND the remote response (so `req_id` stays registered until `ContentHashResponse`
+        // arrives), unless fatal teardown cancels the session.
+        while local_result.is_none() || remote_outcome.is_none() {
+            tokio::select! {
+                biased;
+                _ = fatal.cancelled() => {
+                    cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(fut) = local_hash_fut.as_mut() {
+                        let _ = fut.await;
+                    }
+                    drop(open_file_guard.take());
+                    anyhow::bail!("content hash check cancelled");
+                }
+                res = async { local_hash_fut.as_mut().expect("local hash active").await },
+                    if local_result.is_none() =>
+                {
+                    local_hash_fut = None;
+                    // file is already closed on the blocking thread; release OpenFile immediately
+                    // so waiting siblings are not stalled behind a slow destination hash.
+                    drop(open_file_guard.take());
+                    local_result = Some(res);
+                }
+                resp = &mut resp_rx, if remote_outcome.is_none() => {
+                    let outcome = match resp {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(fut) = local_hash_fut.as_mut() {
+                                let _ = fut.await;
+                            }
+                            drop(open_file_guard.take());
+                            return Err(err).context("content hash response channel closed");
+                        }
+                    };
+                    if !matches!(outcome, remote::protocol::ContentHashOutcome::Digest(_)) {
+                        // destination already decided Skip or Mismatch — stop local hashing early
+                        cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    remote_outcome = Some(outcome);
+                }
+            }
+        }
+        let local_result = local_result.expect("loop exits only when local hash finishes");
+        let remote_outcome = remote_outcome.expect("loop exits only when remote response arrives");
+        match remote_outcome {
+            remote::protocol::ContentHashOutcome::Skip => Ok(RemoteContentOutcome::Unchanged),
+            remote::protocol::ContentHashOutcome::Mismatch => match local_result {
+                Err(err) => {
+                    report_source_file_read_error(
+                        settings,
+                        src,
+                        dst,
+                        is_root,
+                        err,
+                        error_collector,
+                        control_send_stream,
+                    )
+                    .await?;
+                    Ok(RemoteContentOutcome::SourceFailedAndSkipped)
+                }
+                Ok(_) => Ok(RemoteContentOutcome::Transfer),
+            },
+            remote::protocol::ContentHashOutcome::Digest(dst_digest) => match local_result {
+                Ok(Some(src_digest)) if src_digest == dst_digest => {
+                    Ok(RemoteContentOutcome::Unchanged)
+                }
+                Ok(_) => Ok(RemoteContentOutcome::Transfer),
+                Err(err) => {
+                    report_source_file_read_error(
+                        settings,
+                        src,
+                        dst,
+                        is_root,
+                        err,
+                        error_collector,
+                        control_send_stream,
+                    )
+                    .await?;
+                    Ok(RemoteContentOutcome::SourceFailedAndSkipped)
+                }
+            },
+        }
+    })
+    .await
+}
+
 #[instrument(skip(error_collector, control_send_stream, stream_pool, file_read, fatal))]
 #[allow(clippy::too_many_arguments)]
 async fn send_file_tcp(
@@ -216,35 +599,17 @@ async fn send_file_tcp(
         let (file, size, metadata, src_acls, payload_plan) = match open_result {
             Ok(f) => f,
             Err(e) => {
-                tracing::error!("Failed to read file {src:?} for sending: {e:#}");
                 // stream is returned to pool via Drop when pooled_stream goes out of scope
-                // for root file copies, failing to open the file is a fatal error -
-                // there's nothing else to transfer and the protocol would hang
-                let error = anyhow::Error::from(e)
-                    .context(format!("failed to read source file {src:?} for sending"));
-                if is_root {
-                    return Err(error);
-                }
-                if settings.fail_early {
-                    return Err(error);
-                }
-                let skip_msg = remote::protocol::SourceMessage::FileSkipped {
-                    src: src.to_path_buf(),
-                    dst: dst.to_path_buf(),
-                };
-                if let Err(skip_error) = control_send_stream
-                    .lock()
-                    .await
-                    .send_control_message(&skip_msg)
-                    .await
-                {
-                    return Err(error.context(format!(
-                        "failed to report skipped source file {src:?}: {skip_error:#}"
-                    )));
-                }
-                // destination completion drains this task before the collector is inspected, so its
-                // owned filesystem cause survives a failed skip without borrowing an older error.
-                error_collector.push(error);
+                report_source_file_read_error(
+                    settings,
+                    src,
+                    dst,
+                    is_root,
+                    e,
+                    error_collector,
+                    &control_send_stream,
+                )
+                .await?;
                 return Ok(());
             }
         };

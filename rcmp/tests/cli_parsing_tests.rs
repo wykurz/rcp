@@ -4,6 +4,7 @@
 //! Backward compatibility. The focus is on ensuring that argument values, aliases, and formats continue to work as expected across versions.
 
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
 
 #[test]
 fn parses_finite_and_unlimited_max_files_in_flight_before_help() {
@@ -228,12 +229,110 @@ fn test_exit_early_flag() {
 }
 
 #[test]
+fn test_compare_flag() {
+    Command::cargo_bin("rcmp")
+        .unwrap()
+        .args(["--compare", "f:size,mtime", "--help"])
+        .assert()
+        .success();
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    Command::cargo_bin("rcmp")
+        .unwrap()
+        .args(["--compare", "f:content l:content"])
+        .args([&a, &b])
+        .assert()
+        .success();
+}
+
+#[test]
 fn test_metadata_compare_flag() {
     Command::cargo_bin("rcmp")
         .unwrap()
         .args(["--metadata-compare", "f:size,mtime", "--help"])
         .assert()
         .success();
+}
+
+#[test]
+fn test_compare_and_metadata_compare_conflict() {
+    Command::cargo_bin("rcmp")
+        .unwrap()
+        .args([
+            "--compare",
+            "f:content",
+            "--metadata-compare",
+            "f:size",
+            "/tmp/a",
+            "/tmp/b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("cannot be used with"));
+}
+
+#[test]
+fn test_compare_rejects_dir_and_other_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    for spec in ["d:content", "o:content"] {
+        Command::cargo_bin("rcmp")
+            .unwrap()
+            .args(["--compare", spec])
+            .args([&a, &b])
+            .assert()
+            .code(2)
+            .stdout(predicates::str::contains("content"));
+    }
+}
+
+#[test]
+fn test_metadata_compare_deprecation_warning_and_quiet_suppression() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(a.join("f.txt"), "hello").unwrap();
+    std::fs::write(b.join("f.txt"), "world").unwrap();
+    // --compare emits no deprecation warning
+    Command::cargo_bin("rcmp")
+        .unwrap()
+        .args(["--compare", "f:size", "--summary"])
+        .args([&a, &b])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("--metadata-compare").not());
+    // --metadata-compare warns on stderr while keeping stdout valid JSON
+    let output = Command::cargo_bin("rcmp")
+        .unwrap()
+        .args(["--metadata-compare", "f:size", "--summary"])
+        .args([&a, &b])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(
+            "WARNING: --metadata-compare is deprecated; use --compare instead",
+        ))
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = std::str::from_utf8(&output).unwrap();
+    let summary: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(summary["mismatch"]["file"]["same"], 1);
+    // --quiet suppresses the deprecation warning
+    Command::cargo_bin("rcmp")
+        .unwrap()
+        .args(["--metadata-compare", "f:size", "--quiet"])
+        .args([&a, &b])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("--metadata-compare").not());
 }
 
 #[test]

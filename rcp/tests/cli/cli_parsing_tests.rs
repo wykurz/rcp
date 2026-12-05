@@ -2214,3 +2214,60 @@ fn test_remote_bandwidth_limit_cli_parsing_and_local_copy_passthrough() {
         .success();
     assert_eq!(std::fs::read(&dst).unwrap(), b"local copy data");
 }
+
+#[test]
+fn test_overwrite_compare_content_cli_and_local_copy() {
+    for spec in ["content", "mode,content", "size,mtime,content"] {
+        rcp()
+            .args([&format!("--overwrite-compare={spec}"), "--help"])
+            .assert()
+            .success();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.txt");
+    let dst = dir.path().join("dst.txt");
+    std::fs::write(&src, "same bytes").unwrap();
+    std::fs::write(&dst, "same bytes").unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_file_mtime(&src, new).unwrap();
+    filetime::set_file_mtime(&dst, old).unwrap();
+    let output = rcp()
+        .args([
+            "--overwrite",
+            "--overwrite-compare=content",
+            "--summary",
+            "--output-format=json",
+        ])
+        .args([&src, &dst])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let summary: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(summary["files_unchanged"], 1);
+    assert_eq!(summary["files_copied"], 0);
+    assert_eq!(summary["bytes_copied"], 0);
+    // now change bytes with same size and same mtime -> must overwrite
+    std::fs::write(&src, "DIFF bytes").unwrap();
+    filetime::set_file_mtime(&src, old).unwrap();
+    let output = rcp()
+        .args([
+            "--overwrite",
+            "--overwrite-compare=content",
+            "--summary",
+            "--output-format=json",
+        ])
+        .args([&src, &dst])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let summary: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(summary["files_unchanged"], 0);
+    assert_eq!(summary["files_copied"], 1);
+    assert_eq!(summary["bytes_copied"], 10);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"DIFF bytes");
+}

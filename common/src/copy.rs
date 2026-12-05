@@ -1,3 +1,12 @@
+//! Local filesystem copy implementation.
+//!
+//! Regular-file copies open the source payload once through its pinned parent (`CurrentRegular`)
+//! so copied bytes, metadata, and POSIX ACLs come from the same file descriptor. Under
+//! `--overwrite --overwrite-compare=...content...`, `check_local_overwrite_content` re-verifies
+//! the opened source descriptor's metadata against the destination, streams both files in 64 KiB
+//! chunks after reserving IOPS tokens, and rewinds that exact source descriptor to offset `0` on a
+//! content mismatch so the subsequent copy preserves read-side fidelity.
+
 pub(crate) mod destination;
 pub(crate) use destination::{
     DestinationContext, PreparedDestination, PreviewParent, SourceSnapshot,
@@ -58,40 +67,54 @@ pub struct ExistingDst<'a, M: crate::preserve::Metadata> {
     pub is_file: bool,
 }
 
-/// Decide whether the source may SKIP sending a file because the destination already holds a
-/// matching entry. `dst` is `None` when the destination has no entry at that name. Returns
-/// `true` to skip (the caller sends a `FileUnchanged` notification instead of file data).
+/// Decision for whether an existing destination regular file can be skipped, needs content
+/// comparison/hashing, or must be overwritten/transferred.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverwriteSkipDecision {
+    /// Leave the destination untouched without reading or transferring bytes.
+    Skip,
+    /// Compared metadata and size match and `overwrite_compare.content` is enabled on a non-empty
+    /// regular file; bytes must be verified before deciding whether to skip or transfer.
+    CheckContent,
+    /// Destination is missing, not a regular file, or differs on compared metadata/size.
+    Transfer,
+}
+
+/// Classify an overwrite/ignore-existing candidate from source and destination metadata.
 ///
-/// This mirrors the destination's `process_single_file` identical/`--ignore-existing`/newer
-/// checks, so the source pre-filters exactly the files the destination would otherwise receive
-/// and drain. Skipping performs no filesystem mutation.
-pub fn skip_unchanged_send<S, D>(
+/// Mirrors local copy planning and remote source/destination pre-filtering so skip rules stay
+/// identical across every path. `--overwrite-filter=newer` is evaluated before content comparison
+/// so strictly newer destination files skip without reading or hashing bytes.
+pub fn classify_overwrite_skip<S, D>(
     overwrite_compare: &filecmp::MetadataCmpSettings,
     overwrite_filter: Option<OverwriteFilter>,
     ignore_existing: bool,
     src: &S,
     dst: Option<ExistingDst<'_, D>>,
-) -> bool
+) -> OverwriteSkipDecision
 where
     S: crate::preserve::Metadata + std::fmt::Debug,
     D: crate::preserve::Metadata + std::fmt::Debug,
 {
     let Some(dst) = dst else {
-        return false; // nothing at the destination — must send
+        return OverwriteSkipDecision::Transfer; // nothing at the destination — must send
     };
     if ignore_existing {
-        return true; // any pre-existing entry (file/dir/symlink) — skip
+        return OverwriteSkipDecision::Skip; // any pre-existing entry (file/dir/symlink) — skip
     }
     if !dst.is_file {
-        return false; // dest is a non-file under --overwrite — send so dest replaces it
-    }
-    if filecmp::metadata_equal(overwrite_compare, src, dst.meta) {
-        return true; // identical per --overwrite-compare
+        return OverwriteSkipDecision::Transfer; // dest is a non-file under --overwrite — replace it
     }
     if overwrite_filter == Some(OverwriteFilter::Newer) && filecmp::dest_is_newer(src, dst.meta) {
-        return true; // --overwrite-filter=newer and destination is strictly newer
+        return OverwriteSkipDecision::Skip; // --overwrite-filter=newer and destination is strictly newer
     }
-    false
+    if filecmp::regular_file_metadata_equal(overwrite_compare, src, dst.meta) {
+        if overwrite_compare.content && src.size() > 0 {
+            return OverwriteSkipDecision::CheckContent;
+        }
+        return OverwriteSkipDecision::Skip; // identical per --overwrite-compare
+    }
+    OverwriteSkipDecision::Transfer
 }
 
 pub use crate::delete::DeleteSettings;
@@ -1694,24 +1717,60 @@ async fn copy_file_fd(
                 FilePlan::Vacant,
             ),
             DestinationPreflight::OverwriteCandidate(dst_handle) => {
-                match plan_overwrite_candidate(prog_track, &dst_handle, src_handle.meta(), settings)
-                {
-                    OverwriteCandidateDecision::Skip(summary) => return Ok(summary),
-                    OverwriteCandidateDecision::Replace => {}
-                }
-                // if the actionable payload no longer has the admitted identity, re-plan from the
-                // payload fd's paired metadata before touching the destination.
-                let current = CurrentRegular::open(src_parent, name, src_path).await?;
-                if !current.matches(src_handle)
-                    && let OverwriteCandidateDecision::Skip(summary) =
-                        plan_overwrite_candidate(prog_track, &dst_handle, &current.meta, settings)
-                {
+                let mut decision =
+                    plan_overwrite_candidate(prog_track, &dst_handle, src_handle.meta(), settings);
+                if let OverwriteCandidateDecision::Skip(summary) = decision {
                     return Ok(summary);
                 }
-                (
-                    current,
-                    FilePlan::Replace(dst_handle.into_removal_snapshot()),
-                )
+                // same-inode shortcut before opening `src`: avoids EACCES on mode-0000 self/hardlink
+                // overwrites and saves two blocking-pool ops on matching hard links.
+                if matches!(decision, OverwriteCandidateDecision::CheckContent)
+                    && src_handle.dev() == dst_handle.dev()
+                    && src_handle.ino() == dst_handle.ino()
+                {
+                    tracing::debug!("source and destination share the same inode, skipping");
+                    prog_track.files_unchanged.inc();
+                    return Ok(Summary {
+                        files_unchanged: 1,
+                        ..Default::default()
+                    });
+                }
+                // if the actionable payload no longer has the admitted identity or size, re-plan
+                // from the payload fd's paired metadata before touching the destination.
+                let mut current = CurrentRegular::open(src_parent, name, src_path).await?;
+                if !current.matches(src_handle) || current.meta.size() != src_handle.meta().size() {
+                    decision =
+                        plan_overwrite_candidate(prog_track, &dst_handle, &current.meta, settings);
+                    if let OverwriteCandidateDecision::Skip(summary) = decision {
+                        return Ok(summary);
+                    }
+                }
+                let dst_dev = dst_handle.dev();
+                let dst_ino = dst_handle.ino();
+                // convert `dst_handle` to its RemovalSnapshot before streaming reads so its O_PATH
+                // descriptor is closed before opening `dst_file`.
+                let removal_snapshot = dst_handle.into_removal_snapshot();
+                if matches!(decision, OverwriteCandidateDecision::CheckContent) {
+                    match check_local_overwrite_content(
+                        prog_track,
+                        current.file,
+                        &current.meta,
+                        dst_parent,
+                        dst_name,
+                        dst_path,
+                        src_path,
+                        (dst_dev, dst_ino),
+                        settings,
+                    )
+                    .await?
+                    {
+                        LocalContentCheckOutcome::Unchanged(summary) => return Ok(summary),
+                        LocalContentCheckOutcome::Replace(src_file) => {
+                            current.file = src_file;
+                        }
+                    }
+                }
+                (current, FilePlan::Replace(removal_snapshot))
             }
         };
         return copy_current_regular(
@@ -1916,7 +1975,7 @@ async fn copy_current_regular(
     let data_output = match started {
         FileCopyStart::CreatedAndCopied(output) => output,
         FileCopyStart::CreateResult {
-            source,
+            mut source,
             destination: created,
         } => {
             let dst_file = match created {
@@ -1950,6 +2009,34 @@ async fn copy_current_regular(
                             ) {
                                 OverwriteCandidateDecision::Skip(summary) => {
                                     return Ok(skip_summary(summary, &copy_summary));
+                                }
+                                OverwriteCandidateDecision::CheckContent => {
+                                    let dst_dev = dst_handle.dev();
+                                    let dst_ino = dst_handle.ino();
+                                    let removal_snapshot = dst_handle.into_removal_snapshot();
+                                    match check_local_overwrite_content(
+                                        prog_track,
+                                        source,
+                                        &src_meta,
+                                        dst_parent,
+                                        dst_name,
+                                        dst_path,
+                                        src_path,
+                                        (dst_dev, dst_ino),
+                                        settings,
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        Error::new(err.source, err.summary + copy_summary)
+                                    })? {
+                                        LocalContentCheckOutcome::Unchanged(summary) => {
+                                            return Ok(skip_summary(summary, &copy_summary));
+                                        }
+                                        LocalContentCheckOutcome::Replace(rewound_source) => {
+                                            source = rewound_source;
+                                            FilePlan::Replace(removal_snapshot)
+                                        }
+                                    }
                                 }
                                 OverwriteCandidateDecision::Replace => {
                                     FilePlan::Replace(dst_handle.into_removal_snapshot())
@@ -2284,7 +2371,181 @@ enum FilePlan {
 #[derive(Clone, Copy, Debug)]
 enum OverwriteCandidateDecision {
     Skip(Summary),
+    CheckContent,
     Replace,
+}
+
+/// Outcome of streaming byte-for-byte content verification for a local `--overwrite` candidate.
+enum LocalContentCheckOutcome {
+    /// Source and destination bytes match; destination stays untouched.
+    Unchanged(Summary),
+    /// Content differed (or destination could not be verified as matching); carries the open
+    /// source descriptor rewound to offset 0 for the subsequent copy.
+    Replace(std::fs::File),
+}
+
+/// Returns true when a failure opening an existing destination for content comparison means the
+/// destination cannot be verified as an identical regular file and `--overwrite` should proceed
+/// with replacing it (vanished, swapped to a non-regular entry, or mode `0000` unreadable).
+fn dst_content_open_falls_back_to_replace(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP | libc::EINVAL | libc::EISDIR | libc::ENXIO | libc::ENODEV)
+        )
+}
+
+/// Compare an already-open source regular file against the current destination entry.
+///
+/// Short-circuits without reading bytes when both descriptors refer to the same `(dev, ino)` or
+/// when the destination's opened metadata no longer matches `overwrite_compare`. On mismatch,
+/// rewinds `src_file` to offset 0 on the blocking thread so the caller copies from the exact same
+/// source descriptor (preserving read-side fidelity).
+#[allow(clippy::too_many_arguments)]
+async fn check_local_overwrite_content(
+    prog_track: &'static progress::Progress,
+    src_file: std::fs::File,
+    src_meta: &FileMeta,
+    dst_parent: &Arc<Dir>,
+    dst_name: &OsStr,
+    dst_path: &std::path::Path,
+    src_path: &std::path::Path,
+    dst_identity: (u64, u64),
+    settings: &Settings,
+) -> Result<LocalContentCheckOutcome, Error> {
+    use std::io::{Seek, SeekFrom};
+    // same-inode shortcut: point-in-time snapshot shows identical (dev, ino), so bytes are
+    // trivially equal and leaving dst untouched avoids both reading and unlinking it.
+    if (src_meta.dev(), src_meta.ino()) == dst_identity {
+        let _ = safedir::run_fd_admitted_blocking(move || {
+            drop(src_file);
+            Ok(())
+        })
+        .await;
+        tracing::debug!("source and destination share the same inode, skipping");
+        prog_track.files_unchanged.inc();
+        return Ok(LocalContentCheckOutcome::Unchanged(Summary {
+            files_unchanged: 1,
+            ..Default::default()
+        }));
+    }
+    let (mut dst_file, dst_open_meta) = match dst_parent.open_file_read(dst_name).await {
+        Ok(pair) => pair,
+        Err(err) if dst_content_open_falls_back_to_replace(&err) => {
+            tracing::debug!(
+                "destination {dst_path:?} unavailable for content compare ({err:#}), will replace"
+            );
+            return Ok(LocalContentCheckOutcome::Replace(src_file));
+        }
+        Err(err) => {
+            let _ = safedir::run_fd_admitted_blocking(move || {
+                drop(src_file);
+                Ok(())
+            })
+            .await;
+            return Err(Error::new(
+                anyhow::Error::new(err).context(format!(
+                    "failed opening destination {:?} for content comparison",
+                    dst_path
+                )),
+                Default::default(),
+            ));
+        }
+    };
+    if (src_meta.dev(), src_meta.ino()) == (dst_open_meta.dev(), dst_open_meta.ino()) {
+        let _ = safedir::run_fd_admitted_blocking(move || {
+            drop(dst_file);
+            drop(src_file);
+            Ok(())
+        })
+        .await;
+        tracing::debug!("source and destination share the same inode, skipping");
+        prog_track.files_unchanged.inc();
+        return Ok(LocalContentCheckOutcome::Unchanged(Summary {
+            files_unchanged: 1,
+            ..Default::default()
+        }));
+    }
+    match classify_overwrite_skip(
+        &settings.overwrite_compare,
+        settings.overwrite_filter,
+        false,
+        src_meta,
+        Some(ExistingDst {
+            meta: &dst_open_meta,
+            is_file: true,
+        }),
+    ) {
+        OverwriteSkipDecision::Skip => {
+            let _ = safedir::run_fd_admitted_blocking(move || {
+                drop(dst_file);
+                drop(src_file);
+                Ok(())
+            })
+            .await;
+            tracing::debug!("destination matches after open, skipping");
+            prog_track.files_unchanged.inc();
+            return Ok(LocalContentCheckOutcome::Unchanged(Summary {
+                files_unchanged: 1,
+                ..Default::default()
+            }));
+        }
+        OverwriteSkipDecision::Transfer => {
+            let _ = safedir::run_fd_admitted_blocking(move || {
+                drop(dst_file);
+                Ok(())
+            })
+            .await;
+            // src_file has not been read, so its offset is still 0
+            return Ok(LocalContentCheckOutcome::Replace(src_file));
+        }
+        OverwriteSkipDecision::CheckContent => {}
+    }
+    use crate::preserve::Metadata as _;
+    get_file_iops_tokens(settings.chunk_size, src_meta.size()).await;
+    let result = safedir::run_fd_admitted_blocking(move || {
+        let mut src_file = src_file;
+        let equal = filecmp::files_content_equal_sync(&mut src_file, &mut dst_file);
+        // close destination on the blocking thread before returning
+        drop(dst_file);
+        match equal {
+            Ok(true) => {
+                drop(src_file);
+                Ok(None)
+            }
+            Ok(false) => {
+                src_file.seek(SeekFrom::Start(0))?;
+                Ok(Some(src_file))
+            }
+            Err(err) => {
+                drop(src_file);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "failed comparing contents of {:?} and {:?}",
+            src_path, dst_path
+        )
+    })
+    .map_err(|err| Error::new(err, Default::default()))?;
+    match result {
+        None => {
+            tracing::debug!("file content is identical, skipping");
+            prog_track.files_unchanged.inc();
+            Ok(LocalContentCheckOutcome::Unchanged(Summary {
+                files_unchanged: 1,
+                ..Default::default()
+            }))
+        }
+        Some(src_file) => {
+            tracing::info!("destination content differs, will replace existing entry");
+            Ok(LocalContentCheckOutcome::Replace(src_file))
+        }
+    }
 }
 
 /// Merge a skipped plan's summary with removals the copy already performed, producing what the
@@ -2414,28 +2675,30 @@ fn plan_overwrite_candidate(
     settings: &Settings,
 ) -> OverwriteCandidateDecision {
     tracing::debug!("file exists, check if it's identical");
-    if dst_handle.kind() == EntryKind::File {
-        if filecmp::metadata_equal(&settings.overwrite_compare, src_meta, dst_handle.meta()) {
-            tracing::debug!("file is identical, skipping");
+    match classify_overwrite_skip(
+        &settings.overwrite_compare,
+        settings.overwrite_filter,
+        false,
+        src_meta,
+        Some(ExistingDst {
+            meta: dst_handle.meta(),
+            is_file: dst_handle.kind() == EntryKind::File,
+        }),
+    ) {
+        OverwriteSkipDecision::Skip => {
+            tracing::debug!("file is identical or filtered as newer, skipping");
             prog_track.files_unchanged.inc();
-            return OverwriteCandidateDecision::Skip(Summary {
+            OverwriteCandidateDecision::Skip(Summary {
                 files_unchanged: 1,
                 ..Default::default()
-            });
+            })
         }
-        if let Some(OverwriteFilter::Newer) = settings.overwrite_filter
-            && filecmp::dest_is_newer(src_meta, dst_handle.meta())
-        {
-            tracing::debug!("dest is newer than source, skipping");
-            prog_track.files_unchanged.inc();
-            return OverwriteCandidateDecision::Skip(Summary {
-                files_unchanged: 1,
-                ..Default::default()
-            });
+        OverwriteSkipDecision::CheckContent => OverwriteCandidateDecision::CheckContent,
+        OverwriteSkipDecision::Transfer => {
+            tracing::info!("destination differs, will replace existing entry");
+            OverwriteCandidateDecision::Replace
         }
     }
-    tracing::info!("destination differs, will replace existing entry");
-    OverwriteCandidateDecision::Replace
 }
 
 /// An opened destination directory plus the bookkeeping the caller needs.
@@ -10808,21 +11071,21 @@ mod copy_tests {
     #[test]
     fn skip_send_no_existing_entry_sends() {
         let src = base();
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             None,
             false,
             &src,
             None::<ExistingDst<CmpMeta>>,
         );
-        assert!(!r);
+        assert_eq!(r, OverwriteSkipDecision::Transfer);
     }
 
     #[test]
     fn skip_send_ignore_existing_skips_any_type() {
         let src = base();
         let dst = base();
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             None,
             true,
@@ -10832,14 +11095,14 @@ mod copy_tests {
                 is_file: false,
             }),
         );
-        assert!(r);
+        assert_eq!(r, OverwriteSkipDecision::Skip);
     }
 
     #[test]
     fn skip_send_overwrite_identical_skips() {
         let src = base();
         let dst = base();
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             None,
             false,
@@ -10849,14 +11112,14 @@ mod copy_tests {
                 is_file: true,
             }),
         );
-        assert!(r);
+        assert_eq!(r, OverwriteSkipDecision::Skip);
     }
 
     #[test]
     fn skip_send_overwrite_different_size_sends() {
         let src = base();
         let dst = CmpMeta { size: 11, ..base() };
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             None,
             false,
@@ -10866,7 +11129,7 @@ mod copy_tests {
                 is_file: true,
             }),
         );
-        assert!(!r);
+        assert_eq!(r, OverwriteSkipDecision::Transfer);
     }
 
     #[test]
@@ -10876,7 +11139,7 @@ mod copy_tests {
             mtime: 200,
             ..base()
         };
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             None,
             false,
@@ -10886,14 +11149,14 @@ mod copy_tests {
                 is_file: true,
             }),
         );
-        assert!(!r);
+        assert_eq!(r, OverwriteSkipDecision::Transfer);
     }
 
     #[test]
     fn skip_send_overwrite_non_file_sends() {
         let src = base();
         let dst = base();
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             None,
             false,
@@ -10903,7 +11166,7 @@ mod copy_tests {
                 is_file: false,
             }),
         );
-        assert!(!r);
+        assert_eq!(r, OverwriteSkipDecision::Transfer);
     }
 
     #[test]
@@ -10918,7 +11181,7 @@ mod copy_tests {
             size: 11,
             ..base()
         };
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             Some(OverwriteFilter::Newer),
             false,
@@ -10928,7 +11191,7 @@ mod copy_tests {
                 is_file: true,
             }),
         );
-        assert!(r);
+        assert_eq!(r, OverwriteSkipDecision::Skip);
     }
 
     #[test]
@@ -10943,7 +11206,7 @@ mod copy_tests {
             size: 11,
             ..base()
         };
-        let r = skip_unchanged_send(
+        let r = classify_overwrite_skip(
             &size_mtime(),
             Some(OverwriteFilter::Newer),
             false,
@@ -10953,6 +11216,352 @@ mod copy_tests {
                 is_file: true,
             }),
         );
-        assert!(!r);
+        assert_eq!(r, OverwriteSkipDecision::Transfer);
+    }
+
+    #[test]
+    fn classify_overwrite_skip_content_semantics() {
+        let content_only = filecmp::MetadataCmpSettings {
+            content: true,
+            ..Default::default()
+        };
+        let src = base();
+        // same size non-empty regular file needs content check
+        assert_eq!(
+            classify_overwrite_skip(
+                &content_only,
+                None,
+                false,
+                &src,
+                Some(ExistingDst {
+                    meta: &CmpMeta {
+                        mtime: 999,
+                        ..base()
+                    },
+                    is_file: true,
+                }),
+            ),
+            OverwriteSkipDecision::CheckContent
+        );
+        // different size short-circuits to Transfer even without explicit `size`
+        assert_eq!(
+            classify_overwrite_skip(
+                &content_only,
+                None,
+                false,
+                &src,
+                Some(ExistingDst {
+                    meta: &CmpMeta { size: 11, ..base() },
+                    is_file: true,
+                }),
+            ),
+            OverwriteSkipDecision::Transfer
+        );
+        // both 0 bytes skip immediately without reading bytes
+        let empty = CmpMeta { size: 0, ..base() };
+        assert_eq!(
+            classify_overwrite_skip(
+                &content_only,
+                None,
+                false,
+                &empty,
+                Some(ExistingDst {
+                    meta: &empty,
+                    is_file: true,
+                }),
+            ),
+            OverwriteSkipDecision::Skip
+        );
+        // --overwrite-filter=newer skips strictly newer dst BEFORE content check
+        assert_eq!(
+            classify_overwrite_skip(
+                &content_only,
+                Some(OverwriteFilter::Newer),
+                false,
+                &src,
+                Some(ExistingDst {
+                    meta: &CmpMeta {
+                        mtime: 200,
+                        ..base()
+                    },
+                    is_file: true,
+                }),
+            ),
+            OverwriteSkipDecision::Skip
+        );
+        // combined mode,content short-circuits to Transfer when mode differs
+        let mode_and_content = filecmp::MetadataCmpSettings {
+            mode: true,
+            content: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_overwrite_skip(
+                &mode_and_content,
+                None,
+                false,
+                &src,
+                Some(ExistingDst {
+                    meta: &CmpMeta {
+                        mode: 0o755,
+                        ..base()
+                    },
+                    is_file: true,
+                }),
+            ),
+            OverwriteSkipDecision::Transfer
+        );
+    }
+
+    #[tokio::test]
+    async fn local_overwrite_compare_content_skips_identical_and_replaces_differing()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = testutils::create_temp_dir().await?;
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        tokio::fs::create_dir(&src).await?;
+        tokio::fs::create_dir(&dst).await?;
+        let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        let mid = filetime::FileTime::from_unix_time(1_650_000_000, 0);
+        let newer = filetime::FileTime::from_unix_time(1_750_000_000, 0);
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut modified = payload.clone();
+        modified[120 * 1024] ^= 0x55;
+        // 1. same bytes (> 64 KiB) + different mtime -> skipped, dst inode & mtime preserved
+        tokio::fs::write(src.join("same_bytes.bin"), &payload).await?;
+        tokio::fs::write(dst.join("same_bytes.bin"), &payload).await?;
+        filetime::set_file_mtime(src.join("same_bytes.bin"), newer)?;
+        filetime::set_file_mtime(dst.join("same_bytes.bin"), old)?;
+        let same_dst_ino = std::fs::metadata(dst.join("same_bytes.bin"))?.ino();
+        let same_dst_mtime = std::fs::metadata(dst.join("same_bytes.bin"))?.mtime();
+        // 2. same size + same mtime + differing bytes (> 64 KiB) -> overwritten with exact bytes
+        tokio::fs::write(src.join("diff_bytes.bin"), &payload).await?;
+        tokio::fs::write(dst.join("diff_bytes.bin"), &modified).await?;
+        filetime::set_file_mtime(src.join("diff_bytes.bin"), mid)?;
+        filetime::set_file_mtime(dst.join("diff_bytes.bin"), mid)?;
+        // 3. different size -> overwritten
+        tokio::fs::write(src.join("diff_size.bin"), b"longer payload").await?;
+        tokio::fs::write(dst.join("diff_size.bin"), b"short").await?;
+        // 4. 0-byte identical -> skipped
+        tokio::fs::write(src.join("empty.bin"), b"").await?;
+        tokio::fs::write(dst.join("empty.bin"), b"").await?;
+        filetime::set_file_mtime(src.join("empty.bin"), newer)?;
+        filetime::set_file_mtime(dst.join("empty.bin"), old)?;
+        // 5. same-inode hard link -> skipped
+        tokio::fs::write(src.join("hardlink.bin"), b"hardlink bytes").await?;
+        std::fs::hard_link(src.join("hardlink.bin"), dst.join("hardlink.bin"))?;
+        // 6. unreadable mode 0000 dst -> replaced (cannot read to prove identical)
+        let unreadable_test = !nix::unistd::geteuid().is_root();
+        if unreadable_test {
+            tokio::fs::write(src.join("unreadable.bin"), b"secret").await?;
+            tokio::fs::write(dst.join("unreadable.bin"), b"secret").await?;
+            std::fs::set_permissions(
+                dst.join("unreadable.bin"),
+                std::fs::Permissions::from_mode(0o000),
+            )?;
+            // skip sub-case if CAP_DAC_OVERRIDE lets us read mode 0000
+            if std::fs::File::open(dst.join("unreadable.bin")).is_ok() {
+                std::fs::set_permissions(
+                    dst.join("unreadable.bin"),
+                    std::fs::Permissions::from_mode(0o644),
+                )?;
+                std::fs::remove_file(src.join("unreadable.bin"))?;
+                std::fs::remove_file(dst.join("unreadable.bin"))?;
+            }
+        }
+        // 7. mode 0000 hard-linked same-inode file -> skipped without opening either side
+        let has_mode0_hardlink = !nix::unistd::geteuid().is_root();
+        if has_mode0_hardlink {
+            tokio::fs::write(src.join("mode0_hl.bin"), b"same inode unreadable").await?;
+            std::fs::hard_link(src.join("mode0_hl.bin"), dst.join("mode0_hl.bin"))?;
+            std::fs::set_permissions(
+                src.join("mode0_hl.bin"),
+                std::fs::Permissions::from_mode(0o000),
+            )?;
+        }
+        let has_unreadable = src.join("unreadable.bin").exists();
+        let mut settings = settings_with_delete(None);
+        settings.overwrite = true;
+        settings.overwrite_compare = filecmp::MetadataCmpSettings {
+            content: true,
+            ..Default::default()
+        };
+        let summary = copy(
+            &PROGRESS,
+            &src,
+            &dst,
+            &settings,
+            &NO_PRESERVE_SETTINGS,
+            false,
+        )
+        .await;
+        if has_mode0_hardlink {
+            std::fs::set_permissions(
+                src.join("mode0_hl.bin"),
+                std::fs::Permissions::from_mode(0o644),
+            )?;
+        }
+        let summary = summary?;
+        let expected_copied = 2 + usize::from(has_unreadable);
+        let expected_bytes = payload.len() as u64
+            + b"longer payload".len() as u64
+            + if has_unreadable { 6 } else { 0 };
+        assert_eq!(summary.files_unchanged, 3 + usize::from(has_mode0_hardlink));
+        assert_eq!(summary.files_copied, expected_copied);
+        assert_eq!(summary.bytes_copied, expected_bytes);
+        assert_eq!(
+            std::fs::metadata(dst.join("same_bytes.bin"))?.ino(),
+            same_dst_ino,
+            "unchanged file inode must remain untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(dst.join("same_bytes.bin"))?.mtime(),
+            same_dst_mtime,
+            "unchanged file mtime must remain untouched"
+        );
+        assert_eq!(tokio::fs::read(dst.join("diff_bytes.bin")).await?, payload);
+        assert_eq!(
+            tokio::fs::read(dst.join("diff_size.bin")).await?,
+            b"longer payload"
+        );
+        if has_unreadable {
+            assert_eq!(
+                tokio::fs::read(dst.join("unreadable.bin")).await?,
+                b"secret"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_overwrite_compare_content_with_mode_newer_deref_and_sparse() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let tmp = testutils::create_temp_dir().await?;
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        tokio::fs::create_dir(&src).await?;
+        tokio::fs::create_dir(&dst).await?;
+        let older = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        let newer = filetime::FileTime::from_unix_time(1_750_000_000, 0);
+        // 1. mode,content: identical bytes + differing mode -> overwritten
+        tokio::fs::write(src.join("mode.bin"), b"same bytes").await?;
+        tokio::fs::write(dst.join("mode.bin"), b"same bytes").await?;
+        std::fs::set_permissions(src.join("mode.bin"), std::fs::Permissions::from_mode(0o644))?;
+        std::fs::set_permissions(dst.join("mode.bin"), std::fs::Permissions::from_mode(0o600))?;
+        let mut mode_settings = settings_with_delete(None);
+        mode_settings.overwrite = true;
+        mode_settings.overwrite_compare = filecmp::MetadataCmpSettings {
+            mode: true,
+            content: true,
+            ..Default::default()
+        };
+        let mode_summary = copy(
+            &PROGRESS,
+            &src.join("mode.bin"),
+            &dst.join("mode.bin"),
+            &mode_settings,
+            &NO_PRESERVE_SETTINGS,
+            false,
+        )
+        .await?;
+        assert_eq!(mode_summary.files_copied, 1);
+        assert_eq!(mode_summary.files_unchanged, 0);
+        // 2. --overwrite-filter=newer + content skips strictly newer dst with differing bytes
+        //    (including mode 0000 dst) without reading bytes
+        tokio::fs::write(src.join("newer.bin"), b"older src").await?;
+        tokio::fs::write(dst.join("newer.bin"), b"newer dst").await?;
+        filetime::set_file_mtime(src.join("newer.bin"), older)?;
+        filetime::set_file_mtime(dst.join("newer.bin"), newer)?;
+        if !nix::unistd::geteuid().is_root() {
+            std::fs::set_permissions(
+                dst.join("newer.bin"),
+                std::fs::Permissions::from_mode(0o000),
+            )?;
+        }
+        let mut newer_settings = settings_with_delete(None);
+        newer_settings.overwrite = true;
+        newer_settings.overwrite_filter = Some(OverwriteFilter::Newer);
+        newer_settings.overwrite_compare = filecmp::MetadataCmpSettings {
+            content: true,
+            ..Default::default()
+        };
+        let newer_summary = copy(
+            &PROGRESS,
+            &src.join("newer.bin"),
+            &dst.join("newer.bin"),
+            &newer_settings,
+            &NO_PRESERVE_SETTINGS,
+            false,
+        )
+        .await;
+        if !nix::unistd::geteuid().is_root() {
+            std::fs::set_permissions(
+                dst.join("newer.bin"),
+                std::fs::Permissions::from_mode(0o644),
+            )?;
+        }
+        let newer_summary = newer_summary?;
+        assert_eq!(newer_summary.files_unchanged, 1);
+        assert_eq!(newer_summary.files_copied, 0);
+        assert_eq!(tokio::fs::read(dst.join("newer.bin")).await?, b"newer dst");
+        // 3. dereference (-L): symlink to regular file compared by target content
+        let target = tmp.join("real_target.bin");
+        tokio::fs::write(&target, b"deref content").await?;
+        std::os::unix::fs::symlink(&target, src.join("link.bin"))?;
+        tokio::fs::write(dst.join("link.bin"), b"deref content").await?;
+        filetime::set_file_mtime(&target, newer)?;
+        filetime::set_file_mtime(dst.join("link.bin"), older)?;
+        let mut deref_settings = settings_with_delete(None);
+        deref_settings.overwrite = true;
+        deref_settings.dereference = true;
+        deref_settings.overwrite_compare = filecmp::MetadataCmpSettings {
+            content: true,
+            ..Default::default()
+        };
+        let deref_summary = copy(
+            &PROGRESS,
+            &src.join("link.bin"),
+            &dst.join("link.bin"),
+            &deref_settings,
+            &NO_PRESERVE_SETTINGS,
+            false,
+        )
+        .await?;
+        assert_eq!(deref_summary.files_unchanged, 1);
+        assert_eq!(deref_summary.files_copied, 0);
+        // 4. sparse source vs dense-zero destination of identical logical bytes -> skipped
+        let sparse_src = src.join("sparse.bin");
+        let dense_dst = dst.join("sparse.bin");
+        let len = 256 * 1024usize;
+        {
+            let f = std::fs::File::create(&sparse_src)?;
+            f.set_len(len as u64)?;
+            f.write_all_at(b"HEAD", 0)?;
+            f.write_all_at(b"TAIL", (len - 4) as u64)?;
+        }
+        let mut dense = vec![0u8; len];
+        dense[..4].copy_from_slice(b"HEAD");
+        dense[len - 4..].copy_from_slice(b"TAIL");
+        tokio::fs::write(&dense_dst, &dense).await?;
+        let mut sparse_settings = settings_with_delete(None);
+        sparse_settings.overwrite = true;
+        sparse_settings.overwrite_compare = filecmp::MetadataCmpSettings {
+            content: true,
+            ..Default::default()
+        };
+        let sparse_summary = copy(
+            &PROGRESS,
+            &sparse_src,
+            &dense_dst,
+            &sparse_settings,
+            &NO_PRESERVE_SETTINGS,
+            false,
+        )
+        .await?;
+        assert_eq!(sparse_summary.files_unchanged, 1);
+        assert_eq!(sparse_summary.files_copied, 0);
+        Ok(())
     }
 }

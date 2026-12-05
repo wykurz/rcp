@@ -1122,6 +1122,350 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
         }
         self.assertAccepted(trace)
 
+    def test_accepts_root_content_hash_unchanged(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "root_content_hash_unchanged",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                {"op": "DestSendContentHashResponse", "file": "."},
+                {"op": "DestProcessLeaf", "file": ".", "outcome": "unchanged"},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertAccepted(trace)
+
+    def test_rejects_content_hash_request_when_content_hash_disabled(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "content_hash_disabled_with_manifests",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": False,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                {"op": "DestSendContentHashResponse", "file": "."},
+                {"op": "DestProcessLeaf", "file": ".", "outcome": "unchanged"},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_content_hash_request_before_directory_ready(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "content_hash_before_ready",
+            "config": {
+                "dirs": ["root", "d1"],
+                "root_dir": "root",
+                "parent": {"d1": "root"},
+                "files": ["d1/f1"],
+                "file_parent": {"d1/f1": "d1"},
+                "file_kind": {"d1/f1": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                # Illegal: ContentHashRequest arrives before d1's DirectoryReady
+                {"op": "DestRecvContentHashRequest", "file": "d1/f1"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "DestSendContentHashResponse", "file": "d1/f1"},
+                {"op": "DestProcessLeaf", "file": "d1/f1", "outcome": "unchanged"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 1},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestRecvEnd", "dir": "root", "count": 1},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_content_hash_response_during_manifest_burst(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "content_hash_response_during_manifest_burst",
+            "config": {
+                "dirs": ["root", "d1", "d2"],
+                "root_dir": "root",
+                "parent": {"d1": "root", "d2": "root"},
+                "files": ["d1/f1"],
+                "file_parent": {"d1/f1": "d1"},
+                "file_kind": {"d1/f1": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvBegin", "dir": "d1", "class": "Normal"},
+                {"op": "DestSendReady", "dir": "d1"},
+                {"op": "DestRecvContentHashRequest", "file": "d1/f1"},
+                {"op": "DestRecvBegin", "dir": "d2", "class": "Normal"},
+                {"op": "DestSendManifestChunk", "dir": "d2"},
+                # Illegal: ContentHashResponse interleaved inside d2's manifest burst
+                {"op": "DestSendContentHashResponse", "file": "d1/f1"},
+                {"op": "DestSendReady", "dir": "d2"},
+                {"op": "DestProcessLeaf", "file": "d1/f1", "outcome": "unchanged"},
+                {"op": "DestRecvEnd", "dir": "d1", "count": 1},
+                {"op": "DestRecvEnd", "dir": "d2", "count": 0},
+                {"op": "DestRecvEnd", "dir": "root", "count": 2},
+                {"op": "DestSendRelease", "dir": "d1"},
+                {"op": "DestSendRelease", "dir": "d2"},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_file_outcome_while_content_hash_pending(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "file_outcome_before_content_hash_response",
+            "config": {
+                "dirs": ["root"],
+                "root_dir": "root",
+                "parent": {},
+                "files": ["f1"],
+                "file_parent": {"f1": "root"},
+                "file_kind": {"f1": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvBegin", "dir": "root", "class": "Normal"},
+                {"op": "DestSendManifestChunk", "dir": "root"},
+                {"op": "DestSendReady", "dir": "root"},
+                {"op": "DestRecvContentHashRequest", "file": "f1"},
+                # Illegal: FileUnchanged arrives before ContentHashResponse is sent
+                {"op": "DestProcessLeaf", "file": "f1", "outcome": "unchanged"},
+                {"op": "DestSendContentHashResponse", "file": "f1"},
+                {"op": "DestRecvEnd", "dir": "root", "count": 1},
+                {"op": "DestSendRelease", "dir": "root"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_done_while_content_hash_pending(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "done_while_content_hash_pending",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                # Illegal: Done sent before answering pending ContentHashRequest
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_duplicate_content_hash_request(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "duplicate_content_hash_request",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                {"op": "DestSendContentHashResponse", "file": "."},
+                # Illegal: second ContentHashRequest for the same file
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                {"op": "DestSendContentHashResponse", "file": "."},
+                {"op": "DestProcessLeaf", "file": ".", "outcome": "unchanged"},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_duplicate_content_hash_response(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "duplicate_content_hash_response",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                {"op": "DestSendContentHashResponse", "file": "."},
+                # Illegal: duplicate ContentHashResponse for the same file
+                {"op": "DestSendContentHashResponse", "file": "."},
+                {"op": "DestProcessLeaf", "file": ".", "outcome": "unchanged"},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_root_file_unchanged_without_content_hash(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "root_unchanged_without_content_hash",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                # Illegal: root FileUnchanged without prior ContentHashRequest/Response
+                {"op": "DestProcessLeaf", "file": ".", "outcome": "unchanged"},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
+    def test_rejects_source_send_file_while_content_hash_pending(self) -> None:
+        trace = {
+            "spec": "RemoteTransfer",
+            "scenario": "source_send_file_while_content_hash_pending",
+            "config": {
+                "dirs": [],
+                "root_dir": "NONE",
+                "parent": {},
+                "files": ["."],
+                "file_parent": {".": "NONE"},
+                "file_kind": {".": "file"},
+                "normal_limit": 4,
+                "reserve_limit": 2,
+                "dry_run": False,
+                "fail_early": False,
+                "allow_manifests": True,
+                "allow_content_hash": True,
+            },
+            "events": [
+                {"op": "DestSendLimits"},
+                {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                {"op": "DestRecvContentHashRequest", "file": "."},
+                # Illegal: SourceSendFile arrives before ContentHashResponse is sent
+                {"op": "SourceSendFile", "file": "."},
+                {"op": "DestSendContentHashResponse", "file": "."},
+                {"op": "DestRecvFilePayload", "file": "."},
+                {"op": "DestSendDone"},
+                {"op": "SourceOutcome", "ok": True},
+                {"op": "DestOutcome", "ok": True},
+            ],
+        }
+        self.assertRejected(trace)
+
 
 def tracker_trace() -> dict:
     def sample(

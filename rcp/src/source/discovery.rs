@@ -12,14 +12,19 @@
 //! 1. It is admitted against the directory budget ([`resources::DirectoryBudget`]) and opened by
 //!    name through its held parent. Its own metadata and ACLs are read from the opened descriptor.
 //! 2. `DirectoryBegin` is sent once the [`Registry`] has recorded the directory. The destination
-//!    answers every Begin with `DirectoryReady` or `DirectorySkipped`, and a [`Readiness`] carries
-//!    that answer, with the manifest of what the destination already has, to whoever waits for it.
+//!    answers every Begin with `DirectoryReady` (carrying the manifest of existing entries and a
+//!    `manifest_complete` flag) or `DirectorySkipped`, and a [`Readiness`] carries that answer to
+//!    whoever waits for it.
 //! 3. Names are read 64 at a time and classified concurrently ([`classify`]). Hardened
 //!    classification opens one handle per name through the held parent and closes it before its
 //!    turn ends. With `-L` the path is followed instead ([`Parent`]).
 //! 4. Each entry that is neither filtered out nor an unsupported type is counted and gets an
 //!    [`Obligation`]. A file is queued as a [`FileJob`], or answered at once with `FileUnchanged`
-//!    when the manifest is already there and shows it unchanged. A symlink is sent. A subdirectory
+//!    when the manifest is already there and shows it unchanged. Under
+//!    `--overwrite-compare=...content...`, [`file_job`] runs an on-demand parallel BLAKE3 check
+//!    via [`ContentHashRegistry`] (`ContentHashRequest` / `ContentHashResponse`) for candidate
+//!    regular files (including single root files and directories with incomplete manifests) before
+//!    choosing `FileUnchanged` or data transfer. A symlink is sent. A subdirectory
 //!    is scanned by a task of its own while scan credit lasts, and otherwise inline, before its
 //!    parent goes on.
 //! 5. After the last batch `DirectoryEnd` carries the count.
@@ -55,7 +60,9 @@
 //! # The scheduler
 //!
 //! [`run`] owns the discovery task ([`discover`]), the file tasks ([`file_job`]) and the reader of
-//! the destination's messages, and feeds those messages to the [`Registry`].
+//! the destination's messages, feeding directory notifications to the [`Registry`] and
+//! `ContentHashResponse` replies to [`ContentHashRegistry`] (requiring it to be empty when
+//! `DestinationDone` arrives).
 
 mod resources;
 
@@ -75,13 +82,20 @@ use std::sync::Arc;
 /// What the destination already has in one directory, by name.
 type Manifest = Arc<HashMap<PathBuf, ExistingEntry>>;
 
+/// Manifest for one ready directory together with whether it is authoritative for missing names.
+#[derive(Clone)]
+struct DirectoryManifest {
+    entries: Manifest,
+    complete: bool,
+}
+
 /// The destination's answer to one `DirectoryBegin`.
 #[derive(Clone)]
 enum ReadyState {
     /// No answer yet.
     Pending,
     /// `DirectoryReady`, with the manifest that came before it.
-    Ready(Manifest),
+    Ready(DirectoryManifest),
     /// `DirectorySkipped`: the destination takes neither this directory nor anything below it.
     Rejected,
 }
@@ -207,7 +221,13 @@ impl Registry {
         }
         Ok(())
     }
-    fn resolve(&self, src: &Path, dst: &Path, rejected: bool) -> anyhow::Result<()> {
+    fn resolve(
+        &self,
+        src: &Path,
+        dst: &Path,
+        rejected: bool,
+        manifest_complete: bool,
+    ) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
         let record = state.pending.get(dst).with_context(|| {
             format!("unknown or duplicate directory acknowledgement: {src:?} -> {dst:?}")
@@ -228,7 +248,10 @@ impl Registry {
         record.readiness.0.send_replace(if rejected {
             ReadyState::Rejected
         } else {
-            ReadyState::Ready(Arc::new(record.manifest))
+            ReadyState::Ready(DirectoryManifest {
+                entries: Arc::new(record.manifest),
+                complete: manifest_complete,
+            })
         });
         let lifetime = state.lifetimes.get_mut(dst).unwrap();
         lifetime.ready = true;
@@ -261,6 +284,65 @@ impl Registry {
     fn is_empty(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.pending.is_empty() && state.lifetimes.is_empty()
+    }
+}
+
+/// Pending on-demand `ContentHashRequest` waiters indexed by wire request `id`.
+#[derive(Default)]
+pub(super) struct ContentHashRegistry {
+    next_id: std::sync::atomic::AtomicU64,
+    pending: std::sync::Mutex<
+        HashMap<u64, tokio::sync::oneshot::Sender<remote::protocol::ContentHashOutcome>>,
+    >,
+}
+
+/// RAII cleanup guard removing a cancelled `ContentHashRequest` from [`ContentHashRegistry`].
+pub(super) struct HashRequestGuard<'a> {
+    registry: &'a ContentHashRegistry,
+    id: u64,
+}
+
+impl Drop for HashRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl ContentHashRegistry {
+    pub(super) fn register(
+        &self,
+    ) -> (
+        u64,
+        tokio::sync::oneshot::Receiver<remote::protocol::ContentHashOutcome>,
+        HashRequestGuard<'_>,
+    ) {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let previous = self.pending.lock().unwrap().insert(id, tx);
+        debug_assert!(previous.is_none(), "content hash request id wrapped");
+        (id, rx, HashRequestGuard { registry: self, id })
+    }
+
+    fn resolve(
+        &self,
+        id: u64,
+        outcome: remote::protocol::ContentHashOutcome,
+    ) -> anyhow::Result<()> {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .with_context(|| format!("unknown or duplicate ContentHashResponse for id={id}"))?;
+        let _ = tx.send(outcome);
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.lock().unwrap().is_empty()
     }
 }
 
@@ -298,6 +380,9 @@ impl Fatal {
     }
     pub(super) fn take(&self) -> Option<anyhow::Error> {
         self.error.lock().unwrap().take()
+    }
+    pub(super) async fn cancelled(&self) {
+        self.cancel.cancelled().await
     }
 }
 
@@ -355,6 +440,7 @@ impl UnchangedGroup {
             SourceMessage::FileUnchanged {
                 src: observation.pair.src.clone(),
                 dst: observation.pair.dst.clone(),
+                is_root: false,
             },
             obligation,
         ));
@@ -540,6 +626,7 @@ struct DiscoveryContext {
     root: PathBuf,
     control: remote::streams::BoxedSharedSendStream,
     registry: Registry,
+    hash_requests: ContentHashRegistry,
     branches: Arc<tokio::sync::Semaphore>,
     directories: resources::DirectoryBudget,
     classifiers: Arc<tokio::sync::Semaphore>,
@@ -709,9 +796,20 @@ impl DiscoveryContext {
         )
         .await
     }
-    fn skip_unchanged(&self, observation: &Observation, manifest: &Manifest) -> bool {
-        let Some(existing) = manifest.get(Path::new(&observation.name)) else {
-            return false;
+    fn classify_manifest_entry(
+        &self,
+        observation: &Observation,
+        manifest: &DirectoryManifest,
+    ) -> common::copy::OverwriteSkipDecision {
+        let Some(existing) = manifest.entries.get(Path::new(&observation.name)) else {
+            if !manifest.complete
+                && self.settings.overwrite
+                && !self.settings.ignore_existing
+                && self.settings.overwrite_compare.content
+            {
+                return common::copy::OverwriteSkipDecision::CheckContent;
+            }
+            return common::copy::OverwriteSkipDecision::Transfer;
         };
         let source = remote::protocol::FileMetadata {
             metadata: &observation.metadata,
@@ -721,7 +819,7 @@ impl DiscoveryContext {
             metadata: &existing.metadata,
             size: existing.size,
         };
-        common::copy::skip_unchanged_send(
+        common::copy::classify_overwrite_skip(
             &self.settings.overwrite_compare,
             self.settings.overwrite_filter,
             self.settings.ignore_existing,
@@ -732,18 +830,24 @@ impl DiscoveryContext {
             }),
         )
     }
-    fn log_unchanged(&self, observation: &Observation) {
+    fn log_unchanged(&self, observation: &Observation, reason: &str) {
         tracing::info!(
-            "destination already has identical file, skipping transfer (manifest): {:?} -> {:?}",
+            "destination already has identical file, skipping transfer ({reason}): {:?} -> {:?}",
             observation.pair.src,
             observation.pair.dst
         );
     }
-    async fn send_unchanged(&self, observation: &Observation) -> anyhow::Result<()> {
-        self.log_unchanged(observation);
+    async fn send_unchanged(
+        &self,
+        observation: &Observation,
+        is_root: bool,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        self.log_unchanged(observation, reason);
         self.send(SourceMessage::FileUnchanged {
             src: observation.pair.src.clone(),
             dst: observation.pair.dst.clone(),
+            is_root,
         })
         .await
     }
@@ -762,11 +866,18 @@ impl DiscoveryContext {
     ) -> anyhow::Result<()> {
         let ready = readiness.as_ref().map(|state| state.0.borrow().clone());
         if let Some(ReadyState::Ready(manifest)) = ready
-            && self.skip_unchanged(&observation, &manifest)
+            && matches!(
+                self.classify_manifest_entry(&observation, &manifest),
+                common::copy::OverwriteSkipDecision::Skip
+            )
         {
             // known skips need no file-task capacity. Pending manifests keep their asynchronous
             // file path so discovery never waits here for directory readiness.
-            return obligated(obligation, self.send_unchanged(&observation)).await;
+            return obligated(
+                obligation,
+                self.send_unchanged(&observation, is_root, "manifest"),
+            )
+            .await;
         }
         let acquire = self.files.clone().acquire_owned();
         #[cfg(test)]
@@ -817,7 +928,7 @@ async fn file_job(
     // the queued job retains its admitted parent through readiness and payload completion.
     let result = obligated(obligation, async {
         let observation = &job.observation;
-        if let Some(readiness) = &job.readiness {
+        let content_check: Option<Option<ExistingEntry>> = if let Some(readiness) = &job.readiness {
             #[cfg(test)]
             let state = {
                 let mut wait = std::pin::pin!(readiness.wait());
@@ -838,18 +949,63 @@ async fn file_job(
                 ReadyState::Rejected => return Ok(()),
                 ReadyState::Pending => unreachable!(),
                 ReadyState::Ready(manifest) => {
-                    if context.skip_unchanged(observation, &manifest) {
-                        return context.send_unchanged(observation).await;
+                    match context.classify_manifest_entry(observation, &manifest) {
+                        common::copy::OverwriteSkipDecision::Skip => {
+                            return context
+                                .send_unchanged(observation, job.is_root, "manifest")
+                                .await;
+                        }
+                        common::copy::OverwriteSkipDecision::CheckContent => {
+                            Some(manifest.entries.get(Path::new(&observation.name)).cloned())
+                        }
+                        common::copy::OverwriteSkipDecision::Transfer => None,
                     }
                 }
             }
-        }
+        } else if job.is_root
+            && context.settings.overwrite
+            && !context.settings.ignore_existing
+            && context.settings.overwrite_compare.content
+        {
+            Some(None)
+        } else {
+            None
+        };
         let read = match &job.parent {
             Parent::Hardened(dir) => {
                 super::FileRead::Hardened(dir.clone(), observation.name.clone())
             }
             Parent::Path => super::FileRead::Path,
         };
+        if let Some(manifest_entry) = content_check {
+            // box the content-check future so it never enlarges the default `file_job` task size;
+            // `manifest_entry` is consumed here and dropped before any `send_file_tcp` await.
+            let outcome = Box::pin(super::check_remote_content(
+                &context.settings,
+                &observation.pair.src,
+                &observation.pair.dst,
+                job.is_root,
+                &read,
+                manifest_entry.as_ref(),
+                &context.control,
+                &context.hash_requests,
+                &context.errors,
+                &context.fatal,
+            ))
+            .await?;
+            drop(manifest_entry);
+            match outcome {
+                super::RemoteContentOutcome::Unchanged => {
+                    return context
+                        .send_unchanged(observation, job.is_root, "content")
+                        .await;
+                }
+                super::RemoteContentOutcome::SourceFailedAndSkipped => {
+                    return Ok(());
+                }
+                super::RemoteContentOutcome::Transfer => {}
+            }
+        }
         let send = super::send_file_tcp(
             &context.settings,
             context.capture,
@@ -1205,7 +1361,10 @@ async fn directory_body(
             }
             let immediate_unchanged = observation.kind == EntryKind::File
                 && match &*readiness.0.borrow() {
-                    ReadyState::Ready(manifest) => context.skip_unchanged(&observation, manifest),
+                    ReadyState::Ready(manifest) => matches!(
+                        context.classify_manifest_entry(&observation, manifest),
+                        common::copy::OverwriteSkipDecision::Skip
+                    ),
                     _ => false,
                 };
             if !immediate_unchanged {
@@ -1218,7 +1377,7 @@ async fn directory_body(
             let obligation = Obligation::new(context.fatal.clone(), observation.pair.src.clone());
             if immediate_unchanged {
                 unchanged.push(&observation, obligation);
-                context.log_unchanged(&observation);
+                context.log_unchanged(&observation, "manifest");
                 if unchanged.outcomes.len() == UNCHANGED_GROUP_LIMIT {
                     unchanged.flush(&context.control).await?;
                 }
@@ -1461,6 +1620,7 @@ pub(super) async fn run(
         root: root.src.clone(),
         control,
         registry: Registry::new(pending),
+        hash_requests: ContentHashRegistry::default(),
         branches,
         directories,
         classifiers: Arc::new(tokio::sync::Semaphore::new(pending)),
@@ -1562,16 +1722,18 @@ pub(super) async fn run(
                 message = received.recv(), if !destination_done => {
                     match message.context("control reader exited without a terminal message")??.context("destination closed control before DestinationDone")? {
                         DestinationMessage::DirectoryManifestChunk { dst, entries } => context.registry.manifest(&dst, entries)?,
-                        DestinationMessage::DirectoryReady { src, dst } => {
-                            context.registry.resolve(&src, &dst, false)?;
+                        DestinationMessage::DirectoryReady { src, dst, manifest_complete } => {
+                            context.registry.resolve(&src, &dst, false, manifest_complete)?;
                             #[cfg(test)]
                             context.observe(&dst, SourceEvent::RecvReady);
                         }
-                        DestinationMessage::DirectorySkipped { src, dst } => context.registry.resolve(&src, &dst, true)?,
+                        DestinationMessage::DirectorySkipped { src, dst } => context.registry.resolve(&src, &dst, true, false)?,
                         DestinationMessage::DirectoryReleased { src, dst } => context.registry.release(&src, &dst)?,
+                        DestinationMessage::ContentHashResponse { id, outcome } => context.hash_requests.resolve(id, outcome)?,
                         DestinationMessage::DestinationDone => {
                             anyhow::ensure!(context.discovery_sealed.load(std::sync::atomic::Ordering::Acquire), "DestinationDone before source discovery completed");
                             anyhow::ensure!(context.registry.is_empty(), "DestinationDone with unacknowledged directory Begins");
+                            anyhow::ensure!(context.hash_requests.is_empty(), "DestinationDone with pending ContentHashRequests");
                             destination_done = true;
                             #[cfg(test)]
                             context.checkpoint("destination_done", &context.root, 0).await?;
@@ -1645,6 +1807,7 @@ mod tests {
                     writer,
                 ))),
                 registry: Registry::new(1),
+                hash_requests: ContentHashRegistry::default(),
                 branches: Arc::new(tokio::sync::Semaphore::new(1)),
                 directories: resources::DirectoryBudget::new(1, 1),
                 classifiers: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1702,7 +1865,9 @@ mod tests {
             }],
         )?;
         if ready {
-            context.registry.resolve(&pair.src, &pair.dst, false)?;
+            context
+                .registry
+                .resolve(&pair.src, &pair.dst, false, true)?;
         }
         let obligation = Obligation::new(context.fatal.clone(), observation.pair.src.clone());
         Ok((observation, readiness, obligation))
@@ -1756,7 +1921,7 @@ mod tests {
         let job = queued.recv().await.unwrap();
         context
             .registry
-            .resolve(Path::new("/source"), Path::new("/destination"), false)?;
+            .resolve(Path::new("/source"), Path::new("/destination"), false, true)?;
         let (return_tx, recv) = async_channel::bounded(1);
         let pool = Arc::new(super::super::AcceptingSendStreamPool { recv, return_tx });
         let future = file_job(context, pool, job);
@@ -1820,7 +1985,7 @@ mod tests {
         ));
         let mut receive = remote::streams::RecvStream::new(read);
         assert!(matches!(receive.recv_object::<SourceMessage>().await?,
-            Some(SourceMessage::FileUnchanged { src, dst })
+            Some(SourceMessage::FileUnchanged { src, dst, is_root: false })
                 if src == Path::new("/source/file") && dst == Path::new("/destination/file")));
         assert!(context.fatal.take().is_none());
         Ok(())
@@ -1856,7 +2021,7 @@ mod tests {
         assert!(futures::poll!(&mut sending).is_pending());
         context
             .registry
-            .resolve(Path::new("/source"), Path::new("/destination"), false)?;
+            .resolve(Path::new("/source"), Path::new("/destination"), false, true)?;
         tokio::time::timeout(std::time::Duration::from_secs(1), &mut sending).await??;
         let mut receive = remote::streams::RecvStream::new(read);
         assert!(matches!(
@@ -2188,7 +2353,9 @@ mod tests {
             .expect("an ended tombstone must not wait for a receiver round trip")?;
         drop(reserved);
         assert_eq!(context.directories.reserve.available_permits(), 0);
-        context.registry.resolve(&pair.src, &pair.dst, false)?;
+        context
+            .registry
+            .resolve(&pair.src, &pair.dst, false, true)?;
         assert_eq!(
             context.directories.reserve.available_permits(),
             0,
@@ -2215,7 +2382,7 @@ mod tests {
         };
         registry.register(&pair, admission.credit()).await?;
         drop(admission);
-        registry.resolve(&pair.src, &pair.dst, false)?;
+        registry.resolve(&pair.src, &pair.dst, false, true)?;
         assert_eq!(
             registry.credit.available_permits(),
             1,
@@ -2252,8 +2419,8 @@ mod tests {
         registry.release(&pair.src, &pair.dst)?;
         assert!(matches!(*ready.0.borrow(), ReadyState::Pending));
         assert!(registry.release(&pair.src, &pair.dst).is_err());
-        assert!(registry.resolve(&pair.src, &pair.dst, false).is_err());
-        registry.resolve(&pair.src, &pair.dst, true)?;
+        assert!(registry.resolve(&pair.src, &pair.dst, false, true).is_err());
+        registry.resolve(&pair.src, &pair.dst, true, false)?;
         assert!(matches!(ready.wait().await, ReadyState::Rejected));
         assert!(registry.is_empty());
         Ok(())
@@ -2273,14 +2440,14 @@ mod tests {
         assert_eq!(registry.credit.available_permits(), 0);
         assert!(
             registry
-                .resolve(std::path::Path::new("wrong"), &pair.dst, false)
+                .resolve(std::path::Path::new("wrong"), &pair.dst, false, true)
                 .is_err()
         );
         assert_eq!(registry.credit.available_permits(), 0);
-        registry.resolve(&pair.src, &pair.dst, false).unwrap();
+        registry.resolve(&pair.src, &pair.dst, false, true).unwrap();
         assert!(matches!(ready.wait().await, ReadyState::Ready(_)));
         assert_eq!(registry.credit.available_permits(), 1);
-        assert!(registry.resolve(&pair.src, &pair.dst, false).is_err());
+        assert!(registry.resolve(&pair.src, &pair.dst, false, true).is_err());
         assert!(registry.manifest(&pair.dst, Vec::new()).is_err());
     }
     #[tokio::test]
@@ -2294,9 +2461,9 @@ mod tests {
             .register(&pair, directory_credit().await)
             .await
             .unwrap();
-        registry.resolve(&pair.src, &pair.dst, true).unwrap();
+        registry.resolve(&pair.src, &pair.dst, true, false).unwrap();
         assert!(matches!(ready.wait().await, ReadyState::Rejected));
-        assert!(registry.resolve(&pair.src, &pair.dst, true).is_err());
+        assert!(registry.resolve(&pair.src, &pair.dst, true, false).is_err());
         assert_eq!(registry.credit.available_permits(), 1);
     }
     #[tokio::test]
@@ -2326,8 +2493,12 @@ mod tests {
             loop {
                 match receive.recv_object::<SourceMessage>().await?.unwrap() {
                     SourceMessage::DirectoryBegin { src, dst, .. } => {
-                        send.send_control_message(&DestinationMessage::DirectoryReady { src, dst })
-                            .await?;
+                        send.send_control_message(&DestinationMessage::DirectoryReady {
+                            src,
+                            dst,
+                            manifest_complete: true,
+                        })
+                        .await?;
                     }
                     SourceMessage::DirectoryEnd { .. } => {
                         assert!(
@@ -2886,6 +3057,7 @@ mod tests {
                     send.send_control_message(&DestinationMessage::DirectoryReady {
                         src: src.clone(),
                         dst: dst.clone(),
+                        manifest_complete: true,
                     })
                     .await?;
                     lifetimes.ready(dst);
@@ -3149,7 +3321,12 @@ mod tests {
                                 SourceMessage::DirectoryBegin { src, dst, .. } => {
                                     lifetimes.begin(&src, &dst);
                                     lifetimes.ready(&dst);
-                                    send.send_control_message(&DestinationMessage::DirectoryReady {src, dst}).await?;
+                                    send.send_control_message(&DestinationMessage::DirectoryReady {
+                                        src,
+                                        dst,
+                                        manifest_complete: true,
+                                    })
+                                    .await?;
                                 }
                                 SourceMessage::DirectoryEnd { src, dst, .. } => {
                                     if src.file_name().unwrap().as_encoded_bytes().starts_with(b"leaf-") {
@@ -3269,7 +3446,12 @@ mod tests {
                                 if src.parent() == Some(reserved.as_path()) {
                                     leaf_begins += 1;
                                 }
-                                send.send_control_message(&DestinationMessage::DirectoryReady { src, dst }).await?;
+                                send.send_control_message(&DestinationMessage::DirectoryReady {
+                                    src,
+                                    dst,
+                                    manifest_complete: true,
+                                })
+                                .await?;
                             }
                             SourceMessage::DirectoryEnd { src, .. } => {
                                 anyhow::ensure!(src.parent() == Some(reserved.as_path()), "an ancestor ended before its blocked sibling");
@@ -3474,6 +3656,7 @@ mod tests {
                             send.send_control_message(&DestinationMessage::DirectoryReady {
                                 src: pair.src.clone(),
                                 dst: pair.dst.clone(),
+                                manifest_complete: true,
                             })
                             .await?;
                         }
@@ -3738,7 +3921,11 @@ mod tests {
                         let message = if reject {
                             DestinationMessage::DirectorySkipped { src, dst }
                         } else {
-                            DestinationMessage::DirectoryReady { src, dst }
+                            DestinationMessage::DirectoryReady {
+                                src,
+                                dst,
+                                manifest_complete: true,
+                            }
                         };
                         send.send_control_message(&message).await?;
                     }
@@ -4092,7 +4279,11 @@ mod tests {
         tracing::instrument::WithSubscriber::with_subscriber(
             async {
                 let ready = Readiness(
-                    tokio::sync::watch::channel(ReadyState::Ready(Arc::new(HashMap::new()))).0,
+                    tokio::sync::watch::channel(ReadyState::Ready(DirectoryManifest {
+                        entries: Arc::new(HashMap::new()),
+                        complete: true,
+                    }))
+                    .0,
                 );
                 assert!(matches!(ready.wait().await, ReadyState::Ready(_)));
                 assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -4227,7 +4418,12 @@ mod tests {
                                         metadata: metadata[&src].clone(),
                                     }],
                                 }).await?;
-                                send.send_control_message(&DestinationMessage::DirectoryReady { src: src.clone(), dst: dst.clone() }).await?;
+                                send.send_control_message(&DestinationMessage::DirectoryReady {
+                                    src: src.clone(),
+                                    dst: dst.clone(),
+                                    manifest_complete: true,
+                                })
+                                .await?;
                                 lifetimes.ready(&dst);
                                 lifetimes.flush(&mut send).await?;
                             }
@@ -4238,7 +4434,12 @@ mod tests {
                                         begins += 1;
                                         if !metadata.contains_key(&src) {
                                             lifetimes.ready(&dst);
-                                            send.send_control_message(&DestinationMessage::DirectoryReady { src, dst }).await?;
+                                            send.send_control_message(&DestinationMessage::DirectoryReady {
+                                    src,
+                                    dst,
+                                    manifest_complete: true,
+                                })
+                                .await?;
                                         } else if first_batch {
                                             // retain P distinct file parents before any Ready can
                                             // release one; scans still have real descriptor headroom.
@@ -4283,5 +4484,45 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn content_hash_registry_rejects_unknown_or_duplicate_response_and_cleans_up_on_drop() {
+        let registry = ContentHashRegistry::default();
+        assert!(registry.is_empty());
+        // unknown ID is rejected
+        assert!(
+            registry
+                .resolve(99, remote::protocol::ContentHashOutcome::Mismatch)
+                .is_err()
+        );
+        // registered ID succeeds once, then a duplicate response is rejected
+        let (id, mut rx, guard) = registry.register();
+        assert!(!registry.is_empty());
+        registry
+            .resolve(id, remote::protocol::ContentHashOutcome::Skip)
+            .expect("first response for registered id must succeed");
+        assert!(registry.is_empty());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            remote::protocol::ContentHashOutcome::Skip
+        );
+        assert!(
+            registry
+                .resolve(id, remote::protocol::ContentHashOutcome::Skip)
+                .is_err(),
+            "duplicate response must be rejected"
+        );
+        drop(guard);
+        // dropping guard without a response unregisters the pending entry
+        let (id2, _rx2, guard2) = registry.register();
+        assert!(!registry.is_empty());
+        drop(guard2);
+        assert!(registry.is_empty());
+        assert!(
+            registry
+                .resolve(id2, remote::protocol::ContentHashOutcome::Mismatch)
+                .is_err()
+        );
+    }
+
     mod coalescing_tests;
 }

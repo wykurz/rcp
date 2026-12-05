@@ -98,6 +98,8 @@
         },
         "SourceJobAdmit": {"required": ["file"], "views": ["wire", "admission", "credit"]},
         "SourceSendFile": {"required": ["file"], "views": ["wire", "admission"]},
+        "DestRecvContentHashRequest": {"required": ["file"]},
+        "DestSendContentHashResponse": {"required": ["file"]},
         "SourceJobResult": {"required": ["file", "ok"], "views": ["wire", "admission", "credit"]},
         "SourceRecvDone": {"views": ["wire", "admission", "credit"]},
         "DestRecvFilePayload": {"required": ["file"], "views": ["wire", "admission"]},

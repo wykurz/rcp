@@ -1090,6 +1090,62 @@ impl AdmittedLinkEntry<Handle, Handle, LeafPermit> {
     }
 }
 
+/// Compare two pinned regular-file handles byte-for-byte for `rlink --update` content comparison.
+///
+/// Reopens each handle via `/proc/self/fd` so the comparison stays bound to the exact pinned
+/// inodes (`src_handle` is the exact inode `hard_link_handle_at` will link).
+async fn compare_update_file_contents(
+    src_handle: &Handle,
+    src_path: &std::path::Path,
+    update_handle: &Handle,
+    update_path: &std::path::Path,
+    chunk_size: u64,
+) -> Result<bool, Error> {
+    use crate::preserve::Metadata as _;
+    throttle::get_file_iops_tokens(chunk_size, src_handle.meta().size()).await;
+    let mut src_file = src_handle
+        .open_file_read(congestion::Side::Source)
+        .await
+        .with_context(|| {
+            format!(
+                "failed opening source file {:?} for content comparison",
+                src_path
+            )
+        })
+        .map_err(|err| Error::new(err, Default::default()))?;
+    let mut update_file = match update_handle.open_file_read(congestion::Side::Source).await {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = safedir::run_fd_admitted_blocking(move || {
+                drop(src_file);
+                Ok(())
+            })
+            .await;
+            return Err(Error::new(
+                anyhow::Error::new(err).context(format!(
+                    "failed opening update file {:?} for content comparison",
+                    update_path
+                )),
+                Default::default(),
+            ));
+        }
+    };
+    safedir::run_fd_admitted_blocking(move || {
+        let equal = filecmp::files_content_equal_sync(&mut src_file, &mut update_file);
+        drop(src_file);
+        drop(update_file);
+        equal
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "failed comparing contents of {:?} and {:?}",
+            src_path, update_path
+        )
+    })
+    .map_err(|err| Error::new(err, Default::default()))
+}
+
 /// Process one entry in the dual source/update tree.
 ///
 /// The held source descriptor supplies the authoritative type. A regular source-only link needs
@@ -1332,16 +1388,42 @@ async fn link_internal(
         // link and copy retain admission through their final fd-bearing work, including overwrite.
         // delegated copy takes the selected handle and its permit. direct directory recursion
         // closes both handles and releases admission before descent
-        if entry.src_handle.kind() == EntryKind::File
-            && entry.update_handle.as_ref().is_none_or(|update| {
-                update.kind() == EntryKind::File
-                    && filecmp::metadata_equal(
+        let should_hard_link = if entry.src_handle.kind() == EntryKind::File {
+            use crate::preserve::Metadata as _;
+            match entry.update_handle.as_ref() {
+                None => true,
+                Some(update_handle) if update_handle.kind() != EntryKind::File => false,
+                Some(update_handle) => {
+                    if !filecmp::regular_file_metadata_equal(
                         &settings.update_compare,
                         entry.src_handle.meta(),
-                        update.meta(),
-                    )
-            })
-        {
+                        update_handle.meta(),
+                    ) {
+                        false
+                    } else if !settings.update_compare.content
+                        || (entry.src_handle.dev() == update_handle.dev()
+                            && entry.src_handle.ino() == update_handle.ino())
+                        || entry.src_handle.meta().size() == 0
+                    {
+                        true
+                    } else {
+                        compare_update_file_contents(
+                            &entry.src_handle,
+                            &src_path,
+                            update_handle,
+                            update_path
+                                .as_deref()
+                                .expect("update handle present implies update path present"),
+                            settings.copy_settings.chunk_size,
+                        )
+                        .await?
+                    }
+                }
+            }
+        } else {
+            false
+        };
+        if should_hard_link {
             if settings.dry_run.is_some() {
                 crate::dry_run::report_action("link", &src_path, Some(&dst_path), "file");
                 return Ok(LinkDispatch::Complete(LinkEntryResult::selected(Summary {

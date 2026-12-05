@@ -453,6 +453,10 @@ impl DirectoryTracker {
         self.root_observed = true;
         Ok(())
     }
+    /// Whether the root item has already been observed or completed.
+    pub fn is_root_observed_or_complete(&self) -> bool {
+        self.root_observed || self.root_complete
+    }
     fn in_rejected_subtree(&self, dst: &std::path::Path) -> bool {
         self.failed_subtrees.contains(dst) || self.has_failed_ancestor(dst)
     }

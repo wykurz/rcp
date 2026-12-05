@@ -16,7 +16,7 @@ pub enum CompareResult {
     DstMissing, // same as above but flipped
 }
 
-#[derive(Copy, Clone, Debug, Enum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Enum)]
 pub enum ObjType {
     File,
     Dir,
@@ -36,6 +36,8 @@ pub struct Settings {
     /// destination-only entries (`SrcMissing`).
     pub is_subset: bool,
     pub filter: Option<crate::filter::FilterSettings>,
+    /// Chunk size used to calculate IOPS tokens for content comparison reads (`0` disables).
+    pub chunk_size: u64,
 }
 
 pub type Mismatch = EnumMap<ObjType, EnumMap<CompareResult, u64>>;
@@ -419,7 +421,7 @@ pub async fn cmp(
     log: &LogWriter,
     settings: &Settings,
 ) -> Result<Summary> {
-    cmp_internal(prog_track, src, dst, src, dst, log, settings).await
+    cmp_internal(prog_track, src, dst, src, dst, log, settings, None).await
 }
 
 /// Recursively walks a directory tree on the existing side and records every entry as missing
@@ -574,8 +576,142 @@ async fn expand_missing_tree(
     children.finish(summary).await
 }
 
-#[instrument(skip(prog_track))]
+/// Open a regular file without following a final symlink (`O_NOFOLLOW`) and without blocking on
+/// FIFOs (`O_NONBLOCK` + `fstat` regular check).
+fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<(std::fs::File, libc::stat)> {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::{Mode, fstat};
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let fd = open(path, flags, Mode::empty()).map_err(std::io::Error::from)?;
+    let st = fstat(&fd).map_err(std::io::Error::from)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok((std::fs::File::from(fd), st))
+}
+
+/// Leaf concurrency guard held by a spawned `cmp_internal` task.
+///
+/// Metadata-only leaf comparisons draw from `PendingMeta` (holding no data descriptors), while
+/// regular-file `content` comparisons draw directly from `OpenFile` so `compare_file_contents`
+/// never acquires `OpenFile` while holding `PendingMeta` (preserving the workspace's
+/// `OpenFile -> PendingMeta` admission-pool ordering invariant).
+enum LeafGuard {
+    PendingMeta(#[allow(dead_code)] throttle::PendingMetaGuard),
+    OpenFile(throttle::OpenFileGuard),
+}
+
+/// Compare two regular files byte-for-byte, short-circuiting on size mismatch, identical
+/// `(dev, ino)`, or empty files without opening either descriptor.
+async fn compare_file_contents(
+    src: &std::path::Path,
+    src_metadata: &std::fs::Metadata,
+    dst: &std::path::Path,
+    dst_metadata: &std::fs::Metadata,
+    chunk_size: u64,
+    leaf_guard: Option<LeafGuard>,
+) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    if src_metadata.len() != dst_metadata.len() {
+        return Ok(false);
+    }
+    if src_metadata.dev() == dst_metadata.dev() && src_metadata.ino() == dst_metadata.ino() {
+        return Ok(true);
+    }
+    if src_metadata.len() == 0 {
+        return Ok(true);
+    }
+    // reuse a pre-acquired OpenFile guard; if a concurrent type swap left us holding a PendingMeta
+    // guard, release PendingMeta BEFORE acquiring OpenFile to preserve pool ordering.
+    let open_file_guard = match leaf_guard {
+        Some(LeafGuard::OpenFile(guard)) => guard,
+        other => {
+            drop(other);
+            throttle::open_file_permit().await
+        }
+    };
+    throttle::get_file_iops_tokens(chunk_size, src_metadata.len()).await;
+    let src_path = src.to_path_buf();
+    let dst_path = dst.to_path_buf();
+    let src_err_path = src_path.clone();
+    let dst_err_path = dst_path.clone();
+    let outcome: Result<bool> =
+        crate::safedir::run_fd_admitted_blocking_with(&open_file_guard, move || {
+            let (mut src_file, src_st) = match open_regular_nofollow(&src_path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Ok(Err(anyhow::Error::new(err).context(format!(
+                        "failed opening {:?} for content comparison",
+                        src_path
+                    ))));
+                }
+            };
+            let (mut dst_file, dst_st) = match open_regular_nofollow(&dst_path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(src_file);
+                    return Ok(Err(anyhow::Error::new(err).context(format!(
+                        "failed opening {:?} for content comparison",
+                        dst_path
+                    ))));
+                }
+            };
+            if src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino {
+                drop(src_file);
+                drop(dst_file);
+                return Ok(Ok(true));
+            }
+            if src_st.st_size != dst_st.st_size {
+                drop(src_file);
+                drop(dst_file);
+                return Ok(Ok(false));
+            }
+            let equal = filecmp::files_content_equal_sync(&mut src_file, &mut dst_file)
+                .with_context(|| {
+                    format!(
+                        "failed comparing contents of {:?} and {:?}",
+                        src_path, dst_path
+                    )
+                });
+            // close both files on the blocking thread before returning
+            drop(src_file);
+            drop(dst_file);
+            Ok(equal)
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "failed comparing contents of {:?} and {:?}",
+                src_err_path, dst_err_path
+            )
+        })?;
+    drop(open_file_guard);
+    outcome
+}
+
+/// Compare two symlinks' raw target strings without dereferencing either link.
+async fn compare_symlink_targets(src: &std::path::Path, dst: &std::path::Path) -> Result<bool> {
+    let src_target = crate::walk::run_metadata_probed(
+        congestion::Side::Source,
+        congestion::MetadataOp::ReadLink,
+        tokio::fs::read_link(src),
+    )
+    .await
+    .with_context(|| format!("failed reading symlink {:?}", src))?;
+    let dst_target = crate::walk::run_metadata_probed(
+        congestion::Side::Destination,
+        congestion::MetadataOp::ReadLink,
+        tokio::fs::read_link(dst),
+    )
+    .await
+    .with_context(|| format!("failed reading symlink {:?}", dst))?;
+    // compare raw OsStr bytes without PathBuf component normalization (`a/` != `a`, `a//b` != `a/b`)
+    Ok(src_target.as_os_str() == dst_target.as_os_str())
+}
+
+#[instrument(skip(prog_track, leaf_guard))]
 #[async_recursion]
+#[allow(clippy::too_many_arguments)]
 async fn cmp_internal(
     prog_track: &'static progress::Progress,
     src: &std::path::Path,
@@ -584,6 +720,7 @@ async fn cmp_internal(
     dest_root: &std::path::Path,
     log: &LogWriter,
     settings: &Settings,
+    mut leaf_guard: Option<LeafGuard>,
 ) -> Result<Summary> {
     let _prog_guard = prog_track.ops.guard();
     tracing::debug!("reading source metadata");
@@ -661,13 +798,35 @@ async fn cmp_internal(
     if dst_metadata.is_file() {
         cmp_summary.dst_bytes += dst_metadata.len();
     }
-    if !is_file_type_same(&src_metadata, &dst_metadata)
-        || !filecmp::metadata_equal(
-            &settings.compare[src_obj_type],
-            &src_metadata,
-            &dst_metadata,
-        )
-    {
+    let obj_compare = &settings.compare[src_obj_type];
+    let metadata_matches = is_file_type_same(&src_metadata, &dst_metadata)
+        && if src_obj_type == ObjType::File {
+            filecmp::regular_file_metadata_equal(obj_compare, &src_metadata, &dst_metadata)
+        } else {
+            filecmp::metadata_equal(obj_compare, &src_metadata, &dst_metadata)
+        };
+    let is_same = if !metadata_matches {
+        false
+    } else if !obj_compare.content {
+        true
+    } else {
+        match src_obj_type {
+            ObjType::File => {
+                compare_file_contents(
+                    src,
+                    &src_metadata,
+                    dst,
+                    &dst_metadata,
+                    settings.chunk_size,
+                    leaf_guard.take(),
+                )
+                .await?
+            }
+            ObjType::Symlink => compare_symlink_targets(src, dst).await?,
+            ObjType::Dir | ObjType::Other => true,
+        }
+    };
+    if !is_same {
         // we use the src type for the summary attribution
         cmp_summary.mismatch[src_obj_type][CompareResult::Different] += 1;
         let dst_obj_type = obj_type(&dst_metadata);
@@ -745,24 +904,26 @@ async fn cmp_internal(
         let settings = settings.clone();
         let source_root = source_root.to_owned();
         let dest_root = dest_root.to_owned();
-        // for positively-known leaf entries (file/symlink/special), acquire
-        // the pending-meta permit BEFORE spawning so we don't create
-        // unbounded tasks. We deliberately skip pre-acquire when
-        // `entry_file_type` is None: the entry could actually be a directory,
-        // and chained unknown-typed directories holding permits while
-        // recursing would deadlock the pending-meta pool. Known directories
-        // also skip pre-acquire. We use the pending-meta semaphore (not
-        // OpenFile) because cmp retains no per-leaf data/classification fd; recursive `ReadDir`
-        // descriptors remain outside leaf admission. Decoupling avoids contention with concurrent
-        // copy paths that hold OpenFile permits
-        let known_leaf = entry_file_type.is_some_and(|ft| !ft.is_dir());
-        let pending_guard = if known_leaf {
-            Some(throttle::pending_meta_permit().await)
-        } else {
-            None
+        // for positively-known leaf entries (file/symlink/special), acquire a leaf permit BEFORE
+        // spawning so we don't create unbounded tasks. We deliberately skip pre-acquire when
+        // `entry_file_type` is None: the entry could actually be a directory, and chained
+        // unknown-typed directories holding permits while recursing would deadlock the pool. Known
+        // directories also skip pre-acquire. Metadata-only leaves use the pending-meta semaphore
+        // (holding no data fd); regular files under `f:content` draw directly from OpenFile so
+        // content reads stay inside OpenFile without ever nesting PendingMeta -> OpenFile.
+        let leaf_guard = match entry_file_type {
+            Some(ft) if !ft.is_dir() => {
+                if ft.is_file() && settings.compare[ObjType::File].content {
+                    Some(LeafGuard::OpenFile(throttle::open_file_permit().await))
+                } else {
+                    Some(LeafGuard::PendingMeta(
+                        throttle::pending_meta_permit().await,
+                    ))
+                }
+            }
+            _ => None,
         };
         let do_cmp = || async move {
-            let _pending_guard = pending_guard;
             cmp_internal(
                 prog_track,
                 &entry_path,
@@ -771,6 +932,7 @@ async fn cmp_internal(
                 &dest_root,
                 &log,
                 &settings,
+                leaf_guard,
             )
             .await
         };
@@ -1048,6 +1210,7 @@ mod cmp_tests {
                 },
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1120,6 +1283,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1152,6 +1316,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1194,6 +1359,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1244,6 +1410,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1292,6 +1459,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         // compare test.txt vs test2.txt - should be filtered out (not *.rs)
         let summary = cmp(
@@ -1328,6 +1496,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         // compare foo vs bar - foo should be filtered out
         let summary = cmp(
@@ -1368,6 +1537,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1416,6 +1586,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1464,6 +1635,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1508,6 +1680,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1558,6 +1731,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1612,6 +1786,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1671,6 +1846,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1726,6 +1902,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1779,6 +1956,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: Some(filter),
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -1821,6 +1999,7 @@ mod cmp_tests {
                 ObjType::Other => filecmp::MetadataCmpSettings::default(),
             },
             filter: None,
+            chunk_size: 0,
         };
         let summary = cmp(
             &PROGRESS,
@@ -2323,6 +2502,7 @@ mod cmp_tests {
                     ObjType::Other => filecmp::MetadataCmpSettings::default(),
                 },
                 filter: None,
+                chunk_size: 0,
             };
             let summary = admission
                 .run_with_timeout(
@@ -2380,6 +2560,7 @@ mod cmp_tests {
                     ObjType::Other => filecmp::MetadataCmpSettings::default(),
                 },
                 filter: None,
+                chunk_size: 0,
             };
             let summary = admission
                 .run_with_timeout(

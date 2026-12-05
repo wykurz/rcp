@@ -1907,3 +1907,53 @@ fn test_sudo_strict_reuse_non_owner_fails_closed() {
         .arg(&dst)
         .status();
 }
+
+#[test]
+fn local_overwrite_compare_content_respects_iops_throttle() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&dst).unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    let payload = vec![0x3Cu8; 100 * 1024];
+    for idx in 0..4 {
+        let name = format!("file_{idx}.bin");
+        std::fs::write(src.join(&name), &payload).unwrap();
+        std::fs::write(dst.join(&name), &payload).unwrap();
+        filetime::set_file_mtime(src.join(&name), new).unwrap();
+        filetime::set_file_mtime(dst.join(&name), old).unwrap();
+    }
+    // 4 identical files × 100 KiB / 1024 B = 400 tokens; at 1000 IOPS (100 tokens/100ms,
+    // initial 100), content comparison alone (0 bytes copied) must wait >= 3 replenish ticks.
+    let start = std::time::Instant::now();
+    let output = assert_cmd::Command::cargo_bin("rcp")
+        .unwrap()
+        .args([
+            "--overwrite",
+            "--overwrite-compare=content",
+            "--chunk-size=1024",
+            "--iops-throttle=1000",
+            "--summary",
+            "--output-format=json",
+        ])
+        .args([&src, &dst])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "rcp --overwrite --overwrite-compare=content --iops-throttle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["files_unchanged"], 4);
+    assert_eq!(summary["files_copied"], 0);
+    assert_eq!(summary["bytes_copied"], 0);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "expected local rcp content comparison to wait on --iops-throttle (>= 250ms), finished in {elapsed:?}"
+    );
+}

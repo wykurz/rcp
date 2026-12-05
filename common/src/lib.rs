@@ -100,6 +100,7 @@
 //!     is_subset: false,
 //!     compare: Default::default(),
 //!     filter: None,
+//!     chunk_size: 0,
 //! };
 //!
 //! let summary = common::cmp(src, dst, &log, &settings).await?;

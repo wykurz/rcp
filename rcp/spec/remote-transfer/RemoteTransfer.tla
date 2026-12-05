@@ -41,7 +41,8 @@ CONSTANTS
   ReserveLimit,   \* Negotiated reserved directory lifetime capacity (>= 1)
   DryRun,         \* BOOLEAN: TRUE for --dry-run preview protocol
   FailEarly,      \* BOOLEAN: TRUE for --fail-early, FALSE for collect-errors
-  AllowManifests,     \* BOOLEAN: whether reused-directory manifests & FileUnchanged are active
+  AllowManifests,     \* BOOLEAN: whether reused-directory manifests & manifest FileUnchanged are active
+  AllowContentHash,   \* BOOLEAN: whether --overwrite-compare=...content... hashing is active
   RejectableDirs,     \* SUBSET Dirs: directories allowed to fail creation directly (descendants always cascade)
   StrictReserveEntry  \* BOOLEAN: TRUE in MC (mirrors source biased select); FALSE in trace validation (handles race after normal release)
 
@@ -69,6 +70,7 @@ VARIABLES
   srcDirReleaseRecv,   \* [Dirs -> BOOLEAN]
   srcJobs,             \* regular-file jobs from queue admission through local return or cancellation
   srcFileState,        \* [Files -> "unseen" | "sent_file" | "sent_symlink" | "sent_skipped" | "sent_unchanged"]
+  fileHashState,       \* [Files -> "none" | "requested" | "responded"] for ContentHashRequest/Response
 
   \* Destination-side directory tracker state
   dstDirState,         \* absent, preparing (admitted), secured, announced, finalizing, abandoned, finalized or rejected
@@ -97,7 +99,7 @@ VARIABLES
   srcOutcome,          \* "running" | "ok" | "err"
   dstOutcome           \* "running" | "ok" | "err"
 
-sourceLeaves == <<srcFileState, srcJobs>>
+sourceLeaves == <<srcFileState, srcJobs, fileHashState>>
 
 (* State preserved when a source job is admitted, returns, or triggers
    shutdown. Its slot and the source endpoint's status can change together. *)
@@ -106,7 +108,7 @@ protocolVars == <<
   discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
   ctrlDstClosed,
   srcDirState, srcDirClass, srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
-  srcDirSkippedSeen, srcDirReleaseRecv, srcFileState,
+  srcDirSkippedSeen, srcDirReleaseRecv, srcFileState, fileHashState,
   dstDirState, dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
   dstDirExpected, dstDirCompleted, dstDirSettledParent,
   dstFileOutcome, dstRootTerminal,
@@ -206,6 +208,7 @@ ReadyForDestinationDone ==
   /\ discoveryRecv
   /\ dstRootTerminal
   /\ RegularFilesSettled
+  /\ \A e \in Files : fileHashState[e] # "requested"
   /\ IF DryRun THEN dryRunReadyRecv ELSE TRUE
   /\ \A d \in Dirs :
        dstDirState[d] # "absent" =>
@@ -243,6 +246,7 @@ Init ==
   /\ srcDirReleaseRecv = [d \in Dirs |-> FALSE]
   /\ srcFileState = [e \in Files |-> "unseen"]
   /\ srcJobs = [e \in Files |-> "none"]
+  /\ fileHashState = [e \in Files |-> "none"]
   /\ dstDirState = [d \in Dirs |-> "absent"]
   /\ dstDirManifest = [d \in Dirs |-> FALSE]
   /\ dstManifestOpen = "NONE"
@@ -469,7 +473,7 @@ SourceSendSymlink(e) ==
   /\ (FileParent[e] # "NONE" =>
         srcDirState[FileParent[e]] = "scanning" /\ ~srcDirSkippedSeen[FileParent[e]])
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_symlink"]
-  /\ UNCHANGED srcJobs
+  /\ UNCHANGED <<srcJobs, fileHashState>>
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
@@ -493,6 +497,66 @@ SourceJobAdmit(e) ==
   /\ srcJobs' = [srcJobs EXCEPT ![e] = "active"]
   /\ UNCHANGED <<protocolVars, srcFatal, ctrlSrcClosed, srcOutcome>>
 
+(* On-demand content comparison (§7.9): source requests a BLAKE3 check for an
+   active regular-file job after its parent is ready (or directly for a root
+   file) and waits for the destination's ContentHashResponse before sending
+   File, FileUnchanged, or FileSkipped. *)
+SourceSendContentHashRequest(e) ==
+  /\ AllowContentHash
+  /\ ~DryRun
+  /\ limitsRecv
+  /\ ~srcFatal
+  /\ ~doneRecv
+  /\ srcOutcome = "running"
+  /\ FileKind[e] = "file"
+  /\ srcJobs[e] = "active"
+  /\ srcFileState[e] = "unseen"
+  /\ fileHashState[e] = "none"
+  /\ IF FileParent[e] = "NONE"
+     THEN TRUE
+     ELSE /\ srcDirState[FileParent[e]] \in {"scanning", "ended"}
+          /\ srcDirReadySeen[FileParent[e]]
+          /\ ~srcDirSkippedSeen[FileParent[e]]
+  /\ fileHashState' = [fileHashState EXCEPT ![e] = "requested"]
+  /\ UNCHANGED <<srcFileState, srcJobs>>
+  /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
+                 discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
+                 ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
+                 srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
+                 srcDirSkippedSeen, srcDirReleaseRecv, dstDirState,
+                 dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
+                 dstDirExpected, dstDirCompleted, dstDirSettledParent,
+                 dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
+                 dstLifeEnded, dstLifeReleased, dstReservedRoot,
+                 srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
+                 srcOutcome, dstOutcome>>
+
+(* Destination answers a pending ContentHashRequest outside any manifest burst
+   and before DestinationDone, while any non-root parent remains held. *)
+DestSendContentHashResponse(e) ==
+  /\ ~DryRun
+  /\ ~dstFatal
+  /\ ~doneSent
+  /\ ~ctrlDstClosed
+  /\ dstManifestOpen = "NONE"
+  /\ fileHashState[e] = "requested"
+  /\ IF FileParent[e] = "NONE"
+     THEN ~dstRootTerminal
+     ELSE dstDirState[FileParent[e]] = "announced"
+  /\ fileHashState' = [fileHashState EXCEPT ![e] = "responded"]
+  /\ UNCHANGED <<srcFileState, srcJobs>>
+  /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
+                 discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
+                 ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
+                 srcDirEndCount, srcDirCreditHeld, srcDirReadySeen,
+                 srcDirSkippedSeen, srcDirReleaseRecv, dstDirState,
+                 dstDirManifest, dstManifestOpen, dstDirReply, dstDirEndRecv,
+                 dstDirExpected, dstDirCompleted, dstDirSettledParent,
+                 dstFileOutcome, dstRootTerminal, dstLifeActive, dstLifeClass,
+                 dstLifeEnded, dstLifeReleased, dstReservedRoot,
+                 srcCollectedErr, dstCollectedErr, srcFatal, dstFatal,
+                 srcOutcome, dstOutcome>>
+
 (* File transfers wait for their parent's DirectoryReady; they may run while
    the parent is scanning, after DirectoryEnd, or after DiscoveryComplete. *)
 SourceSendFile(e) ==
@@ -504,13 +568,14 @@ SourceSendFile(e) ==
   /\ FileKind[e] = "file"
   /\ srcJobs[e] = "active"
   /\ srcFileState[e] = "unseen"
+  /\ fileHashState[e] \in {"none", "responded"}
   /\ IF FileParent[e] = "NONE"
      THEN TRUE
      ELSE /\ srcDirState[FileParent[e]] \in {"scanning", "ended"}
           /\ srcDirReadySeen[FileParent[e]]
           /\ ~srcDirSkippedSeen[FileParent[e]]
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_file"]
-  /\ UNCHANGED srcJobs
+  /\ UNCHANGED <<srcJobs, fileHashState>>
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
@@ -524,21 +589,23 @@ SourceSendFile(e) ==
                  srcOutcome, dstOutcome>>
 
 SourceSendFileUnchanged(e) ==
-  /\ AllowManifests
   /\ ~DryRun
   /\ limitsRecv
   /\ ~srcFatal
   /\ ~doneRecv
   /\ srcOutcome = "running"
   /\ FileKind[e] = "file"
-  /\ FileParent[e] # "NONE"
   /\ srcFileState[e] = "unseen"
-  /\ srcDirState[FileParent[e]] \in {"scanning", "ended"}
-  /\ srcDirReadySeen[FileParent[e]]
-  /\ dstDirManifest[FileParent[e]]
-  /\ ~srcDirSkippedSeen[FileParent[e]]
+  /\ fileHashState[e] \in {"none", "responded"}
+  /\ IF FileParent[e] = "NONE"
+     THEN AllowContentHash /\ fileHashState[e] = "responded"
+     ELSE /\ srcDirState[FileParent[e]] \in {"scanning", "ended"}
+          /\ srcDirReadySeen[FileParent[e]]
+          /\ ( (AllowManifests /\ dstDirManifest[FileParent[e]])
+               \/ (AllowContentHash /\ fileHashState[e] = "responded") )
+          /\ ~srcDirSkippedSeen[FileParent[e]]
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_unchanged"]
-  /\ UNCHANGED srcJobs
+  /\ UNCHANGED <<srcJobs, fileHashState>>
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
                  ctrlSrcClosed, ctrlDstClosed, srcDirState, srcDirClass,
@@ -561,11 +628,12 @@ SourceSendFileSkipped(e) ==
   /\ FileKind[e] = "file"
   /\ FileParent[e] # "NONE"
   /\ srcFileState[e] = "unseen"
+  /\ fileHashState[e] \in {"none", "responded"}
   /\ srcDirState[FileParent[e]] \in {"scanning", "ended"}
   /\ (srcJobs[e] = "active" => srcDirReadySeen[FileParent[e]])
   /\ ~srcDirSkippedSeen[FileParent[e]]
   /\ srcFileState' = [srcFileState EXCEPT ![e] = "sent_skipped"]
-  /\ UNCHANGED srcJobs
+  /\ UNCHANGED <<srcJobs, fileHashState>>
   /\ srcCollectedErr' = TRUE
   /\ UNCHANGED <<limitsSent, limitsRecv, dryRunReadySent, dryRunReadyRecv,
                  discoverySent, discoveryRecv, hasRootItem, doneSent, doneRecv,
@@ -1221,6 +1289,8 @@ ProgressNext ==
   \/ \E d \in Dirs : SourceReleaseCredit(d)
   \/ \E e \in Files : SourceSendSymlink(e)
   \/ \E e \in Files : SourceJobAdmit(e)
+  \/ \E e \in Files : SourceSendContentHashRequest(e)
+  \/ \E e \in Files : DestSendContentHashResponse(e)
   \/ \E e \in Files : SourceSendFile(e)
   \/ \E e \in Files : SourceJobResult(e, TRUE)
   \/ \E e \in Files : SourceSendFileUnchanged(e)
@@ -1286,6 +1356,7 @@ TypeOK ==
   /\ srcDirReleaseRecv \in [Dirs -> BOOLEAN]
   /\ srcFileState \in [Files -> {"unseen", "sent_file", "sent_symlink", "sent_skipped", "sent_unchanged"}]
   /\ srcJobs \in [Files -> {"none", "active", "ok", "failed", "cancelled"}]
+  /\ fileHashState \in [Files -> {"none", "requested", "responded"}]
   /\ dstDirState \in [Dirs -> {"absent", "preparing", "secured", "announced", "finalizing",
                                "abandoned", "finalized", "rejected"}]
   /\ dstDirManifest \in [Dirs -> BOOLEAN]
@@ -1379,6 +1450,7 @@ DoneSoundness ==
     /\ dstRootTerminal
     /\ dstLifeActive = {}
     /\ RegularFilesSettled
+    /\ \A e \in Files : fileHashState[e] # "requested"
     /\ \A e \in Files : dstFileOutcome[e] # "short_data"
     /\ \A d \in Dirs :
          dstDirState[d] # "absent" =>
@@ -1406,6 +1478,7 @@ SourceJobDrain ==
   /\ \A d \in Dirs : srcDirState[d] = "ended" => Cardinality(AdmittedLeaves(d)) <= srcDirEndCount[d]
   /\ \A e \in Files :
        /\ (srcFileState[e] = "sent_file" => srcJobs[e] # "none")
+       /\ (fileHashState[e] # "none" => srcJobs[e] # "none")
        /\ (srcJobs[e] # "none" => FileKind[e] = "file")
        /\ (srcJobs[e] = "failed" => srcFatal /\ (doneRecv => srcFileState[e] # "unseen"))
        /\ (srcJobs[e] = "cancelled" => srcFatal)

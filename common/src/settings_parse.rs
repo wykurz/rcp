@@ -19,6 +19,7 @@ pub fn parse_metadata_cmp_settings(
             "size" => metadata_cmp_settings.size = true,
             "mtime" => metadata_cmp_settings.mtime = true,
             "ctime" => metadata_cmp_settings.ctime = true,
+            "content" => metadata_cmp_settings.content = true,
             _ => {
                 return Err(anyhow!("Unknown metadata comparison setting: {}", setting));
             }
@@ -177,7 +178,8 @@ fn parse_per_type_settings(settings: &str) -> Result<preserve::Settings, anyhow:
 }
 
 /// Validates that every attribute checked by --update's comparison is actually being preserved.
-/// Skips size (always preserved via content copy) and ctime (kernel-managed, cannot be set).
+/// Skips `size` and `content` (always preserved via content copy) and `ctime` (kernel-managed,
+/// cannot be set).
 pub fn validate_update_compare_vs_preserve(
     update_compare: &filecmp::MetadataCmpSettings,
     preserve: &preserve::Settings,
@@ -210,19 +212,24 @@ pub fn validate_update_compare_vs_preserve(
 pub fn parse_compare_settings(settings: &str) -> Result<cmp::ObjSettings, anyhow::Error> {
     let mut cmp_settings = cmp::ObjSettings::default();
     for type_settings in settings.split_whitespace() {
-        if let Some((obj_type, obj_settings)) = type_settings.split_once(':') {
+        if let Some((raw_obj_type, obj_settings)) = type_settings.split_once(':') {
             let obj_cmp_settings = parse_metadata_cmp_settings(obj_settings).context(format!(
-                "parsing compare settings: {obj_settings}, type: {obj_type}"
+                "parsing compare settings: {obj_settings}, type: {raw_obj_type}"
             ))?;
-            let obj_type = match obj_type {
+            let obj_type = match raw_obj_type {
                 "f" | "file" => ObjType::File,
                 "d" | "dir" | "directory" => ObjType::Dir,
                 "l" | "link" | "symlink" => ObjType::Symlink,
                 "o" | "other" => ObjType::Other,
                 _ => {
-                    return Err(anyhow!("Unknown obj type: {}", obj_type));
+                    return Err(anyhow!("Unknown obj type: {}", raw_obj_type));
                 }
             };
+            if obj_cmp_settings.content && matches!(obj_type, ObjType::Dir | ObjType::Other) {
+                return Err(anyhow!(
+                    "Compare attribute `content` is only valid for files (`f`) and symlinks (`l`), not `{raw_obj_type}`"
+                ));
+            }
             cmp_settings[obj_type] = obj_cmp_settings;
         } else {
             return Err(anyhow!("Invalid compare settings: {}", settings));
@@ -498,12 +505,44 @@ mod validate_update_compare_vs_preserve_tests {
             uid: true,
             gid: true,
             mode: true,
-            size: true,  // always preserved, should not cause error
-            ctime: true, // kernel-managed, should not cause error
+            size: true,    // always preserved, should not cause error
+            ctime: true,   // kernel-managed, should not cause error
+            content: true, // always preserved via content copy, should not cause error
         };
         let preserve = preserve::preserve_all();
         let result = validate_update_compare_vs_preserve(&compare, &preserve);
         assert!(result.is_ok());
+    }
+    #[test]
+    fn passes_for_content_compare_without_metadata_preserve() {
+        let compare = parse_metadata_cmp_settings("content").unwrap();
+        assert!(compare.content);
+        assert!(!compare.size);
+        let preserve = preserve::preserve_none();
+        assert!(validate_update_compare_vs_preserve(&compare, &preserve).is_ok());
+    }
+    #[test]
+    fn parse_compare_settings_allows_file_and_symlink_content_and_rejects_dir_and_other() {
+        let parsed = parse_compare_settings("f:content l:content,mtime d:mtime").unwrap();
+        assert!(parsed[ObjType::File].content);
+        assert!(parsed[ObjType::Symlink].content);
+        assert!(parsed[ObjType::Symlink].mtime);
+        assert!(!parsed[ObjType::Dir].content);
+        for invalid in [
+            "d:content",
+            "dir:content",
+            "directory:content",
+            "o:content",
+            "other:mtime,content",
+        ] {
+            let Err(err) = parse_compare_settings(invalid) else {
+                panic!("{invalid} must be rejected");
+            };
+            assert!(
+                format!("{err:#}").contains("content"),
+                "unexpected error for {invalid}: {err:#}"
+            );
+        }
     }
     #[test]
     fn fails_with_partial_mode_mask_when_mode_compared() {

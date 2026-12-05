@@ -5,9 +5,12 @@
 //! have ended:
 //!
 //! - The control receiver reads the source's messages: directories, symlinks, files that were
-//!   skipped or are unchanged, and the end of discovery. It creates the directories and symlinks,
-//!   answers each directory with `DirectoryReady` or `DirectorySkipped`, hands directory capacity
-//!   back to the source, and in the end sends `DestinationDone`.
+//!   skipped or are unchanged, on-demand `ContentHashRequest` checks (run concurrently in
+//!   `hash_jobs` under `OpenFile` admission and answered with `ContentHashResponse`), and the end
+//!   of discovery. It creates the directories and symlinks, answers each directory with
+//!   `DirectoryReady` (including `manifest_complete`) or `DirectorySkipped`, hands directory
+//!   capacity back to the source, and sends `DestinationDone` only after all directory releases
+//!   and `hash_jobs` have finished.
 //! - The data workers each hold one connection of the pool and write the files that arrive on it.
 //!
 //! Both report to the directory tracker, which knows which directories still wait for entries and
@@ -636,21 +639,26 @@ async fn plan_dst_file(
             metadata: &file_header.metadata,
             size: file_header.size,
         };
-        if common::filecmp::metadata_equal(
+        match common::copy::classify_overwrite_skip(
             &settings.overwrite_compare,
+            settings.overwrite_filter,
+            false,
             &src_file_metadata,
-            dst_handle.meta(),
+            Some(common::copy::ExistingDst {
+                meta: dst_handle.meta(),
+                is_file: true,
+            }),
         ) {
-            tracing::debug!("file is identical, skipping");
-            prog.files_unchanged.inc();
-            return Ok(DstFilePlan::Skip);
-        }
-        if let Some(common::copy::OverwriteFilter::Newer) = settings.overwrite_filter
-            && common::filecmp::dest_is_newer(&src_file_metadata, dst_handle.meta())
-        {
-            tracing::debug!("dest is newer than source, skipping");
-            prog.files_unchanged.inc();
-            return Ok(DstFilePlan::Skip);
+            common::copy::OverwriteSkipDecision::Skip => {
+                tracing::debug!("file is identical or filtered as newer, skipping");
+                prog.files_unchanged.inc();
+                return Ok(DstFilePlan::Skip);
+            }
+            // when `content` comparison is enabled, source streams a file only after content
+            // verification failed (or destination could not be verified), so `CheckContent`
+            // here means replace with the incoming bytes.
+            common::copy::OverwriteSkipDecision::CheckContent
+            | common::copy::OverwriteSkipDecision::Transfer => {}
         }
     }
     Ok(DstFilePlan::Replace(dst_handle.into_removal_snapshot()))
@@ -1037,24 +1045,30 @@ enum DirectoryCreateResult {
     Failed,
 }
 
+enum ManifestLookup {
+    Entry(remote::protocol::ExistingEntry),
+    Missing,
+    Error,
+}
+
 /// Enumerate a reused destination directory (fd-relative on its pinned `O_NOFOLLOW` handle) into
 /// a manifest of pre-existing entries, so the source can skip transferring identical files.
 ///
-/// Returns an empty manifest (no `child()` stats performed) when the entry count exceeds
-/// `max_entries` — the large-directory safeguard: that directory falls back to today's
-/// transfer-and-drain. Entries that cannot be enumerated/stat'd are omitted (conservative: the
-/// source will send them).
+/// Returns `(entries, manifest_complete)`. `manifest_complete` is false when `max_entries == 0`,
+/// when the entry count exceeds `max_entries`, when directory enumeration fails, or when any entry
+/// lookup fails for a reason other than `NotFound`. Entries that cannot be stat'd are omitted
+/// (conservative: the source will transfer or hash-check them).
 async fn build_existing_manifest(
     dir: &Arc<Dir>,
     max_entries: usize,
     lookup_concurrency: std::num::NonZeroUsize,
-) -> Vec<remote::protocol::ExistingEntry> {
+) -> (Vec<remote::protocol::ExistingEntry>, bool) {
     common::timing_scope!("destination.manifest.inventory")
         .measure(async {
             // a cap of 0 disables the optimization for every non-empty directory; short-circuit before
             // the readdir so the disable case pays nothing.
             if max_entries == 0 {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             // capped enumeration: an over-cap directory stops at cap+1 instead of being read in full
             // only to be discarded — the full read was unbounded, uncancellable work on the blocking pool
@@ -1065,32 +1079,32 @@ async fn build_existing_manifest(
                         "manifest: directory exceeds cap {}, skipping manifest (files will transfer)",
                         max_entries
                     );
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 Err(e) => {
                     tracing::debug!("manifest: cannot enumerate destination directory: {:#}", e);
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
             };
             let mut manifest = Vec::with_capacity(entries.len());
+            let mut complete = true;
             let mut lookups = futures::stream::iter(entries)
                 .map(|(name, _hint)| lookup_manifest_entry(dir, name))
                 .buffer_unordered(lookup_concurrency.get());
-            while let Some(entry) = lookups.next().await {
-                if let Some(entry) = entry {
-                    manifest.push(entry);
+            while let Some(lookup) = lookups.next().await {
+                match lookup {
+                    ManifestLookup::Entry(entry) => manifest.push(entry),
+                    ManifestLookup::Missing => {}
+                    ManifestLookup::Error => complete = false,
                 }
             }
-            manifest
+            (manifest, complete)
         })
         .await
 }
 
 /// Classify one manifest entry while admission covers its transient handle and blocking owners.
-async fn lookup_manifest_entry(
-    dir: &Dir,
-    name: std::ffi::OsString,
-) -> Option<remote::protocol::ExistingEntry> {
+async fn lookup_manifest_entry(dir: &Dir, name: std::ffi::OsString) -> ManifestLookup {
     use common::preserve::Metadata as _;
     let guard = throttle::pending_meta_permit().await;
     common::safedir::with_fd_admission(guard.admission(), async {
@@ -1104,12 +1118,13 @@ async fn lookup_manifest_entry(
                     size: meta.size(),
                 };
                 drop(handle);
-                Some(entry)
+                ManifestLookup::Entry(entry)
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ManifestLookup::Missing,
             Err(error) => {
                 let error: anyhow::Error = error.into();
                 tracing::debug!("manifest: cannot stat child {:?}: {error:#}", name);
-                None
+                ManifestLookup::Error
             }
         }
     })
@@ -1360,6 +1375,7 @@ async fn send_directory_ready(
     src: &std::path::Path,
     dst: &std::path::Path,
     existing: Vec<remote::protocol::ExistingEntry>,
+    manifest_complete: bool,
 ) -> anyhow::Result<()> {
     let manifest_entries = existing.len();
     common::timing_scope!("destination.manifest.flush")
@@ -1383,6 +1399,7 @@ async fn send_directory_ready(
                 let message = remote::protocol::DestinationMessage::DirectoryReady {
                     src: src.to_path_buf(),
                     dst: dst.to_path_buf(),
+                    manifest_complete,
                 };
                 stream
                     .send_control_message(&message)
@@ -1394,10 +1411,11 @@ async fn send_directory_ready(
         })
         .await?;
     tracing::info!(
-        "Sent DirectoryReady: {:?} -> {:?} (manifest={})",
+        "Sent DirectoryReady: {:?} -> {:?} (manifest={}, complete={})",
         src,
         dst,
-        manifest_entries
+        manifest_entries,
+        manifest_complete
     );
     Ok(())
 }
@@ -1412,8 +1430,17 @@ async fn announce_directory_ready(
     src: &std::path::Path,
     dst: &std::path::Path,
     existing: Vec<remote::protocol::ExistingEntry>,
+    manifest_complete: bool,
 ) -> anyhow::Result<()> {
-    send_directory_ready(control_send, data_pool, src, dst, existing).await?;
+    send_directory_ready(
+        control_send,
+        data_pool,
+        src,
+        dst,
+        existing,
+        manifest_complete,
+    )
+    .await?;
     directory_tracker
         .mark_announced(dst)
         .await
@@ -1551,16 +1578,19 @@ async fn prepare_and_announce_directory(
                     .measure(build_slot.acquire_owned())
                     .await
                     .context("manifest build admission closed")?;
-                let existing =
+                let (existing, manifest_complete) =
                     build_existing_manifest(&dir, manifest_cap, lookup_concurrency).await;
-                send_directory_ready(send, pool, src, dst, existing).await?;
+                send_directory_ready(send, pool, src, dst, existing, manifest_complete).await?;
             }
             tracker
                 .mark_announced(dst)
                 .await
                 .context("Failed to complete announced directory")?;
         } else {
-            announce_directory_ready(tracker, send, pool, src, dst, Vec::new()).await?;
+            // a freshly created directory has an authoritatively empty manifest; a reused
+            // directory without overwrite/ignore-existing skips manifest building altogether.
+            announce_directory_ready(tracker, send, pool, src, dst, Vec::new(), was_created)
+                .await?;
         }
     } else {
         tracker
@@ -1647,9 +1677,198 @@ async fn flush_directory_releases(
 fn destination_done_eligible(
     directory_tracker: &directory_tracker::SharedDirectoryTracker,
     directory_lifetimes: Option<&resources::DirectoryLifetimes>,
+    hash_jobs_empty: bool,
 ) -> bool {
     directory_tracker.with_state(|state| state.is_done())
         && directory_lifetimes.is_none_or(resources::DirectoryLifetimes::is_empty)
+        && hash_jobs_empty
+}
+
+/// Sets a shared blocking-hash cancellation flag on every exit path, including external task drop.
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Evaluate one `ContentHashRequest` against the destination's pinned parent directory and reply
+/// with `DestinationMessage::ContentHashResponse`.
+///
+/// Never mutates disk and never fails the transfer on local destination file-open/read errors:
+/// missing, non-regular, unreadable, or size-drifting files reply `ContentHashOutcome::Mismatch`
+/// so the source transfers the file and `process_single_file` remains the single authority for
+/// replacement and error reporting.
+#[allow(clippy::too_many_arguments)]
+async fn handle_content_hash_request(
+    settings: &common::copy::Settings,
+    tracker: &directory_tracker::SharedDirectoryTracker,
+    send: &remote::streams::BoxedSharedSendStream,
+    pool: &DataConnectionPool,
+    hash_cancel: Arc<std::sync::atomic::AtomicBool>,
+    id: u64,
+    dst: std::path::PathBuf,
+    size: u64,
+    metadata: remote::protocol::Metadata,
+    parent_dir: Option<Arc<Dir>>,
+) -> anyhow::Result<()> {
+    let open_file_guard = tokio::select! {
+        biased;
+        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        guard = common::timing_scope!(trace, "destination.file.wait_open")
+            .measure(throttle::open_file_permit().instrument(tracing::trace_span!("open_file_permit"))) => guard,
+    };
+    let req_src_meta = remote::protocol::FileMetadata {
+        metadata: &metadata,
+        size,
+    };
+    let outcome: remote::protocol::ContentHashOutcome =
+        common::safedir::with_fd_admission(open_file_guard.admission(), async {
+            let (dst_parent, dst_name) = match parent_dir {
+                Some(dir) => match destination_child_name(&dst) {
+                    Ok(name) => (dir, name),
+                    Err(_) => return Ok(remote::protocol::ContentHashOutcome::Mismatch),
+                },
+                None => {
+                    let resolved = tokio::select! {
+                        biased;
+                        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                        res = resolve_root_destination(tracker, &dst) => res,
+                    };
+                    match resolved {
+                        Ok(resolved) => resolved,
+                        Err(_) => return Ok(remote::protocol::ContentHashOutcome::Mismatch),
+                    }
+                }
+            };
+            let opened = tokio::select! {
+                biased;
+                _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                res = dst_parent.open_file_read(dst_name) => res,
+            };
+            match opened {
+                Ok((dst_file, dst_meta)) => {
+                    match common::copy::classify_overwrite_skip(
+                        &settings.overwrite_compare,
+                        settings.overwrite_filter,
+                        false,
+                        &req_src_meta,
+                        Some(common::copy::ExistingDst {
+                            meta: &dst_meta,
+                            is_file: true,
+                        }),
+                    ) {
+                        common::copy::OverwriteSkipDecision::Skip => {
+                            let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                drop(dst_file);
+                                Ok(())
+                            })
+                            .await;
+                            Ok(remote::protocol::ContentHashOutcome::Skip)
+                        }
+                        common::copy::OverwriteSkipDecision::Transfer => {
+                            let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                drop(dst_file);
+                                Ok(())
+                            })
+                            .await;
+                            Ok(remote::protocol::ContentHashOutcome::Mismatch)
+                        }
+                        common::copy::OverwriteSkipDecision::CheckContent => {
+                            let iops_ok = tokio::select! {
+                                biased;
+                                _ = pool.shutdown.cancelled() => false,
+                                _ = common::timing_scope!(trace, "destination.file.wait_iops")
+                                    .measure(
+                                        throttle::get_file_iops_tokens(settings.chunk_size, size)
+                                            .instrument(tracing::trace_span!("iops_throttle", size)),
+                                    ) => true,
+                            };
+                            if !iops_ok {
+                                let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                    drop(dst_file);
+                                    Ok(())
+                                })
+                                .await;
+                                return Err(anyhow::Error::from(ControlReplyDuringTeardown));
+                            }
+                            let cancel_flag = hash_cancel.clone();
+                            let mut hash_fut = std::pin::pin!(
+                                common::safedir::run_fd_admitted_blocking(move || {
+                                    let mut dst_file = dst_file;
+                                    let res = common::filecmp::blake3_file_sync(
+                                        &mut dst_file,
+                                        size,
+                                        Some(&cancel_flag),
+                                    );
+                                    drop(dst_file);
+                                    res
+                                })
+                            );
+                            let res = tokio::select! {
+                                biased;
+                                _ = pool.shutdown.cancelled() => {
+                                    hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    let _ = hash_fut.as_mut().await;
+                                    return Err(anyhow::Error::from(ControlReplyDuringTeardown));
+                                }
+                                res = &mut hash_fut => res,
+                            };
+                            match res {
+                                Ok(Some(digest)) => {
+                                    Ok(remote::protocol::ContentHashOutcome::Digest(digest))
+                                }
+                                Ok(None) | Err(_) => {
+                                    Ok(remote::protocol::ContentHashOutcome::Mismatch)
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        && settings.overwrite_filter
+                            == Some(common::copy::OverwriteFilter::Newer) =>
+                {
+                    // preserve --overwrite-filter=newer even when dst is mode 0000
+                    let child = tokio::select! {
+                        biased;
+                        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                        res = dst_parent.child(dst_name) => res,
+                    };
+                    if let Ok(handle) = child
+                        && handle.kind() == common::walk::EntryKind::File
+                        && common::filecmp::dest_is_newer(&req_src_meta, handle.meta())
+                    {
+                        Ok(remote::protocol::ContentHashOutcome::Skip)
+                    } else {
+                        Ok(remote::protocol::ContentHashOutcome::Mismatch)
+                    }
+                }
+                Err(_) => Ok(remote::protocol::ContentHashOutcome::Mismatch),
+            }
+        })
+        .await?;
+    drop(open_file_guard);
+    let reply = remote::protocol::DestinationMessage::ContentHashResponse { id, outcome };
+    let mut locked = tokio::select! {
+        biased;
+        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        guard = send.lock() => guard,
+    };
+    if pool.shutdown.is_cancelled() {
+        return Err(ControlReplyDuringTeardown.into());
+    }
+    tokio::select! {
+        biased;
+        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        res = locked.send_control_message(&reply) => {
+            res.map_err(|error| classify_control_reply_error(error, pool))
+                .context("Failed to send ContentHashResponse")?;
+        }
+    }
+    Ok(())
 }
 
 struct DryRunDeleteFrame {
@@ -1903,6 +2122,10 @@ async fn process_control_stream(
         // membership covers parent waits, preparation, replies, and eligible finalization, including
         // finished tasks until reaped. Source credits alone do not bound post-Ready finalization.
         let mut directory_jobs = tokio::task::JoinSet::new();
+        // bounded on-demand BLAKE3 hashing tasks for `--overwrite-compare=...content...`
+        let mut hash_jobs = tokio::task::JoinSet::new();
+        let hash_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_hash_on_drop = CancelOnDrop(hash_cancel.clone());
         let mut directory_lifetimes = directory_limits.map(resources::DirectoryLifetimes::new);
         let mut dry_run_delete =
             (directory_limits.is_none() && settings.dry_run.is_some() && settings.delete.is_some())
@@ -1923,12 +2146,30 @@ async fn process_control_stream(
                         let releases_drained = directory_lifetimes
                             .as_ref()
                             .is_none_or(resources::DirectoryLifetimes::is_empty);
-                        let watch_completion = releases_drained
+                        let watch_completion = (releases_drained && hash_jobs.is_empty())
                             || !directory_tracker.with_state(|state| state.is_done());
                         tokio::select! {
                             biased;
                             message = &mut receive => break message,
-                            _ = data_pool.shutdown.cancelled() => return Ok(()),
+                            _ = data_pool.shutdown.cancelled() => {
+                                hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            joined = hash_jobs.join_next(), if !hash_jobs.is_empty() => {
+                                if let Some(joined) = joined {
+                                    reap_control_job(
+                                        "content hash worker",
+                                        joined,
+                                        &directory_tracker,
+                                        &error_collector,
+                                    )
+                                    .await;
+                                }
+                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
+                                    directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
+                                    return Ok(());
+                                }
+                            }
                             released = async { directory_lifetimes.as_mut().expect("enabled directory lifetimes").next_release().await },
                                 if directory_lifetimes.is_some() => {
                                 flush_directory_releases(
@@ -1937,13 +2178,13 @@ async fn process_control_stream(
                                     &control_send_stream,
                                     &data_pool,
                                 ).await?;
-                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref()) {
+                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
                                     directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
                                     return Ok(());
                                 }
                             },
                             _ = directory_tracker.wait_for_completion(), if watch_completion => {
-                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref()) {
+                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
                                     directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
                                     return Ok(());
                                 }
@@ -1968,11 +2209,25 @@ async fn process_control_stream(
                 if data_pool.shutdown.is_cancelled() {
                     break;
                 }
-                // reap announce tasks that already finished: without this the set grows by one JoinHandle
-                // per reused directory for the whole copy, and a join failure would surface only after
-                // the loop ends
+                // reap announce/hash tasks that already finished: without this the sets grow by one
+                // JoinHandle per entry for the whole copy, and join failures would surface late
                 while let Some(joined) = directory_jobs.try_join_next() {
-                    reap_announce_task(joined, &directory_tracker, &error_collector).await;
+                    reap_control_job(
+                        "directory announcer",
+                        joined,
+                        &directory_tracker,
+                        &error_collector,
+                    )
+                    .await;
+                }
+                while let Some(joined) = hash_jobs.try_join_next() {
+                    reap_control_job(
+                        "content hash worker",
+                        joined,
+                        &directory_tracker,
+                        &error_collector,
+                    )
+                    .await;
                 }
                 // protocol bookkeeping must not queue behind filesystem rate admission; filesystem
                 // operations performed by the handlers consume their own tokens
@@ -2000,7 +2255,8 @@ async fn process_control_stream(
                                         .measure(directory_jobs.join_next()) => joined,
                                 };
                                 if let Some(joined) = joined {
-                                    reap_announce_task(
+                                    reap_control_job(
+                                        "directory announcer",
                                         joined,
                                         &directory_tracker,
                                         &error_collector,
@@ -2035,7 +2291,13 @@ async fn process_control_stream(
                                             overwrite_manifest_max_entries, manifest_lookup_concurrency, directory_credit) => result,
                                     }
                                 };
-                                publish_announce_failure(&tracker, &errors, announcement).await;
+                                publish_control_job_failure(
+                                    "directory announcer",
+                                    &tracker,
+                                    &errors,
+                                    announcement,
+                                )
+                                .await;
                             });
                         }
 
@@ -2184,7 +2446,11 @@ async fn process_control_stream(
                                 .await
                                 .context("Failed to update tracker for skipped file")?;
                         }
-                        remote::protocol::SourceMessage::FileUnchanged { ref src, ref dst } => {
+                        remote::protocol::SourceMessage::FileUnchanged {
+                            ref src,
+                            ref dst,
+                            is_root,
+                        } => {
                             anyhow::ensure!(
                                 settings.dry_run.is_none(),
                                 "unexpected FileUnchanged during --dry-run"
@@ -2196,12 +2462,76 @@ async fn process_control_stream(
                             );
                             // destination is authoritative for files_unchanged (matches the drain path
                             // in process_single_file).
-                            prog.files_unchanged.inc();
-                            let (parent_dir, file_name) = destination_parent_and_name(dst)?;
-                            directory_tracker
-                                .process_child_outcome(parent_dir, Some(file_name), true)
-                                .await
-                                .context("Failed to update tracker for unchanged file")?;
+                            if is_root {
+                                directory_tracker.with_state(|state| {
+                                    state.observe_root()?;
+                                    state.set_root_complete();
+                                    anyhow::Ok(())
+                                })?;
+                                prog.files_unchanged.inc();
+                            } else {
+                                prog.files_unchanged.inc();
+                                let (parent_dir, file_name) = destination_parent_and_name(dst)?;
+                                directory_tracker
+                                    .process_child_outcome(parent_dir, Some(file_name), true)
+                                    .await
+                                    .context("Failed to update tracker for unchanged file")?;
+                            }
+                        }
+                        remote::protocol::SourceMessage::ContentHashRequest {
+                            id,
+                            dst,
+                            size,
+                            metadata,
+                            is_root,
+                        } => {
+                            anyhow::ensure!(
+                                settings.dry_run.is_none(),
+                                "unexpected ContentHashRequest during --dry-run"
+                            );
+                            anyhow::ensure!(
+                                settings.overwrite
+                                    && !settings.ignore_existing
+                                    && settings.overwrite_compare.content,
+                                "unexpected ContentHashRequest when content comparison is disabled"
+                            );
+                            let parent_dir = if is_root {
+                                anyhow::ensure!(
+                                    !directory_tracker
+                                        .with_state(|state| state.is_root_observed_or_complete()),
+                                    "ContentHashRequest for root {dst:?} after root item was already observed"
+                                );
+                                None
+                            } else {
+                                let (parent_path, _) = destination_parent_and_name(&dst)?;
+                                let dir = directory_tracker
+                                    .with_state(|state| state.get_dir(parent_path))
+                                    .with_context(|| {
+                                        format!(
+                                            "ContentHashRequest for {dst:?} has unknown or unready parent {parent_path:?}"
+                                        )
+                                    })?;
+                                Some(dir)
+                            };
+                            let settings = settings.clone();
+                            let tracker = directory_tracker.clone();
+                            let send = control_send_stream.clone();
+                            let pool = data_pool.clone();
+                            let errors = error_collector.clone();
+                            let cancel = hash_cancel.clone();
+                            common::task_scope::spawn_tracked(&mut hash_jobs, async move {
+                                let work = handle_content_hash_request(
+                                    &settings, &tracker, &send, &pool, cancel, id, dst, size,
+                                    metadata, parent_dir,
+                                );
+                                publish_control_job_failure(
+                                    "content hash worker",
+                                    &tracker,
+                                    &errors,
+                                    work,
+                                )
+                                .await;
+                            });
                         }
                         remote::protocol::SourceMessage::DryRunReady => {
                             if directory_limits.is_some() {
@@ -2282,7 +2612,11 @@ async fn process_control_stream(
                     continue;
                 }
                 // check if we're done after each message
-                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref()) {
+                if destination_done_eligible(
+                    &directory_tracker,
+                    directory_lifetimes.as_ref(),
+                    hash_jobs.is_empty(),
+                ) {
                     directory_tracker
                         .send_destination_done()
                         .await
@@ -2309,10 +2643,27 @@ async fn process_control_stream(
         // local joining is unconditional, including when an enclosing rcpd task scope is already active
         if result.is_ok() && directory_tracker.with_state(|state| state.transfer_complete()) {
             while let Some(joined) = directory_jobs.join_next().await {
-                reap_announce_task(joined, &directory_tracker, &error_collector).await;
+                reap_control_job(
+                    "directory announcer",
+                    joined,
+                    &directory_tracker,
+                    &error_collector,
+                )
+                .await;
+            }
+            while let Some(joined) = hash_jobs.join_next().await {
+                reap_control_job(
+                    "content hash worker",
+                    joined,
+                    &directory_tracker,
+                    &error_collector,
+                )
+                .await;
             }
         } else {
+            hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             directory_tracker.begin_close();
+            hash_jobs.shutdown().await;
             directory_jobs.shutdown().await;
         }
         // close recv stream
@@ -2323,16 +2674,26 @@ async fn process_control_stream(
     common::task_scope::scope_tasks(control).await
 }
 
-/// Publish an announcer's error or unwind panic before awaiting teardown.
+#[cfg(test)]
 async fn publish_announce_failure(
     tracker: &directory_tracker::SharedDirectoryTracker,
     errors: &common::error_collector::ErrorCollector,
     announce: impl std::future::Future<Output = anyhow::Result<()>>,
 ) {
+    publish_control_job_failure("directory announcer", tracker, errors, announce).await;
+}
+
+/// Publish a control-spawned worker's error or unwind panic before awaiting teardown.
+async fn publish_control_job_failure(
+    role: &'static str,
+    tracker: &directory_tracker::SharedDirectoryTracker,
+    errors: &common::error_collector::ErrorCollector,
+    work: impl std::future::Future<Output = anyhow::Result<()>>,
+) {
     // an abandoned finalizer can cancel shared work while this task is being polled. Publish its
     // cause before the next await: Tokio abort cannot interrupt this poll, and the receiver joins
-    // every directory job before reading the collector or returning to its caller.
-    let result = std::panic::AssertUnwindSafe(announce).catch_unwind().await;
+    // every control job before reading the collector or returning to its caller.
+    let result = std::panic::AssertUnwindSafe(work).catch_unwind().await;
     let error = match result {
         Ok(Ok(())) => return,
         Ok(Err(error)) => error,
@@ -2342,27 +2703,28 @@ async fn publish_announce_failure(
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("non-string panic payload");
-            anyhow::anyhow!("directory announcer panicked: {message}")
+            anyhow::anyhow!("{role} panicked: {message}")
         }
     };
     if error.is::<ControlReplyDuringTeardown>() {
-        tracing::debug!("directory announcer stopped during teardown: {error:#}");
+        tracing::debug!("{role} stopped during teardown: {error:#}");
         return;
     }
-    tracing::error!("directory announcer failed: {error:#}");
+    tracing::error!("{role} failed: {error:#}");
     errors.push(error);
     tracker.close_stream().await;
 }
 
-/// Reap owned announcers and report unexpected task-join failures.
-/// Returned errors and unwind panics are published eagerly by the announcer itself.
-async fn reap_announce_task(
+/// Reap owned control workers and report unexpected task-join failures.
+/// Returned errors and unwind panics are published eagerly by the worker itself.
+async fn reap_control_job(
+    role: &'static str,
     joined: Result<(), tokio::task::JoinError>,
     directory_tracker: &directory_tracker::SharedDirectoryTracker,
     error_collector: &std::sync::Arc<common::error_collector::ErrorCollector>,
 ) {
     if let Err(e) = joined {
-        tracing::error!("directory announce task failed to join: {e:#}");
+        tracing::error!("{role} task failed to join: {e:#}");
         error_collector.push(e.into());
         directory_tracker.close_stream().await;
     }
@@ -3101,7 +3463,9 @@ mod teardown_tests {
         );
         throttle::init_ops_tokens(4);
         for entry in lookups.await {
-            let entry = entry.expect("admitted manifest lookup must classify its real file");
+            let ManifestLookup::Entry(entry) = entry else {
+                panic!("admitted manifest lookup must classify its real file");
+            };
             assert!(entry.is_file);
             assert_eq!(entry.size, 8);
         }
@@ -4325,6 +4689,7 @@ mod teardown_tests {
                     tmp.path(),
                     tmp.path(),
                     Vec::new(),
+                    true,
                 ),
             );
             let (control_result, ()) =
@@ -5152,6 +5517,7 @@ mod teardown_tests {
                         std::path::Path::new("/src"),
                         std::path::Path::new("/dst"),
                         Vec::new(),
+                        true,
                     ),
                 )
                 .await;
@@ -5746,6 +6112,7 @@ mod teardown_tests {
             std::path::Path::new("/src"),
             tmp.path(),
             Vec::new(),
+            true,
         );
         let (control, announce) = tokio::join!(control, announce);
         control.unwrap();
@@ -6471,12 +6838,13 @@ mod manifest_tests {
         let dir = open_dir(tmp.path()).await;
 
         for width in [1, 2] {
-            let manifest = build_existing_manifest(
+            let (manifest, complete) = build_existing_manifest(
                 &dir,
                 usize::MAX,
                 std::num::NonZeroUsize::new(width).unwrap(),
             )
             .await;
+            assert!(complete);
             assert_eq!(manifest.len(), 3);
             let file = manifest
                 .iter()
@@ -6504,9 +6872,11 @@ mod manifest_tests {
         std::fs::write(tmp.path().join("b.txt"), "y").unwrap();
         let dir = open_dir(tmp.path()).await;
 
-        // 2 entries, cap 1 => fall back to empty manifest (no stats, transfer-and-drain)
-        let manifest = build_existing_manifest(&dir, 1, std::num::NonZeroUsize::MIN).await;
+        // 2 entries, cap 1 => fall back to empty incomplete manifest (no stats)
+        let (manifest, complete) =
+            build_existing_manifest(&dir, 1, std::num::NonZeroUsize::MIN).await;
         assert!(manifest.is_empty());
+        assert!(!complete);
     }
 
     #[tokio::test]
@@ -6515,8 +6885,9 @@ mod manifest_tests {
         std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
         std::fs::write(tmp.path().join("b.txt"), "yz").unwrap();
         let dir = open_dir(tmp.path()).await;
-        let manifest =
+        let (manifest, complete) =
             build_existing_manifest(&dir, 2, std::num::NonZeroUsize::new(2).unwrap()).await;
+        assert!(complete);
         assert_eq!(manifest.len(), 2);
         let sizes: std::collections::BTreeMap<_, _> = manifest
             .into_iter()
@@ -6542,8 +6913,10 @@ mod manifest_tests {
             lookup_manifest_entry(&dir, std::ffi::OsString::from("missing")),
             lookup_manifest_entry(&dir, std::ffi::OsString::from("present")),
         );
-        assert!(missing.is_none());
-        let present = present.unwrap();
+        assert!(matches!(missing, ManifestLookup::Missing));
+        let ManifestLookup::Entry(present) = present else {
+            panic!("expected existing child entry");
+        };
         assert_eq!(present.name, std::path::Path::new("present"));
         assert!(present.is_file);
         assert_eq!(present.size, 4);
@@ -6569,9 +6942,11 @@ mod manifest_tests {
                 .is_none()
         );
         drop(held);
-        let entry = lookup_manifest_entry(&dir, std::ffi::OsString::from("present"))
-            .await
-            .unwrap();
+        let ManifestLookup::Entry(entry) =
+            lookup_manifest_entry(&dir, std::ffi::OsString::from("present")).await
+        else {
+            panic!("expected existing entry");
+        };
         let next = throttle::pending_meta_permit().now_or_never();
         assert!(
             next.is_some(),
@@ -6588,8 +6963,10 @@ mod manifest_tests {
         let dir = open_dir(tmp.path()).await;
 
         // cap 0 disables the optimization (short-circuits before the readdir)
-        let manifest = build_existing_manifest(&dir, 0, std::num::NonZeroUsize::MIN).await;
+        let (manifest, complete) =
+            build_existing_manifest(&dir, 0, std::num::NonZeroUsize::MIN).await;
         assert!(manifest.is_empty());
+        assert!(!complete);
     }
 }
 
@@ -7503,6 +7880,14 @@ mod ssh_transport_tests {
             SourceMessage::FileUnchanged {
                 src: dst.join("a"),
                 dst: dst.join("a"),
+                is_root: false,
+            },
+            SourceMessage::ContentHashRequest {
+                id: 1,
+                dst: dst.join("a"),
+                size: 4,
+                metadata: dummy_meta.clone(),
+                is_root: false,
             },
         ] {
             let desc = format!("{msg:?}");
@@ -7511,5 +7896,49 @@ mod ssh_transport_tests {
                 "--dry-run must reject real-mode message {desc}"
             );
         }
+        // 4. ContentHashRequest rejected when overwrite/content disabled, under --ignore-existing,
+        //    or for an unknown parent directory
+        let make_hash_req = || SourceMessage::ContentHashRequest {
+            id: 1,
+            dst: dst.join("a"),
+            size: 4,
+            metadata: dummy_meta.clone(),
+            is_root: false,
+        };
+        let mut overwrite_no_content = testutils::copy_settings();
+        overwrite_no_content.overwrite = true;
+        assert!(
+            feed_control(&overwrite_no_content, limits, vec![make_hash_req()])
+                .await
+                .is_err(),
+            "ContentHashRequest must be rejected when overwrite_compare.content is false"
+        );
+        let mut content_no_overwrite = testutils::copy_settings();
+        content_no_overwrite.overwrite_compare.content = true;
+        assert!(
+            feed_control(&content_no_overwrite, limits, vec![make_hash_req()])
+                .await
+                .is_err(),
+            "ContentHashRequest must be rejected when overwrite is false"
+        );
+        let mut content_with_ignore_existing = testutils::copy_settings();
+        content_with_ignore_existing.overwrite = true;
+        content_with_ignore_existing.ignore_existing = true;
+        content_with_ignore_existing.overwrite_compare.content = true;
+        assert!(
+            feed_control(&content_with_ignore_existing, limits, vec![make_hash_req()])
+                .await
+                .is_err(),
+            "ContentHashRequest must be rejected when ignore_existing is true"
+        );
+        let mut content_enabled = testutils::copy_settings();
+        content_enabled.overwrite = true;
+        content_enabled.overwrite_compare.content = true;
+        assert!(
+            feed_control(&content_enabled, limits, vec![make_hash_req()])
+                .await
+                .is_err(),
+            "ContentHashRequest must be rejected for an unknown parent directory"
+        );
     }
 }

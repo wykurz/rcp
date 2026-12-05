@@ -14890,3 +14890,161 @@ fn test_remote_delete_error_propagation_on_unreadable_source_dir() {
     assert!(!dst.join("healthy/stale.txt").exists());
     assert!(dst.join("healthy/keep.txt").exists());
 }
+
+#[test]
+fn test_remote_overwrite_compare_content_directory_and_root_file() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    // 1. Directory tree: identical bytes + diff mtime skipped; same size & mtime + diff bytes
+    //    overwritten; different size overwritten; 0-byte skipped.
+    let src_tree = src_dir.path().join("tree");
+    let dst_tree = dst_dir.path().join("tree");
+    std::fs::create_dir(&src_tree).unwrap();
+    std::fs::create_dir(&dst_tree).unwrap();
+    let payload: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
+    let mut modified = payload.clone();
+    modified[80 * 1024] ^= 0x33;
+    std::fs::write(src_tree.join("same.bin"), &payload).unwrap();
+    std::fs::write(dst_tree.join("same.bin"), &payload).unwrap();
+    filetime::set_file_mtime(src_tree.join("same.bin"), new).unwrap();
+    filetime::set_file_mtime(dst_tree.join("same.bin"), old).unwrap();
+    std::fs::write(src_tree.join("diff.bin"), &payload).unwrap();
+    std::fs::write(dst_tree.join("diff.bin"), &modified).unwrap();
+    filetime::set_file_mtime(src_tree.join("diff.bin"), new).unwrap();
+    filetime::set_file_mtime(dst_tree.join("diff.bin"), new).unwrap();
+    std::fs::write(src_tree.join("size.bin"), b"longer-bytes").unwrap();
+    std::fs::write(dst_tree.join("size.bin"), b"short").unwrap();
+    std::fs::write(src_tree.join("empty.bin"), b"").unwrap();
+    std::fs::write(dst_tree.join("empty.bin"), b"").unwrap();
+    filetime::set_file_mtime(src_tree.join("empty.bin"), new).unwrap();
+    filetime::set_file_mtime(dst_tree.join("empty.bin"), old).unwrap();
+    let src_tree_remote = format!("localhost:{}", src_tree.display());
+    let dst_tree_remote = format!("localhost:{}", dst_tree.display());
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        "--overwrite",
+        "--overwrite-compare=content",
+        "--summary",
+        "--output-format=json",
+        &src_tree_remote,
+        &dst_tree_remote,
+    ]);
+    assert!(
+        output.status.success(),
+        "remote content-compare directory failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["files_unchanged"], 2);
+    assert_eq!(summary["files_copied"], 2);
+    assert_eq!(
+        summary["bytes_copied"],
+        payload.len() as u64 + b"longer-bytes".len() as u64
+    );
+    assert_eq!(std::fs::read(dst_tree.join("diff.bin")).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(dst_tree.join("size.bin")).unwrap(),
+        b"longer-bytes"
+    );
+    // 2. Single root file: identical bytes + diff mtime -> skipped with 0 bytes copied
+    let src_file = src_dir.path().join("single.bin");
+    let dst_file = dst_dir.path().join("single.bin");
+    std::fs::write(&src_file, &payload).unwrap();
+    std::fs::write(&dst_file, &payload).unwrap();
+    filetime::set_file_mtime(&src_file, new).unwrap();
+    filetime::set_file_mtime(&dst_file, old).unwrap();
+    let src_file_remote = format!("localhost:{}", src_file.display());
+    let dst_file_remote = format!("localhost:{}", dst_file.display());
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        "--overwrite",
+        "--overwrite-compare=content",
+        "--summary",
+        "--output-format=json",
+        &src_file_remote,
+        &dst_file_remote,
+    ]);
+    assert!(
+        output.status.success(),
+        "remote content-compare single file failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["files_unchanged"], 1);
+    assert_eq!(summary["files_copied"], 0);
+    assert_eq!(summary["bytes_copied"], 0);
+    // 3. Single root file: same size & mtime + diff bytes -> overwritten
+    std::fs::write(&src_file, &modified).unwrap();
+    filetime::set_file_mtime(&src_file, old).unwrap();
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        "--overwrite",
+        "--overwrite-compare=content",
+        "--summary",
+        "--output-format=json",
+        &src_file_remote,
+        &dst_file_remote,
+    ]);
+    assert!(
+        output.status.success(),
+        "remote content-compare single file overwrite failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["files_unchanged"], 0);
+    assert_eq!(summary["files_copied"], 1);
+    assert_eq!(summary["bytes_copied"], modified.len() as u64);
+    assert_eq!(std::fs::read(&dst_file).unwrap(), modified);
+}
+
+#[test]
+fn test_remote_overwrite_compare_content_respects_iops_throttle() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_tree = src_dir.path().join("tree");
+    let dst_tree = dst_dir.path().join("tree");
+    std::fs::create_dir(&src_tree).unwrap();
+    std::fs::create_dir(&dst_tree).unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    let payload = vec![0x7Eu8; 100 * 1024];
+    for idx in 0..4 {
+        let name = format!("file_{idx}.bin");
+        std::fs::write(src_tree.join(&name), &payload).unwrap();
+        std::fs::write(dst_tree.join(&name), &payload).unwrap();
+        filetime::set_file_mtime(src_tree.join(&name), new).unwrap();
+        filetime::set_file_mtime(dst_tree.join(&name), old).unwrap();
+    }
+    let src_remote = format!("localhost:{}", src_tree.display());
+    let dst_remote = format!("localhost:{}", dst_tree.display());
+    // 4 identical files × 100 KiB / 1024 B = 400 tokens per daemon; at 1000 IOPS (100 tokens per
+    // 100ms, initial 100), content hashing alone (0 bytes copied) must wait >= 3 replenish ticks.
+    let start = std::time::Instant::now();
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        "--overwrite",
+        "--overwrite-compare=content",
+        "--chunk-size=1024",
+        "--iops-throttle=1000",
+        "--summary",
+        "--output-format=json",
+        &src_remote,
+        &dst_remote,
+    ]);
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "remote content-compare --iops-throttle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["files_unchanged"], 4);
+    assert_eq!(summary["files_copied"], 0);
+    assert_eq!(summary["bytes_copied"], 0);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "expected remote rcp content hashing to wait on --iops-throttle (>= 250ms), finished in {elapsed:?}"
+    );
+}

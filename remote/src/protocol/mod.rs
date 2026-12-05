@@ -30,9 +30,11 @@ mod directory_limits;
 pub use directory_limits::{DirectoryClass, DirectoryLimits};
 
 /// Default cap on the number of pre-existing destination entries the destination will put in a
-/// directory's overwrite/ignore-existing manifest. Above this, the manifest is omitted and that
-/// directory falls back to transferring-and-draining files (see `docs/remote_protocol.md`). High
-/// by default — rcp typically runs on large hosts; the cap is a backstop, not a normal limit.
+/// directory's overwrite/ignore-existing manifest. Above this, the manifest is omitted and
+/// `DirectoryReady.manifest_complete` is `false`: metadata-only overwrite falls back to
+/// transferring-and-draining files, while `content` comparison falls back to on-demand
+/// `ContentHashRequest` checks (see `docs/remote_protocol.md`). High by default — rcp typically
+/// runs on large hosts; the cap is a backstop, not a normal limit.
 pub const DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES: usize = 5_000_000;
 
 /// A source entry's ACL payload as captured for the wire — or the fact that it was never captured.
@@ -391,12 +393,14 @@ pub enum SourceMessage {
         dst: std::path::PathBuf,
     },
     /// Notify destination that the source skipped sending a file because the destination
-    /// already holds a matching entry (per the directory manifest). Counts as a processed
-    /// entry for the parent directory and as `files_unchanged` (the destination is the
+    /// already holds a matching entry (per the directory manifest or a `ContentHashRequest`
+    /// round-trip). Counts as a processed entry for the parent directory (or completes the root
+    /// item when `is_root` is true) and increments `files_unchanged` (the destination is the
     /// authority for that count). The control-stream sibling of `FileSkipped`.
     FileUnchanged {
         src: std::path::PathBuf,
         dst: std::path::PathBuf,
+        is_root: bool,
     },
     /// Signal that source accepted the dry-run control connection and is starting traversal.
     /// Allows plaintext (`--no-encryption`) destinations to distinguish an active preview from a
@@ -426,12 +430,39 @@ pub enum SourceMessage {
         dst: std::path::PathBuf,
         delete_authorized: bool,
     },
+    /// Ask destination to inspect an existing file for `--overwrite --overwrite-compare=...content...`
+    /// and return either `Skip`, `Mismatch`, or its BLAKE3 digest.
+    ///
+    /// Sent only when `--overwrite` and `content` comparison are active; for non-root files, sent
+    /// only after the parent's `DirectoryReady`. Source hashes its own held file in parallel and
+    /// follows up with either `FileUnchanged` or a normal `File` transfer on a data stream.
+    ContentHashRequest {
+        id: u64,
+        dst: std::path::PathBuf,
+        size: u64,
+        metadata: Metadata,
+        is_root: bool,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SrcDst {
     pub src: std::path::PathBuf,
     pub dst: std::path::PathBuf,
+}
+
+/// Destination's answer to [`SourceMessage::ContentHashRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ContentHashOutcome {
+    /// Destination already matches without comparing bytes (e.g. `--overwrite-filter=newer` when
+    /// destination is strictly newer, or both are 0-byte regular files with matching metadata).
+    Skip,
+    /// Destination is a regular file matching compared metadata and `size`; carries its BLAKE3
+    /// digest.
+    Digest([u8; 32]),
+    /// Destination is missing, not a regular file, differs in size or compared metadata, changed
+    /// size while reading, or could not be opened/read; source must transfer the file.
+    Mismatch,
 }
 
 /// Messages sent from destination to source on the control stream.
@@ -449,9 +480,14 @@ pub enum DestinationMessage {
         entries: Vec<ExistingEntry>,
     },
     /// Confirm readiness to receive files, after all manifest chunks for this directory.
+    /// `manifest_complete` is true when the preceding manifest chunks completely describe all
+    /// pre-existing entries in this directory (including freshly created or empty directories),
+    /// and false when the manifest was omitted or truncated (e.g. exceeded
+    /// `overwrite_manifest_max_entries` or enumeration failed).
     DirectoryReady {
         src: std::path::PathBuf,
         dst: std::path::PathBuf,
+        manifest_complete: bool,
     },
     /// Reject a Begin, settling its parent slot and releasing source readiness credit.
     /// Every Begin receives exactly one Ready or Skipped unless the session aborts.
@@ -467,6 +503,11 @@ pub enum DestinationMessage {
     /// Signal destination has finished all operations.
     /// Initiates graceful shutdown via stream closure.
     DestinationDone,
+    /// Answer to [`SourceMessage::ContentHashRequest`] with matching `id`.
+    ContentHashResponse {
+        id: u64,
+        outcome: ContentHashOutcome,
+    },
 }
 
 /// The file-work ceiling a daemon is started with, and where it comes from.
