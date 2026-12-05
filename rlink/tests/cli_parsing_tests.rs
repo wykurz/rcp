@@ -698,3 +698,19 @@ fn require_toctou_safe_refuses_symlinked_update_prefix_destructive() {
         .assert()
         .failure();
 }
+
+#[test]
+fn test_update_and_overwrite_compare_content_flags() {
+    for flag in [
+        "--update-compare=content",
+        "--update-compare=mode,content",
+        "--overwrite-compare=content",
+        "--overwrite-compare=mode,content",
+    ] {
+        Command::cargo_bin("rlink")
+            .unwrap()
+            .args([flag, "--help"])
+            .assert()
+            .success();
+    }
+}

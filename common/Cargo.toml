@@ -38,6 +38,7 @@ required-features = ["extended-tests"]
 [dependencies]
 anyhow = "1.0"
 async-recursion = "1.2"
+blake3 = "1.8"
 bytes = "1.12"
 bytesize = "2.7"
 clap = { version = "4", features = ["derive"] }

@@ -57,6 +57,7 @@ async fn grouped_control_frames_share_one_flush() -> anyhow::Result<()> {
             .map(|i| crate::protocol::SourceMessage::FileUnchanged {
                 src: format!("s/{i}").into(),
                 dst: format!("d/{i}").into(),
+                is_root: false,
             })
             .collect();
         let grouped = Arc::new(Mutex::new(Written::default()));

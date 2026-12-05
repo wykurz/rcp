@@ -64,7 +64,10 @@ pub struct ProtocolVersion {
 /// Revision 19 adds remote `--delete` / `--delete-excluded` spawn arguments, `delete_authorized`
 /// on `SourceMessage::DirectoryEnd`, `DirectoryExtraKeepNames`, `DryRunDelete*` preview frames,
 /// and `filter` + `Option<DryRunMode>` on `MasterHello::Destination`.
-pub const WIRE_REVISION: u32 = 19;
+/// Revision 20 adds remote content comparison (`SourceMessage::ContentHashRequest`,
+/// `DestinationMessage::ContentHashResponse`, `ContentHashOutcome`), `is_root` on
+/// `SourceMessage::FileUnchanged`, and `manifest_complete` on `DestinationMessage::DirectoryReady`.
+pub const WIRE_REVISION: u32 = 20;
 
 impl ProtocolVersion {
     /// Get the current protocol version

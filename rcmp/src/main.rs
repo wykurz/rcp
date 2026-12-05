@@ -1,23 +1,24 @@
 use anyhow::Result;
 use clap::Parser;
 
-/// Default metadata comparison attributes for two-way comparisons.
-const DEFAULT_METADATA_COMPARE: &str = "f:mtime,size d:mtime l:mtime";
+/// Default comparison attributes for two-way comparisons.
+const DEFAULT_COMPARE: &str = "f:mtime,size d:mtime l:mtime";
 
-/// Default metadata comparison attributes for `--is-subset` comparisons.
+/// Default comparison attributes for `--is-subset` comparisons.
 ///
 /// Omits directory metadata (`d:mtime`) because extra entries in `dst` modify parent directory
 /// timestamps even when every entry in `src` matches.
-const DEFAULT_SUBSET_METADATA_COMPARE: &str = "f:mtime,size l:mtime";
+const DEFAULT_SUBSET_COMPARE: &str = "f:mtime,size l:mtime";
 
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "rcmp",
     version,
-    about = "Compare large filesets efficiently (metadata only)",
-    long_about = "`rcmp` is a tool for comparing large filesets based on metadata attributes.
+    about = "Compare large filesets efficiently",
+    long_about = "`rcmp` is a tool for comparing large filesets by metadata attributes and/or file content.
 
-Currently supports metadata comparison only (no content checking).
+By default, comparison uses metadata (size and mtime) for speed. Add `content` in `--compare`
+to perform byte-for-byte file comparison (`f:content`) or symlink target comparison (`l:content`).
 
 By default, differences are printed to stdout. Use --log to write them to a file
 instead, or --quiet to suppress stdout output.
@@ -30,6 +31,9 @@ EXIT CODES:
 EXAMPLES:
     # Compare two directories (differences printed to stdout)
     rcmp /foo /bar --progress --summary
+
+    # Compare file contents byte-for-byte and symlink targets
+    rcmp --compare='f:content l:content' /foo /bar --progress --summary
 
     # Verify that /foo is a subset of /bar (ignore extra entries in /bar)
     rcmp --is-subset /foo /bar --progress --summary
@@ -45,20 +49,39 @@ struct Args {
     /// Attributes to compare when deciding if objects are "identical"
     ///
     /// The format is: "`<type1>:<attributes1> <type2>:<attributes2>` ..."
-    /// Where `<type>` is one of: "f" (file), "d" (directory), "l" (symlink)
-    /// And `<attributes>` is a comma separated list of: uid, gid, mode, size, mtime, ctime
+    /// Where `<type>` is one of: "f" (file), "d" (directory), "l" (symlink), "o" (other)
+    /// And `<attributes>` is a comma separated list of: uid, gid, mode, size, mtime, ctime, content
+    ///
+    /// `content` compares regular file bytes (`f:content`, implying a size pre-check) or raw
+    /// symlink target strings without dereferencing (`l:content`). `content` is not valid for
+    /// directories (`d`) or other file types (`o`).
     ///
     /// Defaults to "f:mtime,size d:mtime l:mtime", or "f:mtime,size l:mtime" when --is-subset
     /// is set (skipping directory metadata checks unless overridden).
     ///
     /// Example: "f:mtime,ctime,mode,size d:mtime,ctime,mode l:mtime,ctime,mode"
-    #[arg(long, value_name = "SETTINGS", help_heading = "Comparison options")]
+    /// Example: "f:content l:content"
+    #[arg(
+        long,
+        value_name = "SETTINGS",
+        conflicts_with = "metadata_compare",
+        help_heading = "Comparison options"
+    )]
+    compare: Option<String>,
+
+    /// Deprecated alias for --compare
+    #[arg(
+        long,
+        value_name = "SETTINGS",
+        conflicts_with = "compare",
+        help_heading = "Comparison options"
+    )]
     metadata_compare: Option<String>,
 
     /// Verify that src is a subset of dst (one-way comparison)
     ///
     /// Ignores entries present only in dst (src_missing) without scanning dst directories.
-    /// Unless --metadata-compare is specified explicitly, directory metadata (such as directory
+    /// Unless --compare is specified explicitly, directory metadata (such as directory
     /// mtime) is not compared since extra entries in dst modify parent directory timestamps.
     #[arg(long, help_heading = "Comparison options")]
     is_subset: bool,
@@ -152,13 +175,14 @@ struct Args {
 }
 
 impl Args {
-    fn resolved_metadata_compare(&self) -> &str {
-        self.metadata_compare
+    fn resolved_compare(&self) -> &str {
+        self.compare
             .as_deref()
+            .or(self.metadata_compare.as_deref())
             .unwrap_or(if self.is_subset {
-                DEFAULT_SUBSET_METADATA_COMPARE
+                DEFAULT_SUBSET_COMPARE
             } else {
-                DEFAULT_METADATA_COMPARE
+                DEFAULT_COMPARE
             })
     }
 }
@@ -170,7 +194,7 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
         &args.include,
         &args.exclude,
     )?;
-    let compare = common::parse_compare_settings(args.resolved_metadata_compare())?;
+    let compare = common::parse_compare_settings(args.resolved_compare())?;
     // output to stdout if no log file and not quiet
     let use_stdout = args.log.is_none() && !args.quiet;
     let log_handle =
@@ -201,6 +225,9 @@ async fn async_main(args: Args) -> Result<common::cmp::Summary> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.metadata_compare.is_some() && !args.quiet {
+        eprintln!("WARNING: --metadata-compare is deprecated; use --compare instead");
+    }
     let files_in_flight = args.common.resolve_files_in_flight();
     let func = {
         let args = args.clone();
@@ -246,20 +273,21 @@ mod tests {
     }
 
     #[test]
-    fn default_metadata_compare_depends_on_is_subset() {
+    fn default_compare_depends_on_is_subset() {
         let two_way = Args::try_parse_from(["rcmp", "/src", "/dst"]).expect("parse two-way");
         assert!(!two_way.is_subset);
-        let two_way_cmp = common::parse_compare_settings(two_way.resolved_metadata_compare())
-            .expect("parse two-way metadata-compare");
+        let two_way_cmp = common::parse_compare_settings(two_way.resolved_compare())
+            .expect("parse two-way compare");
         assert!(two_way_cmp[common::cmp::ObjType::File].mtime);
         assert!(two_way_cmp[common::cmp::ObjType::File].size);
+        assert!(!two_way_cmp[common::cmp::ObjType::File].content);
         assert!(two_way_cmp[common::cmp::ObjType::Dir].mtime);
         assert!(two_way_cmp[common::cmp::ObjType::Symlink].mtime);
         let subset =
             Args::try_parse_from(["rcmp", "--is-subset", "/src", "/dst"]).expect("parse subset");
         assert!(subset.is_subset);
-        let subset_cmp = common::parse_compare_settings(subset.resolved_metadata_compare())
-            .expect("parse subset metadata-compare");
+        let subset_cmp = common::parse_compare_settings(subset.resolved_compare())
+            .expect("parse subset compare");
         assert!(subset_cmp[common::cmp::ObjType::File].mtime);
         assert!(subset_cmp[common::cmp::ObjType::File].size);
         assert!(!subset_cmp[common::cmp::ObjType::Dir].uid);
@@ -268,12 +296,27 @@ mod tests {
         assert!(!subset_cmp[common::cmp::ObjType::Dir].size);
         assert!(!subset_cmp[common::cmp::ObjType::Dir].mtime);
         assert!(!subset_cmp[common::cmp::ObjType::Dir].ctime);
+        assert!(!subset_cmp[common::cmp::ObjType::Dir].content);
         assert!(subset_cmp[common::cmp::ObjType::Symlink].mtime);
     }
 
     #[test]
-    fn explicit_metadata_compare_overrides_is_subset_default() {
+    fn explicit_compare_and_deprecated_metadata_compare_override_defaults() {
         let overridden = Args::try_parse_from([
+            "rcmp",
+            "--is-subset",
+            "--compare",
+            "f:content d:mtime,mode l:content",
+            "/src",
+            "/dst",
+        ])
+        .expect("parse overridden subset");
+        assert!(overridden.is_subset);
+        assert_eq!(
+            overridden.resolved_compare(),
+            "f:content d:mtime,mode l:content"
+        );
+        let legacy = Args::try_parse_from([
             "rcmp",
             "--is-subset",
             "--metadata-compare",
@@ -281,21 +324,26 @@ mod tests {
             "/src",
             "/dst",
         ])
-        .expect("parse overridden subset");
-        assert!(overridden.is_subset);
+        .expect("parse legacy overridden subset");
         assert_eq!(
-            overridden.resolved_metadata_compare(),
+            legacy.resolved_compare(),
             "f:mtime,size d:mtime,mode l:mtime"
         );
-        let empty = Args::try_parse_from([
+        let empty = Args::try_parse_from(["rcmp", "--is-subset", "--compare", "", "/src", "/dst"])
+            .expect("parse empty compare");
+        assert_eq!(empty.resolved_compare(), "");
+        let conflict = Args::try_parse_from([
             "rcmp",
-            "--is-subset",
+            "--compare",
+            "f:content",
             "--metadata-compare",
-            "",
+            "f:size",
             "/src",
             "/dst",
-        ])
-        .expect("parse empty metadata-compare");
-        assert_eq!(empty.resolved_metadata_compare(), "");
+        ]);
+        assert!(
+            conflict.is_err(),
+            "--compare and --metadata-compare must conflict"
+        );
     }
 }
