@@ -14998,3 +14998,53 @@ fn test_remote_overwrite_compare_content_directory_and_root_file() {
     assert_eq!(summary["bytes_copied"], modified.len() as u64);
     assert_eq!(std::fs::read(&dst_file).unwrap(), modified);
 }
+
+#[test]
+fn test_remote_overwrite_compare_content_respects_iops_throttle() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src_tree = src_dir.path().join("tree");
+    let dst_tree = dst_dir.path().join("tree");
+    std::fs::create_dir(&src_tree).unwrap();
+    std::fs::create_dir(&dst_tree).unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    let payload = vec![0x7Eu8; 100 * 1024];
+    for idx in 0..4 {
+        let name = format!("file_{idx}.bin");
+        std::fs::write(src_tree.join(&name), &payload).unwrap();
+        std::fs::write(dst_tree.join(&name), &payload).unwrap();
+        filetime::set_file_mtime(src_tree.join(&name), new).unwrap();
+        filetime::set_file_mtime(dst_tree.join(&name), old).unwrap();
+    }
+    let src_remote = format!("localhost:{}", src_tree.display());
+    let dst_remote = format!("localhost:{}", dst_tree.display());
+    // 4 identical files × 100 KiB / 1024 B = 400 tokens per daemon; at 1000 IOPS (100 tokens per
+    // 100ms, initial 100), content hashing alone (0 bytes copied) must wait >= 3 replenish ticks.
+    let start = std::time::Instant::now();
+    let output = run_rcp_with_args_at_default_verbosity(&[
+        "--overwrite",
+        "--overwrite-compare=content",
+        "--chunk-size=1024",
+        "--iops-throttle=1000",
+        "--summary",
+        "--output-format=json",
+        &src_remote,
+        &dst_remote,
+    ]);
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "remote content-compare --iops-throttle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["files_unchanged"], 4);
+    assert_eq!(summary["files_copied"], 0);
+    assert_eq!(summary["bytes_copied"], 0);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "expected remote rcp content hashing to wait on --iops-throttle (>= 250ms), finished in {elapsed:?}"
+    );
+}

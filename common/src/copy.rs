@@ -1,3 +1,12 @@
+//! Local filesystem copy implementation.
+//!
+//! Regular-file copies open the source payload once through its pinned parent (`CurrentRegular`)
+//! so copied bytes, metadata, and POSIX ACLs come from the same file descriptor. Under
+//! `--overwrite --overwrite-compare=...content...`, `check_local_overwrite_content` re-verifies
+//! the opened source descriptor's metadata against the destination, streams both files in 64 KiB
+//! chunks after reserving IOPS tokens, and rewinds that exact source descriptor to offset `0` on a
+//! content mismatch so the subsequent copy preserves read-side fidelity.
+
 pub(crate) mod destination;
 pub(crate) use destination::{
     DestinationContext, PreparedDestination, PreviewParent, SourceSnapshot,
@@ -2444,40 +2453,59 @@ async fn check_local_overwrite_content(
             ));
         }
     };
-    let compare = settings.overwrite_compare;
-    let overwrite_filter = settings.overwrite_filter;
-    let src_meta_snapshot = src_meta.clone();
-    let result = safedir::run_fd_admitted_blocking(move || {
-        let mut src_file = src_file;
-        if src_meta_snapshot.dev() == dst_open_meta.dev()
-            && src_meta_snapshot.ino() == dst_open_meta.ino()
-        {
+    if (src_meta.dev(), src_meta.ino()) == (dst_open_meta.dev(), dst_open_meta.ino()) {
+        let _ = safedir::run_fd_admitted_blocking(move || {
             drop(dst_file);
             drop(src_file);
-            return Ok(None);
-        }
-        match classify_overwrite_skip(
-            &compare,
-            overwrite_filter,
-            false,
-            &src_meta_snapshot,
-            Some(ExistingDst {
-                meta: &dst_open_meta,
-                is_file: true,
-            }),
-        ) {
-            OverwriteSkipDecision::Skip => {
+            Ok(())
+        })
+        .await;
+        tracing::debug!("source and destination share the same inode, skipping");
+        prog_track.files_unchanged.inc();
+        return Ok(LocalContentCheckOutcome::Unchanged(Summary {
+            files_unchanged: 1,
+            ..Default::default()
+        }));
+    }
+    match classify_overwrite_skip(
+        &settings.overwrite_compare,
+        settings.overwrite_filter,
+        false,
+        src_meta,
+        Some(ExistingDst {
+            meta: &dst_open_meta,
+            is_file: true,
+        }),
+    ) {
+        OverwriteSkipDecision::Skip => {
+            let _ = safedir::run_fd_admitted_blocking(move || {
                 drop(dst_file);
                 drop(src_file);
-                return Ok(None);
-            }
-            OverwriteSkipDecision::Transfer => {
-                drop(dst_file);
-                // src_file has not been read, so its offset is still 0
-                return Ok(Some(src_file));
-            }
-            OverwriteSkipDecision::CheckContent => {}
+                Ok(())
+            })
+            .await;
+            tracing::debug!("destination matches after open, skipping");
+            prog_track.files_unchanged.inc();
+            return Ok(LocalContentCheckOutcome::Unchanged(Summary {
+                files_unchanged: 1,
+                ..Default::default()
+            }));
         }
+        OverwriteSkipDecision::Transfer => {
+            let _ = safedir::run_fd_admitted_blocking(move || {
+                drop(dst_file);
+                Ok(())
+            })
+            .await;
+            // src_file has not been read, so its offset is still 0
+            return Ok(LocalContentCheckOutcome::Replace(src_file));
+        }
+        OverwriteSkipDecision::CheckContent => {}
+    }
+    use crate::preserve::Metadata as _;
+    get_file_iops_tokens(settings.chunk_size, src_meta.size()).await;
+    let result = safedir::run_fd_admitted_blocking(move || {
+        let mut src_file = src_file;
         let equal = filecmp::files_content_equal_sync(&mut src_file, &mut dst_file);
         // close destination on the blocking thread before returning
         drop(dst_file);

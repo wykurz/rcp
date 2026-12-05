@@ -524,6 +524,7 @@ async fn cmp_emits_metadata_samples_per_tree_entry() {
             is_subset: false,
             compare: Default::default(),
             filter: None,
+            chunk_size: 0,
         },
     )
     .await

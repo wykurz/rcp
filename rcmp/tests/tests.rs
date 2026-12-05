@@ -642,6 +642,12 @@ fn compare_symlink_content_checks_raw_target_without_dereferencing() -> anyhow::
     // symlinks to two files with identical bytes but different link paths -> Different
     std::os::unix::fs::symlink(&t1, src.join("pointing"))?;
     std::os::unix::fs::symlink(&t2, dst.join("pointing"))?;
+    // raw target strings that normalize identically under Path::eq (`target` vs `target/`,
+    // `a/b` vs `a//b`) must still report Different because symlink target bytes differ
+    std::os::unix::fs::symlink("target", src.join("trailing_slash"))?;
+    std::os::unix::fs::symlink("target/", dst.join("trailing_slash"))?;
+    std::os::unix::fs::symlink("a/b", src.join("double_slash"))?;
+    std::os::unix::fs::symlink("a//b", dst.join("double_slash"))?;
     let output = Command::cargo_bin("rcmp")?
         .args(["--compare=l:content", "--summary"])
         .args([&src, &dst])
@@ -657,9 +663,26 @@ fn compare_symlink_content_checks_raw_target_without_dereferencing() -> anyhow::
         .collect::<Result<_, _>>()?;
     let (summary, diffs) = rows.split_last().expect("expected summary line");
     assert_eq!(summary["mismatch"]["symlink"]["same"], 1);
-    assert_eq!(summary["mismatch"]["symlink"]["different"], 1);
-    assert_eq!(diffs.len(), 1);
-    assert!(diffs[0]["src"].as_str().unwrap().ends_with("pointing"));
+    assert_eq!(summary["mismatch"]["symlink"]["different"], 3);
+    assert_eq!(diffs.len(), 3);
+    let diff_names: std::collections::BTreeSet<_> = diffs
+        .iter()
+        .map(|d| {
+            std::path::Path::new(d["src"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        diff_names,
+        ["double_slash", "pointing", "trailing_slash"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
     Ok(())
 }
 
@@ -687,5 +710,50 @@ fn compare_file_content_unreadable_file_reports_error_exit_code_2() -> anyhow::R
         .assert();
     std::fs::set_permissions(&dst_file, std::fs::Permissions::from_mode(0o644))?;
     assert.code(2);
+    Ok(())
+}
+
+#[test]
+fn compare_file_content_respects_iops_throttle() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&src)?;
+    std::fs::create_dir(&dst)?;
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    let payload = vec![0x5Au8; 100 * 1024];
+    for idx in 0..4 {
+        let name = format!("file_{idx}.bin");
+        std::fs::write(src.join(&name), &payload)?;
+        std::fs::write(dst.join(&name), &payload)?;
+        filetime::set_file_mtime(src.join(&name), new)?;
+        filetime::set_file_mtime(dst.join(&name), old)?;
+    }
+    // 4 files × 100 KiB / 1024 B = 400 tokens; at 1000 IOPS (100 tokens/100ms, initial 100),
+    // acquiring all 400 tokens requires at least 3 replenish intervals (~300ms).
+    let start = std::time::Instant::now();
+    let output = Command::cargo_bin("rcmp")?
+        .args([
+            "--compare=f:content",
+            "--chunk-size=1024",
+            "--iops-throttle=1000",
+            "--summary",
+        ])
+        .args([&src, &dst])
+        .output()?;
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "rcmp --compare=f:content --iops-throttle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(summary["mismatch"]["file"]["same"], 4);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(250),
+        "expected content comparison to wait on --iops-throttle (>= 250ms), finished in {elapsed:?}"
+    );
     Ok(())
 }

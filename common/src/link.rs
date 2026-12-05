@@ -1099,7 +1099,10 @@ async fn compare_update_file_contents(
     src_path: &std::path::Path,
     update_handle: &Handle,
     update_path: &std::path::Path,
+    chunk_size: u64,
 ) -> Result<bool, Error> {
+    use crate::preserve::Metadata as _;
+    throttle::get_file_iops_tokens(chunk_size, src_handle.meta().size()).await;
     let mut src_file = src_handle
         .open_file_read(congestion::Side::Source)
         .await
@@ -1411,6 +1414,7 @@ async fn link_internal(
                             update_path
                                 .as_deref()
                                 .expect("update handle present implies update path present"),
+                            settings.copy_settings.chunk_size,
                         )
                         .await?
                     }

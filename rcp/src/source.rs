@@ -312,6 +312,7 @@ async fn check_remote_content(
         }
         let cancel_hash = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel_hash.clone());
+        let mut remote_outcome: Option<remote::protocol::ContentHashOutcome> = None;
         let mut local_result: Option<std::io::Result<Option<[u8; 32]>>>;
         let mut local_hash_fut = if actual_size == 0 {
             // empty files have a constant digest (and destination replies Skip or Mismatch);
@@ -325,22 +326,81 @@ async fn check_remote_content(
             local_result = Some(Ok(Some(common::filecmp::blake3_empty_digest())));
             None
         } else {
-            let cancel_clone = cancel_hash.clone();
-            local_result = None;
-            Some(Box::pin(common::safedir::run_fd_admitted_blocking(
-                move || {
-                    let mut file = file;
-                    let res = common::filecmp::blake3_file_sync(
-                        &mut file,
-                        actual_size,
-                        Some(&cancel_clone),
-                    );
+            // reserve IOPS tokens before hashing locally while still watching for cancellation or
+            // an early Skip/Mismatch reply from the destination so we never waste tokens or reads.
+            let mut skip_local_hash = false;
+            if settings.chunk_size > 0 {
+                let mut iops_fut = std::pin::pin!(
+                    common::timing_scope!(trace, "source.file.wait_iops").measure(
+                        throttle::get_file_iops_tokens(settings.chunk_size, actual_size)
+                            .instrument(tracing::trace_span!("iops_throttle", size = actual_size)),
+                    )
+                );
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = fatal.cancelled() => {
+                            let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                drop(file);
+                                Ok(())
+                            })
+                            .await;
+                            drop(open_file_guard.take());
+                            anyhow::bail!("content hash check cancelled");
+                        }
+                        _ = &mut iops_fut => break,
+                        resp = &mut resp_rx, if remote_outcome.is_none() => {
+                            let outcome = match resp {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    let _ = common::safedir::run_fd_admitted_blocking(move || {
+                                        drop(file);
+                                        Ok(())
+                                    })
+                                    .await;
+                                    drop(open_file_guard.take());
+                                    return Err(err).context("content hash response channel closed");
+                                }
+                            };
+                            let needs_digest = matches!(
+                                outcome,
+                                remote::protocol::ContentHashOutcome::Digest(_)
+                            );
+                            remote_outcome = Some(outcome);
+                            if !needs_digest {
+                                skip_local_hash = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if skip_local_hash {
+                let _ = common::safedir::run_fd_admitted_blocking(move || {
                     drop(file);
-                    res
-                },
-            )))
+                    Ok(())
+                })
+                .await;
+                drop(open_file_guard.take());
+                local_result = Some(Ok(None));
+                None
+            } else {
+                let cancel_clone = cancel_hash.clone();
+                local_result = None;
+                Some(Box::pin(common::safedir::run_fd_admitted_blocking(
+                    move || {
+                        let mut file = file;
+                        let res = common::filecmp::blake3_file_sync(
+                            &mut file,
+                            actual_size,
+                            Some(&cancel_clone),
+                        );
+                        drop(file);
+                        res
+                    },
+                )))
+            }
         };
-        let mut remote_outcome: Option<remote::protocol::ContentHashOutcome> = None;
         // always await BOTH the local blocking hash (so `file` closes before `open_file_guard`
         // drops) AND the remote response (so `req_id` stays registered until `ContentHashResponse`
         // arrives), unless fatal teardown cancels the session.

@@ -295,6 +295,7 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
             expand_missing: false,
             is_subset: false,
             filter: None,
+            chunk_size: 0,
         };
         let summary = common::cmp::cmp(&PROGRESS, src, dst, &log, &settings)
             .await
