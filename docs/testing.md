@@ -212,6 +212,44 @@ Verify the sandbox contract with:
 nix build --no-update-lock-file -L .#rcp-all
 ```
 
+### Tests on other kernels
+
+A test can pass on the kernel of every machine that runs it here and fail on another kernel, on a
+user's machine or in a packaging build. `just kernel-tests` runs the Nix sandbox test selection on
+other kernels, each booted in an emulated machine:
+
+```bash
+just kernel-tests                                      # the kernels that CI runs
+just kernel-tests linuxPackages_6_12                   # one kernel, by its nixpkgs attribute
+just kernel-tests --report-only linuxPackages_testing  # report what fails and fail nothing
+```
+
+Without arguments the kernels are the oldest long-term series that the pinned nixpkgs carries and
+its latest stable kernel, which must both pass, and the release candidate of the next kernel, whose
+failures are reported and fail nothing. While no release candidate is out, nixpkgs gives its latest
+stable kernel under that name, and it is not run a second time. The command needs Nix: the kernels,
+the emulator and the tools of the machine come from the nixpkgs that `flake.lock` pins, already
+built. A new kernel therefore arrives with the update of the lock file, and a test that it breaks
+fails in that pull request.
+
+The test executables are built once and every kernel boots on them. With the processor's
+virtualization a kernel then takes under half a minute, and without it, which is what most
+development machines offer inside a virtual machine, a few minutes. `--cpus`, `--memory` and
+`--limit` fit the machine and the time that one test executable may take to the host; `--help` lists
+what they are otherwise. The validation workflow runs the same script in its `kernels` job;
+`just ci` does not run it.
+
+A failure names the kernel, the test and what the test printed, and the logs of each machine stay in
+`target/kernel-tests/`. When a test fails on some kernels only, name the series between them
+(`linuxPackages_6_12`, `linuxPackages_6_18`, ...) to find the one that changed the behaviour.
+
+The Nix sandbox selection is what runs because its tests need nothing from their host but a kernel,
+and the machine gives them what a build gives them: the user and the environment of a build, a shell
+and the core utilities. It loads no kernel modules, so a test finds what its kernel has built in.
+The tests that need a service or a privilege, such as the remote tests over SSH, run on the kernel
+of the machine that tests them only. [`scripts/kernel-tests.py`](../scripts/kernel-tests.py) says
+how the machine is built.
+
 ## Test Categories
 
 ### Unit Tests
@@ -678,13 +716,14 @@ Full validation adds Rust formatting, Clippy and rustdoc, x86_64-musl debug/rele
 doctests, sudo-gated tests, regular multi-host Docker tests, and MSRV, glibc release, and Nix
 checks. It also builds the binaries of the AWS benchmark with the script that its workflow runs
 (`scripts/build-benchmark-binaries.sh`), so a build that stopped working fails a pull request and
-not a scheduled run. The debug job also runs the multi-filesystem POSIX matrix (`btrfs`,
-`btrfs-noacl`, `btrfs-compress`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and `nfs42`).
-Pinned source calls skip workflow lint, the Git build-metadata regression, the build of the
-benchmark binaries, and the multi-filesystem helper/matrix steps because older sources may predate
-those helpers; Nix cache preparation is skipped, not Nix validation. See the
-[workflow README](../.github/workflows/README.md#rustyml) for exact eligibility and workflow
-details.
+not a scheduled run, and it runs the Nix sandbox test selection on
+[other kernels](#tests-on-other-kernels). The debug job also runs the multi-filesystem POSIX matrix
+(`btrfs`, `btrfs-noacl`, `btrfs-compress`, `xfs`, `ext4`, `tmpfs`, `overlayfs`, `fuse`, `nfs3`, and
+`nfs42`). Pinned source calls skip workflow lint, the Git build-metadata regression, the build of
+the benchmark binaries, the tests on other kernels, and the multi-filesystem helper/matrix steps
+because older sources may predate those helpers; Nix cache preparation is skipped, not Nix
+validation. See the [workflow README](../.github/workflows/README.md#rustyml) for exact eligibility
+and workflow details.
 
 **Docker job details**:
 
@@ -740,6 +779,10 @@ are close proxies for the full hosted matrix; a few CI steps live outside them:
   x86_64 and AArch64 Linux hosts, `just ci` selects the host architecture's musl target. Raw Cargo's
   fixed x86_64-musl distribution default does not control these wrapped commands. Docker payloads
   independently use `DOCKER_DEFAULT_PLATFORM` first, then the daemon architecture.
+
+- **Tests on other kernels.** The `kernels` job runs the script behind `just kernel-tests`, which
+  lives outside `just ci` and `just depot-ci`. Run it yourself when a change touches what rcp asks
+  of the kernel.
 
 - **Chaos tests.** `just depot-ci` includes regular Docker tests on x86_64 and AArch64; chaos runs
   after merge in the workflow described above. `just ci`'s local Docker step runs the full `docker`

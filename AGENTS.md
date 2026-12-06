@@ -62,6 +62,8 @@ tools:
   validation (`nix develop` provides `tlc`)
 - `just nix-targets` — evaluate Nix target behavior and realize native package/dev-shell smoke
   checks
+- `just kernel-tests` — run the Nix sandbox test selection on other kernels, each booted in an
+  emulated machine (needs Nix; see [docs/testing.md](docs/testing.md#tests-on-other-kernels))
 - `just ci` — full CI checks (lint + Nix target checks when available + doc + test-all + Docker)
 
 ### Depot CI

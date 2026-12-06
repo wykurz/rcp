@@ -101,6 +101,9 @@ that target another feature branch:
 - **test**: Runs the full test suite using cargo-nextest
 - **benchmark binaries**: Builds the binaries of the AWS benchmark as `aws-benchmark-production.yml`
   does, with the same script on the same runner, and checks that their libc keeps frame pointers
+- **other kernels**: Runs the Nix sandbox test selection on the oldest long-term and the latest
+  stable kernel of the pinned nixpkgs, and reports what the release candidate of the next kernel
+  does, each booted in an emulated machine
 - **POSIX filesystem matrix**: The debug job reruns capability-matched suites across disposable
   Btrfs (with subvolumes), Btrfs (`noacl`), Btrfs (`compress-force=zstd:3`), XFS, ext4, `tmpfs`,
   `overlayfs`, nonseekable FUSE, NFSv3, and NFSv4.2 mounts, with tests running as the ordinary
@@ -124,8 +127,9 @@ the branch name, author or label. There are no labels or per-release exemptions 
 Markdown formatting, report rendering/link/hash checks, release source identity regressions, package
 metadata checks and lightweight policy/helper tests still run in the required
 `validate / lint-and-docs` job. Rust compilation, Clippy, rustdoc, MSRV, debug/release/filesystem
-tests, Docker tests and Nix validation are skipped for these PRs. The reporting checks install only
-reporting dependencies; the AWS SDK and offline AWS tests remain part of full validation.
+tests, Docker tests, the tests on other kernels and Nix validation are skipped for these PRs. The
+reporting checks install only reporting dependencies; the AWS SDK and offline AWS tests remain part
+of full validation.
 
 The workflow still starts and retains all existing required check names: a conditional job skip
 [satisfies a required status check](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).

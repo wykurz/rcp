@@ -48,6 +48,8 @@ lint: workflow-lint-test lint-workflows _lint-build _lint-targets
     python3 scripts/test-with-fs.py
     @echo "🔍 Testing the frame-pointer musl helper..."
     python3 scripts/test-frame-pointer-musl.py
+    @echo "🔍 Testing the kernel test helper..."
+    python3 scripts/test-kernel-tests.py
     @echo "🔍 Testing the Docker helper..."
     ./scripts/test-docker-helpers.sh
     @echo "🔍 Testing the error logging linter..."
@@ -214,6 +216,10 @@ build-metadata-test:
 # devShell's `msrv-check` wrapper. GitHub CI enforces the same via the `msrv` job.
 msrv:
     msrv-check
+
+# Run the Nix sandbox test selection on other kernels, each booted in an emulated machine (needs Nix).
+kernel-tests *ARGS:
+    python3 scripts/kernel-tests.py "$@"
 
 # Evaluate Nix target behavior and realize native package and development-shell smoke checks.
 nix-targets:
