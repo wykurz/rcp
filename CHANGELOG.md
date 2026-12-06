@@ -9,6 +9,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Keep the full TCP window scale on Linux 7.1 and later for data connections whose receive buffer
+  rcp requested. From that kernel on a request limits the socket's window at once, so the scale was
+  chosen for half of the requested buffer; a unit test of this failed when the suite ran on such a
+  kernel. rcp now takes the limit off before it connects.
 - Release partially opened SSH forwards when remote-copy setup is cancelled. A retry can reuse the
   connection once OpenSSH confirms cleanup. If confirmation times out, further forwarding requires a
   fresh connection.

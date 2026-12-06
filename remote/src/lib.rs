@@ -4803,8 +4803,9 @@ fn configure_accepted_data_connection(
 /// `socket2::Socket` is what [`connect_tcp_data`] holds before it connects, and neither the tokio
 /// socket it turns into nor the connected stream can be passed here. Asked for on an established
 /// connection, a receive buffer no longer widens the window the socket may advertise on kernels
-/// before 6.11. The buffer keeps the size asked for but does not stay marked as fixed, which
-/// would narrow the connection's window scale (see `unmark_receive_buffer`).
+/// before 6.11. The buffer keeps the size asked for, but neither the mark nor the window limit
+/// that the request leaves on the socket stays, because either would narrow the connection's
+/// window scale (see `unmark_receive_buffer` and `clear_window_limit`).
 fn configure_data_socket_before_connect(
     socket: &socket2::Socket,
     keepalive_sec: u64,
@@ -4830,7 +4831,8 @@ fn configure_data_socket_before_connect(
 /// only for more than it grows them to.
 ///
 /// Kernels before 5.15 cannot do this (they do not know `SO_BUF_LOCK`). They never use more than
-/// half of a buffer for the window, which the narrower scale covers.
+/// half of a buffer for the window, which the narrower scale covers. From 7.1 the mark is no
+/// longer all that a request leaves behind (see `clear_window_limit`).
 fn unmark_receive_buffer(socket: &socket2::SockRef<'_>) {
     use std::os::fd::AsRawFd;
     const SO_BUF_LOCK: libc::c_int = 72;
@@ -4864,6 +4866,38 @@ fn unmark_receive_buffer(socket: &socket2::SockRef<'_>) {
         } else {
             tracing::warn!("failed to take the fixed mark off the TCP receive buffer: {error:#}");
         }
+    }
+}
+
+/// Take the limit off the window of a socket that asked for a receive buffer and has not connected
+/// yet (`TCP_WINDOW_CLAMP`).
+///
+/// From kernel 7.1 a request sets this limit at once, to the half of the buffer that the kernel
+/// starts out using for the window. When the socket connects, the window scale is chosen for that
+/// limit, whether the buffer is still marked or not, which narrows it exactly as the mark did on
+/// earlier kernels (see `unmark_receive_buffer`). A socket that has not connected may have the
+/// limit set back to none, and the kernel sets it from the buffer again once the connection is
+/// established, as it does for every socket: only the scale differs. Before 7.1 a request leaves
+/// no limit and this changes nothing.
+#[cfg(target_os = "linux")]
+fn clear_window_limit(socket: &socket2::SockRef<'_>) {
+    use std::os::fd::AsRawFd;
+    let none: libc::c_int = 0;
+    // safety: the call passes a pointer to a live integer of the stated size
+    let failed = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_WINDOW_CLAMP,
+            (&raw const none).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+    };
+    if failed {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            "failed to take the window limit off a TCP socket that asked for a receive buffer: {error:#}"
+        );
     }
 }
 
@@ -4933,7 +4967,11 @@ fn configure_tcp_socket(
     }
     if let Some(size) = receive_buffer {
         match sock_ref.set_recv_buffer_size(size) {
-            Ok(()) => unmark_receive_buffer(&sock_ref),
+            Ok(()) => {
+                unmark_receive_buffer(&sock_ref);
+                #[cfg(target_os = "linux")]
+                clear_window_limit(&sock_ref);
+            }
             Err(err) => tracing::warn!("failed to set TCP receive buffer size: {err:#}"),
         }
     }
@@ -10542,8 +10580,9 @@ mod tests {
     // a receive buffer that is still marked as fixed when the socket connects makes the kernel
     // choose the connection's window scale for half of that buffer and no more. the scale cannot
     // change later, so the socket could never advertise the rest of its buffer: 0.25 MiB of the
-    // 416 KiB a stock request limit grants, where kernels from 6.6 on would use 0.30. a small
-    // request shows it on any host: marked, it gets no scale at all
+    // 416 KiB a stock request limit grants, where kernels from 6.6 on would use 0.30. from 7.1
+    // the window limit that the request leaves does the same without the mark. a small request
+    // shows either on any host: it gets no scale at all
     #[tokio::test]
     async fn a_requested_receive_buffer_does_not_narrow_the_window_scale() {
         let (untouched, _peer) = connected_pair().await;
@@ -10569,6 +10608,31 @@ mod tests {
                 65535u64 << receive_window_scale(&untouched)
             );
         }
+    }
+
+    // from kernel 7.1 a request alone leaves a limit on the socket's window, half of the buffer,
+    // and the window scale is chosen for that limit when the socket connects, marked or not. so a
+    // socket that asked goes into its connection as one that asked for nothing does, with no
+    // limit. the kernel sets one from the buffer once the connection exists
+    #[test]
+    fn a_requested_receive_buffer_leaves_no_window_limit_before_connecting() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        configure_data_socket_before_connect(&socket, 0, ReceiveBufferRequest::of(32 * 1024));
+        assert_eq!(
+            buffer_sizes(&socket).1,
+            granted(libc::SO_RCVBUF, 32 * 1024),
+            "the request must reach the socket"
+        );
+        assert_eq!(
+            window_limit(&socket),
+            0,
+            "the request left a limit on the window, and the scale would be chosen for it"
+        );
     }
 
     // only the receive buffer loses its mark. a send buffer that stops being marked is cut by the
