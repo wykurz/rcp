@@ -469,7 +469,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_expensive_jobs_skip_for_docs_and_verified_versions(self):
         for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc",
-                     "build-benchmark-binaries", "nix"):
+                     "build-benchmark-binaries", "kernels", "nix"):
             with self.subTest(job=name):
                 self.assertFalse(self.job_runs(name, "docs"))
                 self.assertFalse(self.job_runs(name, "version"))
@@ -477,14 +477,14 @@ class WorkflowTests(unittest.TestCase):
 
     def test_full_validation_starts_without_waiting_for_lint(self):
         for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc",
-                     "build-benchmark-binaries", "nix"):
+                     "build-benchmark-binaries", "kernels", "nix"):
             for lint_result in ("queued", "in_progress", "failure"):
                 with self.subTest(job=name, lint=lint_result):
                     self.assertTrue(self.job_runs(name, "full", lint_result=lint_result))
 
     def test_expensive_jobs_do_not_run_when_scope_fails(self):
         for name in ("msrv", "test-musl-debug", "test-musl-release", "test-docker", "build-glibc",
-                     "build-benchmark-binaries", "nix"):
+                     "build-benchmark-binaries", "kernels", "nix"):
             for result in ("failure", "cancelled", "skipped"):
                 with self.subTest(job=name, scope=result):
                     self.assertFalse(self.job_runs(name, "full", result=result))
@@ -505,6 +505,40 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn(helper, {s.get("name") for s in self.steps(mode)})
         step = next(s for s in self.steps("full") if s.get("name") == helper)
         self.assertEqual(step["run"], "python3 scripts/test-frame-pointer-musl.py")
+
+    def test_pinned_validation_does_not_require_the_kernel_test_script(self):
+        # a release can be cut from a commit that predates the script and its helper
+        job = self.flow["jobs"]["kernels"]
+        helper = "Test the kernel test helper"
+        for event, ref, expected in (("pull_request", "", True), ("push", "", True),
+                                     ("workflow_dispatch", "older-release-commit", False)):
+            with self.subTest(event=event, ref=ref):
+                values = self.values(event=event, ref=ref)
+                self.assertEqual(REFS.Condition(job["if"], values, ["success"]).result(), expected)
+                names = {s.get("name") for s in self.steps("full", event=event, ref=ref)}
+                self.assertEqual(helper in names, expected)
+        for mode in ("docs", "version"):
+            with self.subTest(mode=mode):
+                self.assertNotIn(helper, {s.get("name") for s in self.steps(mode)})
+        step = next(s for s in self.steps("full") if s.get("name") == helper)
+        self.assertEqual(step["run"], "python3 scripts/test-kernel-tests.py")
+
+    def test_the_kernel_job_boots_the_usual_kernels_with_the_runner_s_virtualization(self):
+        steps = self.flow["jobs"]["kernels"]["steps"]
+        run = next(s for s in steps if "scripts/kernel-tests.py" in s.get("run", ""))
+        # without arguments the script chooses the kernels, and the summary of the job shows the run
+        self.assertEqual(run["run"], 'python3 scripts/kernel-tests.py --summary "$GITHUB_STEP_SUMMARY"')
+        # the kernels and the emulator come from the pinned nixpkgs, by the installer of the Nix job
+        nix = next(s for s in steps if s.get("name") == "Install Nix")
+        self.assertEqual(nix["uses"], next(s for s in self.flow["jobs"]["nix"]["steps"]
+                                           if s.get("name") == "Install Nix")["uses"])
+        self.assertLess(steps.index(nix), steps.index(run))
+        # the runner's user may not use /dev/kvm until the installer has allowed it, and the job
+        # asks for that itself: it does not lean on a default of the installer
+        self.assertEqual(str(nix["with"]["kvm"]).lower(), "true")
+
+    def test_a_machine_that_hangs_does_not_hold_a_pull_request_for_hours(self):
+        self.assertLessEqual(int(self.flow["jobs"]["kernels"]["timeout-minutes"]), 60)
 
     def test_pinned_validation_does_not_require_optional_nix_cache_support(self):
         values = self.values(event="workflow_dispatch", ref="older-release-commit")
