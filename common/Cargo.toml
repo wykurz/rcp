@@ -35,6 +35,10 @@ required-features = ["extended-tests"]
 name = "dial9_e2e"
 required-features = ["extended-tests"]
 
+[[test]]
+name = "shuttle_task_scope"
+required-features = ["extended-tests"]
+
 [dependencies]
 anyhow = "1.0"
 async-recursion = "1.2"
@@ -76,4 +80,6 @@ tracing-test = "0.2"
 dial9 = { version = "0.5", features = ["analysis"] }
 filetime = "0.2"
 proptest = "1"
+shuttle = "0.9.11"
+shuttle-tokio = { version = "1", features = ["shuttle", "rt", "sync"] }
 tempfile = "3"
