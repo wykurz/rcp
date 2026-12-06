@@ -7,24 +7,59 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-05
+
+### Added
+
+- Preserve sparse files in remote copies and in local userspace copies, without sending hole bytes
+  over the network. `--sparse=<auto|always|never>` (default `auto`) on `rcp` and `rlink --update`;
+  `--sparse-min-size=SIZE` (default `128KiB`) sets the smallest file `auto` probes for holes, and
+  `--sparse-zero-block-size=SIZE` (default `4KiB`) the zero-scan granularity of `always` (#539).
+- Support `--delete`, `--delete-excluded` and `--dry-run --delete` for remote copies; they were
+  local-only before (#553).
+- Add `content` to the comparison settings of `rcmp`, `rcp` and `rlink`: `f:content` compares file
+  bytes and `l:content` raw symlink targets. `rcp --overwrite-compare` and
+  `rlink --update-compare`/`--overwrite-compare` accept it too; a remote copy compares BLAKE3 hashes
+  and transfers no data for a match (#559).
+- Add `rcmp --is-subset`: check that every source entry exists and is up to date in the destination,
+  ignoring entries only the destination has (#544).
+- Add `--remote-bandwidth-limit=<RATE>` to `rcp`: cap the aggregate data rate of a remote copy (for
+  example `100MiB/s` or `1Gbps`; `0`, the default, is unlimited). Accepted and ignored on local
+  copies (#550).
+- Add opt-in dial9 runtime tracing to every tool: `--dial9-trace=PREFIX`, with
+  `--dial9-trace-scope`, `--dial9-max-size`, `--dial9-segment-size` and `--dial9-cpu-frequency`. A
+  remote copy records in both `rcpd` daemons as well. No overhead when the flag is omitted (#542).
+
+### Changed
+
+- Rename `rcmp --metadata-compare` to `--compare`. The old name still works and prints a deprecation
+  warning (#559).
+- Start remote copies over `--remote-transport=ssh` faster: data connections authenticate
+  concurrently and SSH tunnels open up to 8 at a time (#555).
+- Advance the remote compatibility revision from 15 to 20, requiring matching `rcp`/`rcpd` binaries
+  (#539, #542, #550, #553, #559).
+
 ### Fixed
 
+- Report a failed `close(2)` of a written file as an error. Delayed write failures that NFS, Lustre
+  and FUSE filesystems report only at close (`ENOSPC`, `EDQUOT`, `EIO`) were silently ignored by
+  `rcp`, `rlink`, `rcmp --log` and `filegen` (#535).
 - Keep the full TCP window scale on Linux 7.1 and later for data connections whose receive buffer
   rcp requested. From that kernel on a request limits the socket's window at once, so the scale was
   chosen for half of the requested buffer; a unit test of this failed when the suite ran on such a
-  kernel. rcp now takes the limit off before it connects.
+  kernel. rcp now takes the limit off before it connects (#560).
 - Release partially opened SSH forwards when remote-copy setup is cancelled. A retry can reuse the
   connection once OpenSSH confirms cleanup. If confirmation times out, further forwarding requires a
-  fresh connection.
+  fresh connection (#551).
 - Preserve an existing destination file or directory tree when `rlink --overwrite` targets a
   different filesystem, subvolume, or bind mount. Linux `linkat(2)` reports `EEXIST` before `EXDEV`,
   so `rlink --overwrite` previously unlinked the occupied destination before failing on the
   impossible cross-mount link; it now checks device and mount identity first and fails with `EXDEV`
-  without removing the existing entry.
+  without removing the existing entry (#532).
 - Print the summary that `--summary` asks for when a run fails under `--quiet`. `rcp`, `rrm`,
   `rlink` and `rchm` printed only the wall time and the process statistics then, because the summary
   of the work done was part of the error text that `--quiet` hides. `--quiet` now hides the error
-  alone.
+  alone (#549).
 
 ## [0.43.0] - 2026-11-29
 
@@ -1493,7 +1528,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 See git history for changes in previous versions.
 
-[Unreleased]: https://github.com/wykurz/rcp/compare/v0.43.0...HEAD
+[Unreleased]: https://github.com/wykurz/rcp/compare/v0.44.0...HEAD
+[0.44.0]: https://github.com/wykurz/rcp/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/wykurz/rcp/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/wykurz/rcp/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/wykurz/rcp/compare/v0.40.0...v0.41.0
