@@ -36,6 +36,10 @@ name = "dial9_e2e"
 required-features = ["extended-tests"]
 
 [[test]]
+name = "shuttle_blocking_job"
+required-features = ["extended-tests"]
+
+[[test]]
 name = "shuttle_task_scope"
 required-features = ["extended-tests"]
 
