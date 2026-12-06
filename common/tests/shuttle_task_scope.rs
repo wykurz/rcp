@@ -1,12 +1,15 @@
 //! Schedule cancellation of the same tracked futures used by the daemon watchdog.
 
 use common::progress;
+use shuttle::rand::Rng;
 use shuttle::sync::atomic;
 use shuttle_tokio as runtime;
 use std::future::pending;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 
+#[path = "support/shuttle_schedules.rs"]
+mod shuttle_schedules;
 #[path = "../src/task_scope/tracked.rs"]
 mod tracked;
 
@@ -15,6 +18,13 @@ struct Polls {
     parent: AtomicBool,
     sibling: AtomicBool,
     grandchild: AtomicBool,
+}
+
+struct Cancellation {
+    previously_idle: bool,
+    child_live_at_shutdown: bool,
+    sibling_polled: bool,
+    grandchild_polled: Option<bool>,
 }
 
 struct Capture(Arc<Polls>);
@@ -26,10 +36,16 @@ impl Drop for Capture {
     }
 }
 
-async fn cancel_descendants() -> (bool, Option<bool>) {
+async fn cancel_descendants() -> Cancellation {
     let polls = Arc::new(Polls::default());
-    tracked::scope_tasks(async {
+    let previously_idle = shuttle::rand::thread_rng().gen_bool(0.5);
+    let child_live_at_shutdown = tracked::scope_tasks(async {
         let mut children = runtime::task::JoinSet::new();
+        if previously_idle {
+            // joining the only child leaves its idle notification stored when the next wave starts
+            tracked::spawn_tracked(&mut children, std::future::ready(()));
+            children.join_next().await.unwrap().unwrap();
+        }
         let parent = Capture(Arc::clone(&polls));
         tracked::spawn_tracked(&mut children, async move {
             parent.0.parent.store(true, Relaxed);
@@ -52,59 +68,47 @@ async fn cancel_descendants() -> (bool, Option<bool>) {
         runtime::task::yield_now().await;
         // watchdog cancellation drops the operation's JoinSet inside the surviving scope
         drop(children);
+        Arc::strong_count(&polls) > 1
     })
     .await;
 
     // take the observation before any join or scheduler-visible operation can finish cleanup
-    assert_eq!(
-        Arc::strong_count(&polls),
-        1,
-        "scope returned while a descendant still owned its capture"
-    );
-    (
-        polls.sibling.load(Relaxed),
-        polls
+    let polls = Arc::into_inner(polls).unwrap_or_else(|| {
+        panic!("scope returned while a descendant still owned its capture (previously_idle={previously_idle})")
+    });
+    Cancellation {
+        previously_idle,
+        child_live_at_shutdown,
+        sibling_polled: polls.sibling.into_inner(),
+        grandchild_polled: polls
             .parent
-            .load(Relaxed)
-            .then(|| polls.grandchild.load(Relaxed)),
-    )
+            .into_inner()
+            .then(|| polls.grandchild.into_inner()),
+    }
 }
 
 #[test]
 fn cancelled_descendants_release_captures_before_scope_returns() {
-    if let Ok(schedule) = std::env::var("RCP_SHUTTLE_SCHEDULE") {
-        shuttle::replay(
-            || {
-                shuttle::future::block_on(cancel_descendants());
-            },
-            &schedule,
-        );
-        return;
-    }
-
-    let observations = Arc::new(Mutex::new(Vec::new()));
-    let record = Arc::clone(&observations);
-    shuttle::check_random_with_seed(
-        move || {
-            let outcome = shuttle::future::block_on(cancel_descendants());
-            record.lock().unwrap().push(outcome);
-        },
-        1,
-        128,
-    );
-    let outcomes = observations.lock().unwrap();
-    for polled in [false, true] {
-        assert!(
-            outcomes.iter().any(|&(sibling, _)| sibling == polled),
-            "missing sibling first-poll coverage for {polled}"
-        );
-    }
-    for expected in [None, Some(false), Some(true)] {
-        assert!(
-            outcomes
-                .iter()
-                .any(|&(_, grandchild)| grandchild == expected),
-            "missing grandchild first-poll coverage for {expected:?}"
-        );
-    }
+    shuttle_schedules::check(cancel_descendants, |outcomes| {
+        for polled in [false, true] {
+            assert!(
+                outcomes.iter().any(|run| run.sibling_polled == polled),
+                "missing sibling first-poll coverage for {polled}"
+            );
+        }
+        for idle in [false, true] {
+            assert!(
+                outcomes
+                    .iter()
+                    .any(|run| run.previously_idle == idle && run.child_live_at_shutdown),
+                "no live child at shutdown with previously_idle={idle}"
+            );
+        }
+        for expected in [None, Some(false), Some(true)] {
+            assert!(
+                outcomes.iter().any(|run| run.grandchild_polled == expected),
+                "missing grandchild first-poll coverage for {expected:?}"
+            );
+        }
+    });
 }
