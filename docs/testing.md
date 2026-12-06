@@ -173,13 +173,14 @@ name-based skip lists in `flake.nix` or downstream package recipes:
 2. **Packaging build budget (Cargo `required-features`)**: Separate from sandbox capability skips,
    heavy or harness-only upstream suites are gated in `Cargo.toml` so Nix and downstream packaging
    builds can omit compiling and linking them without changing production binaries:
-   - Default `extended-tests` feature: gates deterministic network simulations (`turmoil_framing`,
-     `turmoil_protocol`, `turmoil_three_host`), multi-filesystem and mount-backed edge harnesses
-     (`filesystem_semantics`, `fuse_fault_injection`, `mount_edge_conditions`, `rcp_test_fuse`), and
-     whole-target sandbox-excluded suites (`remote_tests`, `rlink/tests/acls`). Ordinary
-     `cargo test`, `just test`, `just test-release`, and upstream CI run all of these by default;
-     Nix package builds set `buildNoDefaultFeatures = true` to omit them while still running core
-     unit, library, and CLI tests.
+   - Default `extended-tests` feature: gates deterministic task scheduling (`shuttle_task_scope`),
+     network simulations (`turmoil_framing`, `turmoil_protocol`, `turmoil_three_host`),
+     multi-filesystem and mount-backed edge harnesses (`filesystem_semantics`,
+     `fuse_fault_injection`, `mount_edge_conditions`, `rcp_test_fuse`), and whole-target
+     sandbox-excluded suites (`remote_tests`, `rlink/tests/acls`). Ordinary `cargo test`,
+     `just test`, `just test-release`, and upstream CI run all of these by default; Nix package
+     builds set `buildNoDefaultFeatures = true` to omit them while still running core unit, library,
+     and CLI tests.
    - Opt-in `docker-tests` feature: gates the seven `docker_*` integration binaries so ordinary
      `cargo test`, `just test`, and downstream builds never compile or link them (enabled by
      `just docker-*`, `just lint`, and `just msrv`).
@@ -786,6 +787,23 @@ sandbox, with no SSH, Docker, or root required):
 Keep the localhost SSH and Docker chaos tests for real Linux kernel TCP behavior, OpenSSH
 mux/process mechanics (`ssh -M -N`, `ssh -G`, `known_hosts`, `ForwardAgent`, `PR_SET_PDEATHSIG`,
 auto-deploy staging), and multi-container end-to-end paths.
+
+## Task-scope cancellation (Shuttle)
+
+When the master disconnects, the daemon watchdog cancels the copy. Its task scope must wait until
+every descendant has released its captures. `common/tests/shuttle_task_scope.rs` compiles the same
+`scope_tasks` and `spawn_tracked` implementation with Shuttle's task scheduler, task locals, atomics
+and notifications. It drops a task set inside the surviving scope and checks resource ownership as
+soon as the scope returns. The native watchdog test
+`stdin_eof_waits_for_started_and_unpolled_captures` also exercises the actual stdin EOF path.
+
+Run `just test -p rcp-tools-common --test shuttle_task_scope`. The normal debug and release lanes
+sample 128 schedules from a fixed seed with sequentially consistent atomics. The test requires both
+a polled and an unpolled sibling across those runs. It also requires schedules where the parent
+never starts, starts a grandchild that never gets polled, and starts a grandchild that does. Rerun
+the fixed-seed test to reproduce a missing case. If an individual schedule fails, Shuttle prints its
+encoding. Replay it against the same code by pasting it between the quotes in
+`RCP_SHUTTLE_SCHEDULE='...' just test -p rcp-tools-common --test shuttle_task_scope`.
 
 ## TLA+ Protocol Verification
 
