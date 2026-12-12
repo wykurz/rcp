@@ -136,12 +136,14 @@ DELETE_WORKLOADS = {
 
 # Required by the CI workload corpus. Additional seeds or repeats of another
 # scenario cannot replace the workload that exercises a specific transition.
+HASH_DISCONNECT_WORKLOAD = "RemoteTransfer:disconnect_with_unanswered_content_hash"
 COPY_WORKLOADS = {
     *BOUNDED_ADMISSION_WORKLOADS,
     *DIRECTORY_CREDIT_WORKLOADS,
     *REJECTED_DRAIN_WORKLOADS,
     *SOURCE_DRAIN_WORKLOADS,
     *DELETE_WORKLOADS,
+    HASH_DISCONNECT_WORKLOAD,
     "DirectoryTracker:blocked_sibling_commit",
     "DirectoryTracker:cancelled_finalizer",
     "DirectoryTracker:collected_metadata_error",
@@ -458,7 +460,8 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
             if ev.get("op") == "DestSendSkipped" and "dir" in ev
         }
     )
-    drain_mode = REJECTED_DRAIN_WORKLOADS.get(f"RemoteTransfer:{trace_data.get('scenario')}")
+    workload = f"RemoteTransfer:{trace_data.get('scenario')}"
+    drain_mode = REJECTED_DRAIN_WORKLOADS.get(workload)
     drain_fixture = ""
     if drain_mode:
         fields = {k: cfg[k] for k in ("drain_file", "drain_size", "sibling_file", "sibling_size", "data_streams")}
@@ -503,6 +506,7 @@ def generate_transfer_trace_module(work: Path, trace_data: dict, pressure: str =
         "  RejectedInTrace <- RunRejected\n"
         "  Trace <- RunTrace\n"
         + ("  Drain <- RunDrain\nINVARIANT DrainAccepted\n" if drain_mode else "")
+        + ("INVARIANT UnansweredRootHashAtShutdown\n" if workload == HASH_DISCONNECT_WORKLOAD else "")
         + "".join(f"INVARIANT {inv}\n" for inv in transfer_invariants(pressure))
     )
     (work / "RunTransferTrace.tla").write_text(tla_src, encoding="utf-8")

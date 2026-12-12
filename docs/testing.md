@@ -895,6 +895,11 @@ from its source, so reading it back detects an unwanted overwrite. The test hold
 sibling's only sender until the receiver sees `FileUnchanged`. It checks the payload identity, both
 files' contents, and the copied and unchanged counts.
 
+A content-comparison workload partitions the link when the destination reads a root file's hash
+request. It holds the destination's file lookup so the reply stays pending. Both endpoints must
+fail, the destination file must retain its original bytes, and the control stream must carry no
+`DestinationDone`. CI replays the trace and checks that the request is still unanswered at shutdown.
+
 The directory-credit workloads put two siblings behind one available reserve slot. They hold the
 first sender's final flush or withhold the peer's `DirectoryReleased` until the next sibling is
 blocked. Replay checks both orders of the last local descriptor closing and the peer release

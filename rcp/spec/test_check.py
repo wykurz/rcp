@@ -1153,6 +1153,30 @@ class TestRemoteTransferTraceValidation(unittest.TestCase):
         }
         self.assertAccepted(trace)
 
+    def test_hash_disconnect_requires_a_request_that_never_received_a_reply(self) -> None:
+        request = {"op": "DestRecvContentHashRequest", "file": "."}
+        reply = {"op": "DestSendContentHashResponse", "file": "."}
+        for phase, exchange in (("before request", []), ("after reply", [request, reply])):
+            with self.subTest(disconnect=phase):
+                trace = {
+                    "spec": "RemoteTransfer",
+                    "scenario": "disconnect_with_unanswered_content_hash",
+                    "config": {
+                        "files": ["."], "file_parent": {".": "NONE"}, "file_kind": {".": "file"},
+                        "normal_limit": 2, "reserve_limit": 1, "allow_content_hash": True,
+                    },
+                    "events": [
+                        {"op": "DestSendLimits"},
+                        {"op": "DestRecvDiscoveryComplete", "has_root": True},
+                        *exchange,
+                        {"op": "ControlSrcEOF"}, {"op": "ControlDestEOF"},
+                        {"op": "SourceOutcome", "ok": False}, {"op": "DestOutcome", "ok": False},
+                    ],
+                }
+                ok, detail = validate_payload(self.tlc_cmd, trace)
+                self.assertFalse(ok, detail)
+                self.assertIn("UnansweredRootHashAtShutdown", detail)
+
     def test_rejects_content_hash_request_when_content_hash_disabled(self) -> None:
         trace = {
             "spec": "RemoteTransfer",
