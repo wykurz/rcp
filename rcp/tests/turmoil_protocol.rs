@@ -2421,24 +2421,22 @@ impl Transport for TransferTapTransport {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_traced_transfer_case(
-    scenario: &str,
-    src: PathBuf,
-    dst: PathBuf,
-    settings: common::copy::Settings,
-    max_connections: usize,
+fn traced_transfer_endpoints(
+    dst: &Path,
+    settings: &common::copy::Settings,
     fd_budget: Option<u64>,
-    seed: u64,
     health: Arc<TurmoilLinkHealth>,
-    src_transport: Arc<dyn Transport>,
-) -> turmoil::Result<(SimCopyOutcome, tla_trace::TransferTraceRecorder)> {
+) -> (
+    tla_trace::TransferTraceRecorder,
+    Arc<dyn Transport>,
+    EndpointHooks,
+) {
     let dry_run = settings.dry_run.is_some();
     let allow_manifests = settings.overwrite || settings.ignore_existing;
     let allow_content_hash =
         settings.overwrite && !settings.ignore_existing && settings.overwrite_compare.content;
     let recorder = tla_trace::TransferTraceRecorder::new(
-        dst.clone(),
+        dst.to_owned(),
         dry_run,
         settings.fail_early,
         allow_manifests,
@@ -2453,6 +2451,31 @@ fn run_traced_transfer_case(
     });
     let rec_src = recorder.clone();
     let rec_dst = recorder.clone();
+    let hooks = EndpointHooks {
+        on_source_finish: Some(Arc::new(move |res| {
+            rec_src.record_source_outcome(res.is_ok())
+        })),
+        on_destination_finish: Some(Arc::new(move |res| rec_dst.record_dest_result(res))),
+        fd_budget,
+        ..Default::default()
+    };
+    (recorder, dst_transport, hooks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_traced_transfer_case(
+    scenario: &str,
+    src: PathBuf,
+    dst: PathBuf,
+    settings: common::copy::Settings,
+    max_connections: usize,
+    fd_budget: Option<u64>,
+    seed: u64,
+    health: Arc<TurmoilLinkHealth>,
+    src_transport: Arc<dyn Transport>,
+) -> turmoil::Result<(SimCopyOutcome, tla_trace::TransferTraceRecorder)> {
+    let (recorder, dst_transport, hooks) =
+        traced_transfer_endpoints(&dst, &settings, fd_budget, health);
     let sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(60))
         .min_message_latency(Duration::from_millis(2))
@@ -2470,18 +2493,7 @@ fn run_traced_transfer_case(
         SecurityMode::Plaintext,
         src_transport,
         dst_transport,
-        EndpointHooks {
-            source_peer_connected: None,
-            on_source_finish: Some(Arc::new(move |res| {
-                rec_src.record_source_outcome(res.is_ok());
-            })),
-            on_destination_finish: Some(Arc::new(move |res| {
-                rec_dst.record_dest_result(res);
-            })),
-            fd_budget,
-            manifest_cap: None,
-            max_files_in_flight: None,
-        },
+        hooks,
     )?;
     recorder.write_if_enabled(scenario);
     Ok((outcome, recorder))
@@ -4248,6 +4260,96 @@ fn tla_data_stream_decoder_handles_sparse_extents_and_short_data() {
 }
 
 #[test]
+fn simulated_tla_disconnect_with_unanswered_content_hash() -> turmoil::Result {
+    use futures::FutureExt as _;
+    const FIXTURE: &str = "RCP_TLA_HASH_DISCONNECT_FIXTURE";
+    let Some(fixture) = std::env::var_os(FIXTURE) else {
+        // the destination metadata throttle is process-wide
+        let tmp = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "simulated_tla_disconnect_with_unanswered_content_hash",
+                "--nocapture",
+            ])
+            .env(FIXTURE, tmp.path())
+            .status()?;
+        assert!(
+            status.success(),
+            "isolated hash disconnect test failed: {status}"
+        );
+        // the child creates the file, so this also catches an empty --exact selection
+        assert_eq!(std::fs::read(tmp.path().join("dst"))?, b"target");
+        return Ok(());
+    };
+    let root = Path::new(&fixture);
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::write(&src, b"source")?;
+    std::fs::write(&dst, b"target")?;
+    let mut settings = default_copy_settings();
+    settings.overwrite = true;
+    settings.overwrite_compare = common::filecmp::MetadataCmpSettings {
+        content: true,
+        ..Default::default()
+    };
+    // the hash worker needs Stat to open the destination file. Keep its reply pending while
+    // leaving the real control writer available to expose an incorrect DestinationDone.
+    let stat = throttle::Resource::meta(throttle::Side::Destination, throttle::MetadataOp::Stat);
+    throttle::set_max_ops_in_flight(stat, 1);
+    let _held_stat = throttle::ops_in_flight_permit(stat)
+        .now_or_never()
+        .expect("free destination Stat slot");
+    let health = TurmoilLinkHealth::healthy();
+    let (rec, dst_transport, hooks) =
+        traced_transfer_endpoints(&dst, &settings, None, Arc::clone(&health));
+    let cut = Arc::clone(&health);
+    rec.on_next_hash_request(move || {
+        cut.set_impaired(true);
+        turmoil::partition("source", "destination");
+    });
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .rng_seed(4105)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst,
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        dst_transport,
+        hooks,
+    )?;
+    assert!(health.impaired.load(Ordering::Acquire), "link stayed up");
+    assert!(rec.saw_event(json!({"op": "DestRecvContentHashRequest", "file": "."})));
+    assert!(
+        !rec.saw_op("DestSendContentHashResponse"),
+        "destination sent the hash reply during the partition"
+    );
+    assert!(
+        !rec.saw_op("DestSendDone"),
+        "destination reported completion with a hash request outstanding"
+    );
+    assert!(
+        outcome.source_result.is_err(),
+        "{:?}",
+        outcome.source_result
+    );
+    assert!(
+        outcome.destination_result.is_err(),
+        "{:?}",
+        outcome.destination_result
+    );
+    rec.write_if_enabled("disconnect_with_unanswered_content_hash");
+    Ok(())
+}
+
+#[test]
 fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
     use std::os::unix::fs::PermissionsExt as _;
     let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
@@ -4452,61 +4554,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
             "mode mismatch in manifest must bypass ContentHashRequest"
         );
     }
-    // 5. mid-transfer network partition during content-hash phase tears down cleanly without hang
-    {
-        let tmp = tempfile::tempdir()?;
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::create_dir(&dst).unwrap();
-        let payload = vec![0x77u8; 256 * 1024];
-        for i in 0..8 {
-            std::fs::write(src.join(format!("f{i}.bin")), &payload).unwrap();
-            std::fs::write(dst.join(format!("f{i}.bin")), &payload).unwrap();
-        }
-        let mut settings = default_copy_settings();
-        settings.overwrite = true;
-        settings.overwrite_compare = content_only;
-        let health = TurmoilLinkHealth::healthy();
-        let health_hook = Arc::clone(&health);
-        let control_bytes = Arc::new(AtomicUsize::new(0));
-        let partitioned = Arc::new(AtomicBool::new(false));
-        let on_control_write: ByteHookFn = Arc::new(move |n| {
-            let total = control_bytes.fetch_add(n, Ordering::AcqRel) + n;
-            // partition right after the first ContentHashRequest frames hit the wire
-            if total >= 512 && !partitioned.swap(true, Ordering::AcqRel) {
-                health_hook.set_impaired(true);
-                turmoil::partition("source", "destination");
-            }
-        });
-        let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
-            .rng_seed(4105)
-            .build();
-        let outcome = run_simulated_pair(
-            sim,
-            src,
-            dst,
-            settings,
-            common::preserve::preserve_none(),
-            default_tcp_config(10, 3),
-            2,
-            SecurityMode::Plaintext,
-            TurmoilTransport::with_hooks(
-                "source",
-                Arc::clone(&health),
-                None,
-                None,
-                Some(on_control_write),
-                None,
-            ),
-            TurmoilTransport::direct("destination", health),
-            EndpointHooks::default(),
-        )?;
-        assert!(outcome.source_result.is_err());
-        assert!(outcome.destination_result.is_err());
-    }
-    // 6. --dry-run --overwrite --overwrite-compare=content emits no ContentHashRequest and leaves dst untouched
+    // 5. --dry-run --overwrite --overwrite-compare=content emits no ContentHashRequest and leaves dst untouched
     {
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
@@ -4543,7 +4591,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         );
         assert_eq!(std::fs::read(dst.join("a.bin")).unwrap(), b"destin-bytes");
     }
-    // 7. -L (--dereference) with --overwrite --overwrite-compare=content hashes target bytes via FileRead::Path
+    // 6. -L (--dereference) with --overwrite --overwrite-compare=content hashes target bytes via FileRead::Path
     {
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
@@ -4595,7 +4643,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
             "file": "diff.bin",
         })));
     }
-    // 8. unreadable source file inside check_remote_content: collect-errors emits FileSkipped and
+    // 7. unreadable source file inside check_remote_content: collect-errors emits FileSkipped and
     //    copies healthy sibling; root unreadable source file fails fatally without hanging
     if unsafe { libc::geteuid() } != 0 {
         let tmp = tempfile::tempdir()?;
@@ -4667,7 +4715,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
             assert!(root_outcome.destination_result.is_err());
         }
     }
-    // 9. root file when destination is missing or is a directory -> Mismatch -> transfer & replace
+    // 8. root file when destination is missing or is a directory -> Mismatch -> transfer & replace
     for dst_is_dir in [false, true] {
         let tmp = tempfile::tempdir()?;
         let src_file = tmp.path().join("src.bin");

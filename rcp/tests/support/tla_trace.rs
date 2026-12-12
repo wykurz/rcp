@@ -526,6 +526,7 @@ struct TransferTraceState {
     file_kind: BTreeMap<String, String>,
     file_payload_modes: BTreeMap<String, FilePayloadMode>,
     hash_request_files: BTreeMap<u64, String>,
+    on_hash_request: Option<Box<dyn FnOnce() + Send>>,
     received_payloads: Vec<String>,
     data_streams_opened: usize,
     observing_drain: bool,
@@ -575,6 +576,7 @@ impl TransferTraceRecorder {
                 file_kind: BTreeMap::new(),
                 file_payload_modes: BTreeMap::new(),
                 hash_request_files: BTreeMap::new(),
+                on_hash_request: None,
                 received_payloads: Vec::new(),
                 data_streams_opened: 0,
                 observing_drain: false,
@@ -596,6 +598,11 @@ impl TransferTraceRecorder {
     pub fn with_content_hash(self, allow_content_hash: bool) -> Self {
         self.inner.lock().unwrap().allow_content_hash = allow_content_hash;
         self
+    }
+
+    /// Runs a one-shot fault after the destination reads a complete content-hash request.
+    pub fn on_next_hash_request(&self, fault: impl FnOnce() + Send + 'static) {
+        self.inner.lock().unwrap().on_hash_request = Some(Box::new(fault));
     }
 
     fn rel_id(dst_root: &Path, dst: &Path) -> String {
@@ -819,6 +826,10 @@ impl TransferTraceRecorder {
                     "op": "DestRecvContentHashRequest",
                     "file": id,
                 }));
+                if let Some(fault) = s.on_hash_request.take() {
+                    drop(s);
+                    fault();
+                }
             }
             SourceMessage::DiscoveryComplete { has_root_item } => {
                 s.events.push(json!({

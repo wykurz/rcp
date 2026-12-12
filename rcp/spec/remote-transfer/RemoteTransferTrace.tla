@@ -598,4 +598,10 @@ TraceNext ==
 
 TraceAccepted == pc = Len(Trace) => BothTerminated
 
+(* A disconnect before the request or after its reply is a different workload. *)
+UnansweredRootHashAtShutdown ==
+  pc = Len(Trace) =>
+    /\ srcOutcome = "err" /\ dstOutcome = "err"
+    /\ \E e \in Files : FileParent[e] = "NONE" /\ fileHashState[e] = "requested"
+
 =============================================================================
