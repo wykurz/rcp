@@ -337,7 +337,9 @@ Resources:
               StringEquals:
                 ec2:VolumeType: gp3
                 aws:RequestTag/rcp:namespace: {Ref: ResourcePrefix}
-              NumericEquals: {'ec2:VolumeSize': 16}
+              # the root, and the two data volumes with no more than the default speed of their kind
+              NumericEquals: {'ec2:VolumeSize': [16, 64]}
+              NumericLessThanEqualsIfExists: {'ec2:VolumeIops': 3000, 'ec2:VolumeThroughput': 125}
               Bool: {'ec2:Encrypted': 'true'}
               StringLike: {'aws:RequestTag/rcp:run': '?*', 'aws:RequestTag/rcp:attempt': '?*', 'aws:RequestTag/rcp:deadline': '?*', 'aws:RequestTag/rcp:created-at': '?*'}
               ForAllValues:StringEquals:

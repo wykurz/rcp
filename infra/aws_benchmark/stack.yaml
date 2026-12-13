@@ -141,6 +141,25 @@ Resources:
               Encrypted: true
               KmsKeyId: alias/aws/ebs
               DeleteOnTermination: true
+          # two network volumes of the default kind: the cells that copy from one to the other
+          - DeviceName: /dev/sdf
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 64
+              Iops: 3000
+              Throughput: 125
+              Encrypted: true
+              KmsKeyId: alias/aws/ebs
+              DeleteOnTermination: true
+          - DeviceName: /dev/sdg
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 64
+              Iops: 3000
+              Throughput: 125
+              Encrypted: true
+              KmsKeyId: alias/aws/ebs
+              DeleteOnTermination: true
         NetworkInterfaces:
           - DeviceIndex: 0
             AssociatePublicIpAddress: true

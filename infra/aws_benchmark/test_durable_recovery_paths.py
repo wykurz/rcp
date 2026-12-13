@@ -283,7 +283,7 @@ class WatchdogRecoveryTests(unittest.TestCase):
         c.instances[0]["State"]["Name"] = "terminated"
         for key in ("SubnetId", "SecurityGroups", "IamInstanceProfile"):
             del c.instances[0][key]
-        volume = dict(VolumeId=ROOT, Tags=c.instances[0]["Tags"], Attachments=[])
+        volume = dict(VolumeId=ROOT, Size=16, Tags=c.instances[0]["Tags"], Attachments=[])
         c.api["ec2"].describe_volumes.side_effect = lambda **kw: {"Volumes": [volume]}
         c.service.watchdog()
         self.assertIsNone(c.state["binding"])
