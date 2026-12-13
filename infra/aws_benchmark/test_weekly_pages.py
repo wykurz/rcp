@@ -69,7 +69,8 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(sized.other, {NFS_SET: "1 KB files on NFS", NEW_MEMORY: "1 KB files in memory"})
         self.assertEqual((first.most_files, sized.most_files), ("tiny-1k-10240k", SMALL))
         # the pages name every file set that a suite's trends are made of
-        self.assertEqual(set(history.NAMES), {*OLD, *NEW, NFS_SET, OLD_MEMORY, NEW_MEMORY})
+        # and the one of the EBS volumes, which is no generation's (test_ebs_pages.py)
+        self.assertEqual(set(history.NAMES), {*OLD, *NEW, NFS_SET, OLD_MEMORY, NEW_MEMORY, *history.ON_EBS})
         # the weekly suite measures exactly the sets of its generation
         self.assertEqual({case for case, _ in common.MATRIX_SUITES[WEEKLY]}, {*sized.cases, *sized.other})
         # and its tools are plotted where it times them: on the sets of small files
@@ -77,7 +78,7 @@ class GenerationTests(unittest.TestCase):
         for case, scenario in common.MATRIX_SUITES[WEEKLY]:
             if "-" in scenario:
                 timed[scenario.split("-")[1]].add(case)
-        self.assertEqual({tool: set(history.plotted(tool, sized)) for tool in TOOLS}, timed)
+        self.assertEqual({tool: set(sized.plotted[tool]) for tool in TOOLS}, timed)
         # on the arrays it times rcmp and rlink after the local copies only, and the pages say so
         self.assertEqual((first.local_only, sized.local_only), ((), ("rcmp", "rlink")))
         after = {tool: {scenario.split("-")[0] for case, scenario in common.MATRIX_SUITES[WEEKLY]
@@ -236,8 +237,9 @@ class GenerationTests(unittest.TestCase):
                 page = export.render(record, diagnostics=companions[record["run_key"]])
                 small = sets.most_files
                 self.assertEqual(set(history.point(record, companions[record["run_key"]], "local")), set(sets.cases))
+                # the page of a tool also has the file set of the EBS volumes, which no weekly run measures
                 self.assertEqual(set(history.point(record, companions[record["run_key"]], "rrm")),
-                                 set(history.plotted("rrm", sets)))
+                                 set(history.plotted("rrm", sets)) - set(history.ON_EBS))
                 self.assertIn("<h3>1 KB files · Remove with rrm</h3>", page)
                 self.assertIn("<td>1 KB files</td><td>Remove with rrm, after a remote copy</td><td>measured</td>", page)
                 self.assertEqual(history.point(record, None, "rrm")[small]["duration"]["samples"], 6)

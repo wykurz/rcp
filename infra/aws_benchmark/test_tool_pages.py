@@ -43,7 +43,7 @@ class ToolTrendTests(unittest.TestCase):
         self.assertEqual(history.SCENARIOS["remote-rrm"], "Remove with rrm, after a remote copy")
         self.assertEqual(history.SCENARIOS["local-rcmp"], "Compare with rcmp, after a local copy")
         # a trend is a kind of copy or a tool; a tool's trend takes the runs of its cells after either kind
-        self.assertEqual(tuple(trend for trend in history.TRENDS if trend not in ("nfs", "memory")),
+        self.assertEqual(tuple(trend for trend in history.TRENDS if trend not in ("nfs", "memory", "ebs")),
                          ("local", "remote", *TOOLS))
         self.assertEqual(history.TOOLS, TOOLS)
         self.assertEqual({trend: history.cells(trend)[:2] for trend in ("local", "remote", *TOOLS)},

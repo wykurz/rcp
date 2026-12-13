@@ -1189,7 +1189,8 @@ class ReportSiteTests(unittest.TestCase):
         from infra.aws_benchmark.test_matrix_pages import matrix_example
         runs = [matrix_example('matrix-all-local+tools+remote+tools'),
                 matrix_example('matrix-all-local+tools+remote+tools+nfs+tools+memory+tools', run='43200000002',
-                               at='2026-11-27T08:30:00+00:00')]
+                               at='2026-11-27T08:30:00+00:00'),
+                matrix_example('matrix-ebs-1', run='43500000001', at='2027-01-12T10:00:00+00:00')]
         directory, revision, _ = self.retained_batch([record for record, _ in runs])
         index = json.loads((directory / 'index.json').read_text())
         index.update(schema='rcp-production-retained-reports-v2', diagnostics=[])
@@ -1201,9 +1202,104 @@ class ReportSiteTests(unittest.TestCase):
         (directory / 'index.json').write_text(json.dumps(index))
         result = self.build_retained((directory, revision, inventory(directory)))
         self.assertEqual(result.returncode, 0, result.stderr)
-        for name in ('nfs.html', 'memory.html', 'rrm.html'):
+        for name in ('nfs.html', 'memory.html', 'ebs.html', 'rrm.html'):
             self.assertTrue((self.output / 'aws-benchmarks' / name).is_file())
         self.assert_site_links_resolve()
+
+    def test_copies_between_ebs_volumes_get_a_page_once_a_run_measures_on_their_file_set(self):
+        import report_site
+        from infra.aws_benchmark import production_export
+        from infra.aws_benchmark.test_matrix_pages import matrix_example
+        def site(runs):
+            return report_site.render_aws_benchmarks(
+                {record['run_key']: production_export.collection.encoded(record) for record, _ in runs},
+                diagnostics={record['run_key']: extra for record, extra in runs})
+        weekly = matrix_example('matrix-weekly-3', at='2026-12-07T08:30:00+00:00')
+        commission = matrix_example('matrix-commission-ebs', run='43450000001', at='2026-12-16T10:00:00+00:00')
+        root = Path('aws-benchmarks')
+        # neither a weekly run nor a commissioning run on the volumes opens a page of them: no weekly run
+        # would follow to fill it
+        for runs in ([weekly], [weekly, commission]):
+            pages = site(runs)
+            self.assertNotIn(root / 'ebs.html', pages)
+            for path, document in pages.items():
+                if path.suffix == '.html' and path.parent.name != 'runs':
+                    with self.subTest(page=str(path), runs=len(runs)):
+                        for phrase in ('ebs.html', 'EBS volumes', '1 KB on EBS', '1 KB files on EBS'):
+                            self.assertNotIn(phrase, document)
+        page = pages[root / 'runs' / (commission[0]['run_key'] + '.html')]
+        self.assertIn('<td>Copy between EBS volumes</td><td>measured</td>', page)
+        self.assertNotIn('ebs.html', page)
+        measured = matrix_example('matrix-ebs-1', run='43500000001', at='2027-01-12T10:00:00+00:00')
+        pages = site([weekly, commission, measured])
+        index, setup, volumes = (pages[root / name] for name in ('index.html', 'setups.html', 'ebs.html'))
+        self.assertIn('<h1>Copies between EBS volumes</h1><p class="lede">How long rcp takes to copy a dataset from one '
+                      'EBS volume to another on one AWS machine, with the CPU time and peak memory of the copy. The '
+                      'worker has the two volumes beside its arrays. Each is of the general-purpose kind (gp3) with '
+                      'what such a volume has by default: 3,000 I/O operations a second and 125 MiB/s. The weekly run '
+                      'does not measure this: a run that does is made when asked for, and the last is of 12 Jan 2027. '
+                      '<a href="setups.html#machine">Test setup</a> says how that storage is made; the list of runs is '
+                      'on the', volumes)
+        self.assertIn('from one EBS volume to another, each of the general-purpose kind (gp3) with 3,000 IOPS and '
+                      '125 MiB/s · 1 run</p>', volumes)
+        # one process, as a local copy: duration, CPU time and peak memory of one file set
+        self.assertEqual(volumes.count('<svg '), 3)
+        # the first page still names what the weekly run tracks, and has the tile of the volumes
+        self.assertIn('tracked from commit to commit: locally, through its remote path over loopback and between two '
+                      'mounts of a network filesystem, and how long', index)
+        self.assertIn('<span>between two NFS mounts, and last on 12 Jan 2027 between two EBS volumes</span>', index)
+        self.assertIn("<a href='ebs.html#history-tiny-1k-700x1024-ebs' aria-label='1 KB files on EBS, ebs copies'>",
+                      index)
+        # every page of the section links to it, after the other copies and before the tools
+        for page in (index, setup, pages[root / 'local.html'], pages[root / 'rrm.html']):
+            self.assertIn('<li><a href="nfs.html">Copies between NFS mounts</a></li>'
+                          '<li><a href="ebs.html">Copies between EBS volumes</a></li>'
+                          '<li><a href="rcmp.html">Compare with rcmp</a></li>', page)
+        self.assertIn('<li><a href="#report-content" aria-current="page">Copies between EBS volumes</a></li>', volumes)
+        page = pages[root / 'runs' / (measured[0]['run_key'] + '.html')]
+        self.assertIn('<li><a href="../ebs.html">Copies between EBS volumes</a></li>', page)
+        self.assertIn('<td>1 KB files on EBS</td><td>Copy between EBS volumes by cp</td><td>measured</td>', page)
+        self.assertEqual(json.loads(pages[root / 'diagnostics' / (measured[0]['run_key'] + '.json')])['schema'],
+                         'rcp-public-resource-diagnostics-v8')
+        self.assertIn('<strong>EBS volumes.</strong>', setup)
+        self.assertIn('<tr><td>1 KB on EBS</td><td>716,800</td>', setup)
+        self.assertIn("<h2 id='history-tiny-1k-700x1024-ebs-title'>1 KB files on EBS</h2>", pages[root / 'rrm.html'])
+        # the pages of the copies that the weekly run measures plot what they did
+        before = site([weekly])
+        for name in ('local.html', 'remote.html', 'nfs.html'):
+            self.assertEqual(before[root / name].count('<svg '), pages[root / name].count('<svg '))
+            self.assertNotIn('outside these trends', pages[root / name])
+        # a run that only tried opens the page, which then has no day to name
+        from infra.aws_benchmark import common
+        from infra.aws_benchmark.test_reference_pages import FAILED
+        nothing = {number: FAILED for number in range(len(common.MATRIX_SUITES['matrix-ebs-1']))}
+        tried = matrix_example('matrix-ebs-1', run='43500000001', at='2027-01-12T10:00:00+00:00', outcomes=nothing)
+        volumes = site([weekly, tried])[root / 'ebs.html']
+        self.assertIn('The weekly run does not measure this: a run that does is made when asked for. <a href=', volumes)
+        self.assertIn('No qualified ebs runs yet for 1 KB files on EBS.', volumes)
+
+    def test_a_run_of_each_suite_on_ebs_volumes_has_its_pages_with_and_without_diagnostics(self):
+        import report_site
+        from infra.aws_benchmark import common, production_export
+        from infra.aws_benchmark.test_matrix_pages import matrix_example
+        self.assertEqual(sorted(common.MATRIX_EBS_SUITES), ['matrix-commission-ebs', 'matrix-ebs-1'])
+        for suite in common.MATRIX_EBS_SUITES:
+            record, extra = matrix_example(suite)
+            for diagnostics in ({record['run_key']: extra}, None):
+                with self.subTest(suite=suite, companion=diagnostics is not None):
+                    pages = report_site.render_aws_benchmarks(
+                        {record['run_key']: production_export.collection.encoded(record)}, diagnostics=diagnostics)
+                    # the page of the copies comes with a run on their file set, not with one on a fixture
+                    self.assertEqual(Path('aws-benchmarks/ebs.html') in pages, suite == 'matrix-ebs-1')
+                    page = pages[Path('aws-benchmarks/runs') / (record['run_key'] + '.html')]
+                    document = json.loads(pages[Path('aws-benchmarks/diagnostics') / (record['run_key'] + '.json')])
+                    self.assertEqual(document['schema'], 'rcp-public-resource-diagnostics-v8')
+                    if diagnostics is None:
+                        # a run whose archive could not be read has no companion: its pages are written all the same
+                        self.assertIn('Process-resource availability: unavailable.', page)
+                        self.assertIn('The EBS volumes were not recorded for this run.', page)
+                        self.assertEqual((document['status'], document['other_storage']),
+                                         ('unavailable', dict(ebs=dict(status='not_recorded'))))
 
     def test_a_remote_cell_that_was_never_measured_still_opens_the_remote_page(self):
         import report_site

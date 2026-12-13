@@ -69,10 +69,11 @@ class ToolSuiteTests(unittest.TestCase):
         for suite, cells in common.MATRIX_SUITES.items():
             with self.subTest(suite=suite):
                 # a suite name says whether it times the tools; a weekly suite, named after what
-                # it is for, does
+                # it is for, does, and so does one named after its volumes (test_ebs_cells.py)
                 self.assertEqual(any(scenario in matrix.TOOLS for _, scenario in cells),
                                  "+tools" in suite or suite in (*common.MATRIX_WEEKLY_SUITES,
-                                                                *common.MATRIX_TRACED_SUITES))
+                                                                *common.MATRIX_TRACED_SUITES,
+                                                                *common.MATRIX_EBS_SUITES))
                 self.assertLessEqual({scenario for _, scenario in cells}, set(matrix.SCENARIOS))
                 # and the runner accepts its selection: every tool cell has the copy cell it follows
                 selected = matrix.selection(manifest, [case + ":" + scenario for case, scenario in cells])
@@ -84,8 +85,9 @@ class ToolSuiteTests(unittest.TestCase):
         self.assertEqual(common.DURABLE_SUITES[23:41], tuple(
             f"matrix-{selection}-{scenarios}" for scenarios in WITH_TOOLS for selection in SELECTIONS))
         # the suites with cells on other storage follow (test_storage_cells.py), the weekly suites
-        # (test_weekly_suite.py) and the suites with reference cells (test_reference_cells.py)
-        self.assertEqual(len(common.DURABLE_SUITES), 53)
+        # (test_weekly_suite.py), the suites with reference cells (test_reference_cells.py), those
+        # that record traces (test_trace_suites.py) and those on network volumes (test_ebs_cells.py)
+        self.assertEqual(len(common.DURABLE_SUITES), 55)
         for suite in earlier:
             with self.subTest(suite=suite):
                 contract = common.durable_plan_contract(common.durable_plan_for_suite(suite))
@@ -96,7 +98,8 @@ class ToolSuiteTests(unittest.TestCase):
     def test_a_suite_with_tools_needs_their_binaries_and_no_other_suite_does(self):
         for suite in common.DURABLE_SUITES:
             with self.subTest(suite=suite):
-                timed = "+tools" in suite or suite in (*common.MATRIX_WEEKLY_SUITES, *common.MATRIX_TRACED_SUITES)
+                timed = "+tools" in suite or suite in (*common.MATRIX_WEEKLY_SUITES, *common.MATRIX_TRACED_SUITES,
+                                                       *common.MATRIX_EBS_SUITES)
                 names = ("rcp", "rcpd", "filegen", *(TOOLS if timed else ()))
                 contract = common.durable_plan_contract(common.durable_plan_for_suite(suite))
                 self.assertEqual(contract["binary_names"], names)
@@ -506,9 +509,10 @@ def sampled_matrix(suite, descriptor):
     raw["system_telemetry"] = dict(status="complete", samples=20 * len(run_phases), phases=run_phases)
     total = len(run_phases)
     for cell in raw["cells"]:
-        # no cache is dropped for a copy in memory, and one is before every tool on a network filesystem
+        # no cache is dropped for a copy in memory, and one is before every tool on a network
+        # filesystem or on network volumes
         copies, tool = cell["scenario"].split("-")[0], cell["scenario"] in matrix.TOOLS
-        names = ((("cache",) if (copies == "nfs" if tool else copies != "memory") else ()) + ("command",) +
+        names = ((("cache",) if (copies in matrix.COLD_TOOLS if tool else copies != "memory") else ()) + ("command",) +
                  (("cleanup",) if cell["scenario"].endswith("-rlink") else ()))
         for item in cell["copies"]:
             phases = [sampled_phase(name, cases.index(cell["case_id"]), item["trial_index"]) for name in names]

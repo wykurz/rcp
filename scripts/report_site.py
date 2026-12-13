@@ -369,7 +369,7 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
     tools = [scenario for scenario in production_history.present(normalized) if scenario in production_history.TOOLS]
     # and so does each kind of copy on other storage, with the first run that has a cell there
     others = [scenario for scenario in production_history.present(normalized)
-              if scenario in (production_history.NFS, production_history.MEMORY)]
+              if scenario in production_history.OTHERS]
     # how cp and rsync are measured is said with the first run that has a cell of one
     reference = any(cell['scenario'] in production_history.REFERENCE_CELLS
                     for value in normalized.values() for cell in value.get('cells', ()))
@@ -429,7 +429,8 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
         "observed is in that run's appendix and its diagnostics JSON.</p>" +
         production_export.resource_diagnostics.configuration_html(
             observed[::-1], remote=remote, tools=bool(tools), elsewhere=bool(others),
-            sized=file_sets is not production_history.GENERATIONS[0], storage=storage, reference=reference) +
+            sized=file_sets is not production_history.GENERATIONS[0], storage=storage, reference=reference,
+            volumes=production_history.EBS in others) +
         production_history.reading_html(
             remote, bool(tools), sized=file_sets is not production_history.GENERATIONS[0]))
     if len(setup_content.encode('utf-8')) > production_export.MAX_PUBLIC_HTML:
@@ -485,16 +486,27 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
             'loopback. <a href="local.html">Local copies</a> have their own page; ' + elsewhere +
             production_history.render(normalized, diagnostics, production_history.REMOTE)), navigation(far), footer)
     # where each kind of copy on other storage is made and what that storage is, for the first lines of its page
+    volume = production_export.resource_diagnostics.CONFIGURED_STORAGE
     where = {production_history.NFS: (
                  'between two mounts of a network filesystem',
                  'The worker serves its two arrays over NFS on loopback, with a delay that makes every request to '
                  'the server cost milliseconds.'),
-             production_history.MEMORY: ('between two filesystems in memory', 'No operation there waits for a disk.')}
+             production_history.MEMORY: ('between two filesystems in memory', 'No operation there waits for a disk.'),
+             production_history.EBS: (
+                 'from one EBS volume to another',
+                 'The worker has the two volumes beside its arrays. Each is of the general-purpose kind (gp3) with '
+                 f'what such a volume has by default: {volume["ebs_iops"]:,} I/O operations a second and '
+                 f'{volume["ebs_throughput_mibps"]} MiB/s.')}
     for other in others:
         title, name = production_history.ROWS[other][:2]
         route = Path('aws-benchmarks') / name
         ended = ''
-        if other not in tracked:
+        if other in production_history.OCCASIONAL:
+            # no weekly run has had this kind of copy: it is measured when asked for
+            last = production_history.last_day(normalized, diagnostics, other)
+            ended = ' The weekly run does not measure this: a run that does is made when asked for' + (
+                ', and the last is of ' + last + '.' if last else '.')
+        elif other not in tracked:
             last = production_history.last_day(normalized, diagnostics, other)
             ended = ' The weekly run no longer measures this' + (
                 ': the last run that did is of ' + last + '.' if last else '.')

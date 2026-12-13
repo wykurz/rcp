@@ -42,12 +42,13 @@ class StorageTrendTests(unittest.TestCase):
         # tool copies a file set: those follow the cells there were (test_reference_pages.py)
         self.assertEqual(set(history.SCENARIOS), {scenario for cells in common.MATRIX_SUITES.values()
                                                   for _, scenario in cells} | set(history.REFERENCE_CELLS))
-        self.assertEqual(history.TOOL_CELLS, frozenset(tools(*COPIES)))
+        # the copies between EBS volumes came later (test_ebs_pages.py)
+        self.assertEqual(history.TOOL_CELLS, frozenset(tools(*COPIES, "ebs")))
         # a trend is a kind of copy or a tool; a tool's trend takes its cells after every kind of copy
-        self.assertEqual(history.TRENDS, (*COPIES, *TOOLS))
+        self.assertEqual(history.TRENDS, (*COPIES, "ebs", *TOOLS))
         self.assertEqual({trend: history.cells(trend) for trend in ("nfs", "memory", "rrm")},
                          dict(nfs=("nfs",), memory=("memory",),
-                              rrm=("local-rrm", "remote-rrm", "nfs-rrm", "memory-rrm")))
+                              rrm=("local-rrm", "remote-rrm", "nfs-rrm", "memory-rrm", "ebs-rrm")))
         self.assertEqual({trend: history.ROWS[trend][:2] for trend in ("nfs", "memory")},
                          dict(nfs=("Copies between NFS mounts", "nfs.html"), memory=("Copies in memory", "memory.html")))
         # a file set of other storage is named with its storage: its files are those of another set
@@ -148,7 +149,10 @@ class StorageDescriptionTests(unittest.TestCase):
         # the server packages do not ship the worker's module: their own table must say the same
         self.assertEqual(diagnostics.CONFIGURED_STORAGE, dict(
             nfs_version=other_storage.NFS_VERSION, nfs_delay_microseconds=other_storage.NFS_DELAY_MICROSECONDS,
-            nfs_threads=other_storage.NFS_THREADS, memory_bytes=other_storage.MEMORY_BYTES))
+            nfs_threads=other_storage.NFS_THREADS, memory_bytes=other_storage.MEMORY_BYTES,
+            # the network volumes of a worker (test_ebs_cells.py)
+            ebs_bytes=other_storage.EBS_BYTES, ebs_iops=other_storage.EBS_IOPS,
+            ebs_throughput_mibps=other_storage.EBS_THROUGHPUT_MIBPS))
         for module in (history, diagnostics, export):
             self.assertNotIn("other_storage", vars(module))
         # and the file sets they name are the ones the suites measure there

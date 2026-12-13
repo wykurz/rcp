@@ -25,27 +25,33 @@ from .results import utc
 MAX_PLOT_RUNS = 32
 # the build under test with default settings, and the same command run with a reference build
 CURRENT, REFERENCE = "rcp-default", "rcp-baseline"
-# the two kinds of copy on the arrays, and the two on other storage: between two mounts of a
-# network filesystem, and between two filesystems in memory
+# the two kinds of copy on the arrays, and the three on other storage: between two mounts of a
+# network filesystem, between two filesystems in memory, and from one EBS volume to another
 LOCAL, REMOTE = "local", "remote"
-NFS, MEMORY = "nfs", "memory"
-COPIES = (LOCAL, REMOTE, NFS, MEMORY)
+NFS, MEMORY, EBS = "nfs", "memory", "ebs"
+COPIES = (LOCAL, REMOTE, NFS, MEMORY, EBS)
+# the kinds of copy on other storage, in page order, and those among them that no weekly run has
+# had: each is measured when someone asks for it
+OTHERS = (NFS, MEMORY, EBS)
+OCCASIONAL = (EBS,)
 # the other tools, each timed on the copies of a run, in the order they run, and what each does
 TOOLS = ("rcmp", "rlink", "rrm")
 TOOL_TITLES = {"rcmp": "Compare with rcmp", "rlink": "Hard-link with rlink", "rrm": "Remove with rrm"}
 # what a cell's scenario means to a reader. A tool cell is named after the copies it follows and its tool
-_AFTER = {LOCAL: "a local copy", REMOTE: "a remote copy", NFS: "a copy between NFS mounts", MEMORY: "a copy in memory"}
+_AFTER = {LOCAL: "a local copy", REMOTE: "a remote copy", NFS: "a copy between NFS mounts", MEMORY: "a copy in memory",
+          EBS: "a copy between EBS volumes"}
 _tool_cells = lambda *kinds: {copies + "-" + tool: TOOL_TITLES[tool] + ", after " + _AFTER[copies]
                               for copies in kinds for tool in TOOLS}
 # the cells of the arrays first: they came first, and the tables that list cells keep their order
 SCENARIOS = {LOCAL: "Local copy", REMOTE: "Remote copy over loopback", **_tool_cells(LOCAL, REMOTE),
-             NFS: "Copy between NFS mounts", MEMORY: "Copy in memory", **_tool_cells(NFS, MEMORY)}
+             NFS: "Copy between NFS mounts", MEMORY: "Copy in memory", **_tool_cells(NFS, MEMORY),
+             EBS: "Copy between EBS volumes", **_tool_cells(EBS)}
 TOOL_CELLS = frozenset(SCENARIOS) - set(COPIES)
 # the tools that copy a file set beside rcp for reference, with what each runs, and their cells:
 # each named after the copy cell it stands beside and its tool. cp does not copy from a host
 REFERENCE_TOOLS = {"cp": "cp -a", "rsync": "rsync -a"}
 REFERENCE_CELLS = {copies + "-" + tool: (copies, tool)
-                   for tool, beside in (("cp", (LOCAL, NFS, MEMORY)), ("rsync", COPIES)) for copies in beside}
+                   for tool, beside in (("cp", (LOCAL, *OTHERS)), ("rsync", COPIES)) for copies in beside}
 # their cells come last where cells are listed, as they came last
 SCENARIOS.update({cell: SCENARIOS[copies] + " by " + tool for cell, (copies, tool) in REFERENCE_CELLS.items()})
 # what has a trend of its own: each kind of copy, and each tool whichever copies it followed
@@ -81,13 +87,14 @@ COLUMNS = {
              ("memory", "rcp peak RSS MiB")),
 }
 # a copy on other storage is one process, as a local copy and a tool run are
-COLUMNS.update({trend: COLUMNS[LOCAL] for trend in (NFS, MEMORY, *TOOLS)})
+COLUMNS.update({trend: COLUMNS[LOCAL] for trend in (*OTHERS, *TOOLS)})
 # each scenario's title where its trends are listed, the page with every metric, and what that page adds
 ROWS = {
     LOCAL: ("Local copies", "local.html", "CPU time, peak memory and data tables"),
     REMOTE: ("Remote copies", "remote.html", "CPU time and peak memory of each rcpd, and data tables"),
     NFS: ("Copies between NFS mounts", "nfs.html", "CPU time, peak memory and data tables"),
     MEMORY: ("Copies in memory", "memory.html", "CPU time, peak memory and data tables"),
+    EBS: ("Copies between EBS volumes", "ebs.html", "CPU time, peak memory and data tables"),
 }
 ROWS.update({tool: (TOOL_TITLES[tool], tool + ".html", "CPU time, peak memory and data tables") for tool in TOOLS})
 
@@ -139,8 +146,12 @@ SIZED = FileSets(
     most_files="tiny-1k-2048k", timed=False, local_only=("rcmp", "rlink"))
 # oldest first. The pages show one generation as the current one: see `generation`
 GENERATIONS = (FIRST, SIZED)
+# the file set of the EBS volumes. No weekly run measures it, so it is no generation's own: its
+# copies, and the tools after them, are plotted whichever generation the pages show
+ON_EBS = {"tiny-1k-700x1024-ebs": "1 KB files on EBS"}
 # what every file set with a trend is called
-NAMES = {case: title for sets in GENERATIONS for case, title in (*sets.cases.items(), *sets.other.items())}
+NAMES = {**{case: title for sets in GENERATIONS for case, title in (*sets.cases.items(), *sets.other.items())},
+         **ON_EBS}
 # the key under which a page's model holds the file sets of the generations before the current one
 EARLIER = "earlier"
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -219,8 +230,11 @@ def present(records):
     """The trends with a page, in page order: local copies, and each other one that some run has a cell of.
 
     A cell counts whether it was measured or not, so a page appears with the first run that tried.
+    A kind of copy that no weekly run has is listed once a run tried the file set with its trend:
+    a run on a commissioning fixture would open a page that no weekly run follows to fill.
     """
-    seen = {cell["scenario"] for value in records.values() for cell in value.get("cells", ())}
+    seen = {cell["scenario"] for value in records.values() for cell in value.get("cells", ())
+            if cell["scenario"].split("-", 1)[0] not in OCCASIONAL or cell["case_id"] in NAMES}
     return tuple(trend for trend in TRENDS if trend == LOCAL or seen.intersection(cells(trend)))
 
 
@@ -231,7 +245,7 @@ def has_remote(records):
 
 def panels(scenario):
     """The metrics plotted for a scenario, as (key, title, unit)."""
-    return (METRICS if scenario in (LOCAL, NFS, MEMORY) else TOOL_METRICS if scenario in TOOLS else
+    return (METRICS if scenario in (LOCAL, *OTHERS) else TOOL_METRICS if scenario in TOOLS else
             REMOTE_METRICS)
 
 
@@ -253,8 +267,10 @@ def samples(scenario):
 
 
 def plotted(scenario, sets):
-    """The file sets of one generation with a trend under a scenario, in page order."""
-    return sets.plotted.get(scenario, tuple(sets.cases))
+    """The file sets with a trend under a scenario, in page order: those of one generation, and the one of the volumes."""
+    if scenario == EBS:
+        return tuple(ON_EBS)
+    return sets.plotted.get(scenario, tuple(sets.cases)) + (tuple(ON_EBS) if scenario in TOOLS else ())
 
 
 def generation(records):
@@ -282,7 +298,7 @@ def _points(value, extra, scenario, sets):
     pooled = cells(scenario)
     if scenario in TOOLS:
         # a tool cell is measured under what its tool ran, as its record names it
-        variants = projection.PUBLIC_CONTRACTS[projection.STORAGE_SCHEMA]["tool_variants"]
+        variants = projection.PUBLIC_CONTRACTS[projection.EBS_SCHEMA]["tool_variants"]
         roles = tuple({variants[cell] for cell in pooled})
     # which cell a measurement or a trial is of: a record without scenarios predates the matrix
     of = lambda item: (item.get("scenario", LOCAL), item["variant_id"])
@@ -419,10 +435,13 @@ def _other_tools(case, scenario, shown):
             "What " + named + " took for this copy, between the same two mounts and after rcp. " if scenario == NFS else
             "What " + named + " took for this copy, between the same two filesystems in memory and after rcp. "
             if scenario == MEMORY else
+            "What " + named + " took for this copy, between the same two volumes and after rcp. " if scenario == EBS else
             "What " + named + " took for this copy, on the same machine and after rcp. ")
     versions = [shown["versions"][tool] for tool in tools if tool in shown["versions"]]
     html = ("<div class='reference'><h3 id='reference-" + case + "'>Other tools</h3><p>" + what +
-            "Measured once, for reference: run <a href='" + page + "'>" + escape(shown["run"]) + "</a> on "
+            # a kind that is measured when asked for has cp and rsync beside it in each of its runs
+            "Measured " + ("" if scenario in OCCASIONAL else "once, ") + "for reference: run <a href='" + page + "'>" +
+            escape(shown["run"]) + "</a> on "
             "<time datetime='" + escape(shown["timestamp"], quote=True) + "'>" + escape(shown["day"]) + "</time>" +
             (", with " + " and ".join("<code>" + escape(text) + "</code>" for text in versions) if versions else "") +
             ".</p><div class='table-scroll'><table class='data'><thead><tr><th>Tool</th><th class='number'>Took</th>"
@@ -787,6 +806,9 @@ def _file_set(case, points, scenario, shown=None):
            f"the server costs {2 * diagnostics.CONFIGURED_STORAGE['nfs_delay_microseconds'] / 1000:g} ms"
            if scenario == NFS else
            "copied by rcp with default settings between two filesystems in memory" if scenario == MEMORY else
+           "copied by rcp with default settings from one EBS volume to another, each of the general-purpose kind "
+           f"(gp3) with {diagnostics.CONFIGURED_STORAGE['ebs_iops']:,} IOPS and "
+           f"{diagnostics.CONFIGURED_STORAGE['ebs_throughput_mibps']} MiB/s" if scenario == EBS else
            ACTIONS[scenario] + (" after each local copy" if _local_only(case, scenario) else " after each copy")
            if scenario in TOOLS else
            "copied by rcp through a source and a destination rcpd over loopback, with default settings")
@@ -990,28 +1012,32 @@ def _storage_row(windows):
     """The row of the copies on other storage: each kind on its one file set, leading to its page.
 
     A kind that the weekly suite no longer measures keeps its plot, and the row says until when it
-    was measured.
+    was measured; of a kind that no weekly run has had, it says when it last was.
     """
     tiles = "".join(_tile(case, points, scenario, ROWS[scenario][1], (), row="overview-storage-title")
-                    for scenario in (NFS, MEMORY) if scenario in windows
+                    for scenario in OTHERS if scenario in windows
                     for case, points in windows[scenario].items())
     where = []
-    for scenario, between in ((NFS, "between two NFS mounts"), (MEMORY, "between two filesystems in memory")):
-        newest = max((points[-1]["at"] for points in windows.get(scenario, {}).values() if points), default=None)
-        if weekly(scenario) or (scenario in windows and newest is None):
+    for scenario, between in ((NFS, "between two NFS mounts"), (MEMORY, "between two filesystems in memory"),
+                              (EBS, "between two EBS volumes")):
+        if scenario not in windows:
+            # the row names the kinds it has a plot of
+            continue
+        newest = max((points[-1]["at"] for points in windows[scenario].values() if points), default=None)
+        if weekly(scenario) or newest is None:
             where.append(between)
-        elif scenario in windows:
-            where.append("until " + _dated(newest) + " " + between)
+        else:
+            where.append(("last on " if scenario in OCCASIONAL else "until ") + _dated(newest) + " " + between)
     return ("<section id='overview-storage' aria-labelledby='overview-storage-title'>"
             "<div class='overview-title'><h2 id='overview-storage-title'>Copies on other storage</h2>"
             "<span>" + ", and ".join(where) + "</span></div>"
             "<div class='overview'>" + tiles + "</div></section>")
 
 
-def _overview(windows, limit, several, local, most_files, reference=False):
+def _overview(windows, limit, several, local, most_files, reference=()):
     html = "<section id='history' aria-label='Copy duration of every file set'>"
     for scenario, cases in windows.items():
-        if scenario in (NFS, MEMORY, *TOOLS):
+        if scenario in (*OTHERS, *TOOLS):
             # the copies on other storage share one row after the copies on the arrays, and the
             # tools one after that
             continue
@@ -1028,7 +1054,7 @@ def _overview(windows, limit, several, local, most_files, reference=False):
             # once there are two kinds of run, a row without this kind may well have the other
             html += "<p class='empty'>No qualified " + (scenario + " " if several else "") + "runs yet.</p>"
         html += "</section>"
-    if NFS in windows or MEMORY in windows:
+    if any(scenario in windows for scenario in OTHERS):
         html += _storage_row(windows)
     tools = any(scenario in TOOLS for scenario in windows)
     if tools:
@@ -1039,8 +1065,9 @@ def _overview(windows, limit, several, local, most_files, reference=False):
                  "to the slowest" + ("" if tools else " copy") +
                  ". <a href='setups.html#reading'>How to read these plots</a>.</p>")
     if reference:
-        html += ("<p class='window'>What <code>cp</code> and <code>rsync</code> take for the same copies was measured "
-                 "once, for reference: see the page of each kind of copy.</p>")
+        html += ("<p class='window'>What <code>cp</code> and <code>rsync</code> take for the same copies was measured " +
+                 ("" if any(scenario in OCCASIONAL for scenario in reference) else "once, ") +
+                 "for reference: see the page of each kind of copy.</p>")
     if limit is not None:
         html += _window(limit, "list below")
     return html + "</section>"
@@ -1062,9 +1089,9 @@ def overview(records, companions):
     # the other tools appear with the first run that has a cell of one, on the file set with the most files
     models.update({scenario: {sets.most_files: model(records, companions, scenario, sets)[0][sets.most_files]}
                    for scenario in shown if scenario in TOOLS})
-    # whether a page of a kind of copy says what other tools took for one of its file sets
-    reference = any(case in NAMES for scenario in shown if scenario in COPIES
-                    for case in _newest_references(records, companions, scenario))
+    # the kinds of copy whose page says what other tools took for one of its file sets
+    reference = tuple(scenario for scenario in shown if scenario in COPIES
+                      and any(case in NAMES for case in _newest_references(records, companions, scenario)))
     # a remote plot is compared with the local copy of its own run, whether or not that copy is still plotted
     return _fit(models, lambda windows, limit: _overview(windows, limit, several, models[LOCAL], sets.most_files,
                                                          reference))

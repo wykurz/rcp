@@ -228,12 +228,14 @@ class ReferenceSectionTests(unittest.TestCase):
 
 class ReferenceRunPageTests(unittest.TestCase):
     def test_the_cells_of_another_tool_are_named_after_the_copy_and_the_tool(self):
-        self.assertEqual({scenario: name for scenario, name in history.SCENARIOS.items() if scenario in matrix.REFERENCES},
+        # the cells beside the copies between EBS volumes came later (test_ebs_pages.py)
+        self.assertEqual({scenario: name for scenario, name in history.SCENARIOS.items()
+                          if scenario in matrix.REFERENCES and not scenario.startswith("ebs-")},
                          {"local-cp": "Local copy by cp", "nfs-cp": "Copy between NFS mounts by cp",
                           "memory-cp": "Copy in memory by cp", "local-rsync": "Local copy by rsync",
                           "remote-rsync": "Remote copy over loopback by rsync",
                           "nfs-rsync": "Copy between NFS mounts by rsync", "memory-rsync": "Copy in memory by rsync"})
-        self.assertEqual(list(history.SCENARIOS)[-7:], list(matrix.REFERENCES))
+        self.assertEqual(list(history.SCENARIOS)[-9:], list(matrix.REFERENCES))
         # a cell of another tool is no tool cell: those time the tools of the suite on a copy
         self.assertEqual(history.TOOL_CELLS, frozenset(matrix.TOOLS))
         self.assertEqual(set(history.REFERENCE_CELLS), set(matrix.REFERENCES))

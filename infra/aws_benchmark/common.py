@@ -36,8 +36,10 @@ BINARIES = tuple(f"{role}/{name}" for role in ("baseline", "candidate") for name
 # the other tools that a matrix suite may time, in the order the runner runs them after a copy
 MATRIX_TOOLS = ("rcmp", "rlink", "rrm")
 # where the trees of each kind of copy are kept, as the runner has it (benchmarks/matrix.py): the
-# two arrays, mounts of a network filesystem that show the arrays, or roots in memory
-MATRIX_STORAGE = MappingProxyType({"local": "disks", "remote": "disks", "nfs": "nfs", "memory": "memory"})
+# two arrays, mounts of a network filesystem that show the arrays, roots in memory, or two network
+# volumes
+MATRIX_STORAGE = MappingProxyType({"local": "disks", "remote": "disks", "nfs": "nfs", "memory": "memory",
+                                   "ebs": "ebs"})
 
 
 def matrix_storage(scenario):
@@ -50,8 +52,8 @@ MATRIX_TOOL_CELLS = frozenset(copies + "-" + tool for copies in MATRIX_STORAGE f
 # the tools that copy a file set for reference, as the runner has them: what each runs, and the
 # copy cells that a cell of it can stand beside. cp copies between two directories of one host and
 # rsync also pulls from one. A reference cell is named after the cell beside it and its tool
-MATRIX_REFERENCES = MappingProxyType({"cp": ("cp-a", ("local", "nfs", "memory")),
-                                      "rsync": ("rsync-a", ("local", "remote", "nfs", "memory"))})
+MATRIX_REFERENCES = MappingProxyType({"cp": ("cp-a", ("local", "nfs", "memory", "ebs")),
+                                      "rsync": ("rsync-a", ("local", "remote", "nfs", "memory", "ebs"))})
 MATRIX_REFERENCE_CELLS = MappingProxyType({
     copies + "-" + tool: variant for tool, (variant, beside) in MATRIX_REFERENCES.items() for copies in beside})
 # how many times the median of rcp's copies a reference copy may take before it is cut off
@@ -120,7 +122,7 @@ MATRIX_OTHER_FILE_SETS = MappingProxyType({
     "commission": MappingProxyType({"nfs": ("commission-10k",), "memory": ("commission-10k-memory",)})})
 # a set's name ends the names of its suites and reads as the order of a file set's cells.
 # "tools" stands for the tool cells of the copy cell before it, whose copies they work on
-_LOCAL_TOOLS, _REMOTE_TOOLS, _NFS_TOOLS, _MEMORY_TOOLS = (
+_LOCAL_TOOLS, _REMOTE_TOOLS, _NFS_TOOLS, _MEMORY_TOOLS, _EBS_TOOLS = (
     tuple(copies + "-" + tool for tool in MATRIX_TOOLS) for copies in MATRIX_STORAGE)
 MATRIX_SCENARIO_SETS = MappingProxyType({
     "local": ("local",), "remote": ("remote",), "local+remote": ("local", "remote"),
@@ -308,6 +310,36 @@ for _suite, _cells in _TRACED_SUITES.items():
         cases=tuple(dict.fromkeys(case for case, _ in _cells)), cells=_cells, repetitions=3, timeout=3600,
         purpose="commissioning" if _commissioning else "performance", trace=MATRIX_TRACE,
         runner_label="aws-c5d24-ext4-raid0-matrix-v1", active=False)
+# what a copy between two network volumes takes, and the other tools there, measured for reference
+# as the copies by cp and rsync on the arrays were. A volume answers a set number of requests in a
+# second, where an array of the machine's own disks answers as many as it is sent: what the cache
+# does not hold costs requests, so a cache is dropped before every command and the file set
+# is the one of the network filesystem, many small directories, under a name of its own. rcp
+# copies it, the three tools run on each copy, then cp and rsync copy it, each cut off at ten times
+# the median of rcp's copies, and a traced run of every cell of rcp and its tools follows. About
+# two hours of work are expected. Should cp and rsync both end just inside their limit it would be
+# six, so the run has the eight-hour allocation with its reservation, and the bill follows the
+# time it takes
+_EBS_CELLS = ("ebs", *_EBS_TOOLS, "ebs-cp", "ebs-rsync")
+_EBS_SUITES = {
+    "matrix-ebs-1": tuple(("tiny-1k-700x1024-ebs", scenario) for scenario in _EBS_CELLS),
+    # the same cells on a small fixture: every step of such a run in minutes
+    "matrix-commission-ebs": tuple(("commission-10k-ebs", scenario) for scenario in _EBS_CELLS)}
+MATRIX_EBS_SUITES = tuple(_EBS_SUITES)
+for _suite, _cells in _EBS_SUITES.items():
+    _version = _suite + "-plan-v1"
+    _commissioning = "commission" in _suite
+    _base = _RECORDED_DURABLE_CONTRACTS[
+        "bulk-100m-qualification-budget-v1" if _commissioning else "all-filesets-qualification-budget-v1"]
+    _RECORDED_DURABLE_CONTRACTS[_version] = MappingProxyType(dict(
+        _base, suite=_suite, timing_basis="fixed allocation; cells that do not fit are reported as not run",
+        binary_names=(*BINARY_NAMES, *MATRIX_TOOLS),
+        plan=MappingProxyType(dict(_base["plan"], version=_version, minimum_worker_seconds=3600))))
+    _MATRIX_PLAN_VERSIONS[_suite] = _version
+    _MATRIX_PROFILES[_suite] = dict(
+        cases=tuple(dict.fromkeys(case for case, _ in _cells)), cells=_cells, repetitions=3, timeout=3600,
+        purpose="commissioning" if _commissioning else "performance", reference_limit=MATRIX_REFERENCE_LIMIT,
+        trace=MATRIX_TRACE, runner_label="aws-c5d24-ext4-raid0-matrix-v1", active=False)
 _CURRENT_PLAN_VERSIONS = MappingProxyType({
     "bulk-1g-metadata": "bulk-metadata-plan-v1",
     "bulk-100m-metadata": "bulk-100m-qualification-budget-v1",

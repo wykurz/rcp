@@ -22,30 +22,35 @@ hard-links it into a new tree beside it, and rrm removes it, in that order. No
 cache is dropped for a tool: it finds whatever the copy left in memory. A run
 counts as a copy does, on its exit status and the counts of its own summary.
 
-Two more copy scenarios keep their trees elsewhere, and each has its three tool
+Three more copy scenarios keep their trees elsewhere, and each has its three tool
 scenarios as the others do. `nfs` copies between two mounts that show the run's
 two roots: every operation then costs a request to a server. The file set is
 generated and the trees are cleared through the direct paths; only what is
 measured goes through the mounts. There a cache is dropped before every tool run
 too, since what the client still remembers decides how many requests a tool
 sends. `memory` copies between two roots of its own that live in memory, where no
-cache is dropped at all. A file set is generated once, so its cells share the
-disks (`local`, `remote`, `nfs`) or are all `memory`. The runner is given these
-mounts and roots and makes none. A run that was given a reason in their place
-(`--nfs-unavailable`, `--memory-unavailable`) fails the cells there with it and
+cache is dropped at all. `ebs` copies between two roots of its own on two network
+volumes, which answer a limited number of requests in a second: whatever the
+cache does not hold costs one. There too a cache is dropped before every tool
+run, or a tool would find the copy in memory and measure the memory. A file set
+is generated once, so its cells share the disks (`local`, `remote`, `nfs`), are
+all `memory` or are all `ebs`. The runner is given these mounts and roots and
+makes none. A run that was given a reason in their place (`--nfs-unavailable`,
+`--memory-unavailable`, `--ebs-unavailable`) fails the cells there with it and
 measures the rest.
 
-Seven more scenarios copy a file set with another tool, for reference: `local-cp`, `nfs-cp` and
-`memory-cp` with `cp -a`, and `local-rsync`, `remote-rsync`, `nfs-rsync` and `memory-rsync` with
-`rsync -a`. Such a cell stands beside the copy cell it is named after, which comes before it:
-the same file set between the same roots, with a cache dropped before each copy where one is
-dropped before rcp's. cp copies between two directories of one host. So does rsync, and beside
-remote copies it pulls the file set through the private sshd, which starts the same rsync
-there. Neither tool says what it copied or what it used, so a copy of theirs counts on its exit
-status alone and has no figures. On some file sets these tools take many times what rcp takes,
-and how many times is not worth hours: a copy of theirs gets ten times the median of rcp's
-copies in the cell beside it (`--reference-limit`), in place of the fixed limit of every other
-command. One that is cut off there ends its cell as timed out and is not repeated.
+Nine more scenarios copy a file set with another tool, for reference: `local-cp`, `nfs-cp`,
+`memory-cp` and `ebs-cp` with `cp -a`, and `local-rsync`, `remote-rsync`, `nfs-rsync`,
+`memory-rsync` and `ebs-rsync` with `rsync -a`. Such a cell stands beside the copy cell it is
+named after, which comes before it: the same file set between the same roots, with a cache
+dropped before each copy where one is dropped before rcp's. cp copies between two directories of
+one host. So does rsync, and beside remote copies it pulls the file set through the private
+sshd, which starts the same rsync there. Neither tool says what it copied or what it used, so a
+copy of theirs counts on its exit status alone and has no figures. On some file sets these tools
+take many times what rcp takes, and how many times is not worth hours: a copy of theirs gets ten
+times the median of rcp's copies in the cell beside it (`--reference-limit`), in place of the
+fixed limit of every other command. One that is cut off there ends its cell as timed out and is
+not repeated.
 
 A run that has an rrm cell clears every tree with that rrm, as a user of the
 tools would: what rlink made, a file set that is done with, a copy that no rrm
@@ -109,15 +114,19 @@ SCHEMA = "rcp-benchmark-matrix-v1"
 POLICY = SUMMARY_POLICY
 VARIANT = "rcp-default"
 # the scenarios that copy a file set, and where each keeps its trees
-STORAGE = {"local": "disks", "remote": "disks", "nfs": "nfs", "memory": "memory"}
+STORAGE = {"local": "disks", "remote": "disks", "nfs": "nfs", "memory": "memory", "ebs": "ebs"}
 COPIES = tuple(STORAGE)
 # the storage a run is given roots for beside its two disks, and where the file sets of each are
-# generated and cleared: `nfs` shows the disks' own roots through mounts, `memory` has its own
-STORAGES = ("nfs", "memory")
-HOME = {"disks": "disks", "nfs": "disks", "memory": "memory"}
+# generated and cleared: `nfs` shows the disks' own roots through mounts, `memory` and `ebs` have
+# their own
+STORAGES = ("nfs", "memory", "ebs")
+HOME = {"disks": "disks", "nfs": "disks", "memory": "memory", "ebs": "ebs"}
 # where a cache is dropped before a tool run as before a copy, and where none is dropped at all
-COLD_TOOLS = ("nfs",)
+COLD_TOOLS = ("nfs", "ebs")
 UNCACHED = ("memory",)
+# the storage whose two roots are devices of their own: a mount shows the disks, and nothing in
+# memory is a device
+DEVICES = ("ebs",)
 # the longest reason a run may be given for storage it has no roots on
 MESSAGE_LIMIT = 1024
 # what each of the other tools runs on a copy, in the order the tools run. `operands` names the
@@ -157,7 +166,7 @@ TOOLS = _tool_cells(COPIES)
 # can stand `beside`: cp copies between two directories of one host, and rsync also pulls from one
 REFERENCE_RUNS = {
     "cp": dict(variant=dict(id="cp-a", description="cp -a of the file set", tool="cp", args=["-a"], processes=1),
-               beside=("local", "nfs", "memory")),
+               beside=("local", "nfs", "memory", "ebs")),
     "rsync": dict(variant=dict(id="rsync-a", description="rsync -a of the file set", tool="rsync", args=["-a"],
                                processes=1),
                   beside=COPIES),
@@ -282,7 +291,8 @@ def _arguments(argv):
     parser.add_argument("--source-storage-id")
     parser.add_argument("--destination-storage-id")
     for kind, what in (("nfs", "the mount that shows the {} root, for nfs cells"),
-                       ("memory", "the {} root in memory, for memory cells")):
+                       ("memory", "the {} root in memory, for memory cells"),
+                       ("ebs", "the {} root on a network volume, for ebs cells")):
         for side in ("source", "destination"):
             parser.add_argument(f"--{kind}-{side}-root", type=Path, help=what.format(side))
             parser.add_argument(f"--{kind}-{side}-storage-id")
@@ -767,13 +777,19 @@ def main(argv=None):
                 cell["cell_id"] = cell_id(case, scenario, cell["variant"], context)
             # a matrix run may take the longest allocation there is: its journal is bounded for that
             context["system_telemetry"] = telemetry.descriptor(telemetry.MATRIX_LIMITS)
-            sampler = telemetry.Sampler(output, args.source_root, args.destination_root,
-                                        limits=telemetry.MATRIX_LIMITS)
+            # the sampler reads the counters of two devices for the whole run: those of the one
+            # storage that every cell is on when its roots are devices, and the disks otherwise
+            kinds = {storage_of(scenario) for _, scenario in planned}
+            followed = next((tuple(Path(usable[kind][side]) for side in ("source", "destination"))
+                             for kind in DEVICES if kinds == {kind} and kind in usable),
+                            (args.source_root, args.destination_root))
+            sampler = telemetry.Sampler(output, *followed, limits=telemetry.MATRIX_LIMITS)
             with SignalCancellation():
                 sampler.start()
         parents = dict(disks=(args.source_root, args.destination_root))
-        if "memory" in usable:
-            parents["memory"] = (Path(usable["memory"]["source"]), Path(usable["memory"]["destination"]))
+        # the storage that holds file sets of its own: the roots in memory, the volumes
+        parents.update({kind: (Path(storage["source"]), Path(storage["destination"]))
+                        for kind, storage in usable.items() if HOME[kind] == kind})
         for home, pair in parents.items():
             for side, parent in zip(("source", "destination"), pair):
                 made.append(Path(tempfile.mkdtemp(prefix=f"rcp-matrix-{side}-", dir=parent)).resolve())
@@ -953,7 +969,7 @@ def main(argv=None):
             try:
                 if args.check_capacity:
                     mark("capacity", case_index)
-                    # where this file set and its copies are kept: the disks, or the roots in memory
+                    # where this file set and its copies are kept: the disks, or the roots of its own storage
                     file_set["capacity_admission"] = capacity.check_pair(
                         *parents[HOME[storage_of(cells[0]["scenario"])]], case, **capacity.policy())
             except InterruptedError:

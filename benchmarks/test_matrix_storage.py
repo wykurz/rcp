@@ -1,4 +1,4 @@
-"""Cells on other storage: `nfs` copies between two mounts of the run's roots, `memory` between two roots of its own."""
+"""Cells on other storage: `nfs` copies between two mounts of the run's roots, `memory` and `ebs` between two roots of their own."""
 
 import contextlib
 import io
@@ -16,6 +16,7 @@ from benchmarks.test_matrix_tools import TOOL
 
 NFS = ("alpha:nfs", "alpha:nfs-rcmp", "alpha:nfs-rlink", "alpha:nfs-rrm")
 MEMORY = ("beta:memory", "beta:memory-rcmp", "beta:memory-rlink", "beta:memory-rrm")
+EBS = ("gamma:ebs", "gamma:ebs-rcmp", "gamma:ebs-rlink", "gamma:ebs-rrm")
 
 
 class StorageTests(unittest.TestCase):
@@ -31,9 +32,9 @@ class StorageTests(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.manifest = self.root / "manifest.json"
         self.manifest.write_text(json.dumps(dict(schema_version=1, cases=[
-            dict(id=name, directory_widths=[2], files_per_leaf=2, file_size_bytes=3) for name in ("alpha", "beta")],
+            dict(id=name, directory_widths=[2], files_per_leaf=2, file_size_bytes=3) for name in ("alpha", "beta", "gamma")],
             variants=[dict(id="rcp-default", tool="rcp", args=["--summary"], processes=1)])))
-        for side in ("source", "destination", "memory-source", "memory-destination"):
+        for side in ("source", "destination", "memory-source", "memory-destination", "ebs-source", "ebs-destination"):
             (self.root / side).mkdir()
         # a mount shows the same tree under another path, as these links do
         for side in ("source", "destination"):
@@ -248,11 +249,56 @@ class StorageTests(unittest.TestCase):
         for side in ("source", "destination", "memory-source", "memory-destination"):
             self.assertEqual(list((self.root / side).iterdir()), [], side)
 
-    def test_a_run_may_hold_cells_of_every_storage(self):
-        record = self.run_matrix(("alpha:local", "alpha:local-rrm", *NFS, *MEMORY), *self.roots("nfs", "memory"))
+    def test_ebs_cells_use_their_own_roots(self):
+        seen, patched = self.launches()
+        with patched:
+            record = self.run_matrix(EBS, *self.roots("ebs"))
         self.assertEqual(record["status"], "complete")
-        self.assertEqual(len(record["cells"]), 10)
-        self.assertEqual(sorted(record["context"]["storages"]), ["memory", "nfs"])
+        self.assertEqual([cell["outcome"]["status"] for cell in record["cells"]], ["complete"] * 4)
+        generated = [command for command in seen if command[0] == "filegen"]
+        self.assertEqual(len(generated), 1)
+        self.assertTrue(self.below(generated[0][1], "ebs-source"), generated[0])
+        for copy in self.cell(record, "ebs", "gamma")["copies"]:
+            source, destination = copy["command"][-2:]
+            self.assertTrue(self.below(source, "ebs-source"), source)
+            self.assertTrue(self.below(destination, "ebs-destination"), destination)
+        # the source is on one volume; the copy and the tree rlink makes of it are on the other
+        sides = {"ebs-rcmp": ("ebs-source", "ebs-destination"), "ebs-rlink": ("ebs-destination", "ebs-destination"),
+                 "ebs-rrm": ("ebs-destination",)}
+        for scenario, expected in sides.items():
+            for item in self.cell(record, scenario, "gamma")["copies"]:
+                operands = item["command"][-len(expected):]
+                self.assertEqual([self.below(path, root) for path, root in zip(operands, expected)],
+                                 [True] * len(expected), (scenario, operands))
+        # nothing of the run is left anywhere
+        for side in ("source", "destination", "ebs-source", "ebs-destination"):
+            self.assertEqual(list((self.root / side).iterdir()), [], side)
+
+    def test_ebs_cells_drop_caches_before_every_copy_and_every_tool(self):
+        # a volume answers a read in a fraction of a millisecond and a tree in memory in none: what a
+        # tool finds cached decides how much of its time is the volume's
+        with mock.patch.object(cache, "prepare") as prepare:
+            record = self.run_matrix((*EBS, "beta:local", "beta:local-rrm"), *self.roots("ebs"),
+                                     cache_policy="linux-drop-caches")
+        self.assertEqual(record["status"], "complete")
+        # two copies and two runs of each of the three tools on the volumes; on the disks only the copies
+        self.assertEqual(prepare.call_count, 2 + 3 * 2 + 2)
+        for scenario in ("ebs", "ebs-rcmp", "ebs-rlink", "ebs-rrm"):
+            for item in self.cell(record, scenario, "gamma")["copies"]:
+                self.assertIn("cache_preparation", item, scenario)
+                self.assertIn("preparation", item["phase_seconds"], scenario)
+                self.assertNotIn("nfs_rpc", item)
+
+    def test_a_run_may_hold_cells_of_every_storage(self):
+        record = self.run_matrix(("alpha:local", "alpha:local-rrm", *NFS, *MEMORY, *EBS),
+                                 *self.roots("nfs", "memory", "ebs"))
+        self.assertEqual(record["status"], "complete")
+        self.assertEqual(len(record["cells"]), 14)
+        self.assertEqual(sorted(record["context"]["storages"]), ["ebs", "memory", "nfs"])
+        ebs = record["context"]["storages"]["ebs"]
+        self.assertEqual(ebs["storage_ids"], dict(source="ebs-source-v1", destination="ebs-destination-v1"))
+        self.assertEqual(ebs["destination"], str(self.root / "ebs-destination"))
+        self.assertIn("filesystem", ebs)
         nfs = record["context"]["storages"]["nfs"]
         self.assertEqual(nfs["storage_ids"], dict(source="nfs-source-v1", destination="nfs-destination-v1"))
         self.assertEqual(nfs["source"], str(self.root / "nfs-source"))
@@ -323,16 +369,47 @@ class StorageTests(unittest.TestCase):
             with self.assertRaises(matrix.Invalid):
                 matrix.validate(changed)
 
+    def test_volumes_that_could_not_be_prepared_cost_their_cells_only(self):
+        record = self.run_matrix(("alpha:local", *EBS), *self.missing("ebs", "the worker found one volume, not two"))
+        self.assertEqual(record["status"], "partial")
+        self.assertEqual(self.cell(record, "local", "alpha")["outcome"]["status"], "complete")
+        self.assertEqual(self.cell(record, "ebs", "gamma")["outcome"],
+                         dict(status="failed", stage="storage", message="the worker found one volume, not two"))
+        self.assertEqual(record["file_sets"][1]["generation"], dict(status="not_run"))
+        self.assertEqual(record["context"]["storages"]["ebs"],
+                         dict(unavailable="the worker found one volume, not two",
+                              storage_ids=dict(source="ebs-source-v1", destination="ebs-destination-v1")))
+
+    def test_the_sampler_follows_the_volumes_when_every_cell_is_on_them(self):
+        # the counters of two devices are sampled, and a run's copies read one and write the other
+        disks, volumes = (tuple(self.root / (prefix + side) for side in ("source", "destination")) for prefix in ("", "ebs-"))
+        for index, (cells, extra, followed) in enumerate((
+                (EBS, self.roots("ebs"), volumes),
+                # the cells of one run on two kinds of storage: the run's own roots, as ever
+                (("alpha:local", *EBS), self.roots("ebs"), disks),
+                (NFS, self.roots("nfs"), disks),
+                (MEMORY, self.roots("memory"), disks),
+                # volumes that could not be prepared are no devices to follow
+                (EBS, self.missing("ebs", "the worker found one volume, not two"), disks))):
+            with self.subTest(cells=cells, followed=followed), \
+                    mock.patch.object(matrix.telemetry, "Sampler", wraps=matrix.telemetry.Sampler) as made:
+                self.run_matrix(cells, *extra, "--system-telemetry", output=f"out-{index}")
+                self.assertEqual(tuple(Path(root) for root in made.call_args.args[1:]), followed)
+
     def test_a_cell_without_its_roots_is_refused_before_any_work(self):
-        for cells, roots, expected in ((NFS, (), "nfs"), (MEMORY, ("nfs",), "memory")):
+        for cells, roots, expected in ((NFS, (), "nfs"), (MEMORY, ("nfs",), "memory"), (EBS, ("memory",), "ebs")):
             with self.assertRaisesRegex(ValueError, f"--{expected}-source-root"):
                 self.run_matrix(cells, *self.roots(*roots))
             self.assertFalse((self.root / "out").exists())
 
     def test_a_file_set_is_generated_on_one_storage(self):
-        with self.assertRaisesRegex(ValueError, "alpha"):
-            self.run_matrix(("alpha:local", "alpha:memory"), *self.roots("memory"))
-        self.assertFalse((self.root / "out").exists())
+        for other in ("memory", "ebs"):
+            with self.assertRaisesRegex(ValueError, "alpha"):
+                self.run_matrix(("alpha:local", f"alpha:{other}"), *self.roots(other))
+            self.assertFalse((self.root / "out").exists())
+        # the volumes and the roots in memory each hold their own
+        with self.assertRaisesRegex(ValueError, "ebs and memory"):
+            self.run_matrix(("alpha:memory", "alpha:ebs"), *self.roots("memory", "ebs"))
 
     def test_a_tool_cell_needs_the_copy_cell_of_its_own_storage(self):
         with self.assertRaisesRegex(ValueError, "needs the nfs cell"):

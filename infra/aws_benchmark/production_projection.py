@@ -80,13 +80,31 @@ PUBLIC_CONTRACTS = {
         "reference_cells": ("local-cp", "nfs-cp", "memory-cp", "local-rsync", "remote-rsync", "nfs-rsync",
                             "memory-rsync"),
     },
+    # a matrix run with cells on network volumes: version 7 with one more copy scenario, from one
+    # EBS volume to another (`ebs`), the tool cells that follow it and the two reference cells
+    # beside it
+    "rcp-production-public-report-v8": {
+        "validation": "Not verified: a copy or a tool run counts when its command exits cleanly and reports the "
+                      "expected counts. A copy by cp or rsync, which report none, counts when it exits cleanly.",
+        "series_contract": "aws-local-ext4-v1",
+        "verification": {"policy": "exit-status-summary-v1"},
+        "variant": "rcp-default",
+        "tool_variants": {
+            **{copies + "-" + tool: variant for copies in ("local", "remote", "nfs", "memory", "ebs")
+               for tool, variant in (("rcmp", "rcmp-size"), ("rlink", "rlink-default"), ("rrm", "rrm-default"))},
+            "local-cp": "cp-a", "nfs-cp": "cp-a", "memory-cp": "cp-a", "ebs-cp": "cp-a", "local-rsync": "rsync-a",
+            "remote-rsync": "rsync-a", "nfs-rsync": "rsync-a", "memory-rsync": "rsync-a", "ebs-rsync": "rsync-a"},
+        "reference_cells": ("local-cp", "nfs-cp", "memory-cp", "ebs-cp", "local-rsync", "remote-rsync",
+                            "nfs-rsync", "memory-rsync", "ebs-rsync"),
+    },
 }
 VALIDATION = PUBLIC_CONTRACTS[SCHEMA]["validation"]
 MATRIX_SCHEMA = "rcp-production-public-report-v4"
 TOOLS_SCHEMA = "rcp-production-public-report-v5"
 STORAGE_SCHEMA = "rcp-production-public-report-v6"
 REFERENCE_SCHEMA = "rcp-production-public-report-v7"
-MATRIX_SCHEMAS = (MATRIX_SCHEMA, TOOLS_SCHEMA, STORAGE_SCHEMA, REFERENCE_SCHEMA)
+EBS_SCHEMA = "rcp-production-public-report-v8"
+MATRIX_SCHEMAS = (MATRIX_SCHEMA, TOOLS_SCHEMA, STORAGE_SCHEMA, REFERENCE_SCHEMA, EBS_SCHEMA)
 CELL_OUTCOMES = ("complete", "failed", "timed_out", "interrupted", "not_run")
 MAX_CELLS = 64
 
@@ -119,6 +137,8 @@ def comparison_label(identity, controller):
 def matrix_schema(scenarios):
     """The version of a matrix run's record: fixed by the scenarios of its suite, never by its outcome."""
     scenarios = set(scenarios)
+    if any(matrix_storage(scenario) == "ebs" for scenario in scenarios):
+        return EBS_SCHEMA
     if scenarios & set(MATRIX_REFERENCE_CELLS):
         return REFERENCE_SCHEMA
     if any(matrix_storage(scenario) != "disks" for scenario in scenarios):

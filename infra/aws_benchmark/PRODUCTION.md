@@ -970,7 +970,7 @@ on its exit status and the counts of its own summary. No cache is dropped for a 
 `rrm` cell also clears every other tree with that `rrm`, unmeasured, and falls back to `rm -rf` if
 `rrm` fails at one. [Tool cells](../../docs/benchmarking.md#tool-cells) says what each one measures.
 
-Two more copy scenarios keep their trees on other storage, each with its three tool cells
+Three more copy scenarios keep their trees on other storage, each with its three tool cells
 (`nfs-rcmp`, `memory-rrm` and so on):
 
 - **`nfs`** copies between two mounts of a network filesystem. The supervisor serves the two arrays
@@ -982,11 +982,17 @@ Two more copy scenarios keep their trees on other storage, each with its three t
   mounts: the file set is generated on the array itself.
 - **`memory`** copies between two filesystems in memory (tmpfs, 64 GiB each), where no operation
   costs I/O. No cache is dropped there.
+- **`ebs`** copies from one EBS volume to another. A worker is launched with two of them beside its
+  root volume: 64 GiB each, of the general-purpose kind (gp3) with what such a volume has by
+  default, 3,000 I/O operations a second and 125 MiB/s. The supervisor formats both ext4 for a run
+  that has cells there. The caches are dropped before every copy and before every tool run, and the
+  file set is generated on the source volume.
 
 [Cells on other storage](../../docs/benchmarking.md#cells-on-other-storage) says how the runner
 treats them. The supervisor prepares this storage before any candidate process exists
 (`other_storage.py`) and checks it before it trusts it: the daemons run, the server is past its
-grace period, the mounts are the loopback exports, and a round trip costs what the delay says. If a
+grace period, the mounts are the loopback exports, and a round trip costs what the delay says; the
+volumes are the two unused network disks of the machine, of the size the template gives them. If a
 preparation fails, the run still measures every other cell. The cells on that storage are `failed`
 at stage `storage` with the reason, and the worker's status says what went wrong (`other_storage`).
 
@@ -1199,6 +1205,37 @@ About two hours and ten minutes of work are expected: the two hours of `matrix-w
 measured. The suite has the eight-hour allocation of the one before it. `matrix-commission-trace`
 has each kind of its cells on the two small fixtures. That is forty-eight suites.
 
+### The suite on EBS volumes
+
+`matrix-ebs-1` says what rcp and its tools take between two EBS volumes, and what `cp` and `rsync`
+take for the same copy. It is run by hand, when someone asks for it: no schedule has it, and its
+points on the pages are as far apart as its runs. It has one file set and six cells:
+
+| File set               | Cells                                                            |
+| ---------------------- | ---------------------------------------------------------------- |
+| `tiny-1k-700x1024-ebs` | `ebs`, `ebs-rcmp`, `ebs-rlink`, `ebs-rrm`, `ebs-cp`, `ebs-rsync` |
+
+- **The volumes.** One for the source and one for the destination, as described above. They are part
+  of the launch template, so every worker has them, also in a run with no cell there, and they are
+  deleted with the machine. At $0.08 per GB-month the two cost about a cent and a half an hour,
+  which the ancillary allowance covers.
+- **The file set.** 716,800 files of 1 KB in 700 directories, the shape of the set on the network
+  filesystem. A file that is not in memory costs a request to read, unless the volume can join it
+  with a neighbour's, and a volume answers 3,000 a second. If every file costs one, a copy of this
+  set takes four minutes, where the 2,048,000 files of the arrays would take eleven.
+- **Cold.** The caches are dropped before every copy and before every tool run. A tool that followed
+  its copy at once would find the tree in memory and ask the volume for nothing.
+- **cp and rsync.** As in [the reference suite](#the-reference-suite): after rcp's copies, each with
+  ten times the median of rcp's copies as its limit.
+- **Traces.** As in [the suites that record traces](#the-suites-that-record-traces): the copy and
+  each tool run once more with the recorder on.
+
+One and a half to two and a half hours of work are expected, and no worker has measured any of it.
+Should `cp` and `rsync` both use up their limit, it is about six hours. The suite therefore has the
+eight-hour allocation with its fixed $50 reservation (`all-filesets-8h-v1`), and the bill follows
+the time a run takes. `matrix-commission-ebs` has the same six cells on a small fixture
+(`commission-10k-ebs`), to exercise such a run end to end in minutes. That is fifty suites.
+
 ### Select a run by hand
 
 The workflow's `suite` input offers every matrix suite. The server admits one only when the policy's
@@ -1206,12 +1243,12 @@ The workflow's `suite` input offers every matrix suite. The server admits one on
 enabled by default or by a pattern. Three-hour suites use the ordinary runtime and the ordinary
 manual requesters. The `matrix-all-…` suites need what every longer run needs:
 `manual_runtime_seconds`, an unexpired `extended_manual_not_after`, and the immutable owner as
-requester. The weekly suites and `matrix-reference-1` need the same. A plan with a runtime profile
-runs for exactly that profile's time: `manual_runtime_seconds` is `28800` for the three suites of
-every file set without the tools and for the weekly suites, and `43200` for the suites of every file
-set with the tools and for `matrix-reference-1`, and no other value is accepted. A policy holds one
-such value, so its `manual_suites` can name eight-hour suites or twelve-hour suites next to any
-three-hour ones, and not both.
+requester. The weekly suites, `matrix-reference-1` and `matrix-ebs-1` need the same. A plan with a
+runtime profile runs for exactly that profile's time: `manual_runtime_seconds` is `28800` for the
+three suites of every file set without the tools, for the weekly suites and for `matrix-ebs-1`, and
+`43200` for the suites of every file set with the tools and for `matrix-reference-1`, and no other
+value is accepted. A policy holds one such value, so its `manual_suites` can name eight-hour suites
+or twelve-hour suites next to any three-hour ones, and not both.
 
 ### The weekly schedule
 
@@ -1438,6 +1475,27 @@ for the suite that had the slot before. Under a policy that does not name it yet
 request is refused before any reservation: keep the schedule gate off until the policy does
 ([The weekly schedule](#the-weekly-schedule)).
 
+The suites on EBS volumes need four things of a deployment, together:
+
+- **The server packages of this revision.** Earlier packages do not know these suites or the
+  versions of their record and diagnostics. They also expect a launch template with one volume.
+- **A worker image of this revision.** Its `worker.py` prepares the volumes and has a new pinned
+  digest, which gives the launch template new startup data.
+- **A launch-template version with the two volumes.** `/dev/sdf` and `/dev/sdg` beside the root
+  `/dev/sda1`: gp3, 64 GiB, 3,000 IOPS, 125 MiB/s, encrypted with `alias/aws/ebs`, deleted on
+  termination. The coordinator launches from a template with exactly these three and from no other,
+  for every suite: the packages and the template version change in one step, and a rollback takes
+  both back.
+- **The stack template of this revision.** The coordinator may launch with a 64 GiB volume of no
+  more than that speed beside the 16 GiB root; under an earlier template EC2 denies every launch
+  from the new launch-template version.
+
+`matrix-ebs-1` runs for eight hours at most, so a policy that names it for a run by hand has
+`manual_runtime_seconds=28800`, as for a run of the weekly suite by hand, and it can stand in the
+policy that schedules the weekly suite. `matrix-commission-ebs` takes the ordinary three hours and
+needs no window. The first launch after this deployment is the first with the two volumes, whatever
+its suite: make it the commissioning run, before the next scheduled slot.
+
 The counts of NFS requests during rlink need a worker image of this revision. On an earlier image
 the runner cannot read them inside the measurement unit: the run page says `unavailable` under *NFS
 client RPCs during rlink*, and every measurement is what it would be with them. The build of an
@@ -1523,6 +1581,16 @@ For the suites that record traces, after the deployment above:
 3. The first run of `matrix-weekly-3`, scheduled or by hand. Expect fourteen of fourteen
    measurements in about two hours and ten minutes, each within the usual spread of the last run of
    `matrix-weekly-2`: the traced runs come after the measured ones and should not move them.
+
+For the suite on EBS volumes, after the deployment above:
+
+1. `matrix-commission-ebs`: a few minutes of work. Expect six of six measurements, and under *Other
+   storage of this run* on the run page the two volumes with their size. The run opens no page of
+   its own kind of copy: its fixture has no trend.
+2. `matrix-ebs-1` by hand. Expect one and a half to two and a half hours of work and its page about
+   10 h 15 min after admission with the default capacity window, less with a lower
+   `capacity_seconds`. From then on the pages have *Copies between EBS volumes*, with what `cp` and
+   `rsync` took beside rcp, and each tool's page a section for the file set on EBS.
 
 ### Find the evidence of a run
 

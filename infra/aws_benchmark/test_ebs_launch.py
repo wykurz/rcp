@@ -10,9 +10,11 @@ import unittest
 
 import yaml
 
-from . import common, durable, durable_aws
+from . import common, durable, durable_aws, large_storage, other_storage
 from .test_durable_coordinator import ApiError, Cloud, DATA, INSTANCE, ROOT, configuration, launch_data
 from .test_production_stack import launch_context, permits, sequence, statements
+
+GIB = 1024 ** 3
 
 
 def volume(identity, cloud, *, size, device=None, attached=INSTANCE):
@@ -38,6 +40,13 @@ class EbsLaunchTests(unittest.TestCase):
         # in whatever order they are listed
         data["BlockDeviceMappings"].reverse()
         durable_aws.verify_launch_data(config, data)
+
+    def test_the_volumes_are_what_the_worker_formats_and_what_names_the_storage(self):
+        size, iops, throughput = (durable_aws.DATA_VOLUME[key] for key in ("VolumeSize", "Iops", "Throughput"))
+        self.assertEqual((size * GIB, iops, throughput),
+                         (other_storage.EBS_BYTES, other_storage.EBS_IOPS, other_storage.EBS_THROUGHPUT_MIBPS))
+        self.assertEqual(len(durable_aws.DATA_DEVICES), len(large_storage.SIDES))
+        self.assertNotEqual(durable_aws.ROOT_VOLUME["VolumeSize"], size)
 
     def test_a_template_with_other_volumes_launches_nothing(self):
         config = configuration()
