@@ -221,7 +221,10 @@ class StorageRunPageTests(unittest.TestCase):
                      "<tr><td>1 KB in memory</td><td>10,240,000</td><td>1,000</td><td>10.24 GB</td></tr>",
                      "before every copy and, on the network filesystem, before every run of a tool"):
             self.assertIn(part, text)
+        # where a cache is dropped before a tool as well, the page does not say that none is
+        self.assertIn("No cache is dropped for a tool on the arrays: it finds what the copy left in memory.", text)
         before = diagnostics.configuration_html([], remote=True, tools=True)
+        self.assertIn("No cache is dropped for a tool: it finds what the copy left in memory.", before)
         for part in ("Network filesystem", "NFS", "1 KB in memory", "filesystems in memory"):
             self.assertNotIn(part, before)
 

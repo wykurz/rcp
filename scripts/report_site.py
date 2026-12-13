@@ -519,6 +519,11 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
     does = dict(rcmp='compare what rcp has just copied with its source, by file size',
                 rlink='hard-link what rcp has just copied into a new tree',
                 rrm='remove what rcp has just copied')
+    # the storage on which a cache is dropped before a tool runs, as it is before a copy
+    cold = [name for kind, name in ((production_history.NFS, 'NFS mounts'), (production_history.EBS, 'EBS volumes'))
+            if kind in others]
+    dropped = ('After a copy between ' + ' or '.join(cold) + ' the cache is dropped first: there the tool starts on a '
+               'tree that is not in memory. ' if cold else '')
     for tool in tools:
         title, name = production_history.ROWS[tool][:2]
         route = Path('aws-benchmarks') / name
@@ -526,7 +531,7 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
             '<h1>' + title + '</h1><p class="lede">How long ' + tool + ' takes to ' + does[tool] + ' on one AWS '
             'machine, with its CPU time and peak memory. It runs after a copy, on what that copy left in memory; '
             'a point holds its runs after the local copies of a file set and, when the run has them, after the '
-            'remote ones. ' + elsewhere[0].upper() + elsewhere[1:] +
+            'remote ones. ' + dropped + elsewhere[0].upper() + elsewhere[1:] +
             production_history.render(normalized, diagnostics, tool)), navigation(route), footer)
     return pages
 

@@ -1108,8 +1108,9 @@ def configuration_html(observations, *, remote=False, tools=False, elsewhere=Fal
     other = ("" if not tools else
         "<li><strong>Other tools.</strong> " + timed + "<code>rcmp --metadata-compare=f:size</code> "
         "compares the copy with its source by file size, <code>rlink</code> hard-links it into a new tree beside "
-        "it, and <code>rrm</code> removes it. No cache is dropped for a tool: it finds what the copy left in "
-        "memory. A run of a tool counts when it exits cleanly and reports the expected counts, and reports its "
+        "it, and <code>rrm</code> removes it. No cache is dropped for a tool" + (" on the arrays" if elsewhere else "") +
+        ": it finds what the copy left in memory. A run of a tool counts when it exits cleanly and reports the "
+        "expected counts, and reports its "
         "own CPU time and peak memory. Such a run clears every tree with that <code>rrm</code>, unmeasured: what "
         "<code>rlink</code> made and each file set that is done with. Should <code>rrm</code> fail at one, "
         "<code>rm -rf</code> clears the trees from then on and the run page says so." + untimed + "</li>")
