@@ -413,8 +413,11 @@ qualification and rollout.
   delay to that loopback and mounts them at `/mnt/rcp-benchmark/nfs-source` and `nfs-destination`.
   The measurement unit has a network of its own, so the delay reaches nothing but these mounts. For
   `memory` it mounts two tmpfs at `memory-source` and `memory-destination`, owned by the benchmark
-  account. The arrays hold up to six file sets; a file set in memory is not theirs to fit and is
-  checked by the runner where it is generated. A preparation that fails costs the cells on that
+  account. For `matrix-ebs-1` and `matrix-commission-ebs` it formats the worker's two EBS volumes
+  ext4 and mounts them at `ebs-source` and `ebs-destination`, owned by the benchmark account; a
+  worker has those volumes in every run and leaves them untouched in a run of another suite. The
+  arrays hold up to six file sets; a file set in memory or on the volumes is not theirs to fit and
+  is checked by the runner where it is generated. A preparation that fails costs the cells on that
   storage and no others.
 - **Commissioning fixtures.** The `matrix-commission-…` suites use `commission-64m` (16 files of 4
   MB) and `commission-10k` (10,000 files of 1 KB in 100 directories). They exist to exercise every

@@ -87,7 +87,7 @@ class ReferenceTests(unittest.TestCase):
         self.manifest.write_text(json.dumps(dict(schema_version=1, cases=[
             dict(id=name, directory_widths=[2], files_per_leaf=2, file_size_bytes=3) for name in ("alpha", "beta")],
             variants=[dict(id="rcp-default", tool="rcp", args=["--summary"], processes=1)])))
-        for side in ("source", "destination", "memory-source", "memory-destination"):
+        for side in ("source", "destination", "memory-source", "memory-destination", "ebs-source", "ebs-destination"):
             (self.root / side).mkdir()
         # a mount shows the same tree under another path, as these links do
         for side in ("source", "destination"):
@@ -137,8 +137,8 @@ class ReferenceTests(unittest.TestCase):
 
     def test_a_reference_cell_is_named_after_the_copies_it_stands_beside_and_its_tool(self):
         # cp copies between two directories of one host; rsync also pulls from a host
-        self.assertEqual(list(matrix.REFERENCES), ["local-cp", "nfs-cp", "memory-cp", "local-rsync", "remote-rsync",
-                                                   "nfs-rsync", "memory-rsync"])
+        self.assertEqual(list(matrix.REFERENCES), ["local-cp", "nfs-cp", "memory-cp", "ebs-cp", "local-rsync",
+                                                   "remote-rsync", "nfs-rsync", "memory-rsync", "ebs-rsync"])
         self.assertEqual({scenario: (cell["tool"], cell["beside"], cell["variant"]["id"], cell["variant"]["args"])
                           for scenario, cell in matrix.REFERENCES.items() if scenario.startswith(("local", "remote"))},
                          {"local-cp": ("cp", "local", "cp-a", ["-a"]),
@@ -146,8 +146,9 @@ class ReferenceTests(unittest.TestCase):
                           "remote-rsync": ("rsync", "remote", "rsync-a", ["-a"])})
         self.assertEqual(matrix.SCENARIOS[-len(matrix.REFERENCES):], tuple(matrix.REFERENCES))
         self.assertEqual({scenario: matrix.storage_of(scenario) for scenario in matrix.REFERENCES},
-                         {"local-cp": "disks", "nfs-cp": "nfs", "memory-cp": "memory", "local-rsync": "disks",
-                          "remote-rsync": "disks", "nfs-rsync": "nfs", "memory-rsync": "memory"})
+                         {"local-cp": "disks", "nfs-cp": "nfs", "memory-cp": "memory", "ebs-cp": "ebs",
+                          "local-rsync": "disks", "remote-rsync": "disks", "nfs-rsync": "nfs", "memory-rsync": "memory",
+                          "ebs-rsync": "ebs"})
         # only the pull needs the private sshd
         self.assertEqual([scenario for scenario in matrix.REFERENCES if matrix.TOPOLOGY[scenario] == "loopback"],
                          ["remote-rsync"])
@@ -412,6 +413,26 @@ class ReferenceTests(unittest.TestCase):
         for event in copies[6:]:
             self.assertTrue(below(event[-2], "memory-source") and below(event[-1], "memory-destination"), event)
         for side in ("source", "destination", "memory-source", "memory-destination"):
+            self.assertEqual(list((self.root / side).iterdir()), [], side)
+
+    def test_the_tools_copy_between_the_volumes_with_a_cache_dropped_before_each_copy(self):
+        events, execute = [], run.execute_commands
+        def command(commands, *args, **kwargs):
+            events.append(list(map(str, commands[0])))
+            return execute(commands, *args, **kwargs)
+        with mock.patch.object(run, "execute_commands", side_effect=command), \
+             mock.patch.object(cache, "prepare", side_effect=lambda *args, **kwargs: events.append("cache")):
+            record = self.run_matrix(*self.roots("ebs"), cells=("alpha:ebs", "alpha:ebs-cp", "alpha:ebs-rsync"),
+                                     cache_policy="linux-drop-caches")
+        self.assertEqual(record["status"], "complete")
+        self.assertEqual(["cache" if event == "cache" else Path(event[0]).name for event in events],
+                         ["cache", "rcp", "cache", "rcp", "cache", "cp", "cache", "cp", "cache", "rsync", "cache", "rsync"])
+        def below(path, root):
+            return Path(os.path.commonpath([path.rstrip("/"), self.root / root])) == self.root / root
+        for event in events:
+            if event != "cache":
+                self.assertTrue(below(event[-2], "ebs-source") and below(event[-1], "ebs-destination"), event)
+        for side in ("source", "destination", "ebs-source", "ebs-destination"):
             self.assertEqual(list((self.root / side).iterdir()), [], side)
 
     def test_reference_cells_stand_beside_tool_cells_and_the_runs_rrm_clears_their_copies(self):

@@ -83,7 +83,10 @@ def teardown(data, state, budget, execute, *, kernel=other_storage.Kernel()):
     Every step runs whatever became of the one before it: after a preparation that failed half
     way, what it did reach is still taken down.
     """
-    steps = [["umount", str(data / mounts[side])] for mounts in other_storage.MOUNTS.values() for side in SIDES]
+    # what this check prepares: the network volumes of a worker are no part of an image, and it
+    # formats them as it formats its arrays
+    steps = [["umount", str(data / mounts[side])]
+             for mounts in (other_storage.NFS_MOUNTS, other_storage.MEMORY_MOUNTS) for side in SIDES]
     steps += [["rpc.nfsd", "0"], ["exportfs", "-ua"],
               *(["systemctl", "stop", unit + ".service"] for unit in (other_storage.MOUNTD, other_storage.TRACKER)),
               ["tc", "qdisc", "del", "dev", "lo", "root"],

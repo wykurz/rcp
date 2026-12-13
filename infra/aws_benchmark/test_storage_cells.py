@@ -55,7 +55,9 @@ def digest(value):
 class StorageSuiteTests(unittest.TestCase):
     def test_the_tools_follow_copies_on_every_storage(self):
         self.assertEqual(common.MATRIX_TOOL_CELLS, frozenset(matrix.TOOLS))
-        self.assertEqual(common.MATRIX_TOOL_CELLS, frozenset((*LOCAL[1:], *REMOTE[1:], *NFS[1:], *MEMORY[1:])))
+        # the network volumes, which came later, among them (test_ebs_cells.py)
+        self.assertEqual(common.MATRIX_TOOL_CELLS, frozenset(
+            (*LOCAL[1:], *REMOTE[1:], *NFS[1:], *MEMORY[1:], *("ebs-" + tool for tool in TOOLS))))
 
     def test_three_kinds_of_suite_measure_on_other_storage(self):
         self.assertEqual(common.DURABLE_SUITES[41:47], ADDED)
@@ -125,7 +127,8 @@ class StorageSuiteTests(unittest.TestCase):
 
     def test_earlier_suites_and_every_recorded_plan_are_what_they_were(self):
         # a plan version is a promise to every run recorded under it
-        later = (*ADDED, *common.MATRIX_WEEKLY_SUITES, *common.MATRIX_REFERENCE_SUITES, *common.MATRIX_TRACED_SUITES)
+        later = (*ADDED, *common.MATRIX_WEEKLY_SUITES, *common.MATRIX_REFERENCE_SUITES, *common.MATRIX_TRACED_SUITES,
+                 *common.MATRIX_EBS_SUITES)
         earlier = {version: contract for version, contract in common._RECORDED_DURABLE_CONTRACTS.items()
                    if not any(version.startswith(suite + "-plan-") for suite in later)}
         self.assertEqual(len(earlier), 44)
@@ -213,7 +216,9 @@ class StorageWorkerTests(unittest.TestCase):
         # a result is kept on the line of its storage: another protocol version or another delay
         # is other storage and gets another name
         self.assertEqual((other_storage.NFS_VERSION, 2 * other_storage.NFS_DELAY_MICROSECONDS), ("4.2", 5000))
-        self.assertEqual(other_storage.STORAGE_IDS, dict(nfs=NFS_IDS, memory=MEMORY_IDS))
+        # the network volumes of a worker have their names in test_ebs_cells.py
+        self.assertEqual({kind: ids for kind, ids in other_storage.STORAGE_IDS.items() if kind != "ebs"},
+                         dict(nfs=NFS_IDS, memory=MEMORY_IDS))
         self.assertEqual(set(other_storage.STORAGE_IDS), set(matrix.STORAGES))
 
     def test_storage_the_worker_could_not_prepare_is_named_with_the_reason(self):
@@ -333,16 +338,20 @@ class StorageRecordTests(unittest.TestCase):
     def test_a_suite_with_cells_on_other_storage_has_a_record_version_of_its_own(self):
         for suite, cells in common.MATRIX_SUITES.items():
             with self.subTest(suite=suite):
-                # a suite with reference cells has the version after these (test_reference_cells.py)
-                expected = ("rcp-production-public-report-v7" if suite in common.MATRIX_REFERENCE_SUITES else
+                # a suite with reference cells has the version after these (test_reference_cells.py),
+                # and one on network volumes the version after that (test_ebs_cells.py)
+                expected = ("rcp-production-public-report-v8" if suite in common.MATRIX_EBS_SUITES else
+                            "rcp-production-public-report-v7" if suite in common.MATRIX_REFERENCE_SUITES else
                             V6 if suite in (*ADDED, *common.MATRIX_WEEKLY_SUITES, *common.MATRIX_TRACED_SUITES) else
                             V5 if "+tools" in suite else V4)
                 self.assertEqual(projection.matrix_schema(scenario for _, scenario in cells), expected)
         self.assertEqual(projection.MATRIX_SCHEMAS[:3], (V4, V5, V6))
 
     def test_the_published_variants_are_the_ones_the_runner_runs(self):
+        # the tools the runner had then: on network volumes they came later (test_ebs_cells.py)
         self.assertEqual(projection.PUBLIC_CONTRACTS[V6]["tool_variants"],
-                         {scenario: cell["variant"]["id"] for scenario, cell in matrix.TOOLS.items()})
+                         {scenario: cell["variant"]["id"] for scenario, cell in matrix.TOOLS.items()
+                          if common.matrix_storage(scenario) != "ebs"})
         # the version before it is frozen with the tools it had
         self.assertEqual(sorted(projection.PUBLIC_CONTRACTS[V5]["tool_variants"]), sorted((*LOCAL[1:], *REMOTE[1:])))
         self.assertEqual({key: value for key, value in projection.PUBLIC_CONTRACTS[V6].items() if key != "tool_variants"},

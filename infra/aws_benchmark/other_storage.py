@@ -2,33 +2,46 @@
 
 `nfs`: the two arrays, served by the kernel NFS server on the loopback and mounted back, with a
 fixed delay on the loopback, so that every operation costs a request to a server. `memory`: two
-roots in memory. Both are prepared by the trusted supervisor before any candidate process exists,
-as the arrays are (large_storage.py); the measurement unit only finds the mounts.
+roots in memory. `ebs`: the two network volumes that the launch template gives a worker beside
+its root, each with a filesystem of its own, so that what the cache does not hold is paid for
+from the requests a volume answers in a second. All are prepared by the trusted supervisor before
+any candidate process exists, as the arrays are (large_storage.py); the measurement unit only
+finds the mounts.
 
 The image has the NFS packages installed and their services masked: the supervisor starts from
 a machine where no NFS program runs, mounts what the server needs itself, and refuses a machine
 where a server runs already.
 """
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import socket
 import statistics
 import time
 
+from . import large_storage
 from .common import require
 from .large_storage import SIDES
 
 NFS_MOUNTS = {"source": "nfs-source", "destination": "nfs-destination"}
 MEMORY_MOUNTS = {"source": "memory-source", "destination": "memory-destination"}
+EBS_MOUNTS = {"source": "ebs-source", "destination": "ebs-destination"}
 # where each kind of storage is found under the data directory, by its side
-MOUNTS = {"nfs": NFS_MOUNTS, "memory": MEMORY_MOUNTS}
+MOUNTS = {"nfs": NFS_MOUNTS, "memory": MEMORY_MOUNTS, "ebs": EBS_MOUNTS}
+# the two network volumes of a worker, as its launch template makes them: the general-purpose
+# kind, with the requests and the megabytes a second that such a volume has at no further price
+EBS_BYTES = 64 * 1024 ** 3
+EBS_IOPS = 3000
+EBS_THROUGHPUT_MIBPS = 125
 # what names each storage in a result. A result is kept on the line of its storage: another
 # protocol version, another delay or a server that waits for its disks is other storage and
-# takes another name here
+# takes another name here, and so is a volume of another kind or with other limits
 STORAGE_IDS = {"nfs": {side: f"c5d-raid0-ext4-{side}-nfs42-5ms-v1" for side in SIDES},
-               "memory": {side: f"c5d-tmpfs-{side}-v1" for side in SIDES}}
+               "memory": {side: f"c5d-tmpfs-{side}-v1" for side in SIDES},
+               "ebs": {side: f"c5d-ebs-gp3-{EBS_IOPS}iops-{EBS_THROUGHPUT_MIBPS}mibps-ext4-{side}-v1" for side in SIDES}}
 NFS_VERSION = "4.2"
 # an NFS 4 server answers no more requests at once than it has threads, and the tools keep one
 # request per file in flight: as many as the machine has CPUs, 96 on the worker
@@ -202,4 +215,60 @@ def prepare_memory(data, budget, uid, gid, execute):
         execute(["mount", "-t", "tmpfs", "-o", options, "tmpfs", str(mounts[side])], budget)
         os.chown(mounts[side], uid, gid)
     return dict(layout="tmpfs-pair-v1", size_bytes=MEMORY_BYTES, inodes=MEMORY_INODES,
+                mounts={side: str(path) for side, path in mounts.items()})
+
+
+def select_volumes(tree):
+    """The two network volumes of a worker in its block-device inventory, the one for the source first.
+
+    The root is a network volume too and is in use: it has partitions. The two that are not are
+    alike in everything, so their serial numbers, which are their names at the provider, say
+    which holds the source: the names of their devices follow the order the kernel found them in.
+    """
+    require(isinstance(tree, dict) and isinstance(tree.get("blockdevices"), list), "missing block-device inventory")
+    volumes = []
+    for disk in tree["blockdevices"]:
+        require(isinstance(disk, dict), "invalid block-device inventory entry")
+        if (disk.get("model") or "").strip() != large_storage.EBS_MODEL or disk.get("children"):
+            continue
+        require(disk.get("type") == "disk" and re.fullmatch(r"/dev/nvme[0-9]+n1", disk.get("path") or ""),
+                "unexpected network volume device")
+        require(disk.get("mountpoints") in ([], [None]) and disk.get("fstype") is None and disk.get("ro") is False,
+                "network volume is mounted, occupied or read-only")
+        require(type(disk.get("size")) is int and disk["size"] == EBS_BYTES, "unexpected network volume size")
+        require(isinstance(disk.get("serial"), str) and 0 < len(disk["serial"].strip()) <= 64
+                and isinstance(disk.get("maj:min"), str)
+                and re.fullmatch(r"[0-9]+:[0-9]+", disk["maj:min"]), "missing volume identity")
+        volumes.append(disk)
+    require(len(volumes) == 2, "expected exactly two unused volumes beside the root volume")
+    for field in ("path", "maj:min", "serial"):
+        require(len({volume[field].strip() for volume in volumes}) == 2, "duplicate volume identity")
+    return sorted(volumes, key=lambda volume: volume["serial"].strip())
+
+
+def prepare_ebs(data, budget, uid, gid, execute):
+    """Format the worker's two network volumes, mount each as a root and hand them to the benchmark account.
+
+    The filesystem is the one `mkfs.ext4` makes when nothing is said of its geometry, as a user
+    of such a volume has it, mounted as the arrays are. Its tables are written when it is made:
+    left to the kernel, they would be written in the background of the first copies and take
+    requests that the volume then has not left for the copy. Both volumes are checked before
+    either is changed, and each is formatted and mounted through the descriptor it was checked
+    through.
+    """
+    mounts = {side: data / EBS_MOUNTS[side] for side in SIDES}
+    require(all(not os.path.lexists(path) for path in mounts.values()), "volume root already exists")
+    with ExitStack() as stack:
+        volumes = select_volumes(large_storage.inventory(execute, budget))
+        held = []
+        for volume in volumes:
+            fd, number = large_storage.open_block(volume["path"], stack)
+            large_storage.check_disk(volume, fd, number, execute, budget, model=large_storage.EBS_MODEL)
+            held.append((fd, number))
+        require(len({number for _, number in held}) == 2, "overlapping opened volumes")
+        for side, (fd, number) in zip(SIDES, held):
+            large_storage.format_mount(fd, number, mounts[side], budget, execute)
+            os.chown(mounts[side], uid, gid)
+    return dict(layout="ebs-gp3-pair-ext4-v1", volume_bytes=EBS_BYTES,
+                volumes={side: volume["serial"].strip() for side, volume in zip(SIDES, volumes)},
                 mounts={side: str(path) for side, path in mounts.items()})

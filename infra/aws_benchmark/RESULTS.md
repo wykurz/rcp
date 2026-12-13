@@ -343,6 +343,15 @@ phases of the run may be of one more kind. A `trace` phase is the window of a tr
 copy or tool run of a complete cell with rcp's dial9 recorder on, which is no trial of any cell.
 Nothing else of a trace is published: no figure of it, and not where it is kept.
 
+A run of a suite on the EBS volumes (`matrix-ebs-1`, `matrix-commission-ebs`) publishes record
+version 8, `rcp-production-public-report-v8`. It is the record of a run of the reference suite with
+one more copy scenario, `ebs` (from one EBS volume to another), the three tool cells that follow it
+and the cells of `cp` and `rsync` beside it. Its companion is `rcp-public-resource-diagnostics-v8`:
+the companion of such a run, which may have `trace` phases and has an `other_storage` entry `ebs`
+that gives the size of each volume (`volume_bytes`) when the worker prepared them. The
+logical-device I/O of its sampled phases is that of the two volumes when the worker prepared them
+and of the arrays otherwise, and the run page says which.
+
 On the pages, a matrix run continues the trend of its file set: the change of method appears as a
 marked setup change (`Copy check`), not as a new line. The run page lists every cell with its result
 and, for anything not measured, what happened. A run that measured only some of its cells is shown
@@ -388,6 +397,15 @@ A kind of copy that the weekly suite no longer measures keeps its page, its plot
 that row. Its page then names the last run that measured it, the row says until when, and the AWS
 benchmarks page no longer names it among what is tracked. With `matrix-weekly-3` in the weekly slot,
 that is the copies in memory.
+
+The copies between EBS volumes are measured when someone asks for a run, and by no weekly run.
+`ebs.html` and its plot in that row appear with the first run of
+[the suite on EBS volumes](PRODUCTION.md#the-suite-on-ebs-volumes) on its file set, "1 KB files on
+EBS"; a commissioning run, whose fixture has no trend, adds no page. The page says that the weekly
+run does not measure these copies and names the day of the last run that did, the row says when they
+were last measured, and the AWS benchmarks page does not name them among what is tracked. The page
+has the part *Other tools* for `cp` and `rsync`, each tool's page gains a section for the file set,
+and the test setup page then describes the volumes.
 
 The pages show one generation of file sets as the current one. Until a run of
 [the weekly suite](PRODUCTION.md#the-weekly-suite) has measured something, that is the generation

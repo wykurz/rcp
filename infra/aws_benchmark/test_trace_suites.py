@@ -61,15 +61,17 @@ class TracedSuiteTests(unittest.TestCase):
 
     def test_the_suites_are_appended_and_everything_before_them_is_what_it_was(self):
         self.assertEqual(common.MATRIX_TRACED_SUITES, (WEEKLY, COMMISSION))
-        self.assertEqual(common.DURABLE_SUITES[51:], (WEEKLY, COMMISSION))
-        self.assertEqual((len(common.DURABLE_SUITES), len(common.MATRIX_SUITES)), (53, 48))
+        # the suites on network volumes follow (test_ebs_cells.py)
+        self.assertEqual(common.DURABLE_SUITES[51:53], (WEEKLY, COMMISSION))
+        self.assertEqual((len(common.DURABLE_SUITES), len(common.MATRIX_SUITES)), (55, 50))
+        later = (WEEKLY, COMMISSION, *common.MATRIX_EBS_SUITES)
         earlier = {version: contract for version, contract in common._RECORDED_DURABLE_CONTRACTS.items()
-                   if not version.startswith((WEEKLY + "-plan-", COMMISSION + "-plan-"))}
-        self.assertEqual((len(earlier), len(common._RECORDED_DURABLE_CONTRACTS)), (54, 56))
+                   if not version.startswith(tuple(suite + "-plan-" for suite in later))}
+        self.assertEqual((len(earlier), len(common._RECORDED_DURABLE_CONTRACTS)), (54, 58))
         self.assertEqual(digest(earlier), "800b232be0dd767150eb3e6f8d7bac9dd77e712ac230333a1ef6756b7fd293f9")
         suites = {suite: [common.MATRIX_SUITES[suite], common.durable_plan_for_suite(suite),
                           common.matrix_contract(suite)]
-                  for suite in common.MATRIX_SUITES if suite not in (WEEKLY, COMMISSION)}
+                  for suite in common.MATRIX_SUITES if suite not in later}
         self.assertEqual(digest([list(common.DURABLE_SUITES[:51]), suites]),
                          "bc6ac9d55d76b79d6264deee727a17d790a1d92fc5b01cbc5a25fc85fb2fab92")
 
@@ -101,7 +103,8 @@ class TracedSuiteTests(unittest.TestCase):
                                       purpose=contract["purpose"]))
                 self.assertFalse(common.SUITE_PROFILES[suite]["active"])
         for suite in common.MATRIX_SUITES:
-            if suite not in (WEEKLY, COMMISSION):
+            # the suites on network volumes, which came later, record them too (test_ebs_cells.py)
+            if suite not in (WEEKLY, COMMISSION, *common.MATRIX_EBS_SUITES):
                 self.assertNotIn("trace", common.matrix_contract(suite), suite)
         # what the runner may be told: its own names for the scopes, and limits it accepts
         self.assertLessEqual(set(RECORDED["scopes"]), set(matrix.TRACE_SCOPES))

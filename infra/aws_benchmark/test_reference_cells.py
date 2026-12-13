@@ -97,16 +97,16 @@ class ReferenceSuiteTests(unittest.TestCase):
 
     def test_the_suites_are_appended_and_everything_before_them_is_what_it_was(self):
         self.assertEqual(common.MATRIX_REFERENCE_SUITES, (SUITE, COMMISSION))
-        # the suites that record traces follow (test_trace_suites.py)
+        # the suites that record traces follow (test_trace_suites.py), and those on network volumes (test_ebs_cells.py)
         self.assertEqual(common.DURABLE_SUITES[49:51], (SUITE, COMMISSION))
-        later = tuple(suite + "-plan-" for suite in (SUITE, COMMISSION, *common.MATRIX_TRACED_SUITES))
+        later = (SUITE, COMMISSION, *common.MATRIX_TRACED_SUITES, *common.MATRIX_EBS_SUITES)
         earlier = {version: contract for version, contract in common._RECORDED_DURABLE_CONTRACTS.items()
-                   if not version.startswith(later)}
-        self.assertEqual((len(earlier), len(common._RECORDED_DURABLE_CONTRACTS)), (52, 56))
+                   if not version.startswith(tuple(suite + "-plan-" for suite in later))}
+        self.assertEqual((len(earlier), len(common._RECORDED_DURABLE_CONTRACTS)), (52, 58))
         self.assertEqual(digest(earlier), "5d8ed74262952849f0a68fcd8677a78a5b6b165628616c514afff11545ab31c5")
         suites = {suite: [common.MATRIX_SUITES[suite], common.durable_plan_for_suite(suite),
                           common.matrix_contract(suite)]
-                  for suite in common.MATRIX_SUITES if suite not in (SUITE, COMMISSION, *common.MATRIX_TRACED_SUITES)}
+                  for suite in common.MATRIX_SUITES if suite not in later}
         self.assertEqual(len(suites), 44)
         self.assertEqual(digest([list(common.DURABLE_SUITES[:49]), suites]),
                          "3535ce705f12f7b231b55d583d9a6464f66cde4c1cc72c4f5dded4e1ec5dedfb")
@@ -140,7 +140,8 @@ class ReferenceSuiteTests(unittest.TestCase):
                     purpose="commissioning" if suite == COMMISSION else "performance", reference_limit=10))
                 self.assertFalse(common.SUITE_PROFILES[suite]["active"])
         for suite in common.MATRIX_SUITES:
-            if suite not in (SUITE, COMMISSION):
+            # the suites on network volumes, which came later, have such cells too (test_ebs_cells.py)
+            if suite not in (SUITE, COMMISSION, *common.MATRIX_EBS_SUITES):
                 self.assertNotIn("reference_limit", common.matrix_contract(suite), suite)
                 self.assertFalse({scenario for _, scenario in common.MATRIX_SUITES[suite]}
                                  & set(common.MATRIX_REFERENCE_CELLS), suite)
@@ -224,18 +225,23 @@ class ReferenceRecordTests(unittest.TestCase):
             with self.subTest(suite=suite):
                 schema = projection.matrix_schema(scenario for _, scenario in cells)
                 self.assertEqual(schema == V7, suite in (SUITE, COMMISSION))
-        self.assertEqual(projection.MATRIX_SCHEMAS, (V4, V5, V6, V7))
+        self.assertEqual(projection.MATRIX_SCHEMAS[:4], (V4, V5, V6, V7))
         self.assertEqual(projection.REFERENCE_SCHEMA, V7)
         # the versions before it are frozen
-        frozen = {name: contract for name, contract in projection.PUBLIC_CONTRACTS.items() if name != V7}
+        frozen = {name: contract for name, contract in projection.PUBLIC_CONTRACTS.items()
+                  if int(name.rsplit("-v", 1)[1]) < 7}
+        self.assertEqual(len(frozen), 6)
         self.assertEqual(digest(frozen), "d46e2160c6ed70e71db840f9fdefc686cdf6411fe2289af50d995d98416f184a")
 
     def test_the_published_variants_are_the_ones_the_runner_runs(self):
         contract = projection.PUBLIC_CONTRACTS[V7]
+        # the cells the runner had then: those on network volumes have the version after this one (test_ebs_cells.py)
+        tools, references = ({scenario: cell for scenario, cell in cells.items()
+                              if common.matrix_storage(scenario) != "ebs"}
+                             for cells in (matrix.TOOLS, matrix.REFERENCES))
         self.assertEqual(contract["tool_variants"],
-                         {scenario: cell["variant"]["id"] for scenario, cell in (*matrix.TOOLS.items(),
-                                                                                 *matrix.REFERENCES.items())})
-        self.assertEqual(contract["reference_cells"], tuple(matrix.REFERENCES))
+                         {scenario: cell["variant"]["id"] for scenario, cell in (*tools.items(), *references.items())})
+        self.assertEqual(contract["reference_cells"], tuple(references))
         earlier = projection.PUBLIC_CONTRACTS[V6]
         self.assertEqual({key: contract[key] for key in ("series_contract", "verification", "variant")},
                          {key: earlier[key] for key in ("series_contract", "verification", "variant")})

@@ -165,10 +165,11 @@ class ToolCellTests(unittest.TestCase):
         self.assertEqual(list(matrix.TOOLS), ["local-rcmp", "local-rlink", "local-rrm",
                                               "remote-rcmp", "remote-rlink", "remote-rrm",
                                               "nfs-rcmp", "nfs-rlink", "nfs-rrm",
-                                              "memory-rcmp", "memory-rlink", "memory-rrm"])
-        self.assertEqual(matrix.SCENARIOS, ("local", "remote", "nfs", "memory", *matrix.TOOLS, *matrix.REFERENCES))
+                                              "memory-rcmp", "memory-rlink", "memory-rrm",
+                                              "ebs-rcmp", "ebs-rlink", "ebs-rrm"])
+        self.assertEqual(matrix.SCENARIOS, ("local", "remote", "nfs", "memory", "ebs", *matrix.TOOLS, *matrix.REFERENCES))
         self.assertEqual([(cell["follows"], cell["tool"]) for cell in matrix.TOOLS.values()],
-                         [(copies, tool) for copies in ("local", "remote", "nfs", "memory")
+                         [(copies, tool) for copies in ("local", "remote", "nfs", "memory", "ebs")
                           for tool in ("rcmp", "rlink", "rrm")])
         # the same tool runs the same command whichever copies it follows
         self.assertEqual(matrix.TOOLS["remote-rrm"]["variant"], matrix.TOOLS["local-rrm"]["variant"])

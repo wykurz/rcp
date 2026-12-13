@@ -637,6 +637,27 @@ class StorageTraceTests(unittest.TestCase):
         self.assertEqual(len(prepared), 2 + 4 + 1 + 2)
         self.assertEqual(list((self.root / "destination").iterdir()), [])
 
+    def test_a_traced_copy_between_volumes_is_made_on_them_with_the_cache_emptied_first(self):
+        prepared = []
+        with mock.patch.object(run, "_prepare_cache", side_effect=lambda *arguments, **options: prepared.append(1)):
+            record = self.cells.run_matrix(("gamma:ebs", "gamma:ebs-rcmp", "gamma:ebs-rrm"), *self.cells.roots("ebs"),
+                                           "--trace-root", str(self.traces), cache_policy="linux-drop-caches")
+        self.assertEqual(record["status"], "complete")
+        copy = self.cells.cell(record, "ebs", "gamma")["trace"]
+        self.assertEqual(copy["status"], "ok", copy)
+        self.assertTrue(copy["command"][-2].startswith(str(self.root / "ebs-source") + "/"))
+        self.assertTrue(copy["command"][-1].startswith(str(self.root / "ebs-destination") + "/"))
+        self.assertIn(f"--dial9-trace={self.traces}/gamma/ebs/d9", copy["command"])
+        compared = self.cells.cell(record, "ebs-rcmp", "gamma")["trace"]
+        self.assertEqual(compared["status"], "ok", compared)
+        self.assertEqual(compared["command"][-2:], copy["command"][-2:])
+        # a cache is emptied before every command on the volumes, the traced ones too: two copies and
+        # their four tool runs, then the traced copy and its two
+        self.assertEqual(len(prepared), 2 + 4 + 1 + 2)
+        # neither volume keeps anything, and the run's own roots were never used
+        for name in ("ebs-source", "ebs-destination", "source", "destination"):
+            self.assertEqual(list((self.root / name).iterdir()), [], name)
+
     def test_no_cache_is_emptied_for_a_traced_copy_in_memory(self):
         with mock.patch.object(run, "_prepare_cache", side_effect=AssertionError("no cache in memory")):
             record = self.cells.run_matrix(("alpha:memory",), *self.cells.roots("memory"),

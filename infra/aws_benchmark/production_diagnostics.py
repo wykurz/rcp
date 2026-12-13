@@ -36,14 +36,25 @@ REFERENCE_SCHEMA = "rcp-public-resource-diagnostics-v6"
 # phase is the window of a traced run: one more copy or tool run of a complete cell with rcp's
 # dial9 recorder on, which is no trial of any cell. Nothing else of a trace is published
 TRACE_SCHEMA = "rcp-public-resource-diagnostics-v7"
-# the documents in which a trial carries `roles`, and those that describe the run's other storage
-ROLE_SCHEMAS = (REMOTE_SCHEMA, TOOLS_SCHEMA, STORAGE_SCHEMA, REFERENCE_SCHEMA, TRACE_SCHEMA)
-STORAGE_SCHEMAS = (STORAGE_SCHEMA, REFERENCE_SCHEMA, TRACE_SCHEMA)
+# and for a matrix run with cells on network volumes: the document of a run with reference cells,
+# in which a copy can also be from one EBS volume to another (`ebs`), a single process as a local
+# copy is, with the tool cells that follow such a copy and the reference cells beside it.
+# `other_storage` says what the volumes were, and the run may have `trace` phases, as the
+# document before this one may
+EBS_SCHEMA = "rcp-public-resource-diagnostics-v8"
+# the documents in which a trial carries `roles`, those that describe the run's other storage,
+# those that say which cp and rsync the run had, and those that may hold the windows of traced runs
+ROLE_SCHEMAS = (REMOTE_SCHEMA, TOOLS_SCHEMA, STORAGE_SCHEMA, REFERENCE_SCHEMA, TRACE_SCHEMA, EBS_SCHEMA)
+STORAGE_SCHEMAS = (STORAGE_SCHEMA, REFERENCE_SCHEMA, TRACE_SCHEMA, EBS_SCHEMA)
+REFERENCE_SCHEMAS = (REFERENCE_SCHEMA, EBS_SCHEMA)
+TRACED_SCHEMAS = (TRACE_SCHEMA, EBS_SCHEMA)
 MATRIX_VARIANT = "rcp-default"
 LOCAL = "local"
 REMOTE = "remote"
-# the copies that keep their trees beside the arrays, named as their scenarios and their storage are
+# the copies that keep their trees beside the arrays, named as their scenarios and their storage
+# are: those of the documents before there were network volumes, and the volumes
 OTHER_STORAGE = ("nfs", "memory")
+EBS = "ebs"
 # the cells of the other tools, named after the copies each follows: its tool, and what that
 # tool ran as the public record of such a run names it. The documents before there was other
 # storage have the cells after local and remote copies
@@ -59,17 +70,26 @@ REFERENCE_CELLS = {copies + "-" + tool: (tool, variant)
                                                  ("rsync", "rsync-a", (LOCAL, REMOTE, *OTHER_STORAGE)))
                    for copies in beside}
 REFERENCE_TOOLS = ("cp", "rsync")
+# the same two tables with the cells on network volumes, for the document that has them
+EBS_TOOL_CELLS = {copies + "-" + tool: (tool, variant) for copies in (LOCAL, REMOTE, *OTHER_STORAGE, EBS)
+                  for tool, variant in _TOOLS}
+EBS_REFERENCE_CELLS = {copies + "-" + tool: (tool, variant)
+                       for tool, variant, beside in (("cp", "cp-a", (LOCAL, *OTHER_STORAGE, EBS)),
+                                                     ("rsync", "rsync-a", (LOCAL, REMOTE, *OTHER_STORAGE, EBS)))
+                       for copies in beside}
 # the longest that a tool's account of its own version may be to be shown
 MAX_TOOL_VERSION = 128
 # what a run may say of its other storage: the figures of each kind and the largest each may be
 STORAGE_FIGURES = {"nfs": (("threads", 65536), ("delay_microseconds", 10_000_000),
                            ("round_trip_microseconds", 60_000_000)),
-                   "memory": (("size_bytes", 1 << 50), ("inodes", 1 << 40))}
+                   "memory": (("size_bytes", 1 << 50), ("inodes", 1 << 40)),
+                   "ebs": (("volume_bytes", 1 << 50),)}
 NFS_VERSIONS = ("3", "4.0", "4.1", "4.2")
 # how the worker sets up that storage (other_storage.py), for the pages that describe it. The
 # server does not ship the worker's module, so its own table must say the same
 CONFIGURED_STORAGE = dict(nfs_version="4.2", nfs_delay_microseconds=2500, nfs_threads=256,
-                          memory_bytes=64 * 1024 ** 3)
+                          memory_bytes=64 * 1024 ** 3,
+                          ebs_bytes=64 * 1024 ** 3, ebs_iops=3000, ebs_throughput_mibps=125)
 ROLES = ("source", "destination")
 # with every figure of every sampled phase present and large, the largest suite (40 cells on
 # three kinds of storage, 205 phases) fills 488 kB of this; the one before it filled 376 kB of
@@ -96,6 +116,10 @@ STORAGE_PROCESS_SCOPE = TOOLS_PROCESS_SCOPE.replace(
     "each one rcp process with its threads. ")
 REFERENCE_PROCESS_SCOPE = (STORAGE_PROCESS_SCOPE +
                            " A copy by cp or rsync has no figures: neither tool reports any about itself.")
+EBS_PROCESS_SCOPE = REFERENCE_PROCESS_SCOPE.replace(
+    "a copy between two mounts of a network filesystem and a copy between two roots in memory are",
+    "a copy between two mounts of a network filesystem, a copy between two roots in memory and a copy between "
+    "two EBS volumes are")
 SYSTEM_SCOPE = ("Sampled host/cgroup diagnostics associated with phase windows, not per-process "
                 "attribution. Sampled maxima can miss peaks; cgroup lifetime peaks are not phase peaks.")
 METRICS = ("user_seconds", "system_seconds", "max_rss_kib", "voluntary_switches",
@@ -129,6 +153,9 @@ MATRIX_CASE_SHAPES = dict(CASE_SHAPES, **{
     "commission-64m": dict(directory_widths=[4], files_per_leaf=4, file_size_bytes=4000000),
     "commission-10k": dict(directory_widths=[10, 10], files_per_leaf=100, file_size_bytes=1000),
     "commission-10k-memory": dict(directory_widths=[10, 10], files_per_leaf=100, file_size_bytes=1000),
+    # the sets of the network volumes: the one of a network filesystem, and the small fixture
+    "tiny-1k-700x1024-ebs": dict(directory_widths=[7, 10, 10], files_per_leaf=1024, file_size_bytes=1000),
+    "commission-10k-ebs": dict(directory_widths=[10, 10], files_per_leaf=100, file_size_bytes=1000),
 })
 SCENARIO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # what a setup may say about how copies were checked: the paired rules, and the matrix rule
@@ -427,6 +454,8 @@ def _schema(record):
     if not _matrix(record):
         return SCHEMA
     scenarios = {cell["scenario"] for cell in record["cells"]}
+    if EBS in _other_kinds(record):
+        return EBS_SCHEMA
     if scenarios & set(REFERENCE_CELLS):
         return REFERENCE_SCHEMA
     # the suite says whether its runs record traces: no cell of a record does
@@ -442,24 +471,43 @@ def _schema(record):
 def _other_kinds(record):
     """The storage beside the arrays that a record has cells on, in the order of its cells."""
     kinds = (cell["scenario"].split("-", 1)[0] for cell in record["cells"])
-    return tuple(dict.fromkeys(kind for kind in kinds if kind in OTHER_STORAGE))
+    return tuple(dict.fromkeys(kind for kind in kinds if kind in (*OTHER_STORAGE, EBS)))
+
+
+def _on_volumes(record):
+    """Whether every cell of a record is on the EBS volumes."""
+    return {cell["scenario"].split("-", 1)[0] for cell in record["cells"]} == {EBS}
+
+
+def _followed(value, record):
+    """Whose device counters the sampled phases of a run with cells on the volumes show, as a sentence.
+
+    The runner's sampler reads the counters of two devices for a whole run: the volumes when every
+    cell is on them and it was given them, the arrays otherwise. A document that cannot tell that
+    the runner had the volumes says the rule.
+    """
+    if _on_volumes(record) and value["other_storage"][EBS]["status"] == "prepared":
+        return "In this run the source and the destination of the device counters are the two EBS volumes."
+    return ("The source and the destination of the device counters are the two EBS volumes when every cell of a "
+            "run is on them and the volumes could be prepared, and the arrays otherwise.")
 
 
 def _process_scope(schema):
     return {REMOTE_SCHEMA: REMOTE_PROCESS_SCOPE, TOOLS_SCHEMA: TOOLS_PROCESS_SCOPE,
             STORAGE_SCHEMA: STORAGE_PROCESS_SCOPE, REFERENCE_SCHEMA: REFERENCE_PROCESS_SCOPE,
-            TRACE_SCHEMA: STORAGE_PROCESS_SCOPE}.get(schema, PROCESS_SCOPE)
+            TRACE_SCHEMA: STORAGE_PROCESS_SCOPE, EBS_SCHEMA: EBS_PROCESS_SCOPE}.get(schema, PROCESS_SCOPE)
 
 
 def _tool_cells(schema):
     """The tool cells a document of this version may hold: each with its tool and what that tool ran."""
     return {TOOLS_SCHEMA: TOOL_CELLS, STORAGE_SCHEMA: STORAGE_TOOL_CELLS,
-            REFERENCE_SCHEMA: STORAGE_TOOL_CELLS, TRACE_SCHEMA: STORAGE_TOOL_CELLS}.get(schema, {})
+            REFERENCE_SCHEMA: STORAGE_TOOL_CELLS, TRACE_SCHEMA: STORAGE_TOOL_CELLS,
+            EBS_SCHEMA: EBS_TOOL_CELLS}.get(schema, {})
 
 
 def _reference_cells(schema):
     """The reference cells a document of this version may hold: each with its tool and what that tool ran."""
-    return REFERENCE_CELLS if schema == REFERENCE_SCHEMA else {}
+    return {REFERENCE_SCHEMA: REFERENCE_CELLS, EBS_SCHEMA: EBS_REFERENCE_CELLS}.get(schema, {})
 
 
 def _variant(schema, scenario):
@@ -519,7 +567,7 @@ def _complete(trials):
     """
     return all(trial["metrics"] is not None and
                all(value is not None for value in (trial.get("roles") or {}).values())
-               for trial in trials if trial.get("scenario") not in REFERENCE_CELLS)
+               for trial in trials if trial.get("scenario") not in EBS_REFERENCE_CELLS)
 
 
 def _tool_version(value):
@@ -545,7 +593,7 @@ def unavailable(record, reason="not_recorded"):
     if value["schema"] in STORAGE_SCHEMAS:
         # the document of such a run always says of each storage what is known: here, nothing
         value["other_storage"] = {kind: dict(status="not_recorded") for kind in _other_kinds(record)}
-    if value["schema"] == REFERENCE_SCHEMA:
+    if value["schema"] in REFERENCE_SCHEMAS:
         value["reference_tools"] = {}
     return validate(value, record)
 
@@ -657,7 +705,7 @@ def _derive_matrix(record, archive, raw, worker):
     sampled = _sampled(raw["context"]) is not None
     schema = _schema(record)
     # what the sampler recorded of the run outside its trials
-    phases = _system(raw.get("system_telemetry") if sampled else None, traced=schema == TRACE_SCHEMA)["phases"]
+    phases = _system(raw.get("system_telemetry") if sampled else None, traced=schema in TRACED_SCHEMAS)["phases"]
     grouped, selected = {}, []
     with_roles = schema in ROLE_SCHEMAS
     for cell in cells:
@@ -721,11 +769,11 @@ def _assemble(record, archive, raw, worker, selected, cases, sampled):
         reason=None if selected else "not_recorded", process_scope=_process_scope(_schema(record)),
         system_scope=SYSTEM_SCOPE,
         setup=observed, setup_id=setup_id(observed), trials=selected, cases=cases,
-        system=_system(raw.get("system_telemetry") if sampled else None, traced=_schema(record) == TRACE_SCHEMA),
+        system=_system(raw.get("system_telemetry") if sampled else None, traced=_schema(record) in TRACED_SCHEMAS),
         limits=limits)
     if value["schema"] in STORAGE_SCHEMAS:
         value["other_storage"] = _other_storage(record, worker)
-    if value["schema"] == REFERENCE_SCHEMA:
+    if value["schema"] in REFERENCE_SCHEMAS:
         value["reference_tools"] = _reference_tools(raw)
     if len(encoded(value)) > MAX_DOCUMENT:
         # Sampled detail is optional; it must not erase already recorded process metrics/setup.
@@ -744,13 +792,13 @@ def validate(value, record):
     require(isinstance(value, dict) and set(value) == {"schema", "run_key", "retirement_sha256",
         "archive_sha256", "status", "reason", "process_scope", "system_scope", "setup", "setup_id", "trials", "cases",
         "system", "limits", *(("other_storage",) if schema in STORAGE_SCHEMAS else ()),
-        *(("reference_tools",) if schema == REFERENCE_SCHEMA else ())} and
+        *(("reference_tools",) if schema in REFERENCE_SCHEMAS else ())} and
         value["schema"] == _schema(record) and value["run_key"] == record["run_key"] and
         value["retirement_sha256"] == record["retirement_sha256"] and value["status"] in STATUSES and
         value["process_scope"] == _process_scope(value["schema"]) and value["system_scope"] == SYSTEM_SCOPE,
         "invalid public diagnostic identity")
     require(value["reason"] is None or value["reason"] in REASONS, "invalid diagnostic reason")
-    if schema == REFERENCE_SCHEMA:
+    if schema in REFERENCE_SCHEMAS:
         # each tool that named its version, as short plain text
         tools = value["reference_tools"]
         require(isinstance(tools, dict) and set(tools) <= set(REFERENCE_TOOLS) and
@@ -848,7 +896,7 @@ def validate(value, record):
             (not value["trials"] or value["archive_sha256"] is not None and value["setup"] is not None),
             "diagnostic availability differs")
     require(value["system"] is None or
-            _system(value["system"], public=True, traced=value["schema"] == TRACE_SCHEMA) == value["system"],
+            _system(value["system"], public=True, traced=value["schema"] in TRACED_SCHEMAS) == value["system"],
             "invalid public run system summary")
     if value["setup"] is None or value["setup"]["instrumentation"] is None:
         require((value["system"] is None or value["system"]["status"] == "unavailable") and
@@ -972,13 +1020,14 @@ def _observed_html(observations):
 
 
 def configuration_html(observations, *, remote=False, tools=False, elsewhere=False, sized=False, storage="",
-                       reference=False):
+                       reference=False, volumes=False):
     """Describe the shared configured design once, then the observed values merged across runs.
 
     Each observation is dict(run=label, href=run page, setup=observed setup), oldest first.
     Remote copies are described once a run has a remote cell, the other tools once a run has a
     cell of one, and the storage beside the arrays (`elsewhere`) once a run has a cell there.
-    How cp and rsync are measured is described once a run has a cell of one (`reference`).
+    How cp and rsync are measured is described once a run has a cell of one (`reference`), and
+    the two EBS volumes once a run has a cell on them (`volumes`).
     The file sets are those of the weekly suite (`sized`) once it has measured something, and
     the ones before them until then. `storage` is the table of what the arrays did during the
     newest run's copies, placed under what the drives allow.
@@ -995,10 +1044,23 @@ def configuration_html(observations, *, remote=False, tools=False, elsewhere=Fal
         "the mounts. Each run page shows the round trip its worker measured.</li>"
         "<li><strong>Memory.</strong> A matrix run can also copy between two filesystems in memory (tmpfs), "
         f"each limited to {configured['memory_bytes'] >> 30} GiB, where no operation waits for a disk.</li>")
+    if volumes:
+        beside += (
+            "<li><strong>EBS volumes.</strong> One suite, run when asked and not every week, copies a file set "
+            "from one EBS volume to another, times the other tools on that copy and has <code>cp</code> and "
+            "<code>rsync</code> make the same copy. The worker has two such volumes beside its arrays, "
+            f"{configured['ebs_bytes'] >> 30} GiB "
+            "each, of the general-purpose kind (gp3) with what such a volume allows by default: "
+            f"{configured['ebs_iops']:,} I/O operations a second and {configured['ebs_throughput_mibps']} MiB/s. "
+            "Each is formatted ext4 for the run, one as the source and one as the destination. The volumes are "
+            "network storage: a read that is not in memory and every write that reaches the volume is a request "
+            "that counts against those limits.</li>")
     more_sets = ("" if not elsewhere else
         "<tr><td>1 KB on NFS</td><td>716,800</td><td>1,000</td><td>716.8 MB</td></tr>" + (
             "<tr><td>1 KB in memory</td><td>2,048,000</td><td>1,000</td><td>2.048 GB</td></tr>" if sized else
             "<tr><td>1 KB in memory</td><td>10,240,000</td><td>1,000</td><td>10.24 GB</td></tr>"))
+    if volumes:
+        more_sets += "<tr><td>1 KB on EBS</td><td>716,800</td><td>1,000</td><td>716.8 MB</td></tr>"
     # the file sets of the arrays: those of the weekly suite, or the ones before them
     sets = ("<tr><td>1 GB</td><td>200</td><td>1,000,000,000</td><td>200 GB</td></tr>"
             "<tr><td>1 MB</td><td>200,000</td><td>1,000,000</td><td>200 GB</td></tr>"
@@ -1036,10 +1098,13 @@ def configuration_html(observations, *, remote=False, tools=False, elsewhere=Fal
     more_sets_note = ("" if not elsewhere else
         " The file set on NFS is 700 directories of 1,024 files: a network filesystem takes one new file at a "
         "time in a directory, so many small directories are what a parallel tool can work on there.")
+    if volumes:
+        more_sets_note += " The file set on the EBS volumes has the same shape."
     caches = ("Linux cache dropping occurs before every copy." if not elsewhere else
-        "Linux cache dropping occurs before every copy and, on the network filesystem, before every run of a "
-        "tool: what a client still remembers of a tree decides how many requests a tool sends for it. No cache "
-        "is dropped for the filesystems in memory.")
+        "Linux cache dropping occurs before every copy and, on the network filesystem" +
+        (" and on the EBS volumes" if volumes else "") + ", before every run of a "
+        "tool: what " + ("the machine" if volumes else "a client") + " still remembers of a tree decides how many "
+        "requests a tool sends for it. No cache is dropped for the filesystems in memory.")
     other = ("" if not tools else
         "<li><strong>Other tools.</strong> " + timed + "<code>rcmp --metadata-compare=f:size</code> "
         "compares the copy with its source by file size, <code>rlink</code> hard-links it into a new tree beside "
@@ -1049,8 +1114,10 @@ def configuration_html(observations, *, remote=False, tools=False, elsewhere=Fal
         "<code>rlink</code> made and each file set that is done with. Should <code>rrm</code> fail at one, "
         "<code>rm -rf</code> clears the trees from then on and the run page says so." + untimed + "</li>")
     beside_rcp = ("" if not reference else
-        "<li id='reference'><strong>cp and rsync.</strong> One suite, run when asked and not every week, copies each "
-        "file set with two more tools, to say what they take here: <code>cp -a</code> and <code>rsync -a</code>, as "
+        "<li id='reference'><strong>cp and rsync.</strong> " +
+        ("Suites that are run when asked and not every week copy each of their file sets"
+         if volumes else "One suite, run when asked and not every week, copies each file set") +
+        " with two more tools, to say what they take here: <code>cp -a</code> and <code>rsync -a</code>, as "
         "the image of the worker has them. Each copies a file set three times, after rcp's three copies of it, "
         "between the same two places and with the cache dropped before each copy. Beside the remote copies, "
         "<code>rsync</code> pulls the file set over SSH from the private sshd on loopback: one <code>rsync</code> on "
@@ -1301,7 +1368,8 @@ def system_html(value):
 def _other_storage_html(other):
     """What the storage beside the arrays was in one run, as its worker measured and reported it."""
     text = "<h3 id='other-storage'>Other storage of this run</h3>"
-    for kind, what in (("nfs", "The mounts of the network filesystem"), ("memory", "The roots in memory")):
+    for kind, what in (("nfs", "The mounts of the network filesystem"), ("memory", "The roots in memory"),
+                       ("ebs", "The EBS volumes")):
         item = other.get(kind)
         if item is None:
             continue
@@ -1314,6 +1382,12 @@ def _other_storage_html(other):
                 "<td>NFS " + escape(item["version"]) + "</td><td>" + f"{item['round_trip_microseconds'] / 1000:.3f} ms" +
                 "</td><td>" + f"{item['delay_microseconds'] / 1000:g} ms" + " on every packet of the loopback</td><td>" +
                 f"{item['threads']:,}" + "</td></tr></tbody></table></div>")
+        elif kind == "ebs":
+            size = item["volume_bytes"]
+            text += ("<div class='table-scroll'><table class='data'><thead><tr><th>Volumes</th><th>Size</th>"
+                "</tr></thead><tbody><tr><td>two EBS volumes, one for the source and one for the destination</td>"
+                "<td>" + (f"{size >> 30:,} GiB" if size % (1 << 30) == 0 else f"{size:,} bytes") +
+                " each</td></tr></tbody></table></div>")
         else:
             size = item["size_bytes"]
             text += ("<div class='table-scroll'><table class='data'><thead><tr><th>Roots</th><th>Size limit</th>"
@@ -1445,7 +1519,7 @@ def render(value, record):
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
     else:
         text += "<p>No per-copy process-resource measurements are available.</p>"
-    if value["schema"] == REFERENCE_SCHEMA and value["reference_tools"]:
+    if value["schema"] in REFERENCE_SCHEMAS and value["reference_tools"]:
         text += ("<p>The reference copies of this run were made by " + " and ".join(
             "<code>" + escape(value["reference_tools"][name]) + "</code>" for name in REFERENCE_TOOLS
             if name in value["reference_tools"]) + ".</p>")
@@ -1469,7 +1543,8 @@ def render(value, record):
             "".join(progress_rows) + "</tbody></table></div></details>")
     if matrix:
         text += _work_progress_html(value["trials"])
-    text += ("<details><summary>Sampled run phases</summary><p>" + escape(SYSTEM_SCOPE) + "</p>" +
+    text += ("<details><summary>Sampled run phases</summary><p>" + escape(SYSTEM_SCOPE) +
+             (" " + escape(_followed(value, record)) if value["schema"] == EBS_SCHEMA else "") + "</p>" +
              system_html(value["system"]))
     for trial in value["trials"]:
         if trial["system"]["status"] == "unavailable":

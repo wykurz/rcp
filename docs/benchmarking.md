@@ -707,14 +707,14 @@ just benchmark-matrix --manifest benchmarks/matrix-cases.json \
     --cache uncontrolled --output /tmp/matrix-results
 ```
 
-Four scenarios copy a file set with rcp, twelve time another tool of the suite on a copy, and seven
+Five scenarios copy a file set with rcp, fifteen time another tool of the suite on a copy, and nine
 copy the file set with `cp` or `rsync` for reference:
 
 - **`local`** copies between two directories:
   `rcp --summary --output-format=json SOURCE DESTINATION`.
-- **`nfs`** and **`memory`** make the same local copy on other storage: between two mounts that show
-  the run's two roots, and between two roots in memory. See
-  [Cells on other storage](#cells-on-other-storage).
+- **`nfs`**, **`memory`** and **`ebs`** make the same local copy on other storage: between two
+  mounts that show the run's two roots, between two roots in memory, and between two roots on
+  network volumes. See [Cells on other storage](#cells-on-other-storage).
 - **`remote`** makes the same copy through rcp's remote path on one host:
   `rcp --summary --output-format=json --force-remote --bind-ip=127.0.0.1 --rcpd-path=BIN_DIR/rcpd 127.0.0.1:SOURCE 127.0.0.1:DESTINATION`.
   rcp starts a source and a destination `rcpd` over SSH and the daemons exchange the data over
@@ -722,10 +722,10 @@ copy the file set with `cp` or `rsync` for reference:
   [Remote cells](#remote-cells) for what the runner sets up.
 - **`local-rcmp`**, **`local-rlink`** and **`local-rrm`** compare, hard-link and remove the tree
   that a `local` copy has just written, and **`remote-rcmp`**, **`remote-rlink`** and
-  **`remote-rrm`** do the same after a `remote` copy. `nfs` and `memory` copies have theirs too
-  (`nfs-rcmp`, `memory-rrm` and so on). See [Tool cells](#tool-cells).
+  **`remote-rrm`** do the same after a `remote` copy. `nfs`, `memory` and `ebs` copies have theirs
+  too (`nfs-rcmp`, `memory-rrm` and so on). See [Tool cells](#tool-cells).
 - **`local-cp`**, **`local-rsync`** and **`remote-rsync`** copy the file set of the cell they are
-  named after with `cp -a` or `rsync -a`; `nfs` and `memory` copies have theirs too. See
+  named after with `cp -a` or `rsync -a`; `nfs`, `memory` and `ebs` copies have theirs too. See
   [Reference cells](#reference-cells).
 
 `benchmarks/matrix-cases.json` holds the file sets that a cell can name. Two small ones exercise
@@ -733,9 +733,10 @@ every step in seconds (`commission-64m`, `commission-10k`). The weekly AWS suite
 on its machine so that each measured command takes a minute or two: 200 GB of 1 GB and of 1 MB files
 (`bulk-1g-200gb`, `bulk-1m-200gb`), 2,048,000 files of 1 KB (`tiny-1k-2048k`, and
 `tiny-1k-2048k-memory` for the roots in memory), and 716,800 files of 1 KB in 700 directories for
-the mounts (`tiny-1k-700x1024`). The larger sets that the other AWS suites name remain: a terabyte
-of each size of large file, and 10,240,000 files of 1 KB. So do the sets of a weekly suite that was
-defined first and never ran (`…-400gb`, `tiny-1k-4096k`, `tiny-1k-4096k-memory`).
+the mounts (`tiny-1k-700x1024`, and `tiny-1k-700x1024-ebs` for the network volumes). The larger sets
+that the other AWS suites name remain: a terabyte of each size of large file, and 10,240,000 files
+of 1 KB. So do the sets of a weekly suite that was defined first and never ran (`…-400gb`,
+`tiny-1k-4096k`, `tiny-1k-4096k-memory`).
 [The weekly suite](../infra/aws_benchmark/PRODUCTION.md#the-weekly-suite) says how the sizes were
 chosen.
 
@@ -872,11 +873,11 @@ manual run.
 
 ### Tool cells
 
-Twelve scenarios time the other tools on real trees without generating anything for them. A tool
+Fifteen scenarios time the other tools on real trees without generating anything for them. A tool
 cell is named after the copies it follows and its tool: `local-rcmp`, `local-rlink` and `local-rrm`
 follow local copies, `remote-rcmp`, `remote-rlink` and `remote-rrm` remote ones, and the same three
-follow `nfs` and `memory` copies. A tool cell makes no copies of its own. Each of its runs follows
-one copy of that cell, of the same file set, so that cell has to be selected too:
+follow `nfs`, `memory` and `ebs` copies. A tool cell makes no copies of its own. Each of its runs
+follows one copy of that cell, of the same file set, so that cell has to be selected too:
 
 ```bash
 just benchmark-matrix --manifest benchmarks/matrix-cases.json \
@@ -913,7 +914,7 @@ What a tool cell's numbers mean:
 - **Cache.** No cache is dropped for a tool on the disks. It finds what the copy before it left in
   memory: usually the metadata of both trees, and as much file data as fits. There `--cache` applies
   to the copies only. A tool on a cold tree is a different measurement, which the runner makes for
-  `nfs` cells only (see [Cells on other storage](#cells-on-other-storage)).
+  `nfs` and `ebs` cells only (see [Cells on other storage](#cells-on-other-storage)).
 - **Order.** `follows_trial_index` names the copy a run followed. The three tools see slightly
   different trees: rcmp runs first, and rrm removes a tree whose files have been linked and unlinked
   once.
@@ -937,7 +938,7 @@ removes with `rm -rf` (`context.removal` says `rm -rf`).
 
 ### Cells on other storage
 
-`local` and `remote` cells keep their trees on the run's two roots. Two more copy scenarios keep
+`local` and `remote` cells keep their trees on the run's two roots. Three more copy scenarios keep
 them elsewhere, each with its tool cells:
 
 - **`nfs`** copies between two mounts that show those same two roots: `--nfs-source-root` is another
@@ -949,6 +950,9 @@ them elsewhere, each with its tool cells:
   direct paths too, where it takes seconds and not the minutes a slow mount could need.
 - **`memory`** copies between two roots of its own, `--memory-source-root` and
   `--memory-destination-root`, meant for two filesystems in memory. Its file set is generated there.
+- **`ebs`** copies between two roots of its own, `--ebs-source-root` and `--ebs-destination-root`,
+  meant for two network volumes that answer a limited number of requests in a second. Its file set
+  is generated there.
 
 ```bash
 just benchmark-matrix --manifest benchmarks/matrix-cases.json \
@@ -964,23 +968,29 @@ How these cells differ from the others:
   before each tool run, recorded with the run as it is for a copy. What a client still remembers of
   a tree decides how many requests a tool sends for it, and a client forgets within seconds or a
   minute: a tool that followed its copy at once would measure the timing of the run more than the
-  tool. A `memory` cell drops no cache at all, since its files have no other home.
+  tool. An `ebs` cell drops them at the same points: a tool that followed its copy at once would
+  find the tree in memory and ask the volume for nothing. A `memory` cell drops no cache at all,
+  since its files have no other home.
 - **Identity.** Such a cell is identified by its own storage, named with `--nfs-source-storage-id`
-  and its three siblings, as the others are by `--source-storage-id` and `--destination-storage-id`.
+  and its five siblings, as the others are by `--source-storage-id` and `--destination-storage-id`.
   A mount with another delay or another protocol version is other storage and starts another line of
   results. `context.storages` records the roots, the names and the mounts found there.
-- **One home per file set.** A file set is generated once, so its cells are all `memory` or all on
-  the disks (`local`, `remote` and `nfs` share a fixture). A selection that mixes the two is
+- **One home per file set.** A file set is generated once, so its cells are all `memory`, all `ebs`
+  or all on the disks (`local`, `remote` and `nfs` share a fixture). A selection that mixes them is
   refused, and so is a cell whose roots are not given.
+- **Device counters.** `--system-telemetry` reads the counters of two devices for the whole run:
+  those under the run's two roots, or those under the two `ebs` roots when every cell of the run is
+  an `ebs` cell.
 
 The runner makes no mount: it is given the paths. Setting up a server, a mount and a delay is left
 to whoever starts the run.
 
 When that setup fails, the run can still measure everything else. `--nfs-unavailable WHY` (and
-`--memory-unavailable WHY`) stands in place of the two roots of that storage and keeps its storage
-names. The cells there keep their identity and are not measured: each copy cell fails at stage
-`storage` with the reason given, its tool cells fail with it, and a file set that has no other cells
-is not generated. `context.storages` then records the reason where the roots would be.
+`--memory-unavailable WHY`, `--ebs-unavailable WHY`) stands in place of the two roots of that
+storage and keeps its storage names. The cells there keep their identity and are not measured: each
+copy cell fails at stage `storage` with the reason given, its tool cells fail with it, and a file
+set that has no other cells is not generated. `context.storages` then records the reason where the
+roots would be.
 
 ### Remote cells
 
@@ -1045,9 +1055,9 @@ a machine can serve remote cells. When it fails it prints the reason and the end
 
 A reference cell copies a file set with `cp -a` or `rsync -a`, to say what those take where rcp's
 copy has just been timed. It is named after the copy cell it stands beside and its tool: `local-cp`,
-`local-rsync`, `remote-rsync`, and the same for `nfs` and `memory` copies. cp does not copy from a
-host, so there is no `remote-cp`; beside remote copies rsync pulls the file set over SSH, through
-the private sshd of the [remote cells](#remote-cells).
+`local-rsync`, `remote-rsync`, and the same for `nfs`, `memory` and `ebs` copies. cp does not copy
+from a host, so there is no `remote-cp`; beside remote copies rsync pulls the file set over SSH,
+through the private sshd of the [remote cells](#remote-cells).
 
 ```bash
 just benchmark-matrix --manifest benchmarks/matrix-cases.json \

@@ -217,7 +217,8 @@ def prepare_other_storage(cells, budget, uid, gid):
     for the report, and the runner is told in place of the roots (`command`).
     """
     preparations = {"nfs": lambda: other_storage.prepare_nfs(DATA, STATE, budget, execute),
-                    "memory": lambda: other_storage.prepare_memory(DATA, budget, uid, gid, execute)}
+                    "memory": lambda: other_storage.prepare_memory(DATA, budget, uid, gid, execute),
+                    "ebs": lambda: other_storage.prepare_ebs(DATA, budget, uid, gid, execute)}
     prepared = {}
     for kind in dict.fromkeys(matrix_storage(scenario) for _, scenario in cells):
         if kind in preparations:
@@ -820,9 +821,11 @@ def run(s3, bucket, *, direct=False, production_account=None, region=None):
             selected = tuple(cases[case_id] for case_id in case_ids)
             cells = matrix_contract(window["suite"])["cells"] if window["suite"] in MATRIX_SUITES else ()
             if cells:
-                # the arrays hold what is kept on them; a file set in memory is not theirs to fit
+                # the arrays hold what is kept on them, which the mounts of the network filesystem
+                # show too; a file set in memory or on the volumes is not theirs to fit
                 selected = tuple(case for case in selected if any(
-                    matrix_storage(scenario) != "memory" for case_id, scenario in cells if case_id == case["id"]))
+                    matrix_storage(scenario) in ("disks", "nfs") for case_id, scenario in cells
+                    if case_id == case["id"]))
             admit_storage()
             metadata["storage"] = large_storage.prepare(DATA, selected[0] if len(selected) == 1 else selected,
                 budget, account.pw_uid, account.pw_gid, execute)

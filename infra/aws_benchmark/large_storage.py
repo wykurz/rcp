@@ -75,12 +75,13 @@ def blank(fd, execute, budget):
     require(isinstance(result, dict) and result.get("signatures") == [], "device has a storage signature")
 
 
-def check_disk(disk, fd, number, execute, budget):
+def check_disk(disk, fd, number, execute, budget, *, model=MODEL):
+    """Check the held device against the inventory entry it was opened for: an unused whole disk of this model."""
     require(number == disk["maj:min"], "opened disk identity changed")
     sysfs = Path("/sys/dev/block") / number
     require(not (sysfs / "partition").exists() and not list((sysfs / "holders").iterdir()),
-            "instance-store disk is a partition or has holders")
-    require((sysfs / "device/model").read_text().strip() == MODEL
+            "held disk is a partition or has holders")
+    require((sysfs / "device/model").read_text().strip() == model
             and (sysfs / "device/serial").read_text().strip() == disk["serial"].strip(),
             "held disk model/serial changed")
     require(int((sysfs / "size").read_text()) * 512 == disk["size"]
@@ -112,12 +113,16 @@ def unused_targets(data):
     require(len(swaps) == 1 and swaps[0].startswith("Filename"), "active or unknown swap inventory")
 
 
-def open_disks(execute, budget, stack):
+def inventory(execute, budget):
+    """The block devices of the machine, each whole disk with what is on it."""
     # without NAME or an explicit tree, lsblk flattens partitions into top-level entries
-    tree = json.loads(execute(["lsblk", "--json", "--tree", "--bytes", "--paths", "--output",
+    return json.loads(execute(["lsblk", "--json", "--tree", "--bytes", "--paths", "--output",
         "PATH,TYPE,SIZE,MODEL,MOUNTPOINTS,FSTYPE,RO,MAJ:MIN,SERIAL"],
         budget, capture_output=True, text=True).stdout)
-    disks = select(tree)
+
+
+def open_disks(execute, budget, stack):
+    disks = select(inventory(execute, budget))
     held = []
     for disk in disks:
         fd, number = open_block(disk["path"], stack)
