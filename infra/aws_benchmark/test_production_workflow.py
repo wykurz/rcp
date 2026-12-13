@@ -101,7 +101,8 @@ class ProductionWorkflowTests(unittest.TestCase):
         self.assertEqual(lines[choice + 1:choice + 3], [script, "else"])
         self.assertEqual(commands(rehearsal), lines[:choice] + [script])
         self.assertEqual(rehearsal["runs-on"], build["runs-on"])
-        for name in ("actions-rust-lang/setup-rust-toolchain", "taiki-e/install-action"):
+        for name in ("actions-rust-lang/setup-rust-toolchain", "taiki-e/install-action",
+                     "DeterminateSystems/nix-installer-action"):
             with self.subTest(action=name):
                 self.assertEqual(action(rehearsal, name), action(build, name))
         # the flags and the settings that the script and the build under it read
@@ -146,10 +147,20 @@ class ProductionWorkflowTests(unittest.TestCase):
         # a binary that links and does not start would cost a run its day, so each one runs here
         self.assertLess(strip, lines.index('"$OUTPUT/$name" --version > /dev/null'))
 
-    def test_the_build_installs_what_the_libc_is_compiled_with(self):
-        step, = (step for step in self.workflow["jobs"]["build"]["steps"] if "apt-get install" in step.get("run", ""))
-        install, = (line.split() for line in step["run"].splitlines() if "apt-get install" in line)
-        # gcc-9 is the series that compiled the libc of the pinned toolchain: the script asks for it
+    def test_the_build_has_what_the_libc_is_built_with(self):
+        steps = self.workflow["jobs"]["build"]["steps"]
+        build, = (step for step in steps if "apt-get install" in step.get("run", ""))
+        # the flake builds the libc, so Nix is installed before the build, and for nothing else:
+        # no machine is booted here, so the installer leaves the runner's virtualization alone
+        nix, = (step for step in steps if step.get("uses", "").startswith("DeterminateSystems/nix-installer-action@"))
+        self.assertLess(steps.index(nix), steps.index(build))
+        self.assertEqual(nix["with"], {"kvm": "false"})
+        validation = yaml.load((ROOT / ".github/workflows/validate.yml").read_text(), Loader=yaml.BaseLoader)
+        pinned, = {step["uses"] for job in validation["jobs"].values() for step in job["steps"]
+                   if step.get("uses", "").startswith("DeterminateSystems/nix-installer-action@")}
+        self.assertEqual(nix["uses"], pinned)
+        install, = (line.split() for line in build["run"].splitlines() if "apt-get install" in line)
+        # gcc-9 and make are for a revision whose script still compiles the libc itself
         for package in ("binutils", "gcc-9", "make", "musl-tools"):
             with self.subTest(package=package):
                 self.assertIn(package, install)

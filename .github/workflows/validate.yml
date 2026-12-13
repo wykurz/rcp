@@ -637,9 +637,16 @@ jobs:
       with:
         tool: just
 
+    # the flake builds the libc that the binaries are linked against
+    - name: Install Nix
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      with:
+        kvm: false
+
     - name: Build the benchmark binaries
       run: |
         sudo apt-get update
+        # gcc-9 and make are for a revision whose script still compiles the libc itself
         sudo apt-get install -y binutils gcc-9 make musl-tools pkg-config
         sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
         ./scripts/build-benchmark-binaries.sh "$RUNNER_TEMP/binaries"

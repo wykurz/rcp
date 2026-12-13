@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build musl with frame pointers, and check that a binary was linked against it.
+"""Link a musl with frame pointers into a static binary, and check that a binary was linked against it.
 
     frame-pointer-musl.py build OUTPUT_DIRECTORY
     frame-pointer-musl.py check BINARY...
@@ -9,18 +9,18 @@ without frame pointers. A stack that is walked by frame pointer, as the kernel d
 for `--dial9-trace`, therefore ends at the first libc function: a thread parked in a futex wait
 shows one frame, and nothing of the code that made it wait.
 
-`build` compiles the same musl release with frame pointers and leaves its `libc.a`, alone, in the
+The flake builds the same musl release with frame pointers (`nix/frame-pointer-musl.nix`, the output
+`frame-pointer-musl`). `build` has Nix build that output and leaves its `libc.a`, alone, in the
 output directory. Passing that directory to rustc as `-L native=DIRECTORY` makes the linker take
 this archive in place of the bundled one, because rustc searches the directories of `-L` before its
-own. The start files stay the toolchain's, which is why `build` refuses a toolchain that bundles
-another release than the pinned one.
+own. The start files stay the toolchain's, which is why `build` refuses an archive of another
+release than the one that the toolchain bundles.
 
-The archive is to differ from the bundled one in its frame pointers and in as little else as can
-be, so `build` compiles it with the GCC series that compiled the bundled one, which the objects of
-the bundled archive name. The compiler matters more than the frame pointers do: with a libc from
-GCC 13, `rrm` used about 2 % more CPU than with the bundled libc from GCC 9.4, with frame pointers
-or without, and with a libc from GCC 9.5 it used the same as with the bundled one, with frame
-pointers too.
+The archive is compiled by the default GCC of the pinned nixpkgs, the compiler that nixpkgs builds
+its own musl with. Against the bundled libc, which GCC 9.4 compiled, the tools use the same CPU
+time over a whole sequence of copies, comparisons, links and removals of 716,800 small files; only
+`rrm` leaned one to three percent higher, in a comparison of sixteen trials that could not settle
+it. A libc from Ubuntu's GCC 13 had cost `rrm` about 2 %, and one from gcc-9 nothing.
 
 `check` reads the linked binaries, so that a toolchain which orders that search differently fails
 the build and does not quietly bring the shallow stacks back. It looks at one function, `syscall`:
@@ -30,44 +30,19 @@ compiled as a whole, so what holds for this function holds for the rest of libc.
 x86-64 only: nothing else is built this way, and `check` reads x86-64 instructions.
 """
 
-import hashlib
-import http.client
-import io
-import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
-import tempfile
 import time
-import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-linux-musl"
-
-# the release that the pinned Rust toolchain bundles for its musl targets
-VERSION = "1.2.5"
-SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
-# where the release tarball is served byte for byte, in the order tried: two distribution archives
-# that are made to be fetched by every build, then the project's own server
-SOURCES = (
-    f"https://deb.debian.org/debian/pool/main/m/musl/musl_{VERSION}.orig.tar.gz",
-    f"https://archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl_{VERSION}.orig.tar.gz",
-    f"https://musl.libc.org/releases/musl-{VERSION}.tar.gz",
-)
-# the release is about 1 MiB; a source that serves more than this, or takes longer, is not it
-LIMIT = 16 * 1024 * 1024
-SECONDS_PER_READ = 120
-SECONDS_PER_SOURCE = 300
-
-# -fPIC because rustc links the archive into position-independent executables, as it does with the
-# bundled one. GCC omits the frame pointer of leaf functions on x86-64 unless told otherwise, and a
-# frame missing there hides the caller of every such function.
-CFLAGS = "-fPIC -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer"
+# the output of the flake that builds the archive
+FLAKE_OUTPUT = "frame-pointer-musl"
 
 USAGE = """usage: frame-pointer-musl.py build OUTPUT_DIRECTORY
        frame-pointer-musl.py check BINARY...
@@ -76,42 +51,6 @@ USAGE = """usage: frame-pointer-musl.py build OUTPUT_DIRECTORY
 
 class Failure(Exception):
     """A reason to stop, which the command line reports without a traceback."""
-
-
-def _read(source, limit):
-    """Read a source to its end, or to one byte past `limit`."""
-    deadline = time.monotonic() + SECONDS_PER_SOURCE
-    chunks, size = [], 0
-    with urllib.request.urlopen(source, timeout=SECONDS_PER_READ) as response:
-        while size <= limit:
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"not served within {SECONDS_PER_SOURCE} s")
-            chunk = response.read(min(1 << 16, limit + 1 - size))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-    return b"".join(chunks)
-
-
-def fetch(sources, sha256, limit=LIMIT):
-    """Return the bytes with this SHA-256 from the first source that serves exactly them."""
-    refused = []
-    for source in sources:
-        try:
-            data = _read(source, limit)
-        except (OSError, ValueError, http.client.HTTPException) as error:
-            refused.append(f"{source}: {error}")
-            continue
-        if len(data) > limit:
-            refused.append(f"{source}: served more than {limit} bytes")
-            continue
-        digest = hashlib.sha256(data).hexdigest()
-        if digest != sha256:
-            refused.append(f"{source}: SHA-256 {digest}, not the pinned {sha256}")
-            continue
-        return data
-    raise Failure("no source served the pinned release:\n  " + "\n  ".join(refused))
 
 
 def bundled_archive():
@@ -126,69 +65,67 @@ def bundled_archive():
     return Path(done.stdout.strip()) / "self-contained" / "libc.a"
 
 
-def bundled_releases(archive):
-    """The musl releases that a bundled `libc.a` names: its own version, as it reports it at run time."""
+def flake_archive():
+    """Have Nix build the flake's musl with frame pointers, and return where its `libc.a` is."""
+    if shutil.which("nix") is None:
+        raise Failure("nix is not installed: the libc with frame pointers is built by the flake")
+    arguments = ["nix", "--extra-experimental-features", "nix-command flakes", "build", "--no-update-lock-file",
+                 "--no-link", "--print-out-paths", f".#{FLAKE_OUTPUT}"]
+    try:
+        done = subprocess.run(arguments, cwd=ROOT, capture_output=True, text=True, errors="replace")
+    except OSError as error:
+        raise Failure(f"cannot run nix: {error}") from error
+    if done.returncode != 0:
+        raise Failure(f"{' '.join(arguments)} failed with status {done.returncode}:\n{done.stderr[-4000:].strip()}")
+    paths = done.stdout.split()
+    if len(paths) != 1:
+        raise Failure(f"{' '.join(arguments)} named {len(paths)} outputs, not one: {' '.join(paths)}")
+    archive = Path(paths[0]) / "lib" / "libc.a"
+    if not archive.is_file():
+        raise Failure(f"the flake's {FLAKE_OUTPUT} has no lib/libc.a: {paths[0]}")
+    return archive
+
+
+def releases(archive):
+    """The musl releases that a `libc.a` names: its own version, as it reports it at run time."""
     return sorted({match.decode() for match in re.findall(rb"(?<=\x00)\d+\.\d+\.\d+(?=\x00)", archive.read_bytes())})
 
 
-def require_bundled_release(archive):
-    """Stop unless the toolchain bundles the pinned release: its start files are linked beside our archive."""
+def compilers(archive):
+    """The compilers that the objects of a `libc.a` record, such as `GCC 16.2.0`."""
+    return sorted({f"GCC {version.decode()}" for version in re.findall(rb"GCC: \([^)\x00]*\) (\d+\.\d+\.\d+)", archive.read_bytes())})
+
+
+def require_same_release(bundled, built):
+    """Stop unless `built` is of the release that the toolchain bundles: its start files are linked beside it."""
     try:
-        releases = bundled_releases(archive)
+        theirs = releases(bundled)
     except OSError as error:
-        raise Failure(f"cannot read the libc that the Rust toolchain bundles, {archive}: {error}") from error
-    if VERSION not in releases:
-        raise Failure(f"the Rust toolchain bundles musl {' '.join(releases) or 'of an unknown release'}, not {VERSION}"
-                      f" ({archive}): pin its release in {Path(__file__).name} (VERSION, SHA256)")
-
-
-def bundled_compiler(archive):
-    """The command of the GCC series that compiled a bundled `libc.a`, such as `gcc-9`: its objects name it."""
+        raise Failure(f"cannot read the libc that the Rust toolchain bundles, {bundled}: {error}") from error
     try:
-        named = re.findall(rb"GCC: \([^)\x00]*\) (\d+)\.", archive.read_bytes())
+        ours = releases(built)
     except OSError as error:
-        raise Failure(f"cannot read the libc that the Rust toolchain bundles, {archive}: {error}") from error
-    series = sorted({int(major) for major in named})
-    if len(series) != 1:
-        raise Failure(f"cannot tell which GCC compiled the libc that the Rust toolchain bundles, {archive}:"
-                      f" its objects name {' and '.join(map(str, series)) or 'none'}")
-    return f"gcc-{series[0]}"
+        raise Failure(f"cannot read the libc that the flake built, {built}: {error}") from error
+    if not theirs or theirs != ours:
+        raise Failure(f"the Rust toolchain bundles musl {' '.join(theirs) or 'of an unknown release'} ({bundled}) and"
+                      f" the flake builds musl {' '.join(ours) or 'of an unknown release'}: pin the toolchain's release"
+                      " in nix/frame-pointer-musl.nix (version, hash)")
 
 
-def _run(arguments, directory):
-    try:
-        done = subprocess.run(arguments, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, errors="replace")
-    except OSError as error:
-        raise Failure(f"cannot run {arguments[0]}: {error}") from error
-    if done.returncode != 0:
-        raise Failure(f"{' '.join(arguments)} failed with status {done.returncode}:\n{done.stdout[-4000:]}")
-
-
-def build(tarball, output, jobs, compiler):
-    """Compile the release in `tarball` with frame pointers and leave its `libc.a`, alone, in `output`."""
+def build(output):
+    """Leave the flake's `libc.a`, alone, in `output`; return it and the archive that it is a copy of."""
     output.mkdir(parents=True, exist_ok=True)
     archive = output / "libc.a"
     # the archive of an earlier build must not be linked in place of one that fails here
     archive.unlink(missing_ok=True)
-    if shutil.which(compiler) is None:
-        raise Failure(f"{compiler} is not installed: it is the GCC series that compiled the libc that the Rust"
-                      " toolchain bundles, and this one is to differ from that in its frame pointers alone")
-    with tempfile.TemporaryDirectory(prefix="frame-pointer-musl-") as directory:
-        try:
-            with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as release:
-                release.extractall(directory, filter="data")
-        except (tarfile.TarError, OSError) as error:
-            raise Failure(f"cannot unpack the release: {error}") from error
-        source = Path(directory) / f"musl-{VERSION}"
-        _run(["./configure", "--disable-shared", f"CC={compiler}", f"CFLAGS={CFLAGS}"], source)
-        _run(["make", f"-j{jobs}", "lib/libc.a"], source)
-        try:
-            archive.write_bytes((source / "lib" / "libc.a").read_bytes())
-        except OSError as error:
-            archive.unlink(missing_ok=True)
-            raise Failure(f"cannot keep the archive: {error}") from error
-    return archive
+    built = flake_archive()
+    require_same_release(bundled_archive(), built)
+    try:
+        archive.write_bytes(built.read_bytes())
+    except OSError as error:
+        archive.unlink(missing_ok=True)
+        raise Failure(f"cannot keep the archive: {error}") from error
+    return archive, built
 
 
 def problem(disassembly):
@@ -228,19 +165,17 @@ def check(binary):
 
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "build" and not arguments[1].startswith("-"):
-        output = Path(arguments[1])
         try:
             if platform.machine() != "x86_64":
                 raise Failure(f"this machine is {platform.machine()}: only x86-64 is built this way")
-            bundled = bundled_archive()
-            require_bundled_release(bundled)
-            compiler = bundled_compiler(bundled)
             started = time.monotonic()
-            archive = build(fetch(SOURCES, SHA256), output, jobs=len(os.sched_getaffinity(0)), compiler=compiler)
+            archive, built = build(Path(arguments[1]))
+            release, compiler = " ".join(releases(built)), " and ".join(compilers(built)) or "an unnamed compiler"
         except Failure as failure:
             print(f"error: {failure}", file=sys.stderr)
             return 1
-        print(f"musl {VERSION} with frame pointers, compiled by {compiler}: {archive} ({time.monotonic() - started:.0f} s)")
+        print(f"musl {release} with frame pointers, compiled by {compiler} ({built.parents[1]}): {archive}"
+              f" ({time.monotonic() - started:.0f} s)")
         return 0
     if len(arguments) >= 2 and arguments[0] == "check":
         problems = [(binary, found) for binary in arguments[1:] if (found := check(binary))]

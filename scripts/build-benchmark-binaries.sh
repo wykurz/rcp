@@ -5,9 +5,10 @@
 #
 # The binaries are linked against a musl compiled with frame pointers, in place of the libc that
 # Rust bundles, so that a stack recorded from a thread blocked in libc reaches the code that made
-# it wait (scripts/frame-pointer-musl.py says how). The benchmark workflow builds its binaries with
-# this script and so does a validation job, where a recipe that no longer builds fails a pull
-# request and not a scheduled run.
+# it wait (scripts/frame-pointer-musl.py says how). The flake builds that musl, so this needs Nix
+# beside the Rust toolchain. The benchmark workflow builds its binaries with this script and so
+# does a validation job, where a recipe that no longer builds fails a pull request and not a
+# scheduled run.
 
 set -euo pipefail
 
