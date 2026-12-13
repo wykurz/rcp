@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 """Tests for scripts/frame-pointer-musl.py and for the script that builds the benchmark binaries with it.
 
-Nothing here reaches the network or compiles musl: the sources are local files, and the release that
-is "built" is a two-file archive whose configure script records how it was called. The real release
-is fetched, compiled and linked by the validation job that runs scripts/build-benchmark-binaries.sh.
+Nothing here builds musl or runs Nix: `nix` and `rustc` are stand-ins that print what the real ones
+would, and the archives are a few bytes. The flake's libc is built, linked and checked for real by
+the validation job that runs scripts/build-benchmark-binaries.sh.
 """
 
-import hashlib
 import importlib.util
-import io
 import os
 from pathlib import Path
 import platform
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -189,184 +186,208 @@ class CheckCommandTests(unittest.TestCase):
         self.assertEqual(command("check").returncode, 2)
 
 
-class FetchTests(unittest.TestCase):
-    """Only bytes with the pinned digest are accepted, whichever source serves them."""
-
-    RELEASE = b"the release"
+class ReleaseTests(unittest.TestCase):
+    """What is read out of an archive: its release, so that ours is the one whose start files rustc links."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="rcp-frame-pointer-musl-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.digest = hashlib.sha256(self.RELEASE).hexdigest()
+        self.bundled = Path(temporary.name) / "bundled.a"
+        self.built = Path(temporary.name) / "built.a"
 
-    def source(self, name, data):
-        (self.root / name).write_bytes(data)
-        return (self.root / name).as_uri()
+    def test_reads_the_release_out_of_an_archive(self):
+        self.bundled.write_bytes(b"!<arch>\nversion.lo/\x00\x001.2.5\x00GCC: (GNU) 9.4.0\x00musl-1.2.9/src")
+        self.assertEqual(MUSL.releases(self.bundled), ["1.2.5"])
 
-    def test_takes_the_first_source_that_serves_the_pinned_bytes(self):
-        sources = [self.source("tampered", b"something else"), self.source("release", self.RELEASE)]
-        self.assertEqual(MUSL.fetch(sources, self.digest), self.RELEASE)
+    def test_accepts_the_release_that_the_toolchain_bundles(self):
+        self.bundled.write_bytes(b"\x001.2.5\x00GCC: (GNU) 9.4.0\x00")
+        self.built.write_bytes(b"\x00GCC: (GNU) 16.2.0\x00\x001.2.5\x00")
+        MUSL.require_same_release(self.bundled, self.built)
 
-    def test_goes_on_past_a_source_that_cannot_be_read(self):
-        sources = [(self.root / "absent").as_uri(), self.source("release", self.RELEASE)]
-        self.assertEqual(MUSL.fetch(sources, self.digest), self.RELEASE)
-
-    def test_goes_on_past_a_source_that_serves_more_than_the_limit(self):
-        sources = [self.source("endless", b"x" * 64), self.source("release", self.RELEASE)]
-        self.assertEqual(MUSL.fetch(sources, self.digest, limit=len(self.RELEASE)), self.RELEASE)
-
-    def test_refuses_a_source_that_goes_on_after_the_pinned_bytes(self):
+    def test_refuses_another_release_and_names_both(self):
+        self.bundled.write_bytes(b"\x001.2.5\x00")
+        self.built.write_bytes(b"\x001.2.6\x00")
         with self.assertRaises(MUSL.Failure) as raised:
-            MUSL.fetch([self.source("endless", self.RELEASE + b"x")], self.digest, limit=len(self.RELEASE))
-        self.assertIn("more than", str(raised.exception))
+            MUSL.require_same_release(self.bundled, self.built)
+        self.assertIn("bundles musl 1.2.5", str(raised.exception))
+        self.assertIn("builds musl 1.2.6", str(raised.exception))
+        self.assertIn("nix/frame-pointer-musl.nix", str(raised.exception))
 
-    def test_refuses_when_no_source_serves_the_pinned_bytes(self):
-        sources = [self.source("tampered", b"something else"), (self.root / "absent").as_uri()]
-        with self.assertRaises(MUSL.Failure) as raised:
-            MUSL.fetch(sources, self.digest)
-        message = str(raised.exception)
-        self.assertIn(sources[0], message)
-        self.assertIn(hashlib.sha256(b"something else").hexdigest(), message)
-        self.assertIn(sources[1], message)
-
-    def test_every_pinned_source_names_the_pinned_release(self):
-        self.assertGreaterEqual(len(MUSL.SOURCES), 2)
-        for source in MUSL.SOURCES:
-            self.assertIn(MUSL.VERSION, source)
-            self.assertTrue(source.startswith("https://"), source)
-        self.assertRegex(MUSL.SHA256, r"^[0-9a-f]{64}$")
-
-
-class BundledArchiveTests(unittest.TestCase):
-    """What is read from the libc that the toolchain bundles, so that ours differs in frame pointers alone."""
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="rcp-frame-pointer-musl-")
-        self.addCleanup(temporary.cleanup)
-        self.archive = Path(temporary.name) / "libc.a"
-
-    def test_reads_the_release_out_of_the_archive_that_the_toolchain_bundles(self):
-        self.archive.write_bytes(b"!<arch>\nversion.lo/\x00\x001.2.5\x00GCC: (GNU) 9.4.0\x00musl-1.2.9/src")
-        self.assertEqual(MUSL.bundled_releases(self.archive), ["1.2.5"])
-
-    def test_accepts_the_pinned_release(self):
-        self.archive.write_bytes(b"\x00" + MUSL.VERSION.encode() + b"\x00")
-        MUSL.require_bundled_release(self.archive)
-
-    def test_refuses_another_release_and_says_which(self):
-        self.archive.write_bytes(b"\x009.8.7\x00")
-        with self.assertRaises(MUSL.Failure) as raised:
-            MUSL.require_bundled_release(self.archive)
-        self.assertIn("9.8.7", str(raised.exception))
-        self.assertIn(MUSL.VERSION, str(raised.exception))
+    def test_refuses_archives_that_name_no_release(self):
+        self.bundled.write_bytes(b"no release in here")
+        self.built.write_bytes(b"nor in here")
+        with self.assertRaises(MUSL.Failure):
+            MUSL.require_same_release(self.bundled, self.built)
 
     def test_refuses_a_toolchain_without_the_archive(self):
+        self.built.write_bytes(b"\x001.2.5\x00")
         with self.assertRaises(MUSL.Failure) as raised:
-            MUSL.require_bundled_release(self.archive)
-        self.assertIn(str(self.archive), str(raised.exception))
+            MUSL.require_same_release(self.bundled, self.built)
+        self.assertIn(str(self.bundled), str(raised.exception))
 
-    def test_names_the_compiler_series_that_built_the_archive(self):
-        # every object of the archive records its compiler; rustc's own objects record another
-        self.archive.write_bytes(b"\x00GCC: (GNU) 9.4.0\x00malloc.lo/\x00GCC: (GNU) 9.4.0\x00rustc version 1.95.0\x00")
-        self.assertEqual(MUSL.bundled_compiler(self.archive), "gcc-9")
-        self.archive.write_bytes(b"\x00GCC: (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\x00")
-        self.assertEqual(MUSL.bundled_compiler(self.archive), "gcc-13")
-
-    def test_refuses_an_archive_that_names_no_compiler_or_two(self):
-        for content in (b"\x001.2.5\x00", b"\x00GCC: (GNU) 9.4.0\x00GCC: (GNU) 13.2.0\x00", b"clang version 18.1.0"):
-            with self.subTest(content=content):
-                self.archive.write_bytes(content)
-                with self.assertRaises(MUSL.Failure) as raised:
-                    MUSL.bundled_compiler(self.archive)
-                self.assertIn(str(self.archive), str(raised.exception))
+    def test_names_the_compilers_that_an_archive_records(self):
+        # every object of an archive records its compiler
+        self.built.write_bytes(b"\x00GCC: (GNU) 16.2.0\x00malloc.lo/\x00GCC: (GNU) 16.2.0\x00rustc version 1.95.0\x00")
+        self.assertEqual(MUSL.compilers(self.built), ["GCC 16.2.0"])
+        self.built.write_bytes(b"\x00GCC: (Ubuntu 9.5.0-6ubuntu2.1) 9.5.0\x00GCC: (GNU) 16.2.0\x00")
+        self.assertEqual(MUSL.compilers(self.built), ["GCC 16.2.0", "GCC 9.5.0"])
+        self.built.write_bytes(b"clang version 18.1.0")
+        self.assertEqual(MUSL.compilers(self.built), [])
 
 
-def release(makefile):
-    """A stand-in for the musl release: its configure script records its arguments in $RECORD."""
-    files = {
-        "configure": ("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RECORD\"\n", 0o755),
-        "Makefile": (makefile, 0o644),
-    }
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for name, (text, mode) in files.items():
-            data = text.encode()
-            member = tarfile.TarInfo(f"musl-{MUSL.VERSION}/{name}")
-            member.size, member.mode = len(data), mode
-            archive.addfile(member, io.BytesIO(data))
-    return buffer.getvalue()
+class Toolchain:
+    """Stand-ins for `nix` and `rustc` in a directory that is put first on PATH."""
+
+    def __init__(self, test):
+        temporary = tempfile.TemporaryDirectory(prefix="rcp-frame-pointer-musl-")
+        test.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.record = self.root / "nix-was-called"
+        # the libc that the toolchain bundles, where rustc says its libraries are
+        self.bundled = self.root / "sysroot" / "self-contained" / "libc.a"
+        self.bundled.parent.mkdir(parents=True)
+        self.bundled.write_bytes(b"\x001.2.5\x00GCC: (GNU) 9.4.0\x00")
+        self.script("rustc", f"echo '{self.root}/sysroot'\n")
+        # the output of the flake, as `nix build --print-out-paths` names it
+        self.store = self.root / "store" / "musl-frame-pointers-1.2.5"
+        (self.store / "lib").mkdir(parents=True)
+        (self.store / "lib" / "libc.a").write_bytes(b"\x001.2.5\x00GCC: (GNU) 16.2.0\x00the archive")
+        self.nix(f"echo '{self.store}'\n")
+        environment = mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"})
+        environment.start()
+        test.addCleanup(environment.stop)
+
+    def script(self, name, body):
+        (self.bin / name).write_text("#!/bin/sh\n" + body)
+        (self.bin / name).chmod(0o755)
+
+    def nix(self, body):
+        """`nix` records where and how it was called, then does `body`."""
+        self.script("nix", f"{{ pwd; printf '%s\\n' \"$@\"; }} > '{self.record}'\n" + body)
+
+
+class FlakeArchiveTests(unittest.TestCase):
+    """The libc comes out of the flake, built by Nix."""
+
+    def setUp(self):
+        self.toolchain = Toolchain(self)
+
+    def test_builds_the_output_of_this_repository_s_flake_and_returns_its_archive(self):
+        # wherever the script is called from, the flake is the one of the repository it lies in
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.toolchain.root)
+        self.assertEqual(MUSL.flake_archive(), self.toolchain.store / "lib" / "libc.a")
+        where, *arguments = self.toolchain.record.read_text().splitlines()
+        self.assertEqual(Path(where), ROOT)
+        self.assertEqual(arguments[-1], ".#frame-pointer-musl")
+        self.assertIn("build", arguments)
+        self.assertIn("--print-out-paths", arguments)
+        # the build must not leave a result link in the repository, nor change the lock file
+        self.assertIn("--no-link", arguments)
+        self.assertIn("--no-update-lock-file", arguments)
+
+    def test_a_machine_without_nix_is_told_so(self):
+        (self.toolchain.bin / "nix").unlink()
+        with mock.patch.dict(os.environ, {"PATH": str(self.toolchain.bin)}):
+            with self.assertRaises(MUSL.Failure) as raised:
+                MUSL.flake_archive()
+        self.assertIn("nix is not installed", str(raised.exception))
+
+    def test_a_build_that_fails_shows_what_nix_said(self):
+        self.toolchain.nix("echo 'error: hash mismatch in fixed-output derivation' >&2\nexit 1\n")
+        with self.assertRaises(MUSL.Failure) as raised:
+            MUSL.flake_archive()
+        self.assertIn("hash mismatch in fixed-output derivation", str(raised.exception))
+
+    def test_an_output_without_the_archive_is_refused(self):
+        (self.toolchain.store / "lib" / "libc.a").unlink()
+        with self.assertRaises(MUSL.Failure) as raised:
+            MUSL.flake_archive()
+        self.assertIn(str(self.toolchain.store), str(raised.exception))
+
+    def test_an_answer_that_is_not_one_path_is_refused(self):
+        for answer in ("", f"echo '{self.toolchain.store}'\necho '{self.toolchain.store}-dev'\n"):
+            with self.subTest(answer=answer):
+                self.toolchain.nix(answer)
+                with self.assertRaises(MUSL.Failure):
+                    MUSL.flake_archive()
 
 
 class BuildTests(unittest.TestCase):
-    """How the release is compiled, and what is left in the output directory."""
-
-    WORKING = "lib/libc.a:\n\tmkdir -p lib\n\tprintf 'the archive' > lib/libc.a\n"
-    BROKEN = "lib/libc.a:\n\t@echo 'cannot compile this' >&2; exit 1\n"
+    """What `build` leaves in the output directory, and when it leaves nothing."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="rcp-frame-pointer-musl-")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.output = self.root / "out" / "libc"
-        self.record = self.root / "configure-arguments"
-        # the stand-in release compiles nothing, so the compiler only has to be a command that exists
-        self.compiler = self.root / "gcc-9"
-        self.compiler.write_text("#!/bin/sh\n")
-        self.compiler.chmod(0o755)
-        environment = mock.patch.dict(os.environ, {"RECORD": str(self.record)})
-        environment.start()
-        self.addCleanup(environment.stop)
+        self.toolchain = Toolchain(self)
+        self.output = self.toolchain.root / "out" / "libc"
 
-    def test_compiles_the_archive_with_frame_pointers(self):
-        MUSL.build(release(self.WORKING), self.output, jobs=2, compiler=str(self.compiler))
-        arguments = self.record.read_text().splitlines()
-        self.assertIn("--disable-shared", arguments)
-        self.assertIn(f"CC={self.compiler}", arguments)
-        flags = [argument for argument in arguments if argument.startswith("CFLAGS=")]
-        self.assertEqual(len(flags), 1)
-        # every function keeps its frame, leaf functions too; position independent, as rustc links it
-        self.assertEqual(flags[0].removeprefix("CFLAGS=").split(),
-                         ["-fPIC", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer"])
-
-    def test_leaves_the_archive_and_nothing_else(self):
-        MUSL.build(release(self.WORKING), self.output, jobs=2, compiler=str(self.compiler))
+    def test_leaves_the_flake_s_archive_and_nothing_else(self):
+        archive, built = MUSL.build(self.output)
+        self.assertEqual(archive, self.output / "libc.a")
+        self.assertEqual(built, self.toolchain.store / "lib" / "libc.a")
         self.assertEqual([path.name for path in self.output.iterdir()], ["libc.a"])
-        self.assertEqual((self.output / "libc.a").read_bytes(), b"the archive")
+        self.assertEqual(archive.read_bytes(), built.read_bytes())
+        # rustc and later builds may replace it: nothing of the store's read-only mode is kept
+        self.assertTrue(os.access(archive, os.W_OK))
 
     def test_replaces_the_archive_of_an_earlier_build(self):
         self.output.mkdir(parents=True)
         (self.output / "libc.a").write_bytes(b"an older archive")
-        MUSL.build(release(self.WORKING), self.output, jobs=2, compiler=str(self.compiler))
-        self.assertEqual((self.output / "libc.a").read_bytes(), b"the archive")
+        MUSL.build(self.output)
+        self.assertIn(b"the archive", (self.output / "libc.a").read_bytes())
 
-    def test_a_failed_compile_fails_the_build_and_shows_why(self):
+    def test_a_failed_build_leaves_no_archive_of_an_earlier_one(self):
         self.output.mkdir(parents=True)
         (self.output / "libc.a").write_bytes(b"an older archive")
-        with self.assertRaises(MUSL.Failure) as raised:
-            MUSL.build(release(self.BROKEN), self.output, jobs=2, compiler=str(self.compiler))
-        self.assertIn("cannot compile this", str(raised.exception))
+        self.toolchain.nix("echo 'error: cannot build' >&2\nexit 1\n")
+        with self.assertRaises(MUSL.Failure):
+            MUSL.build(self.output)
         # an archive from an earlier build must not be linked in place of the one that failed
         self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_a_compiler_that_is_not_installed_is_named_before_anything_is_built(self):
-        self.output.mkdir(parents=True)
-        (self.output / "libc.a").write_bytes(b"an older archive")
+    def test_another_release_than_the_toolchain_bundles_is_not_kept(self):
+        self.toolchain.bundled.write_bytes(b"\x001.2.6\x00")
         with self.assertRaises(MUSL.Failure) as raised:
-            MUSL.build(release(self.WORKING), self.output, jobs=2, compiler="gcc-of-no-series")
-        self.assertIn("gcc-of-no-series is not installed", str(raised.exception))
-        self.assertFalse(self.record.exists())
+            MUSL.build(self.output)
+        self.assertIn("1.2.6", str(raised.exception))
         self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_an_archive_that_would_write_outside_its_directory_is_refused(self):
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-            member = tarfile.TarInfo("../escaped")
-            member.size = 1
-            archive.addfile(member, io.BytesIO(b"x"))
-        with self.assertRaises(MUSL.Failure):
-            MUSL.build(buffer.getvalue(), self.output, jobs=2, compiler=str(self.compiler))
-        self.assertFalse((self.root / "escaped").exists())
+    def test_the_command_says_which_release_and_compiler_it_linked(self):
+        if platform.machine() != "x86_64":
+            self.skipTest("only x86-64 is built this way")
+        done = subprocess.run([sys.executable, str(SCRIPT), "build", str(self.output)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("musl 1.2.5 with frame pointers, compiled by GCC 16.2.0", done.stdout)
+        self.assertIn(str(self.toolchain.store), done.stdout)
+        self.assertIn(str(self.output / "libc.a"), done.stdout)
+
+    def test_the_command_fails_without_a_traceback(self):
+        if platform.machine() != "x86_64":
+            self.skipTest("only x86-64 is built this way")
+        self.toolchain.nix("echo 'error: cannot build' >&2\nexit 1\n")
+        done = subprocess.run([sys.executable, str(SCRIPT), "build", str(self.output)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertTrue(done.stderr.startswith("error: "), done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
+class DerivationTests(unittest.TestCase):
+    """The flake's derivation says what the script's comment says about it."""
+
+    def test_the_flags_keep_a_frame_in_every_function(self):
+        derivation = (ROOT / "nix/frame-pointer-musl.nix").read_text()
+        flags = [line.split('"')[1].split() for line in derivation.splitlines() if line.strip().startswith("env.CFLAGS")]
+        # every function keeps its frame, leaf functions too; position independent, as rustc links it
+        self.assertEqual(flags, [["-fPIC", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer"]])
+        # and the compiler's wrapper adds nothing to them
+        self.assertIn('hardeningDisable = [ "all" ];', derivation)
+
+    def test_the_flake_offers_the_derivation_under_the_name_that_the_script_builds(self):
+        flake = (ROOT / "flake.nix").read_text()
+        self.assertIn("frame-pointer-musl = targetPlatform.packagePkgs.callPackage ./nix/frame-pointer-musl.nix { };", flake)
+        self.assertEqual(MUSL.FLAKE_OUTPUT, "frame-pointer-musl")
 
 
 class CommandLineTests(unittest.TestCase):
@@ -380,12 +401,11 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(command("build", cwd=self.cwd).returncode, 2)
         self.assertEqual(command("build", "one", "two", cwd=self.cwd).returncode, 2)
 
-    def test_the_pins_cannot_be_replaced_from_the_command_line(self):
-        for option in ("--sha256=" + "0" * 64, "--source=https://example.invalid/musl.tar.gz", "--version=1.2.4"):
+    def test_an_option_is_not_taken_for_the_output_directory(self):
+        for option in ("--release=1.2.4", "-o"):
             with self.subTest(option=option):
-                self.assertEqual(command("build", option, "out", cwd=self.cwd).returncode, 2)
-                # nor is an option taken for the output directory
                 self.assertEqual(command("build", option, cwd=self.cwd).returncode, 2)
+                self.assertEqual(command("build", option, "out", cwd=self.cwd).returncode, 2)
 
     def test_an_unknown_command_is_a_usage_error(self):
         self.assertEqual(command(cwd=self.cwd).returncode, 2)

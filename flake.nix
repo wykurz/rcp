@@ -474,6 +474,9 @@
         packages = {
           default = self.packages.${system}.rcp;
 
+          # the libc of the binaries that record stacks (scripts/frame-pointer-musl.py)
+          frame-pointer-musl = targetPlatform.packagePkgs.callPackage ./nix/frame-pointer-musl.nix { };
+
           # Individual packages for each tool
           rcp = mkRcpPackage {
             packageName = "rcp-tools-rcp";

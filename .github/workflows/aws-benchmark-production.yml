@@ -133,9 +133,14 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: just
+      # the flake builds the libc that the binaries are linked against
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          kvm: false
       - name: Build one immutable A/A artifact before admission
         run: |
           sudo apt-get update
+          # gcc-9 and make are for a revision whose script still compiles the libc itself
           sudo apt-get install -y binutils gcc-9 make musl-tools pkg-config
           sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
           if [ -x scripts/build-benchmark-binaries.sh ]; then
