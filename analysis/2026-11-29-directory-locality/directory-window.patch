@@ -1,0 +1,352 @@
+diff --git a/common/src/lib.rs b/common/src/lib.rs
+--- a/common/src/lib.rs
++++ b/common/src/lib.rs
+@@ -847,6 +847,7 @@
+         runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+         (res, json_summary)
+     };
++    walk_driver::directory_window::report();
+     // Clear process-wide state so a second `run()` in the same process
+     // starts on a clean slate. Without this, a later run inherits the
+     // previous auto-meta sample sink and ops-in-flight cap, and its
+diff --git a/common/src/runtime_setup.rs b/common/src/runtime_setup.rs
+--- a/common/src/runtime_setup.rs
++++ b/common/src/runtime_setup.rs
+@@ -846,6 +846,7 @@
+         ConcurrencyLimit::Unlimited => None,
+         ConcurrencyLimit::Limited(value) => Some(value),
+     };
++    crate::walk_driver::directory_window::configure(capacity)?;
+     throttle::try_set_admission_limits(capacity)
+         .context("failed to configure runtime file admission")
+ }
+diff --git a/common/src/walk_driver.rs b/common/src/walk_driver.rs
+--- a/common/src/walk_driver.rs
++++ b/common/src/walk_driver.rs
+@@ -90,6 +90,8 @@
+ //! second tree; rlink's dual-tree walk remains on the substrate (see docs/tocttou.md,
+ //! "One shared traversal driver").
+ 
++pub(crate) mod directory_window;
++
+ use std::ffi::OsString;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+@@ -964,13 +966,14 @@
+     parent_ctx: V::DirContext,
+     ordinal: usize,
+     scheduled: ScheduledEntry,
++    locality: Option<directory_window::FileLease>,
+ ) -> Result<WalkEntryResult<V::Summary>, OperationError<V::Summary>>
+ where
+     V: WalkVisitor,
+ {
+     let ops_progress = cx.prog_track.clone();
+     let _ops_guard = ops_progress.ops.guard();
+-    dispatch_scheduled_entry(visitor, cx, parent_ctx, ordinal, scheduled).await
++    dispatch_scheduled_entry(visitor, cx, parent_ctx, ordinal, scheduled, locality).await
+ }
+ 
+ async fn process_hinted_entry<V>(
+@@ -1015,7 +1018,7 @@
+         prog_track,
+     };
+     drop(owner);
+-    dispatch_scheduled_entry(visitor, cx, parent_ctx, ordinal, scheduled).await
++    dispatch_scheduled_entry(visitor, cx, parent_ctx, ordinal, scheduled, None).await
+ }
+ 
+ async fn dispatch_scheduled_entry<V>(
+@@ -1024,6 +1027,7 @@
+     parent_ctx: V::DirContext,
+     ordinal: usize,
+     scheduled: ScheduledEntry,
++    locality: Option<directory_window::FileLease>,
+ ) -> Result<WalkEntryResult<V::Summary>, OperationError<V::Summary>>
+ where
+     V: WalkVisitor,
+@@ -1034,6 +1038,8 @@
+     };
+     let classified =
+         classify_for_dispatch(visitor.as_ref(), &cx, EntrySource::Unclassified(admission)).await?;
++    // a stale file hint must release its directory slot before any possible recursive descent
++    let _locality = locality.filter(|_| classified.kind() == EntryKind::File);
+     if authoritative
+         && let Some(skip_result) = walk::should_skip_entry_ref(
+             visitor.filter(),
+@@ -1064,14 +1070,32 @@
+ async fn ensure_scheduled_admission<S>(
+     scheduled: ScheduledEntry,
+     permit_kind: PermitKind,
++    directory: Option<&mut directory_window::Producer>,
+     join_set: &mut tokio::task::JoinSet<Result<WalkEntryResult<S>, OperationError<S>>>,
+     fail_early: bool,
+     fold: &mut WalkEntryFold<S>,
+-) -> Result<ScheduledEntry, anyhow::Error>
++) -> Result<(ScheduledEntry, Option<directory_window::FileLease>), anyhow::Error>
+ where
+     S: WalkSummary,
+ {
+-    let admission = scheduled.ensure_admission(permit_kind);
++    let admission = async {
++        let reservation = match directory {
++            Some(directory) => Some(directory.reserve().await),
++            None => None,
++        };
++        let scheduled = scheduled.ensure_admission(permit_kind).await;
++        let locality = reservation.map(|reservation| {
++            let entry = match &scheduled {
++                ScheduledEntry::Unclassified(entry) | ScheduledEntry::Authoritative(entry) => entry,
++            };
++            let permit = entry
++                .admission()
++                .expect("eligible files have admission")
++                .blocking_lease();
++            reservation.start(permit)
++        });
++        (scheduled, locality)
++    };
+     tokio::pin!(admission);
+     loop {
+         let has_tasks = !join_set.is_empty();
+@@ -1135,6 +1159,7 @@
+     };
+     let mut fold = WalkEntryFold::new(V::Summary::default(), collection);
+     let mut join_set = tokio::task::JoinSet::new();
++    let mut file_group = None;
+     for (ordinal, (entry_name, hint)) in entries.into_iter().enumerate() {
+         let authoritative_filter = visitor.filter().is_some()
+             && (delete_names || visitor.filter_requires_admitted_entry());
+@@ -1186,9 +1211,21 @@
+         // filtered walks over wide directories
+         let task_visitor = Arc::clone(&visitor);
+         let task_ctx = dir_ctx.clone();
+-        let scheduled = match ensure_scheduled_admission(
++        let directory = if hint == Some(EntryKind::File)
++            && matches!(&child_cx, ScheduledChild::Ordinary(_))
++            && visitor.permit_kind() == PermitKind::OpenFile
++        {
++            if file_group.is_none() {
++                file_group = directory_window::Producer::new();
++            }
++            file_group.as_mut()
++        } else {
++            None
++        };
++        let (scheduled, locality) = match ensure_scheduled_admission(
+             scheduled,
+             visitor.permit_kind(),
++            directory,
+             &mut join_set,
+             fail_early,
+             &mut fold,
+@@ -1204,7 +1241,7 @@
+         match child_cx {
+             ScheduledChild::Ordinary(cx) => spawn_tracked(
+                 &mut join_set,
+-                process_scheduled_entry(task_visitor, cx, task_ctx, ordinal, scheduled),
++                process_scheduled_entry(task_visitor, cx, task_ctx, ordinal, scheduled, locality),
+             ),
+             ScheduledChild::Hinted { directory, name } => spawn_tracked(
+                 &mut join_set,
+@@ -1220,6 +1257,7 @@
+             ),
+         }
+     }
++    drop(file_group);
+     join_walk_entries(join_set, fail_early, fold).await
+ }
+ 
+diff --git a/common/src/walk_driver/directory_window.rs b/common/src/walk_driver/directory_window.rs
+new file mode 100644
+--- /dev/null
++++ b/common/src/walk_driver/directory_window.rs
+@@ -0,0 +1,188 @@
++//! Experimental admission for the directory-locality benchmark.
++//!
++//! The experiment covers fresh trees with regular-file directory-entry hints. Each directory has
++//! one producer. Only admitted or admitting files hold a directory slot. The producer itself has
++//! a weak reference so waiting for a subtree to finish cannot retain a slot.
++
++use anyhow::Context;
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++use std::sync::{Arc, OnceLock, Weak};
++use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
++
++static WINDOW: OnceLock<Window> = OnceLock::new();
++
++struct Window {
++    width: usize,
++    file_limit: usize,
++    slots: Arc<Semaphore>,
++    parents_with_work: AtomicUsize,
++    reserved_dirs: AtomicUsize,
++    live_files: AtomicUsize,
++    peak_dirs: AtomicUsize,
++    peak_files: AtomicUsize,
++    files: AtomicUsize,
++    dir_samples: AtomicUsize,
++    sibling_samples: AtomicUsize,
++}
++
++pub(crate) fn configure(file_limit: Option<std::num::NonZeroUsize>) -> anyhow::Result<()> {
++    let Some(value) = std::env::var_os("RCP_EXPERIMENT_DIRECTORY_WINDOW") else {
++        return Ok(());
++    };
++    let width: std::num::NonZeroUsize = value
++        .to_str()
++        .context("non-UTF8 directory window")?
++        .parse()
++        .context("invalid directory window")?;
++    let file_limit = file_limit
++        .context("experiment requires a finite file limit")?
++        .get();
++    anyhow::ensure!(
++        width.get() <= file_limit,
++        "directory window exceeds file limit"
++    );
++    let width = width.get();
++    WINDOW
++        .set(Window {
++            width,
++            file_limit,
++            slots: Arc::new(Semaphore::new(width)),
++            parents_with_work: 0.into(),
++            reserved_dirs: 0.into(),
++            live_files: 0.into(),
++            peak_dirs: 0.into(),
++            peak_files: 0.into(),
++            files: 0.into(),
++            dir_samples: 0.into(),
++            sibling_samples: 0.into(),
++        })
++        .map_err(|_| anyhow::anyhow!("directory experiment configured twice"))?;
++    Ok(())
++}
++
++pub(crate) fn report() {
++    let Some(w) = WINDOW.get() else { return };
++    let files = w.files.load(Relaxed);
++    let denominator = files.max(1) as f64;
++    eprintln!(
++        "RCP_DIRECTORY_WINDOW window={} file_limit={} files={} peak_directories={} peak_files={} mean_directories={:.3} mean_siblings={:.3}",
++        w.width,
++        w.file_limit,
++        files,
++        w.peak_dirs.load(Relaxed),
++        w.peak_files.load(Relaxed),
++        w.dir_samples.load(Relaxed) as f64 / denominator,
++        w.sibling_samples.load(Relaxed) as f64 / denominator,
++    );
++}
++
++struct Group {
++    window: &'static Window,
++    live: AtomicUsize,
++    finished: Notify,
++}
++
++impl Drop for Group {
++    fn drop(&mut self) {
++        self.window.parents_with_work.fetch_sub(1, Relaxed);
++    }
++}
++
++struct Slot {
++    group: Arc<Group>,
++    _permit: OwnedSemaphorePermit,
++}
++
++impl Drop for Slot {
++    fn drop(&mut self) {
++        self.group.window.reserved_dirs.fetch_sub(1, Relaxed);
++    }
++}
++
++pub(super) struct Producer {
++    group: Arc<Group>,
++    slot: Weak<Slot>,
++}
++
++impl Producer {
++    pub(super) fn new() -> Option<Self> {
++        let window = WINDOW.get()?;
++        window.parents_with_work.fetch_add(1, Relaxed);
++        Some(Self {
++            group: Arc::new(Group {
++                window,
++                live: 0.into(),
++                finished: Notify::new(),
++            }),
++            slot: Weak::new(),
++        })
++    }
++
++    pub(super) async fn reserve(&mut self) -> Reservation {
++        let window = self.group.window;
++        loop {
++            let competitors = window
++                .parents_with_work
++                .load(Relaxed)
++                .clamp(1, window.width);
++            // a lone runnable parent can use all file slots, including at the tail of a copy
++            if self.group.live.load(Relaxed) < window.file_limit.div_ceil(competitors) {
++                break;
++            }
++            self.group.finished.notified().await;
++        }
++        let slot = match self.slot.upgrade() {
++            Some(slot) => slot,
++            None => {
++                let permit = Arc::clone(&window.slots)
++                    .acquire_owned()
++                    .await
++                    .expect("directory window stays open until process exit");
++                let count = window.reserved_dirs.fetch_add(1, Relaxed) + 1;
++                window.peak_dirs.fetch_max(count, Relaxed);
++                let slot = Arc::new(Slot {
++                    group: Arc::clone(&self.group),
++                    _permit: permit,
++                });
++                self.slot = Arc::downgrade(&slot);
++                slot
++            }
++        };
++        Reservation(slot)
++    }
++}
++
++pub(super) struct Reservation(Arc<Slot>);
++
++impl Reservation {
++    pub(super) fn start(self, file_permit: throttle::BlockingFdAdmissionLease) -> FileLease {
++        let group = &self.0.group;
++        let w = group.window;
++        let siblings = group.live.fetch_add(1, Relaxed) + 1;
++        let files = w.live_files.fetch_add(1, Relaxed) + 1;
++        w.peak_files.fetch_max(files, Relaxed);
++        w.files.fetch_add(1, Relaxed);
++        w.sibling_samples.fetch_add(siblings, Relaxed);
++        w.dir_samples
++            .fetch_add(w.reserved_dirs.load(Relaxed), Relaxed);
++        FileLease {
++            slot: self.0,
++            _file_permit: file_permit,
++        }
++    }
++}
++
++pub(super) struct FileLease {
++    slot: Arc<Slot>,
++    // keep the same file admission alive through bookkeeping on the successful benchmark path
++    _file_permit: throttle::BlockingFdAdmissionLease,
++}
++
++impl Drop for FileLease {
++    fn drop(&mut self) {
++        let group = &self.slot.group;
++        group.window.live_files.fetch_sub(1, Relaxed);
++        group.live.fetch_sub(1, Relaxed);
++        group.finished.notify_one();
++    }
++}

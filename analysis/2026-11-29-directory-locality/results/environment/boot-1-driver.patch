@@ -1,0 +1,140 @@
+--- a/analysis/2026-11-29-directory-locality/run.py
++++ b/analysis/2026-11-29-directory-locality/run.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Measure local directory scheduling and compare release copy tools on fresh destinations."""
++"""Measure local directory scheduling with a single release rcp and fresh destinations."""
+ 
+ import argparse
+ from collections import Counter, defaultdict
+@@ -31,7 +31,6 @@
+ DEEP = "deep-20x80"
+ DEFAULT_CASES = [DEEP, "tiny", "medium"]
+ VARIANTS = ["native", "w1", "w8", "w32", "cp-a"]
+-STOCK_VARIANTS = ["native", "stock-default", "stock-32", "cp-r", "cp-a"]
+ WINDOWS = {"w1": 1, "w8": 8, "w32": 32, "w1-f1": 1}
+ 
+ 
+@@ -53,7 +52,7 @@
+     }}
+ 
+ 
+-def schedule(case, repeats, variants):
++def schedule(case, repeats):
+     if case == DEEP:
+         return [(1, 1, "w1-f1")]
+     # every five rounds give each variant each position once. reverse the next five rounds
+@@ -64,7 +63,7 @@
+         if index // 5 % 2:
+             offsets.reverse()
+         for position, offset in enumerate(offsets, 1):
+-            rows.append((index + 1, position, variants[(index + offset) % 5]))
++            rows.append((index + 1, position, VARIANTS[(index + offset) % 5]))
+     return rows
+ 
+ 
+@@ -168,8 +167,8 @@
+         raise ValueError(f"directory scheduler reported different controls or file count: {directory}")
+     peak_dirs = directory["peak_directories"]
+     peak_files = directory["peak_files"]
+-    if not (1 <= peak_dirs <= min(window, source["file_parents"])
+-            and 1 <= peak_files <= min(file_limit, files)):
++    if not (1 <= peak_dirs <= min(window, source["file_parents"], peak_files)
++            and peak_files <= min(file_limit, files)):
+         raise ValueError(f"scheduler reservation peaks exceed the fixture or limits: {directory}")
+     if row["case"] == "flat" and peak_dirs != 1:
+         raise ValueError(f"flat control reported {peak_dirs} active directories")
+@@ -213,23 +212,19 @@
+         raise ValueError("source tree changed since its initial verification")
+     variant = row["variant"]
+     file_limit = 1 if variant == "w1-f1" else FILE_LIMIT
+-    cp_mode = {"cp-a": "-a", "cp-r": "-R"}.get(variant)
+-    create_timing = not (args.no_create_timing or args.stock_rcp or cp_mode)
++    create_timing = not args.no_create_timing and variant != "cp-a"
+     window = WINDOWS.get(variant)
+     env = clean_environment()
+     if window is not None:
+         env[WINDOW] = str(window)
+     if create_timing:
+         env[CREATE] = "1"
+-    row.update(file_limit=None if cp_mode or variant == "stock-default" else file_limit,
++    row.update(file_limit=None if variant == "cp-a" else file_limit,
+                experiment_env={WINDOW: env.get(WINDOW), CREATE: env.get(CREATE)})
+-    if cp_mode:
+-        command = [tools["cp"]["path"], cp_mode]
+-    elif variant == "stock-default":
+-        command = [tools["stock_rcp"]["path"]]
++    if variant == "cp-a":
++        command = [tools["cp"]["path"], "-a"]
+     else:
+-        tool = "stock_rcp" if variant == "stock-32" else "rcp"
+-        command = [tools[tool]["path"], *WORKERS, f"--max-files-in-flight={file_limit}"]
++        command = [tools["rcp"]["path"], *WORKERS, f"--max-files-in-flight={file_limit}"]
+     start_to_sync = time.monotonic_ns()
+     capture_copy(row, [*command, f"--reflink={args.reflink}", "--", str(source), str(destination)],
+                  env, args.timeout)
+@@ -268,8 +263,7 @@
+         reference = scan_tree(source)
+         fixture = generated_shape(reference, case)
+         details["source"] = fixture
+-        variants = STOCK_VARIANTS if args.stock_rcp else VARIANTS
+-        for sequence, (repeat, position, variant) in enumerate(schedule(name, args.repeats, variants), 1):
++        for sequence, (repeat, position, variant) in enumerate(schedule(name, args.repeats), 1):
+             row = dict(case=name, repeat=repeat, position=position, variant=variant, status="running")
+             report["trials"].append(row)
+             checkpoint(handle, report)
+@@ -299,8 +293,6 @@
+         report["tools"] = {name: _tool(path) for name, path in (
+             ("rcp", args.rcp), ("filegen", args.filegen), ("cp", shutil.which("cp") or "cp"),
+             ("sync", shutil.which("sync") or "sync"))}
+-        if args.stock_rcp:
+-            report["tools"]["stock_rcp"] = _tool(args.stock_rcp)
+         if any("GNU coreutils" not in report["tools"][name]["version"] for name in ("cp", "sync")):
+             raise ValueError("the reference copy and filesystem sync require GNU coreutils")
+         report["environment"] = environment(args.scratch, args.scratch)
+@@ -310,13 +302,11 @@
+         report["driver_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+         report["case_manifest_sha256"] = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+         report["protocol"] = {
+-            "suite": "stock" if args.stock_rcp else "window",
+             "cases": args.case, "repeats": args.repeats, "timeout_per_command_seconds": args.timeout,
+             "workers": WORKERS, "file_limit": FILE_LIMIT, "deep_window_and_file_limit": 1,
+-            "limits_apply_to": "RCP except stock-default. Each trial records the full command.",
+             "reflink": args.reflink,
+             "variant_order": "Latin square, position-balanced every five rounds, mirrored every other square",
+-            "create_timing_enabled": not (args.no_create_timing or args.stock_rcp),
++            "create_timing_enabled": not args.no_create_timing,
+             "cache": "Immediately before each copy, enumerate the same case source and read every byte. "
+                      "Do not drop client, host, or device caches. Actual cache residency is unmeasured.",
+             "fixture": "filegen random bytes without a seed. All variants and rounds within a case use one source.",
+@@ -324,8 +314,8 @@
+                             "Verify each destination and recheck the source after its final trial. "
+                             "Directory counts exclude the fixture root.",
+             "copy": "One local foreground process. Unique absent destination per trial in the source filesystem. "
+-                    "RCP uses default preservation settings. GNU cp -a uses archive settings, and "
+-                    "cp -R uses recursive defaults. Each receives the explicitly selected --reflink policy.",
++                    "Rcp uses default preservation settings. GNU cp -a uses its archive settings. "
++                    "Both receive the explicitly selected --reflink policy.",
+             "timing": "Wall clock from monotonic launch to subprocess return. User and system CPU are waited-child "
+                       "getrusage deltas across that isolated command. Generation, pre-read, syncfs, verification, "
+                       "and destination removal occur outside the timed interval.",
+@@ -358,8 +348,6 @@
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--rcp", required=True, type=Path, help="candidate release rcp")
+-    parser.add_argument("--stock-rcp", type=Path,
+-                        help="compare an unpatched release with cp -R, cp -a and the inactive prototype")
+     parser.add_argument("--filegen", required=True, type=Path, help="release filegen")
+     parser.add_argument("--scratch", required=True, type=Path, help="existing writable directory")
+     parser.add_argument("--output", required=True, type=Path,
+@@ -373,9 +361,7 @@
+     parser.add_argument("--no-create-timing", action="store_true",
+                         help="disable destination create instrumentation for every rcp variant")
+     args = parser.parse_args()
+-    args.case = args.case or (["tiny", "medium", "flat"] if args.stock_rcp else DEFAULT_CASES)
+-    if args.stock_rcp and DEEP in args.case:
+-        parser.error("the deep progress check exercises the directory window and belongs in the window suite")
++    args.case = args.case or DEFAULT_CASES
+     if len(args.case) != len(set(args.case)) or min(args.repeats, args.timeout) < 1:
+         parser.error("cases must be unique, and repeats and timeout must be positive")
+     args.scratch = args.scratch.resolve(strict=True)

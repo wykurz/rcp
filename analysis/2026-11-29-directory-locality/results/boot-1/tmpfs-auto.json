@@ -1,0 +1,5664 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "started_utc": "2026-11-30T07:28:27.983367+00:00",
+  "scratch": "/fs/tmpfs/work",
+  "argv": [
+    "/input/analysis/2026-11-29-directory-locality/run.py",
+    "--rcp",
+    "/input/bin/rcp",
+    "--filegen",
+    "/input/bin/filegen",
+    "--scratch",
+    "/fs/tmpfs/work",
+    "--output",
+    "/exchange/tmpfs-auto.json",
+    "--reflink",
+    "auto",
+    "--repeats",
+    "10",
+    "--case",
+    "tiny",
+    "--case",
+    "medium"
+  ],
+  "cases": {
+    "tiny": {
+      "definition": {
+        "id": "tiny",
+        "directory_widths": [
+          32
+        ],
+        "files_per_leaf": 256,
+        "file_size_bytes": 1024
+      },
+      "status": "ok",
+      "filegen_command": [
+        "/input/bin/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee",
+        "32",
+        "256",
+        "1024",
+        "--bufsize=1024",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--leaf-files"
+      ],
+      "source": {
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+        "file_parents": 32,
+        "directory_depth": 1
+      },
+      "final_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+    },
+    "medium": {
+      "definition": {
+        "id": "medium",
+        "directory_widths": [
+          32
+        ],
+        "files_per_leaf": 16,
+        "file_size_bytes": 262144
+      },
+      "status": "ok",
+      "filegen_command": [
+        "/input/bin/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9",
+        "32",
+        "16",
+        "262144",
+        "--bufsize=262144",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--leaf-files"
+      ],
+      "source": {
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+        "file_parents": 32,
+        "directory_depth": 1
+      },
+      "final_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+    }
+  },
+  "trials": [
+    {
+      "case": "tiny",
+      "repeat": 1,
+      "position": 1,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0001"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.082157547,
+      "user_seconds": 0.17331499999999997,
+      "system_seconds": 0.22006799999999999,
+      "cpu_seconds": 0.3933829999999999,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=48656395 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 48656395,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000789266,
+      "copy_to_sync_seconds": 0.083010066,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 1,
+      "position": 2,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0002"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.124195649,
+      "user_seconds": 0.182882,
+      "system_seconds": 0.35040000000000004,
+      "cpu_seconds": 0.533282,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=22.832\nRCP_CREATE_TIMING count=8192 sum_ns=111632868 p50_upper_ns=3008 p95_upper_ns=19788\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 111632868,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 19788
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 22.832
+      },
+      "post_copy_sync_seconds": 0.00079694,
+      "copy_to_sync_seconds": 0.125069217,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 1,
+      "position": 3,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0003"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.054859413,
+      "user_seconds": 0.009851999999999972,
+      "system_seconds": 0.04405300000000012,
+      "cpu_seconds": 0.05390500000000009,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000687415,
+      "copy_to_sync_seconds": 0.055569315,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 1,
+      "position": 4,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0004"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.08587371,
+      "user_seconds": 0.181027,
+      "system_seconds": 0.20846799999999988,
+      "cpu_seconds": 0.38949499999999987,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.761 mean_siblings=4.125\nRCP_CREATE_TIMING count=8192 sum_ns=65391250 p50_upper_ns=2113 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 65391250,
+        "p50_upper_ns": 2113,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.761,
+        "mean_siblings": 4.125
+      },
+      "post_copy_sync_seconds": 0.001950953,
+      "copy_to_sync_seconds": 0.087925342,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 1,
+      "position": 5,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0005"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.095294346,
+      "user_seconds": 0.176809,
+      "system_seconds": 0.24366300000000018,
+      "cpu_seconds": 0.4204720000000002,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=30.637 mean_siblings=1.105\nRCP_CREATE_TIMING count=8192 sum_ns=47557704 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 47557704,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 30.637,
+        "mean_siblings": 1.105
+      },
+      "post_copy_sync_seconds": 0.000777398,
+      "copy_to_sync_seconds": 0.096183802,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 2,
+      "position": 1,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0006"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.110767583,
+      "user_seconds": 0.167497,
+      "system_seconds": 0.30859100000000006,
+      "cpu_seconds": 0.47608800000000007,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.209\nRCP_CREATE_TIMING count=8192 sum_ns=50535034 p50_upper_ns=2674 p95_upper_ns=15636\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 50535034,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 15636
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.209
+      },
+      "post_copy_sync_seconds": 0.001962424,
+      "copy_to_sync_seconds": 0.11287318,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 2,
+      "position": 2,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0007"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.08822563,
+      "user_seconds": 0.17776199999999998,
+      "system_seconds": 0.20922399999999985,
+      "cpu_seconds": 0.38698599999999983,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.865 mean_siblings=4.021\nRCP_CREATE_TIMING count=8192 sum_ns=39509856 p50_upper_ns=2113 p95_upper_ns=8679\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 39509856,
+        "p50_upper_ns": 2113,
+        "p95_upper_ns": 8679
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.865,
+        "mean_siblings": 4.021
+      },
+      "post_copy_sync_seconds": 0.00079103,
+      "copy_to_sync_seconds": 0.089069296,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 2,
+      "position": 3,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0008"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.089440564,
+      "user_seconds": 0.19156299999999993,
+      "system_seconds": 0.20483200000000013,
+      "cpu_seconds": 0.39639500000000005,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=33597480 p50_upper_ns=2113 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 33597480,
+        "p50_upper_ns": 2113,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001164737,
+      "copy_to_sync_seconds": 0.09072556,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 2,
+      "position": 4,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0009"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.07465501,
+      "user_seconds": 0.1578790000000001,
+      "system_seconds": 0.1985619999999999,
+      "cpu_seconds": 0.356441,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=27.140 mean_siblings=1.274\nRCP_CREATE_TIMING count=8192 sum_ns=61472601 p50_upper_ns=2113 p95_upper_ns=7715\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 61472601,
+        "p50_upper_ns": 2113,
+        "p95_upper_ns": 7715
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 27.14,
+        "mean_siblings": 1.274
+      },
+      "post_copy_sync_seconds": 0.000856065,
+      "copy_to_sync_seconds": 0.075565293,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 2,
+      "position": 5,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0010"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.055449484,
+      "user_seconds": 0.011873000000000022,
+      "system_seconds": 0.04264099999999971,
+      "cpu_seconds": 0.05451399999999973,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000775225,
+      "copy_to_sync_seconds": 0.056247879,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 3,
+      "position": 1,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0011"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.085581327,
+      "user_seconds": 0.14997499999999997,
+      "system_seconds": 0.24771300000000007,
+      "cpu_seconds": 0.39768800000000004,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.741 mean_siblings=4.213\nRCP_CREATE_TIMING count=8192 sum_ns=67133791 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 67133791,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.741,
+        "mean_siblings": 4.213
+      },
+      "post_copy_sync_seconds": 0.00155302,
+      "copy_to_sync_seconds": 0.087189168,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 3,
+      "position": 2,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0012"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.089080164,
+      "user_seconds": 0.1782140000000001,
+      "system_seconds": 0.2415860000000003,
+      "cpu_seconds": 0.4198000000000004,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=31.089 mean_siblings=1.070\nRCP_CREATE_TIMING count=8192 sum_ns=41413577 p50_upper_ns=2674 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 41413577,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 31.089,
+        "mean_siblings": 1.07
+      },
+      "post_copy_sync_seconds": 0.000858968,
+      "copy_to_sync_seconds": 0.090005222,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 3,
+      "position": 3,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0013"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.119035622,
+      "user_seconds": 0.18168300000000004,
+      "system_seconds": 0.3160400000000001,
+      "cpu_seconds": 0.49772300000000014,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.529\nRCP_CREATE_TIMING count=8192 sum_ns=146603516 p50_upper_ns=2674 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 146603516,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.529
+      },
+      "post_copy_sync_seconds": 0.000771459,
+      "copy_to_sync_seconds": 0.119861239,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 3,
+      "position": 4,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0014"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.065635734,
+      "user_seconds": 0.011827000000000254,
+      "system_seconds": 0.052127000000000034,
+      "cpu_seconds": 0.06395400000000029,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000911371,
+      "copy_to_sync_seconds": 0.06658636,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 3,
+      "position": 5,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0015"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.093736769,
+      "user_seconds": 0.15613900000000003,
+      "system_seconds": 0.2358830000000003,
+      "cpu_seconds": 0.3920220000000003,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=58839058 p50_upper_ns=2113 p95_upper_ns=8679\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 58839058,
+        "p50_upper_ns": 2113,
+        "p95_upper_ns": 8679
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000815883,
+      "copy_to_sync_seconds": 0.094609661,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 4,
+      "position": 1,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0016"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.093307271,
+      "user_seconds": 0.18348599999999982,
+      "system_seconds": 0.22894399999999981,
+      "cpu_seconds": 0.41242999999999963,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=30.918 mean_siblings=1.095\nRCP_CREATE_TIMING count=8192 sum_ns=34173109 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 34173109,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 30.918,
+        "mean_siblings": 1.095
+      },
+      "post_copy_sync_seconds": 0.001927826,
+      "copy_to_sync_seconds": 0.095304446,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 4,
+      "position": 2,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0017"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.055260056,
+      "user_seconds": 0.00990700000000011,
+      "system_seconds": 0.044462000000000224,
+      "cpu_seconds": 0.054369000000000334,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000773922,
+      "copy_to_sync_seconds": 0.056059558,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 4,
+      "position": 3,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0018"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.087430753,
+      "user_seconds": 0.17408900000000038,
+      "system_seconds": 0.23556000000000044,
+      "cpu_seconds": 0.4096490000000008,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.822 mean_siblings=4.112\nRCP_CREATE_TIMING count=8192 sum_ns=63067902 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 63067902,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.822,
+        "mean_siblings": 4.112
+      },
+      "post_copy_sync_seconds": 0.000905935,
+      "copy_to_sync_seconds": 0.088432927,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 4,
+      "position": 4,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0019"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.096839182,
+      "user_seconds": 0.18025899999999995,
+      "system_seconds": 0.2356239999999996,
+      "cpu_seconds": 0.41588299999999956,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=62363013 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 62363013,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.00088165,
+      "copy_to_sync_seconds": 0.097764442,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 4,
+      "position": 5,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0020"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.114092381,
+      "user_seconds": 0.15765399999999996,
+      "system_seconds": 0.3256319999999997,
+      "cpu_seconds": 0.48328599999999966,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.155\nRCP_CREATE_TIMING count=8192 sum_ns=61472341 p50_upper_ns=2674 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 61472341,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.155
+      },
+      "post_copy_sync_seconds": 0.000796692,
+      "copy_to_sync_seconds": 0.114944524,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 5,
+      "position": 1,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0021"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.055648187,
+      "user_seconds": 0.00896399999999975,
+      "system_seconds": 0.04577500000000079,
+      "cpu_seconds": 0.05473900000000054,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000768612,
+      "copy_to_sync_seconds": 0.056441306,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 5,
+      "position": 2,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0022"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.09580847,
+      "user_seconds": 0.15438000000000018,
+      "system_seconds": 0.28246899999999986,
+      "cpu_seconds": 0.43684900000000004,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=118676632 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 118676632,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.00071618,
+      "copy_to_sync_seconds": 0.096619384,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 5,
+      "position": 3,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0023"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.094968675,
+      "user_seconds": 0.15961500000000006,
+      "system_seconds": 0.26741800000000016,
+      "cpu_seconds": 0.4270330000000002,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=30.523 mean_siblings=1.156\nRCP_CREATE_TIMING count=8192 sum_ns=93082522 p50_upper_ns=2377 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 93082522,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 30.523,
+        "mean_siblings": 1.156
+      },
+      "post_copy_sync_seconds": 0.002013333,
+      "copy_to_sync_seconds": 0.097054769,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 5,
+      "position": 4,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0024"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.12509055,
+      "user_seconds": 0.19825599999999977,
+      "system_seconds": 0.3377599999999994,
+      "cpu_seconds": 0.5360159999999992,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.347\nRCP_CREATE_TIMING count=8192 sum_ns=76070280 p50_upper_ns=3008 p95_upper_ns=25043\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 76070280,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 25043
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.347
+      },
+      "post_copy_sync_seconds": 0.000876455,
+      "copy_to_sync_seconds": 0.126048851,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 5,
+      "position": 5,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0025"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.090308741,
+      "user_seconds": 0.16115000000000013,
+      "system_seconds": 0.23342000000000063,
+      "cpu_seconds": 0.39457000000000075,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.904 mean_siblings=3.978\nRCP_CREATE_TIMING count=8192 sum_ns=41707422 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 41707422,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.904,
+        "mean_siblings": 3.978
+      },
+      "post_copy_sync_seconds": 0.000801995,
+      "copy_to_sync_seconds": 0.091181118,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 6,
+      "position": 1,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0026"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.082188964,
+      "user_seconds": 0.16334199999999965,
+      "system_seconds": 0.22350600000000043,
+      "cpu_seconds": 0.3868480000000001,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=29.378 mean_siblings=1.189\nRCP_CREATE_TIMING count=8192 sum_ns=34490906 p50_upper_ns=2377 p95_upper_ns=8679\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 34490906,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 8679
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 29.378,
+        "mean_siblings": 1.189
+      },
+      "post_copy_sync_seconds": 0.00083315,
+      "copy_to_sync_seconds": 0.083076404,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 6,
+      "position": 2,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0027"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.090293151,
+      "user_seconds": 0.1865300000000003,
+      "system_seconds": 0.208507,
+      "cpu_seconds": 0.3950370000000003,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.798 mean_siblings=4.126\nRCP_CREATE_TIMING count=8192 sum_ns=53471407 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 53471407,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.798,
+        "mean_siblings": 4.126
+      },
+      "post_copy_sync_seconds": 0.001939534,
+      "copy_to_sync_seconds": 0.092301201,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 6,
+      "position": 3,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0028"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.06924457,
+      "user_seconds": 0.010817999999999994,
+      "system_seconds": 0.05679899999999982,
+      "cpu_seconds": 0.06761699999999982,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000870656,
+      "copy_to_sync_seconds": 0.07014214,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 6,
+      "position": 4,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0029"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.124255456,
+      "user_seconds": 0.17749999999999977,
+      "system_seconds": 0.34584100000000007,
+      "cpu_seconds": 0.5233409999999998,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.619\nRCP_CREATE_TIMING count=8192 sum_ns=64506520 p50_upper_ns=2674 p95_upper_ns=19788\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 64506520,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 19788
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.619
+      },
+      "post_copy_sync_seconds": 0.002050233,
+      "copy_to_sync_seconds": 0.126473785,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 6,
+      "position": 5,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0030"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.095116061,
+      "user_seconds": 0.19329899999999967,
+      "system_seconds": 0.22982000000000014,
+      "cpu_seconds": 0.4231189999999998,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=51080375 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 51080375,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000811095,
+      "copy_to_sync_seconds": 0.095998407,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 7,
+      "position": 1,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0031"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.059997417,
+      "user_seconds": 0.009838000000000235,
+      "system_seconds": 0.04901,
+      "cpu_seconds": 0.05884800000000023,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000801901,
+      "copy_to_sync_seconds": 0.060827435,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 7,
+      "position": 2,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0032"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.092113052,
+      "user_seconds": 0.16840499999999992,
+      "system_seconds": 0.2309770000000002,
+      "cpu_seconds": 0.3993820000000001,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=29.482 mean_siblings=1.153\nRCP_CREATE_TIMING count=8192 sum_ns=48608972 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 48608972,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 29.482,
+        "mean_siblings": 1.153
+      },
+      "post_copy_sync_seconds": 0.000813762,
+      "copy_to_sync_seconds": 0.09300038,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 7,
+      "position": 3,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0033"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.086354318,
+      "user_seconds": 0.1673960000000001,
+      "system_seconds": 0.23124000000000056,
+      "cpu_seconds": 0.39863600000000066,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=37329635 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 37329635,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001006632,
+      "copy_to_sync_seconds": 0.087414954,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 7,
+      "position": 4,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0034"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.093817124,
+      "user_seconds": 0.17289699999999986,
+      "system_seconds": 0.2436480000000003,
+      "cpu_seconds": 0.41654500000000017,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.870 mean_siblings=4.029\nRCP_CREATE_TIMING count=8192 sum_ns=60819581 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 60819581,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.87,
+        "mean_siblings": 4.029
+      },
+      "post_copy_sync_seconds": 0.002570181,
+      "copy_to_sync_seconds": 0.096602273,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 7,
+      "position": 5,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0035"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.130931012,
+      "user_seconds": 0.1878409999999997,
+      "system_seconds": 0.3690680000000004,
+      "cpu_seconds": 0.5569090000000001,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.316\nRCP_CREATE_TIMING count=8192 sum_ns=48578023 p50_upper_ns=2674 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 48578023,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.316
+      },
+      "post_copy_sync_seconds": 0.001135373,
+      "copy_to_sync_seconds": 0.132211045,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 8,
+      "position": 1,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0036"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.091874576,
+      "user_seconds": 0.15596299999999985,
+      "system_seconds": 0.26723999999999926,
+      "cpu_seconds": 0.4232029999999991,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=102341191 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 102341191,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000973074,
+      "copy_to_sync_seconds": 0.09290469,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 8,
+      "position": 2,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0037"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.070024588,
+      "user_seconds": 0.011896000000000129,
+      "system_seconds": 0.056381000000000014,
+      "cpu_seconds": 0.06827700000000014,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000795803,
+      "copy_to_sync_seconds": 0.070947208,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 8,
+      "position": 3,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0038"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.113928707,
+      "user_seconds": 0.16823600000000027,
+      "system_seconds": 0.3183669999999985,
+      "cpu_seconds": 0.4866029999999988,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.155\nRCP_CREATE_TIMING count=8192 sum_ns=41059364 p50_upper_ns=2674 p95_upper_ns=15636\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 41059364,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 15636
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.155
+      },
+      "post_copy_sync_seconds": 0.000918949,
+      "copy_to_sync_seconds": 0.114912927,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 8,
+      "position": 4,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0039"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.087673439,
+      "user_seconds": 0.16948199999999947,
+      "system_seconds": 0.2500650000000011,
+      "cpu_seconds": 0.41954700000000056,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=31.283 mean_siblings=1.058\nRCP_CREATE_TIMING count=8192 sum_ns=38696295 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 38696295,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 31.283,
+        "mean_siblings": 1.058
+      },
+      "post_copy_sync_seconds": 0.000809605,
+      "copy_to_sync_seconds": 0.088554324,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 8,
+      "position": 5,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0040"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.094280508,
+      "user_seconds": 0.1625420000000002,
+      "system_seconds": 0.25865399999999994,
+      "cpu_seconds": 0.4211960000000001,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.921 mean_siblings=3.997\nRCP_CREATE_TIMING count=8192 sum_ns=48231689 p50_upper_ns=2674 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 48231689,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.921,
+        "mean_siblings": 3.997
+      },
+      "post_copy_sync_seconds": 0.001015098,
+      "copy_to_sync_seconds": 0.095366937,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 9,
+      "position": 1,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0041"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.12354062,
+      "user_seconds": 0.18304600000000004,
+      "system_seconds": 0.32557499999999884,
+      "cpu_seconds": 0.5086209999999989,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.296\nRCP_CREATE_TIMING count=8192 sum_ns=120801542 p50_upper_ns=2674 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 120801542,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.296
+      },
+      "post_copy_sync_seconds": 0.00081526,
+      "copy_to_sync_seconds": 0.12442154,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 9,
+      "position": 2,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0042"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.08532853,
+      "user_seconds": 0.1897120000000001,
+      "system_seconds": 0.20833600000000096,
+      "cpu_seconds": 0.39804800000000107,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=48550337 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 48550337,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000814553,
+      "copy_to_sync_seconds": 0.086190086,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 9,
+      "position": 3,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0043"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.093991642,
+      "user_seconds": 0.1734169999999997,
+      "system_seconds": 0.23391699999999993,
+      "cpu_seconds": 0.40733399999999964,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.898 mean_siblings=3.935\nRCP_CREATE_TIMING count=8192 sum_ns=161541870 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 161541870,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.898,
+        "mean_siblings": 3.935
+      },
+      "post_copy_sync_seconds": 0.000809236,
+      "copy_to_sync_seconds": 0.094870742,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 9,
+      "position": 4,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0044"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.063101643,
+      "user_seconds": 0.009813000000000294,
+      "system_seconds": 0.052051000000000514,
+      "cpu_seconds": 0.06186400000000081,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000808308,
+      "copy_to_sync_seconds": 0.063938658,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 9,
+      "position": 5,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0045"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.091743125,
+      "user_seconds": 0.17346100000000053,
+      "system_seconds": 0.24305599999999927,
+      "cpu_seconds": 0.4165169999999998,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=30.957 mean_siblings=1.089\nRCP_CREATE_TIMING count=8192 sum_ns=58800416 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 58800416,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 30.957,
+        "mean_siblings": 1.089
+      },
+      "post_copy_sync_seconds": 0.001031011,
+      "copy_to_sync_seconds": 0.092856513,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 10,
+      "position": 1,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0046"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.092213403,
+      "user_seconds": 0.1580579999999996,
+      "system_seconds": 0.24694400000000094,
+      "cpu_seconds": 0.40500200000000053,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=8192 peak_directories=8 peak_files=32 mean_directories=7.942 mean_siblings=4.013\nRCP_CREATE_TIMING count=8192 sum_ns=56871243 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 56871243,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.942,
+        "mean_siblings": 4.013
+      },
+      "post_copy_sync_seconds": 0.000847911,
+      "copy_to_sync_seconds": 0.093129796,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 10,
+      "position": 2,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0047"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.118954644,
+      "user_seconds": 0.16310000000000002,
+      "system_seconds": 0.33982500000000115,
+      "cpu_seconds": 0.5029250000000012,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=8192 peak_directories=1 peak_files=32 mean_directories=1.000 mean_siblings=23.462\nRCP_CREATE_TIMING count=8192 sum_ns=97815548 p50_upper_ns=3008 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 97815548,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 1,
+        "peak_files": 32,
+        "mean_directories": 1.0,
+        "mean_siblings": 23.462
+      },
+      "post_copy_sync_seconds": 0.001986545,
+      "copy_to_sync_seconds": 0.121014861,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 10,
+      "position": 3,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0048"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.101369859,
+      "user_seconds": 0.18371899999999997,
+      "system_seconds": 0.2547669999999993,
+      "cpu_seconds": 0.43848599999999927,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=8192 peak_directories=32 peak_files=32 mean_directories=30.991 mean_siblings=1.136\nRCP_CREATE_TIMING count=8192 sum_ns=32095112 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 32095112,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 8192,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 30.991,
+        "mean_siblings": 1.136
+      },
+      "post_copy_sync_seconds": 0.000811221,
+      "copy_to_sync_seconds": 0.102257128,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 10,
+      "position": 4,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0049"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.091952789,
+      "user_seconds": 0.16250799999999987,
+      "system_seconds": 0.2529900000000005,
+      "cpu_seconds": 0.41549800000000037,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=8192 sum_ns=65444100 p50_upper_ns=2377 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 8192,
+        "sum_ns": 65444100,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000916702,
+      "copy_to_sync_seconds": 0.092925209,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "tiny",
+      "repeat": 10,
+      "position": 5,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/filegen",
+        "/fs/tmpfs/work/rcp-loc-zzhydmee/dst-0050"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.067200481,
+      "user_seconds": 0.006769999999999499,
+      "system_seconds": 0.05892399999999931,
+      "cpu_seconds": 0.06569399999999881,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000777617,
+      "copy_to_sync_seconds": 0.068007728,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 8192,
+          "bytes": 8388608
+        },
+        "digest": "2f5b4f4bc897eac330f1f506cae757e892e0cfe262226f8eda0471823d86ac9d"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 1,
+      "position": 1,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0001"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.030405606,
+      "user_seconds": 0.01838499999999943,
+      "system_seconds": 0.073106000000001,
+      "cpu_seconds": 0.09149100000000043,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=47744981 p50_upper_ns=3008 p95_upper_ns=19788\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 47744981,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 19788
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000943278,
+      "copy_to_sync_seconds": 0.031408264,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 1,
+      "position": 2,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0002"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.034170987,
+      "user_seconds": 0.015727000000000046,
+      "system_seconds": 0.08858099999999958,
+      "cpu_seconds": 0.10430799999999962,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=7696994 p50_upper_ns=5419 p95_upper_ns=81311\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 7696994,
+        "p50_upper_ns": 5419,
+        "p95_upper_ns": 81311
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000883303,
+      "copy_to_sync_seconds": 0.035122297,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 1,
+      "position": 3,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0003"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.042145466,
+      "user_seconds": 0.0029759999999994236,
+      "system_seconds": 0.03825699999999976,
+      "cpu_seconds": 0.04123299999999919,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000929372,
+      "copy_to_sync_seconds": 0.043100917,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 1,
+      "position": 4,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0004"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.03035318,
+      "user_seconds": 0.01766400000000079,
+      "system_seconds": 0.060885000000000744,
+      "cpu_seconds": 0.07854900000000153,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.395 mean_siblings=3.711\nRCP_CREATE_TIMING count=512 sum_ns=11552008 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 11552008,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.395,
+        "mean_siblings": 3.711
+      },
+      "post_copy_sync_seconds": 0.001889341,
+      "copy_to_sync_seconds": 0.03229604,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 1,
+      "position": 5,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0005"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.031311246,
+      "user_seconds": 0.013192000000000093,
+      "system_seconds": 0.07603199999999966,
+      "cpu_seconds": 0.08922399999999975,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=32 peak_files=32 mean_directories=23.348 mean_siblings=1.674\nRCP_CREATE_TIMING count=512 sum_ns=45184168 p50_upper_ns=3008 p95_upper_ns=28173\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 45184168,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 28173
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 23.348,
+        "mean_siblings": 1.674
+      },
+      "post_copy_sync_seconds": 0.000841749,
+      "copy_to_sync_seconds": 0.032223442,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 2,
+      "position": 1,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0006"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.030611795,
+      "user_seconds": 0.017362999999999573,
+      "system_seconds": 0.07332099999999997,
+      "cpu_seconds": 0.09068399999999954,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=4086320 p50_upper_ns=3384 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 4086320,
+        "p50_upper_ns": 3384,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000717953,
+      "copy_to_sync_seconds": 0.031417115,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 2,
+      "position": 2,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0007"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.042365509,
+      "user_seconds": 0.025335000000000107,
+      "system_seconds": 0.11017299999999963,
+      "cpu_seconds": 0.13550799999999974,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.281 mean_siblings=3.863\nRCP_CREATE_TIMING count=512 sum_ns=24600116 p50_upper_ns=4817 p95_upper_ns=50764\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 24600116,
+        "p50_upper_ns": 4817,
+        "p95_upper_ns": 50764
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.281,
+        "mean_siblings": 3.863
+      },
+      "post_copy_sync_seconds": 0.000946363,
+      "copy_to_sync_seconds": 0.043430848,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 2,
+      "position": 3,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0008"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.026881839,
+      "user_seconds": 0.012504000000000737,
+      "system_seconds": 0.07165200000000027,
+      "cpu_seconds": 0.08415600000000101,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=14969484 p50_upper_ns=3384 p95_upper_ns=15636\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 14969484,
+        "p50_upper_ns": 3384,
+        "p95_upper_ns": 15636
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000843722,
+      "copy_to_sync_seconds": 0.027777944,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 2,
+      "position": 4,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0009"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.031986149,
+      "user_seconds": 0.019128999999999508,
+      "system_seconds": 0.059188999999999936,
+      "cpu_seconds": 0.07831799999999944,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=32 peak_files=32 mean_directories=22.518 mean_siblings=1.852\nRCP_CREATE_TIMING count=512 sum_ns=43987219 p50_upper_ns=2377 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 43987219,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 22.518,
+        "mean_siblings": 1.852
+      },
+      "post_copy_sync_seconds": 0.000756526,
+      "copy_to_sync_seconds": 0.032859716,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 2,
+      "position": 5,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0010"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.035869409,
+      "user_seconds": 0.000988000000000433,
+      "system_seconds": 0.034245999999999555,
+      "cpu_seconds": 0.03523399999999999,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000847773,
+      "copy_to_sync_seconds": 0.036741666,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 3,
+      "position": 1,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0011"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.024906158,
+      "user_seconds": 0.012179999999999858,
+      "system_seconds": 0.06735100000000038,
+      "cpu_seconds": 0.07953100000000024,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.057 mean_siblings=4.006\nRCP_CREATE_TIMING count=512 sum_ns=19655893 p50_upper_ns=3008 p95_upper_ns=10983\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 19655893,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 10983
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.057,
+        "mean_siblings": 4.006
+      },
+      "post_copy_sync_seconds": 0.000714537,
+      "copy_to_sync_seconds": 0.025676897,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 3,
+      "position": 2,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0012"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.029594578,
+      "user_seconds": 0.011731000000000158,
+      "system_seconds": 0.09625800000000062,
+      "cpu_seconds": 0.10798900000000078,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=32 peak_files=32 mean_directories=26.793 mean_siblings=1.523\nRCP_CREATE_TIMING count=512 sum_ns=63752905 p50_upper_ns=3807 p95_upper_ns=81311\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 63752905,
+        "p50_upper_ns": 3807,
+        "p95_upper_ns": 81311
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 26.793,
+        "mean_siblings": 1.523
+      },
+      "post_copy_sync_seconds": 0.000818044,
+      "copy_to_sync_seconds": 0.030481261,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 3,
+      "position": 3,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0013"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.043267441,
+      "user_seconds": 0.01932400000000012,
+      "system_seconds": 0.11458499999999994,
+      "cpu_seconds": 0.13390900000000006,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.479\nRCP_CREATE_TIMING count=512 sum_ns=7309459 p50_upper_ns=5419 p95_upper_ns=50764\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 7309459,
+        "p50_upper_ns": 5419,
+        "p95_upper_ns": 50764
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.479
+      },
+      "post_copy_sync_seconds": 0.001002387,
+      "copy_to_sync_seconds": 0.044488098,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 3,
+      "position": 4,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0014"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.044937474,
+      "user_seconds": 0.000988000000000433,
+      "system_seconds": 0.0430969999999995,
+      "cpu_seconds": 0.04408499999999993,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001648062,
+      "copy_to_sync_seconds": 0.04661421,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 3,
+      "position": 5,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0015"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.032385856,
+      "user_seconds": 0.012411000000000172,
+      "system_seconds": 0.09069799999999972,
+      "cpu_seconds": 0.1031089999999999,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=24099374 p50_upper_ns=3008 p95_upper_ns=19788\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 24099374,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 19788
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000869472,
+      "copy_to_sync_seconds": 0.033307123,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 4,
+      "position": 1,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0016"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.02378769,
+      "user_seconds": 0.008538999999999852,
+      "system_seconds": 0.07553899999999913,
+      "cpu_seconds": 0.08407799999999899,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=31 peak_files=32 mean_directories=27.070 mean_siblings=1.799\nRCP_CREATE_TIMING count=512 sum_ns=30461015 p50_upper_ns=3008 p95_upper_ns=22261\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 30461015,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 22261
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 31,
+        "peak_files": 32,
+        "mean_directories": 27.07,
+        "mean_siblings": 1.799
+      },
+      "post_copy_sync_seconds": 0.000797987,
+      "copy_to_sync_seconds": 0.024750156,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 4,
+      "position": 2,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0017"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.035544325,
+      "user_seconds": 0.0020090000000001496,
+      "system_seconds": 0.0328280000000003,
+      "cpu_seconds": 0.03483700000000045,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000991745,
+      "copy_to_sync_seconds": 0.036558257,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 4,
+      "position": 3,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0018"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.029363479,
+      "user_seconds": 0.01219699999999957,
+      "system_seconds": 0.06569299999999956,
+      "cpu_seconds": 0.07788999999999913,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.443 mean_siblings=3.748\nRCP_CREATE_TIMING count=512 sum_ns=79307441 p50_upper_ns=2674 p95_upper_ns=35655\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 79307441,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 35655
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.443,
+        "mean_siblings": 3.748
+      },
+      "post_copy_sync_seconds": 0.001756699,
+      "copy_to_sync_seconds": 0.031171955,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 4,
+      "position": 4,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0019"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.027622007,
+      "user_seconds": 0.008885000000000254,
+      "system_seconds": 0.06923000000000101,
+      "cpu_seconds": 0.07811500000000127,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=22750873 p50_upper_ns=2377 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 22750873,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000841444,
+      "copy_to_sync_seconds": 0.028507084,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 4,
+      "position": 5,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0020"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.035648981,
+      "user_seconds": 0.024802000000000213,
+      "system_seconds": 0.0673729999999999,
+      "cpu_seconds": 0.09217500000000012,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=3699777 p50_upper_ns=3807 p95_upper_ns=15636\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 3699777,
+        "p50_upper_ns": 3807,
+        "p95_upper_ns": 15636
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000702935,
+      "copy_to_sync_seconds": 0.036403517,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 5,
+      "position": 1,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0021"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.035447267,
+      "user_seconds": 0.002997999999999834,
+      "system_seconds": 0.031826000000000576,
+      "cpu_seconds": 0.03482400000000041,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000938425,
+      "copy_to_sync_seconds": 0.03640826,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 5,
+      "position": 2,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0022"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.02323933,
+      "user_seconds": 0.010250999999999344,
+      "system_seconds": 0.06143800000000077,
+      "cpu_seconds": 0.07168900000000011,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=26707858 p50_upper_ns=2377 p95_upper_ns=9763\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 26707858,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 9763
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001813746,
+      "copy_to_sync_seconds": 0.025090997,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 5,
+      "position": 3,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0023"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.031065205,
+      "user_seconds": 0.018003000000000213,
+      "system_seconds": 0.05970999999999904,
+      "cpu_seconds": 0.07771299999999925,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=32 peak_files=32 mean_directories=27.201 mean_siblings=1.855\nRCP_CREATE_TIMING count=512 sum_ns=98593999 p50_upper_ns=3008 p95_upper_ns=45124\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 98593999,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 45124
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 27.201,
+        "mean_siblings": 1.855
+      },
+      "post_copy_sync_seconds": 0.000671671,
+      "copy_to_sync_seconds": 0.031812281,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 5,
+      "position": 4,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0024"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.036225157,
+      "user_seconds": 0.019435999999999787,
+      "system_seconds": 0.07659400000000005,
+      "cpu_seconds": 0.09602999999999984,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=4570061 p50_upper_ns=4282 p95_upper_ns=22261\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 4570061,
+        "p50_upper_ns": 4282,
+        "p95_upper_ns": 22261
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000798148,
+      "copy_to_sync_seconds": 0.037075199,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 5,
+      "position": 5,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0025"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.027335441,
+      "user_seconds": 0.010774999999999757,
+      "system_seconds": 0.0645150000000001,
+      "cpu_seconds": 0.07528999999999986,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.344 mean_siblings=3.525\nRCP_CREATE_TIMING count=512 sum_ns=40894990 p50_upper_ns=2674 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 40894990,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.344,
+        "mean_siblings": 3.525
+      },
+      "post_copy_sync_seconds": 0.000826229,
+      "copy_to_sync_seconds": 0.028214053,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 6,
+      "position": 1,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0026"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.032210958,
+      "user_seconds": 0.0162059999999995,
+      "system_seconds": 0.06804599999999894,
+      "cpu_seconds": 0.08425199999999844,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=32 peak_files=32 mean_directories=22.102 mean_siblings=2.041\nRCP_CREATE_TIMING count=512 sum_ns=26642410 p50_upper_ns=2674 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 26642410,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 22.102,
+        "mean_siblings": 2.041
+      },
+      "post_copy_sync_seconds": 0.000935094,
+      "copy_to_sync_seconds": 0.03320986,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 6,
+      "position": 2,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0027"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.025625851,
+      "user_seconds": 0.014789000000000385,
+      "system_seconds": 0.06230599999999953,
+      "cpu_seconds": 0.07709499999999991,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.428 mean_siblings=3.766\nRCP_CREATE_TIMING count=512 sum_ns=23874817 p50_upper_ns=2674 p95_upper_ns=12355\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 23874817,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 12355
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.428,
+        "mean_siblings": 3.766
+      },
+      "post_copy_sync_seconds": 0.000743467,
+      "copy_to_sync_seconds": 0.026419247,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 6,
+      "position": 3,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0028"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.034989455,
+      "user_seconds": 0.0019739999999996982,
+      "system_seconds": 0.031447,
+      "cpu_seconds": 0.0334209999999997,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000759675,
+      "copy_to_sync_seconds": 0.035784814,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 6,
+      "position": 4,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0029"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.028293553,
+      "user_seconds": 0.009784000000000681,
+      "system_seconds": 0.0748439999999988,
+      "cpu_seconds": 0.08462799999999948,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.480\nRCP_CREATE_TIMING count=512 sum_ns=3796308 p50_upper_ns=3807 p95_upper_ns=15636\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 3796308,
+        "p50_upper_ns": 3807,
+        "p95_upper_ns": 15636
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.48
+      },
+      "post_copy_sync_seconds": 0.000796832,
+      "copy_to_sync_seconds": 0.02914401,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 6,
+      "position": 5,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0030"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.021371396,
+      "user_seconds": 0.011014999999999553,
+      "system_seconds": 0.06281200000000098,
+      "cpu_seconds": 0.07382700000000053,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=37154413 p50_upper_ns=2674 p95_upper_ns=22261\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 37154413,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 22261
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001000328,
+      "copy_to_sync_seconds": 0.022423856,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 7,
+      "position": 1,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0031"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.034086181,
+      "user_seconds": 0.0009969999999999146,
+      "system_seconds": 0.032553999999999306,
+      "cpu_seconds": 0.03355099999999922,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000754544,
+      "copy_to_sync_seconds": 0.034863696,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 7,
+      "position": 2,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0032"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.03416017,
+      "user_seconds": 0.014116999999999713,
+      "system_seconds": 0.0638349999999992,
+      "cpu_seconds": 0.07795199999999891,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=31 peak_files=32 mean_directories=25.570 mean_siblings=1.922\nRCP_CREATE_TIMING count=512 sum_ns=32364261 p50_upper_ns=2674 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 32364261,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 31,
+        "peak_files": 32,
+        "mean_directories": 25.57,
+        "mean_siblings": 1.922
+      },
+      "post_copy_sync_seconds": 0.000775452,
+      "copy_to_sync_seconds": 0.034996156,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 7,
+      "position": 3,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0033"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.02146323,
+      "user_seconds": 0.013976999999999684,
+      "system_seconds": 0.06003800000000048,
+      "cpu_seconds": 0.07401500000000016,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=22410305 p50_upper_ns=2377 p95_upper_ns=7715\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 22410305,
+        "p50_upper_ns": 2377,
+        "p95_upper_ns": 7715
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000769241,
+      "copy_to_sync_seconds": 0.02227066,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 7,
+      "position": 4,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0034"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.031728488,
+      "user_seconds": 0.012779000000000096,
+      "system_seconds": 0.07109699999999997,
+      "cpu_seconds": 0.08387600000000006,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.303 mean_siblings=3.938\nRCP_CREATE_TIMING count=512 sum_ns=25036150 p50_upper_ns=3384 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 25036150,
+        "p50_upper_ns": 3384,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.303,
+        "mean_siblings": 3.938
+      },
+      "post_copy_sync_seconds": 0.000776536,
+      "copy_to_sync_seconds": 0.032556346,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 7,
+      "position": 5,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0035"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.035523056,
+      "user_seconds": 0.019768000000000008,
+      "system_seconds": 0.09238200000000063,
+      "cpu_seconds": 0.11215000000000064,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=7891305 p50_upper_ns=4817 p95_upper_ns=91474\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 7891305,
+        "p50_upper_ns": 4817,
+        "p95_upper_ns": 91474
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.002059859,
+      "copy_to_sync_seconds": 0.037650561,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 8,
+      "position": 1,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0036"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.028579962,
+      "user_seconds": 0.014975999999999878,
+      "system_seconds": 0.08386400000000016,
+      "cpu_seconds": 0.09884000000000004,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=83495342 p50_upper_ns=3384 p95_upper_ns=50764\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 83495342,
+        "p50_upper_ns": 3384,
+        "p95_upper_ns": 50764
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001275134,
+      "copy_to_sync_seconds": 0.029954263,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 8,
+      "position": 2,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0037"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.036879098,
+      "user_seconds": 0.0029370000000001895,
+      "system_seconds": 0.03310799999999858,
+      "cpu_seconds": 0.03604499999999877,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.002119015,
+      "copy_to_sync_seconds": 0.039021187,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 8,
+      "position": 3,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0038"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.036207815,
+      "user_seconds": 0.01826699999999981,
+      "system_seconds": 0.08872200000000063,
+      "cpu_seconds": 0.10698900000000044,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=7333010 p50_upper_ns=4817 p95_upper_ns=45124\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 7333010,
+        "p50_upper_ns": 4817,
+        "p95_upper_ns": 45124
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000828573,
+      "copy_to_sync_seconds": 0.037101908,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 8,
+      "position": 4,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0039"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.032776066,
+      "user_seconds": 0.01518300000000039,
+      "system_seconds": 0.08789399999999858,
+      "cpu_seconds": 0.10307699999999897,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=32 peak_files=32 mean_directories=24.668 mean_siblings=1.885\nRCP_CREATE_TIMING count=512 sum_ns=47240646 p50_upper_ns=3807 p95_upper_ns=25043\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 47240646,
+        "p50_upper_ns": 3807,
+        "p95_upper_ns": 25043
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 32,
+        "peak_files": 32,
+        "mean_directories": 24.668,
+        "mean_siblings": 1.885
+      },
+      "post_copy_sync_seconds": 0.000892206,
+      "copy_to_sync_seconds": 0.033794116,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 8,
+      "position": 5,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0040"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.02927417,
+      "user_seconds": 0.013790999999999443,
+      "system_seconds": 0.06908599999999865,
+      "cpu_seconds": 0.08287699999999809,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.455 mean_siblings=3.893\nRCP_CREATE_TIMING count=512 sum_ns=35951932 p50_upper_ns=2674 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 35951932,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.455,
+        "mean_siblings": 3.893
+      },
+      "post_copy_sync_seconds": 0.000856091,
+      "copy_to_sync_seconds": 0.030196161,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 9,
+      "position": 1,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0041"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.030854949,
+      "user_seconds": 0.01469499999999968,
+      "system_seconds": 0.07569200000000009,
+      "cpu_seconds": 0.09038699999999977,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=3817534 p50_upper_ns=3807 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 3817534,
+        "p50_upper_ns": 3807,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000724633,
+      "copy_to_sync_seconds": 0.031632574,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 9,
+      "position": 2,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0042"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.023442715,
+      "user_seconds": 0.015728000000000186,
+      "system_seconds": 0.0710070000000016,
+      "cpu_seconds": 0.08673500000000178,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=26823375 p50_upper_ns=3384 p95_upper_ns=17590\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 26823375,
+        "p50_upper_ns": 3384,
+        "p95_upper_ns": 17590
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000803358,
+      "copy_to_sync_seconds": 0.024295999,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 9,
+      "position": 3,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0043"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.026449411,
+      "user_seconds": 0.013989999999999725,
+      "system_seconds": 0.061811000000000504,
+      "cpu_seconds": 0.07580100000000023,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.412 mean_siblings=3.824\nRCP_CREATE_TIMING count=512 sum_ns=48612307 p50_upper_ns=2674 p95_upper_ns=15636\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 48612307,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 15636
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.412,
+        "mean_siblings": 3.824
+      },
+      "post_copy_sync_seconds": 0.000722352,
+      "copy_to_sync_seconds": 0.027222421,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 9,
+      "position": 4,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0044"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.043617449,
+      "user_seconds": 0.0010170000000000456,
+      "system_seconds": 0.04146800000000006,
+      "cpu_seconds": 0.042485000000000106,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001016115,
+      "copy_to_sync_seconds": 0.044661859,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 9,
+      "position": 5,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0045"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.02449716,
+      "user_seconds": 0.00986999999999938,
+      "system_seconds": 0.06839399999999962,
+      "cpu_seconds": 0.078263999999999,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=30 peak_files=32 mean_directories=21.766 mean_siblings=2.133\nRCP_CREATE_TIMING count=512 sum_ns=69266571 p50_upper_ns=2674 p95_upper_ns=19788\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 69266571,
+        "p50_upper_ns": 2674,
+        "p95_upper_ns": 19788
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 30,
+        "peak_files": 32,
+        "mean_directories": 21.766,
+        "mean_siblings": 2.133
+      },
+      "post_copy_sync_seconds": 0.002220459,
+      "copy_to_sync_seconds": 0.026772538,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 10,
+      "position": 1,
+      "variant": "w8",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "8",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0046"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.029680436,
+      "user_seconds": 0.010542000000000051,
+      "system_seconds": 0.08134599999999992,
+      "cpu_seconds": 0.09188799999999997,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=8 file_limit=32 files=512 peak_directories=8 peak_files=32 mean_directories=7.406 mean_siblings=3.838\nRCP_CREATE_TIMING count=512 sum_ns=7783948 p50_upper_ns=3008 p95_upper_ns=19788\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 7783948,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 19788
+      },
+      "directory_window": {
+        "window": 8,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 8,
+        "peak_files": 32,
+        "mean_directories": 7.406,
+        "mean_siblings": 3.838
+      },
+      "post_copy_sync_seconds": 0.000957009,
+      "copy_to_sync_seconds": 0.030714746,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 10,
+      "position": 2,
+      "variant": "w1",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "1",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0047"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.029939438,
+      "user_seconds": 0.01313899999999979,
+      "system_seconds": 0.07871999999999879,
+      "cpu_seconds": 0.09185899999999858,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=1 file_limit=32 files=512 peak_directories=1 peak_files=16 mean_directories=1.000 mean_siblings=8.500\nRCP_CREATE_TIMING count=512 sum_ns=3221183 p50_upper_ns=3807 p95_upper_ns=13899\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 3221183,
+        "p50_upper_ns": 3807,
+        "p95_upper_ns": 13899
+      },
+      "directory_window": {
+        "window": 1,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 1,
+        "peak_files": 16,
+        "mean_directories": 1.0,
+        "mean_siblings": 8.5
+      },
+      "post_copy_sync_seconds": 0.000857008,
+      "copy_to_sync_seconds": 0.030847492,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 10,
+      "position": 3,
+      "variant": "w32",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": "32",
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0048"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.027995489,
+      "user_seconds": 0.01669699999999974,
+      "system_seconds": 0.06265100000000068,
+      "cpu_seconds": 0.07934800000000042,
+      "stdout": "",
+      "stderr": "RCP_DIRECTORY_WINDOW window=32 file_limit=32 files=512 peak_directories=30 peak_files=32 mean_directories=22.512 mean_siblings=2.033\nRCP_CREATE_TIMING count=512 sum_ns=73935011 p50_upper_ns=3008 p95_upper_ns=25043\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 73935011,
+        "p50_upper_ns": 3008,
+        "p95_upper_ns": 25043
+      },
+      "directory_window": {
+        "window": 32,
+        "file_limit": 32,
+        "files": 512,
+        "peak_directories": 30,
+        "peak_files": 32,
+        "mean_directories": 22.512,
+        "mean_siblings": 2.033
+      },
+      "post_copy_sync_seconds": 0.000763873,
+      "copy_to_sync_seconds": 0.028811637,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 10,
+      "position": 4,
+      "variant": "native",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": 32,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": "1"
+      },
+      "command": [
+        "/input/bin/rcp",
+        "--max-workers=4",
+        "--max-blocking-threads=32",
+        "--max-files-in-flight=32",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0049"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.027127527,
+      "user_seconds": 0.006689999999999863,
+      "system_seconds": 0.0838820000000009,
+      "cpu_seconds": 0.09057200000000076,
+      "stdout": "",
+      "stderr": "RCP_CREATE_TIMING count=512 sum_ns=41874008 p50_upper_ns=3384 p95_upper_ns=22261\n",
+      "create_timing": {
+        "count": 512,
+        "sum_ns": 41874008,
+        "p50_upper_ns": 3384,
+        "p95_upper_ns": 22261
+      },
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.001207831,
+      "copy_to_sync_seconds": 0.02845061,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    },
+    {
+      "case": "medium",
+      "repeat": 10,
+      "position": 5,
+      "variant": "cp-a",
+      "status": "ok",
+      "warmed_source_digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737",
+      "file_limit": null,
+      "experiment_env": {
+        "RCP_EXPERIMENT_DIRECTORY_WINDOW": null,
+        "RCP_EXPERIMENT_CREATE_TIMING": null
+      },
+      "command": [
+        "/usr/bin/cp",
+        "-a",
+        "--reflink=auto",
+        "--",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/filegen",
+        "/fs/tmpfs/work/rcp-loc-87jpzov9/dst-0050"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.040169889,
+      "user_seconds": 0.0009909999999999641,
+      "system_seconds": 0.038121000000000294,
+      "cpu_seconds": 0.03911200000000026,
+      "stdout": "",
+      "stderr": "",
+      "create_timing": null,
+      "directory_window": null,
+      "post_copy_sync_seconds": 0.000808196,
+      "copy_to_sync_seconds": 0.041004299,
+      "destination": {
+        "ok": true,
+        "counts": {
+          "directories": 32,
+          "files": 512,
+          "bytes": 134217728
+        },
+        "digest": "12f67998fc1f9e7adbb33b98939d97df712f3d4d4929747678160760ee3d7737"
+      }
+    }
+  ],
+  "tools": {
+    "rcp": {
+      "path": "/input/bin/rcp",
+      "version": "rcp 0.43.0",
+      "sha256": "75ba17b2c424b0f504eae605f980fbc4c9930ead5c08cbdfdf39b12f6a0f3fdb"
+    },
+    "filegen": {
+      "path": "/input/bin/filegen",
+      "version": "filegen 0.43.0",
+      "sha256": "edaca0976e6d5f56d2751ec169150be97683742e6ddeed13f3dd21f9dbfd5830"
+    },
+    "cp": {
+      "path": "/usr/bin/cp",
+      "version": "cp (GNU coreutils) 9.4",
+      "sha256": "95cdd604fdf0a292e349d27d1a80170ca0913bd3bbd9d2c0fcfc6c8adaebe2f0"
+    },
+    "sync": {
+      "path": "/usr/bin/sync",
+      "version": "sync (GNU coreutils) 9.4",
+      "sha256": "e26bfa29a87f5b859bf0281e6b6e5d6aa3e2e5e68f6b72698a4a1dc6158a2974"
+    }
+  },
+  "environment": {
+    "kernel": "6.18.60",
+    "architecture": "x86_64",
+    "cpu_model": "12th Gen Intel(R) Core(TM) i7-12700K",
+    "effective_parallelism": 8,
+    "cpu_quota": "",
+    "memory_limit": "",
+    "fd_limit": 1024,
+    "filesystem": {
+      "source": {
+        "mountpoint": "/fs/tmpfs",
+        "kernel_device": "0:25",
+        "filesystem_type": "tmpfs",
+        "mount_source": "tmpfs",
+        "mount_options": [
+          "nodev",
+          "nosuid",
+          "relatime",
+          "rw",
+          "size=3145728k"
+        ]
+      },
+      "destination": {
+        "mountpoint": "/fs/tmpfs",
+        "kernel_device": "0:25",
+        "filesystem_type": "tmpfs",
+        "mount_source": "tmpfs",
+        "mount_options": [
+          "nodev",
+          "nosuid",
+          "relatime",
+          "rw",
+          "size=3145728k"
+        ]
+      }
+    },
+    "python": "3.12.3",
+    "free_bytes": 3221225472,
+    "free_inodes": 758007,
+    "scratch_st_dev": 25
+  },
+  "driver_sha256": "3f000b6741e8c8e49e6249cb7216b52584e4d65105cc737088741c6ede9986d2",
+  "case_manifest_sha256": "6cd39fe2888d8d32649ea5a142c7b7e59a20be00d767827f38226b5878bfdda4",
+  "protocol": {
+    "cases": [
+      "tiny",
+      "medium"
+    ],
+    "repeats": 10,
+    "timeout_per_command_seconds": 300,
+    "workers": [
+      "--max-workers=4",
+      "--max-blocking-threads=32"
+    ],
+    "file_limit": 32,
+    "deep_window_and_file_limit": 1,
+    "reflink": "auto",
+    "variant_order": "Latin square, position-balanced every five rounds, mirrored every other square",
+    "create_timing_enabled": true,
+    "cache": "Immediately before each copy, enumerate the same case source and read every byte. Do not drop client, host, or device caches. Actual cache residency is unmeasured.",
+    "fixture": "filegen random bytes without a seed. All variants and rounds within a case use one source.",
+    "verification": "Exact relative directory and regular-file paths, sizes, and SHA-256 contents. Verify each destination and recheck the source after its final trial. Directory counts exclude the fixture root.",
+    "copy": "One local foreground process. Unique absent destination per trial in the source filesystem. Rcp uses default preservation settings. GNU cp -a uses its archive settings. Both receive the explicitly selected --reflink policy.",
+    "timing": "Wall clock from monotonic launch to subprocess return. User and system CPU are waited-child getrusage deltas across that isolated command. Generation, pre-read, syncfs, verification, and destination removal occur outside the timed interval.",
+    "sync": "GNU sync -f on the scratch filesystem before every source pre-read, after each successful copy before verification and deletion, and after removal of each case's temporary directory. The separate copy_to_sync_seconds interval ends when the post-copy sync returns and includes launch, copy, parsing the two diagnostic lines, and the filesystem flush.",
+    "environment": "Unset inherited RCP_* variables, RUST_LOG and TOKIO_WORKER_THREADS. Set LC_ALL=C and the experiment controls recorded per copy. A null control is unset.",
+    "deep": "One window=1, files-in-flight=1 progress check with a deadline, outside the speed comparison."
+  },
+  "finished_utc": "2026-11-30T07:29:23.363588+00:00",
+  "summaries": {
+    "tiny": {
+      "native": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.082157547,
+          "median": 0.0919136825,
+          "max": 0.096839182
+        },
+        "cpu_seconds": {
+          "min": 0.3920220000000003,
+          "median": 0.4070670000000005,
+          "max": 0.43684900000000004
+        },
+        "user_seconds": {
+          "min": 0.15438000000000018,
+          "median": 0.17035550000000005,
+          "max": 0.19329899999999967
+        },
+        "system_seconds": {
+          "min": 0.20483200000000013,
+          "median": 0.23343200000000008,
+          "max": 0.28246899999999986
+        }
+      },
+      "w1": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.110767583,
+          "median": 0.121288121,
+          "max": 0.130931012
+        },
+        "cpu_seconds": {
+          "min": 0.47608800000000007,
+          "median": 0.505773,
+          "max": 0.5569090000000001
+        },
+        "user_seconds": {
+          "min": 0.15765399999999996,
+          "median": 0.1795914999999999,
+          "max": 0.19825599999999977
+        },
+        "system_seconds": {
+          "min": 0.30859100000000006,
+          "median": 0.33169599999999955,
+          "max": 0.3690680000000004
+        }
+      },
+      "cp-a": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.054859413,
+          "median": 0.06154953,
+          "max": 0.070024588
+        },
+        "cpu_seconds": {
+          "min": 0.05390500000000009,
+          "median": 0.06035600000000052,
+          "max": 0.06827700000000014
+        },
+        "user_seconds": {
+          "min": 0.006769999999999499,
+          "median": 0.009879500000000041,
+          "max": 0.011896000000000129
+        },
+        "system_seconds": {
+          "min": 0.04264099999999971,
+          "median": 0.050530500000000256,
+          "max": 0.05892399999999931
+        }
+      },
+      "w8": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.085581327,
+          "median": 0.09030094599999999,
+          "max": 0.094280508
+        },
+        "cpu_seconds": {
+          "min": 0.38698599999999983,
+          "median": 0.4013450000000003,
+          "max": 0.4211960000000001
+        },
+        "user_seconds": {
+          "min": 0.14997499999999997,
+          "median": 0.17315699999999978,
+          "max": 0.1865300000000003
+        },
+        "system_seconds": {
+          "min": 0.20846799999999988,
+          "median": 0.23473850000000018,
+          "max": 0.25865399999999994
+        }
+      },
+      "w32": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.07465501,
+          "median": 0.0919280885,
+          "max": 0.101369859
+        },
+        "cpu_seconds": {
+          "min": 0.356441,
+          "median": 0.4180320000000002,
+          "max": 0.43848599999999927
+        },
+        "user_seconds": {
+          "min": 0.1578790000000001,
+          "median": 0.1714715,
+          "max": 0.18371899999999997
+        },
+        "system_seconds": {
+          "min": 0.1985619999999999,
+          "median": 0.2423209999999998,
+          "max": 0.26741800000000016
+        }
+      }
+    },
+    "medium": {
+      "native": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.021371396,
+          "median": 0.027004683,
+          "max": 0.032385856
+        },
+        "cpu_seconds": {
+          "min": 0.07168900000000011,
+          "median": 0.0854455000000014,
+          "max": 0.1031089999999999
+        },
+        "user_seconds": {
+          "min": 0.006689999999999863,
+          "median": 0.012457500000000454,
+          "max": 0.01838499999999943
+        },
+        "system_seconds": {
+          "min": 0.06003800000000048,
+          "median": 0.07132950000000093,
+          "max": 0.09069799999999972
+        }
+      },
+      "w1": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.028293553,
+          "median": 0.0348470215,
+          "max": 0.043267441
+        },
+        "cpu_seconds": {
+          "min": 0.08462799999999948,
+          "median": 0.09410249999999998,
+          "max": 0.13390900000000006
+        },
+        "user_seconds": {
+          "min": 0.009784000000000681,
+          "median": 0.017814999999999692,
+          "max": 0.024802000000000213
+        },
+        "system_seconds": {
+          "min": 0.0673729999999999,
+          "median": 0.07765699999999942,
+          "max": 0.11458499999999994
+        }
+      },
+      "cp-a": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.034086181,
+          "median": 0.036374253499999995,
+          "max": 0.044937474
+        },
+        "cpu_seconds": {
+          "min": 0.0334209999999997,
+          "median": 0.03563949999999938,
+          "max": 0.04408499999999993
+        },
+        "user_seconds": {
+          "min": 0.000988000000000433,
+          "median": 0.001495499999999872,
+          "max": 0.002997999999999834
+        },
+        "system_seconds": {
+          "min": 0.031447,
+          "median": 0.03367699999999907,
+          "max": 0.0430969999999995
+        }
+      },
+      "w8": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.024906158,
+          "median": 0.0293188245,
+          "max": 0.042365509
+        },
+        "cpu_seconds": {
+          "min": 0.07528999999999986,
+          "median": 0.07904000000000089,
+          "max": 0.13550799999999974
+        },
+        "user_seconds": {
+          "min": 0.010542000000000051,
+          "median": 0.01328499999999977,
+          "max": 0.025335000000000107
+        },
+        "system_seconds": {
+          "min": 0.060885000000000744,
+          "median": 0.06652199999999997,
+          "max": 0.11017299999999963
+        }
+      },
+      "w32": {
+        "n": 10,
+        "wall_seconds": {
+          "min": 0.02378769,
+          "median": 0.0311882255,
+          "max": 0.03416017
+        },
+        "cpu_seconds": {
+          "min": 0.07771299999999925,
+          "median": 0.0817129999999997,
+          "max": 0.10798900000000078
+        },
+        "user_seconds": {
+          "min": 0.008538999999999852,
+          "median": 0.014650000000000052,
+          "max": 0.019128999999999508
+        },
+        "system_seconds": {
+          "min": 0.059188999999999936,
+          "median": 0.06821999999999928,
+          "max": 0.09625800000000062
+        }
+      }
+    }
+  }
+}

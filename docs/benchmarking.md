@@ -10,6 +10,10 @@ source tree, see the [performance report](reports/performance.md). Its
 [original measurement packet and analysis](../analysis/2026-10-11/README.md) are preserved
 separately from the benchmark harness described here.
 
+The [directory scheduling experiment](../analysis/2026-11-29-directory-locality/README.md) compares
+local copies on ext4, XFS, and tmpfs. It includes the raw timings and the patches used to vary how
+many destination directories supplied files concurrently.
+
 The benchmark suite measures complete command invocations on generated filesets. Timing is
 informational: a slower copy does not fail CI. Failed commands, timeouts, incorrect copies, and
 broken measurement infrastructure do fail. The suite covers tiny, medium, and large regular files;

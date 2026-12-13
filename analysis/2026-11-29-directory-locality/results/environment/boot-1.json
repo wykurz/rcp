@@ -1,0 +1,494 @@
+{
+  "boot": "boot-1",
+  "guest_exit": 0,
+  "host": {
+    "backend": "local Docker Desktop/WSL2, nested KVM, QEMU virtio-blk, 4-KiB filesystem blocks",
+    "backing_filesystem": "/dev/sdf ext4 rw,relatime,discard,errors=remount-ro,data=ordered",
+    "host_kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "docker_image": "sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90",
+    "docker_server_version": "29.9.3",
+    "qemu_version": "QEMU emulator version 11.1.2"
+  },
+  "guest": {
+    "cpus": 8,
+    "memory_mib": 6144,
+    "image_gib": 4,
+    "sha256": {
+      "kernel": "9f66d2e98b01ecb989413e798913a43c5f8b8bf4df862a4d35a3aae71762ac51",
+      "initramfs": "dc70244515875bbdb7874bd887ebff51cca1721297ffe08b05eb57b78313590d"
+    }
+  },
+  "guest_mountinfo": [
+    "1 1 0:2 / / rw - rootfs rootfs rw,size=3017036k,nr_inodes=754259",
+    "23 1 0:6 / /dev rw,relatime - devtmpfs devtmpfs rw,size=3017036k,nr_inodes=754259,mode=755",
+    "24 1 0:22 / /proc rw,relatime - proc proc rw",
+    "25 1 0:23 / /sys rw,relatime - sysfs sysfs rw",
+    "26 1 0:24 / /exchange rw,relatime - 9p exchange rw,access=any,msize=512000,trans=virtio",
+    "27 1 254:0 / /fs/ext4 rw,nosuid,nodev,relatime - ext4 /dev/vda rw",
+    "28 1 254:16 / /fs/xfs rw,nosuid,nodev,relatime - xfs /dev/vdb rw,inode64,logbufs=8,logbsize=32k,noquota",
+    "29 1 0:25 / /fs/tmpfs rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=3145728k"
+  ],
+  "guest_block": [
+    "NAME TYPE       SIZE PHY-SEC LOG-SEC ROTA SCHED",
+    "vda  disk 4294967296     512     512    1 none",
+    "vdb  disk 4294967296     512     512    1 none"
+  ],
+  "qemu": [
+    "/nix/store/39rpgdchf3n60xbrf5p400wwkj4z68na-qemu-host-cpu-only-11.1.2/bin/qemu-system-x86_64",
+    "-nodefaults",
+    "-display",
+    "none",
+    "-monitor",
+    "none",
+    "-serial",
+    "stdio",
+    "-no-reboot",
+    "-machine",
+    "q35,accel=kvm",
+    "-cpu",
+    "host",
+    "-smp",
+    "8",
+    "-m",
+    "6144",
+    "-kernel",
+    "/nix/store/3gdls3p9zs0zhm8053gpias7s705d150-linux-6.18.60/bzImage",
+    "-initrd",
+    "/vm/boot.cpio.gz",
+    "-append",
+    "console=ttyS0,115200 rdinit=/init panic=1 loglevel=4",
+    "-drive",
+    "file=/vm/ext4.raw,format=raw,if=none,id=ext4,cache=none,aio=threads",
+    "-device",
+    "virtio-blk-pci,drive=ext4,serial=rcp-ext4",
+    "-drive",
+    "file=/vm/xfs.raw,format=raw,if=none,id=xfs,cache=none,aio=threads",
+    "-device",
+    "virtio-blk-pci,drive=xfs,serial=rcp-xfs",
+    "-fsdev",
+    "local,id=exchange,path=/exchange,security_model=none,multidevs=remap",
+    "-device",
+    "virtio-9p-pci,fsdev=exchange,mount_tag=exchange"
+  ],
+  "mkfs": {
+    "ext4": {
+      "command": [
+        "/usr/sbin/mkfs.ext4",
+        "-m",
+        "0",
+        "-E",
+        "lazy_itable_init=0,lazy_journal_init=0",
+        "-L",
+        "rcp-ext4",
+        "ext4.raw"
+      ],
+      "output": [
+        "mke2fs 1.47.0 (5-Feb-2023)",
+        "Discarding device blocks:       0/1048576\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b               \b\b\b\b\b\b\b\b\b\b\b\b\b\b\bdone                            ",
+        "Creating filesystem with 1048576 4k blocks and 262144 inodes",
+        "Filesystem UUID: 59188183-6dbe-4952-8717-66d04d6afd7c",
+        "Superblock backups stored on blocks: ",
+        "\t32768, 98304, 163840, 229376, 294912, 819200, 884736",
+        "",
+        "Allocating group tables:  0/32\b\b\b\b\b     \b\b\b\b\bdone                            ",
+        "Writing inode tables:  0/32\b\b\b\b\b     \b\b\b\b\bdone                            ",
+        "Creating journal (16384 blocks): done",
+        "Writing superblocks and filesystem accounting information:  0/32\b\b\b\b\b     \b\b\b\b\bdone",
+        ""
+      ],
+      "geometry": [
+        "dumpe2fs 1.47.0 (5-Feb-2023)",
+        "Filesystem volume name:   rcp-ext4",
+        "Last mounted on:          <not available>",
+        "Filesystem UUID:          59188183-6dbe-4952-8717-66d04d6afd7c",
+        "Filesystem magic number:  0xEF53",
+        "Filesystem revision #:    1 (dynamic)",
+        "Filesystem features:      has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
+        "Filesystem flags:         signed_directory_hash ",
+        "Default mount options:    user_xattr acl",
+        "Filesystem state:         clean",
+        "Errors behavior:          Continue",
+        "Filesystem OS type:       Linux",
+        "Inode count:              262144",
+        "Block count:              1048576",
+        "Reserved block count:     0",
+        "Overhead clusters:        36936",
+        "Free blocks:              1011634",
+        "Free inodes:              262133",
+        "First block:              0",
+        "Block size:               4096",
+        "Fragment size:            4096",
+        "Group descriptor size:    64",
+        "Reserved GDT blocks:      511",
+        "Blocks per group:         32768",
+        "Fragments per group:      32768",
+        "Inodes per group:         8192",
+        "Inode blocks per group:   512",
+        "Flex block group size:    16",
+        "Filesystem created:       Mon Nov 30 00:18:19 2026",
+        "Last mount time:          n/a",
+        "Last write time:          Mon Nov 30 00:18:19 2026",
+        "Mount count:              0",
+        "Maximum mount count:      -1",
+        "Last checked:             Mon Nov 30 00:18:19 2026",
+        "Check interval:           0 (<none>)",
+        "Lifetime writes:          2073 kB",
+        "Reserved blocks uid:      0 (user root)",
+        "Reserved blocks gid:      0 (group root)",
+        "First inode:              11",
+        "Inode size:\t          256",
+        "Required extra isize:     32",
+        "Desired extra isize:      32",
+        "Journal inode:            8",
+        "Default directory hash:   half_md4",
+        "Directory Hash Seed:      bfbe3346-21dc-4fb9-a431-8eee4311bcd2",
+        "Journal backup:           inode blocks",
+        "Checksum type:            crc32c",
+        "Checksum:                 0x5faf178c",
+        "Journal features:         (none)",
+        "Total journal size:       64M",
+        "Total journal blocks:     16384",
+        "Max transaction length:   16384",
+        "Fast commit length:       0",
+        "Journal sequence:         0x00000001",
+        "Journal start:            0",
+        ""
+      ]
+    },
+    "xfs": {
+      "command": [
+        "/nix/store/6qjh7rd9nx91v4i0d7ibl98c8mg0f5xs-xfsprogs-7.2.1-bin/bin/mkfs.xfs",
+        "-L",
+        "rcp-xfs",
+        "xfs.raw"
+      ],
+      "output": [
+        "meta-data=/tmp/rcp-directory-fs-prep/images-9m2_6ejd/xfs.raw isize=512    agcount=4, agsize=262144 blks",
+        "         =                       sectsz=512   attr=2, projid32bit=1",
+        "         =                       crc=1        finobt=1, sparse=1, rmapbt=1",
+        "         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1",
+        "         =                       exchange=1   metadir=0",
+        "data     =                       bsize=4096   blocks=1048576, imaxpct=25",
+        "         =                       sunit=0      swidth=0 blks",
+        "naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=1",
+        "log      =internal log           bsize=4096   blocks=16384, version=2",
+        "         =                       sectsz=512   sunit=0 blks, lazy-count=1",
+        "realtime =none                   extsz=4096   blocks=0, rtextents=0",
+        "         =                       rgcount=0    rgsize=0 extents",
+        "         =                       zoned=0      start=0 reserved=0"
+      ],
+      "geometry": [
+        "versionnum [0xb4b5+0x18a] = V5,NLINK,DIRV2,ATTR,ALIGN,LOGV2,EXTFLG,MOREBITS,LAZYSBCOUNT,PROJID32BIT,CRC,FTYPE,FINOBT,SPARSE_INODES,RMAPBT,REFLINK,INOBTCNT,BIGTIME,NREXT64,EXCHANGE,PARENT",
+        "magicnum = 0x58465342",
+        "blocksize = 4096",
+        "dblocks = 1048576",
+        "rblocks = 0",
+        "rextents = 0",
+        "uuid = 9ad41174-84d4-4e67-9902-cf22ab03ea22",
+        "logstart = 524295",
+        "rootino = 128",
+        "rbmino = 129",
+        "rsumino = 130",
+        "rextsize = 1",
+        "agblocks = 262144",
+        "agcount = 4",
+        "rbmblocks = 0",
+        "logblocks = 16384",
+        "versionnum = 0xb4b5",
+        "sectsize = 512",
+        "inodesize = 512",
+        "inopblock = 8",
+        "fname = \"rcp-xfs\\000\\000\\000\\000\\000\"",
+        "blocklog = 12",
+        "sectlog = 9",
+        "inodelog = 9",
+        "inopblog = 3",
+        "agblklog = 18",
+        "rextslog = 0",
+        "inprogress = 0",
+        "imax_pct = 25",
+        "icount = 64",
+        "ifree = 61",
+        "fdblocks = 1032156",
+        "frextents = 0",
+        "uquotino = 0",
+        "gquotino = 0",
+        "qflags = 0",
+        "flags = 0",
+        "shared_vn = 0",
+        "inoalignmt = 8",
+        "unit = 0",
+        "width = 0",
+        "dirblklog = 0",
+        "logsectlog = 0",
+        "logsectsize = 0",
+        "logsunit = 1",
+        "features2 = 0x18a",
+        "bad_features2 = 0x18a",
+        "features_compat = 0",
+        "features_ro_compat = 0xf",
+        "features_incompat = 0xeb",
+        "features_log_incompat = 0",
+        "crc = 0x74334f87 (correct)",
+        "spino_align = 4",
+        "pquotino = 0",
+        "lsn = 0",
+        "meta_uuid = 00000000-0000-0000-0000-000000000000"
+      ]
+    }
+  },
+  "runner_and_binary_hashes": {
+    "analysis/2026-11-29-directory-locality/run.py": "3f000b6741e8c8e49e6249cb7216b52584e4d65105cc737088741c6ede9986d2",
+    "benchmarks/cases.json": "6cd39fe2888d8d32649ea5a142c7b7e59a20be00d767827f38226b5878bfdda4",
+    "bin/filegen": "edaca0976e6d5f56d2751ec169150be97683742e6ddeed13f3dd21f9dbfd5830",
+    "bin/rcp": "75ba17b2c424b0f504eae605f980fbc4c9930ead5c08cbdfdf39b12f6a0f3fdb",
+    "probe_reflink.py": "8fbb50a38a9099b74ee3e700abe49b7b9101a164c5633a1b97f3f03b9b7a36a4"
+  },
+  "commands": [
+    "python3 /input/analysis/2026-11-29-directory-locality/run.py --rcp /input/bin/rcp --filegen /input/bin/filegen --scratch /fs/ext4/work --output /exchange/ext4-auto.json --reflink auto --repeats 10 --case deep-20x80 --case tiny --case medium --case flat",
+    "python3 /input/analysis/2026-11-29-directory-locality/run.py --rcp /input/bin/rcp --filegen /input/bin/filegen --scratch /fs/xfs/work --output /exchange/xfs-auto.json --reflink auto --repeats 10 --case deep-20x80 --case tiny --case medium --case flat",
+    "python3 /input/analysis/2026-11-29-directory-locality/run.py --rcp /input/bin/rcp --filegen /input/bin/filegen --scratch /fs/xfs/work --output /exchange/xfs-never.json --reflink never --repeats 10 --case tiny --case medium",
+    "python3 /input/analysis/2026-11-29-directory-locality/run.py --rcp /input/bin/rcp --filegen /input/bin/filegen --scratch /fs/tmpfs/work --output /exchange/tmpfs-auto.json --reflink auto --repeats 10 --case tiny --case medium"
+  ],
+  "reflink_probe": {
+    "probe": "one 1 MiB ordinary regular file with random data per filesystem; GNU sync -f after each copy; FIEMAP_FLAG_SYNC; runs before all timed trials",
+    "filesystems": {
+      "ext4": {
+        "auto": {
+          "command": [
+            "/input/bin/rcp",
+            "--max-workers=4",
+            "--max-blocking-threads=32",
+            "--max-files-in-flight=32",
+            "--reflink=auto",
+            "--",
+            "/fs/ext4/work/reflink-witness-z2nqlrjc/source",
+            "/fs/ext4/work/reflink-witness-z2nqlrjc/auto"
+          ],
+          "bytes": 1048576,
+          "sha256": "945f2f334107c9b351468d9bc5a553ab656974455c1a1a5882c9d45cc11539d0",
+          "source_blocks_512": 2048,
+          "destination_blocks_512": 2048,
+          "source_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 2281701376,
+                "length": 1048576,
+                "flags": 1,
+                "shared": false
+              }
+            ],
+            "shared_bytes": 0,
+            "mapped_bytes": 1048576
+          },
+          "destination_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 2282749952,
+                "length": 1048576,
+                "flags": 1,
+                "shared": false
+              }
+            ],
+            "shared_bytes": 0,
+            "mapped_bytes": 1048576
+          }
+        },
+        "never": {
+          "command": [
+            "/input/bin/rcp",
+            "--max-workers=4",
+            "--max-blocking-threads=32",
+            "--max-files-in-flight=32",
+            "--reflink=never",
+            "--",
+            "/fs/ext4/work/reflink-witness-z2nqlrjc/source",
+            "/fs/ext4/work/reflink-witness-z2nqlrjc/never"
+          ],
+          "bytes": 1048576,
+          "sha256": "945f2f334107c9b351468d9bc5a553ab656974455c1a1a5882c9d45cc11539d0",
+          "source_blocks_512": 2048,
+          "destination_blocks_512": 2048,
+          "source_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 2281701376,
+                "length": 1048576,
+                "flags": 1,
+                "shared": false
+              }
+            ],
+            "shared_bytes": 0,
+            "mapped_bytes": 1048576
+          },
+          "destination_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 2283798528,
+                "length": 1048576,
+                "flags": 1,
+                "shared": false
+              }
+            ],
+            "shared_bytes": 0,
+            "mapped_bytes": 1048576
+          }
+        }
+      },
+      "xfs": {
+        "auto": {
+          "command": [
+            "/input/bin/rcp",
+            "--max-workers=4",
+            "--max-blocking-threads=32",
+            "--max-files-in-flight=32",
+            "--reflink=auto",
+            "--",
+            "/fs/xfs/work/reflink-witness-5ln_y78m/source",
+            "/fs/xfs/work/reflink-witness-5ln_y78m/auto"
+          ],
+          "bytes": 1048576,
+          "sha256": "2e46629ee39779da5696c84acc63c3e6f74b20f209d45072b3e5ca105c50cbed",
+          "source_blocks_512": 2048,
+          "destination_blocks_512": 2048,
+          "source_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 1073840128,
+                "length": 1048576,
+                "flags": 8193,
+                "shared": true
+              }
+            ],
+            "shared_bytes": 1048576,
+            "mapped_bytes": 1048576
+          },
+          "destination_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 1073840128,
+                "length": 1048576,
+                "flags": 8193,
+                "shared": true
+              }
+            ],
+            "shared_bytes": 1048576,
+            "mapped_bytes": 1048576
+          }
+        },
+        "never": {
+          "command": [
+            "/input/bin/rcp",
+            "--max-workers=4",
+            "--max-blocking-threads=32",
+            "--max-files-in-flight=32",
+            "--reflink=never",
+            "--",
+            "/fs/xfs/work/reflink-witness-5ln_y78m/source",
+            "/fs/xfs/work/reflink-witness-5ln_y78m/never"
+          ],
+          "bytes": 1048576,
+          "sha256": "2e46629ee39779da5696c84acc63c3e6f74b20f209d45072b3e5ca105c50cbed",
+          "source_blocks_512": 2048,
+          "destination_blocks_512": 2048,
+          "source_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 1073840128,
+                "length": 1048576,
+                "flags": 8193,
+                "shared": true
+              }
+            ],
+            "shared_bytes": 1048576,
+            "mapped_bytes": 1048576
+          },
+          "destination_fiemap": {
+            "status": "ok",
+            "extents": [
+              {
+                "logical": 0,
+                "physical": 1074888704,
+                "length": 1048576,
+                "flags": 1,
+                "shared": false
+              }
+            ],
+            "shared_bytes": 0,
+            "mapped_bytes": 1048576
+          }
+        }
+      },
+      "tmpfs": {
+        "auto": {
+          "command": [
+            "/input/bin/rcp",
+            "--max-workers=4",
+            "--max-blocking-threads=32",
+            "--max-files-in-flight=32",
+            "--reflink=auto",
+            "--",
+            "/fs/tmpfs/work/reflink-witness-xonv_yrd/source",
+            "/fs/tmpfs/work/reflink-witness-xonv_yrd/auto"
+          ],
+          "bytes": 1048576,
+          "sha256": "e53fd658c378268ace1ad557447b9dd6d3f37925c1c9026931e0fa9fe557b686",
+          "source_blocks_512": 2048,
+          "destination_blocks_512": 2048,
+          "source_fiemap": {
+            "status": "unavailable",
+            "errno": "ENOTSUP"
+          },
+          "destination_fiemap": {
+            "status": "unavailable",
+            "errno": "ENOTSUP"
+          }
+        },
+        "never": {
+          "command": [
+            "/input/bin/rcp",
+            "--max-workers=4",
+            "--max-blocking-threads=32",
+            "--max-files-in-flight=32",
+            "--reflink=never",
+            "--",
+            "/fs/tmpfs/work/reflink-witness-xonv_yrd/source",
+            "/fs/tmpfs/work/reflink-witness-xonv_yrd/never"
+          ],
+          "bytes": 1048576,
+          "sha256": "e53fd658c378268ace1ad557447b9dd6d3f37925c1c9026931e0fa9fe557b686",
+          "source_blocks_512": 2048,
+          "destination_blocks_512": 2048,
+          "source_fiemap": {
+            "status": "unavailable",
+            "errno": "ENOTSUP"
+          },
+          "destination_fiemap": {
+            "status": "unavailable",
+            "errno": "ENOTSUP"
+          }
+        }
+      }
+    }
+  },
+  "raw_report_sha256": {
+    "ext4-auto.json": "723e13d8eb1ccf219eae4ff2ef1cec1f0ea68f0e2672fefcb4a69f4af024d8b8",
+    "tmpfs-auto.json": "b93a7172e6d6f070e5412a3485a807ffd1a619456a639864f2dcce856357d8f7",
+    "xfs-auto.json": "503193d028b9be9ababf96de22f700a1cebbd13c6e6540fc2ff2147e97ed9923",
+    "xfs-never.json": "c0b16ead5d95ec76952c1836892ab7ec11ce6b5f2ff029223c9dfad2b06aac41"
+  }
+}
