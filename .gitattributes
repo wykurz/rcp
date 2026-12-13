@@ -1,2 +1,3 @@
 # preserve original measurement bytes across checkout platforms
 /analysis/2026-10-11/raw/** -text
+/analysis/2026-11-29-directory-locality/** text eol=lf

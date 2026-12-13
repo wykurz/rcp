@@ -1,0 +1,124 @@
+diff --git a/common/src/safedir/create_timing.rs b/common/src/safedir/create_timing.rs
+new file mode 100644
+--- /dev/null
++++ b/common/src/safedir/create_timing.rs
+@@ -0,0 +1,84 @@
++//! Worker-side exclusive destination file creation timings for the locality experiment.
++
++use crate::progress::TlsCounter;
++use nix::NixPath;
++use nix::fcntl::{OFlag, openat};
++use nix::sys::stat::Mode;
++use std::os::fd::{BorrowedFd, OwnedFd};
++use std::sync::OnceLock;
++
++static TIMING: OnceLock<CreateTiming> = OnceLock::new();
++
++struct CreateTiming {
++    sum_ns: TlsCounter,
++    buckets: Vec<(u64, OnceLock<TlsCounter>)>,
++}
++
++/// Enable timing before the local copy runtime starts.
++pub fn enable_from_env() {
++    if std::env::var_os("RCP_EXPERIMENT_CREATE_TIMING").as_deref()
++        == Some(std::ffi::OsStr::new("1"))
++    {
++        TIMING.get_or_init(|| CreateTiming {
++            sum_ns: TlsCounter::new(),
++            // consecutive upper limits differ by at most one eighth (one nanosecond near zero)
++            buckets: std::iter::successors(Some(0_u64), |&upper| {
++                (upper < u64::MAX).then(|| upper.saturating_add((upper / 8).max(1)))
++            })
++            .map(|upper| (upper, OnceLock::new()))
++            .collect(),
++        });
++    }
++}
++
++pub(super) fn open(
++    dir: BorrowedFd<'_>,
++    name: &[u8],
++    flags: OFlag,
++    mode: Mode,
++) -> nix::Result<OwnedFd> {
++    let Some(timing) = TIMING.get() else {
++        return openat(dir, name, flags, mode);
++    };
++    // the normal nix path conversion runs outside the timer, using the same byte checks
++    name.with_nix_path(|name| {
++        let started = std::time::Instant::now();
++        let result = openat(dir, name, flags, mode);
++        let elapsed = started.elapsed();
++        if result.is_ok() {
++            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
++            let index = timing.buckets.partition_point(|(upper, _)| *upper < ns);
++            timing.sum_ns.add(ns);
++            timing.buckets[index].1.get_or_init(TlsCounter::new).inc();
++        }
++        result
++    })?
++}
++
++/// Emit one summary after the local copy and blocking workers have finished.
++pub fn report() {
++    let Some(timing) = TIMING.get() else { return };
++    let buckets: Vec<_> = timing
++        .buckets
++        .iter()
++        .filter_map(|(upper, counter)| counter.get().map(|counter| (*upper, counter.get())))
++        .collect();
++    let count: u64 = buckets.iter().map(|(_, frequency)| frequency).sum();
++    let percentile = |percent: u128| {
++        let rank = (u128::from(count) * percent).div_ceil(100);
++        let mut seen = 0_u128;
++        for &(upper, frequency) in &buckets {
++            seen += u128::from(frequency);
++            if seen >= rank {
++                return upper;
++            }
++        }
++        0
++    };
++    eprintln!(
++        "RCP_CREATE_TIMING count={count} sum_ns={} p50_upper_ns={} p95_upper_ns={}",
++        timing.sum_ns.get(),
++        percentile(50),
++        percentile(95),
++    );
++}
+diff --git a/common/src/safedir.rs b/common/src/safedir.rs
+--- a/common/src/safedir.rs
++++ b/common/src/safedir.rs
+@@ -23,6 +23,7 @@
+ use crate::timing::metadata::{Phase as MetadataTimingPhase, scope as metadata_timing_scope};
+ use crate::walk::EntryKind;
+ 
++pub mod create_timing;
+ pub(crate) mod overlap;
+ mod proc_fd;
+ 
+@@ -2129,7 +2130,7 @@
+                 | OFlag::O_NOFOLLOW
+                 | OFlag::O_CLOEXEC;
+             let file_mode = Mode::from_bits_truncate(DST_FILE_CREATE_MODE);
+-            let file = openat(dir.as_fd(), name.as_bytes(), flags, file_mode)
++            let file = create_timing::open(dir.as_fd(), name.as_bytes(), flags, file_mode)
+                 .map(std::fs::File::from)
+                 .map_err(nix_to_io)?;
+             #[cfg(test)]
+diff --git a/rcp/src/bin/rcp.rs b/rcp/src/bin/rcp.rs
+--- a/rcp/src/bin/rcp.rs
++++ b/rcp/src/bin/rcp.rs
+@@ -2647,7 +2647,11 @@
+     } else {
+         None
+     };
++    if !is_remote_operation {
++        common::safedir::create_timing::enable_from_env();
++    }
+     let res = common::run(progress, output, runtime, throttle, tracing, func);
++    common::safedir::create_timing::report();
+     if let Some(remote_cleanup) = remote_cleanup {
+         remote_cleanup.finish();
+     }
