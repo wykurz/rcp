@@ -29,6 +29,12 @@ LIVE = {"pending", "running", "stopping", "stopped", "shutting-down"}
 # fixed call and wait bounds also hold when injected clocks or sleepers do not advance
 GUARD_RETRY_SECONDS = 1
 GUARD_RETRY_DELAY = 0.25
+# the volumes a worker is launched with, all deleted with it: its root, and two network volumes
+# of the default kind for the cells that copy from one to the other
+ROOT_DEVICE = "/dev/sda1"
+ROOT_VOLUME = dict(DeleteOnTermination=True, Encrypted=True, VolumeSize=16, VolumeType="gp3", KmsKeyId="alias/aws/ebs")
+DATA_DEVICES = ("/dev/sdf", "/dev/sdg")
+DATA_VOLUME = dict(ROOT_VOLUME, VolumeSize=64, Iops=3000, Throughput=125)
 
 
 @dataclass(frozen=True)
@@ -103,11 +109,13 @@ def verify_launch_data(config, data):
     require(data.get("IamInstanceProfile") == {"Arn": config.profile_arn}, "instance profile differs")
     require(data.get("MetadataOptions") == dict(HttpTokens="required", HttpPutResponseHopLimit=1,
             HttpEndpoint="enabled", InstanceMetadataTags="disabled"), "unexpected metadata access settings")
-    mappings = data.get("BlockDeviceMappings", [])
-    require(len(mappings) == 1 and mappings[0].get("DeviceName") == "/dev/sda1" and
-            mappings[0].get("Ebs") == dict(DeleteOnTermination=True, Encrypted=True, VolumeSize=16,
-                                          VolumeType="gp3", KmsKeyId="alias/aws/ebs"),
-            "unexpected or retained root volume")
+    mappings = data.get("BlockDeviceMappings")
+    volumes = {ROOT_DEVICE: ROOT_VOLUME, **dict.fromkeys(DATA_DEVICES, DATA_VOLUME)}
+    require(isinstance(mappings, list) and len(mappings) == len(volumes) and
+            all(isinstance(entry, dict) and isinstance(entry.get("DeviceName"), str) for entry in mappings) and
+            {entry["DeviceName"]: entry for entry in mappings} ==
+            {device: dict(DeviceName=device, Ebs=volume) for device, volume in volumes.items()},
+            "unexpected or retained volume")
     interfaces = data.get("NetworkInterfaces")
     require(interfaces == [dict(DeviceIndex=0, AssociatePublicIpAddress=True, DeleteOnTermination=True,
                                 Groups=[config.security_group])], "unexpected network interface")
@@ -528,6 +536,26 @@ class Service:
             state.update(phase="closing", close_reason=reason)
         self.expire_capacity(state)
 
+    def tagged_volumes(self, state):
+        """The volumes that carry the tags of the lease's allocation: the root of its worker and its data volumes."""
+        expected = durable.volume_tags(state["request"], state["attempt"])
+        volumes, token = [], None
+        for _ in range(10):
+            parameters = dict(Filters=[{"Name": "tag:" + key, "Values": [value]}
+                                      for key, value in sorted(expected.items())], MaxResults=500)
+            if token:
+                parameters["NextToken"] = token
+            response = self.api["ec2"].describe_volumes(**parameters)
+            for volume in response["Volumes"]:
+                observed = durable.instance_tags(volume)
+                require(all(observed.get(k) == v for k, v in expected.items()), "worker volume tags differ")
+                require(re.fullmatch(r"vol-[0-9a-f]{17}", volume["VolumeId"]), "invalid worker volume identity")
+                volumes.append(volume)
+            token = response.get("NextToken")
+            if not token:
+                return volumes
+        raise ValueError("worker volume inventory pagination exceeds bound")
+
     def discover_roots(self, state):
         # tags can recover an identity missed in the instance mapping; empty results prove nothing
         if not state["attempt"] or len(state["known_instance_ids"]) != 1:
@@ -538,29 +566,21 @@ class Service:
             return
         if seen["root_volumes"]:
             return
-        expected = durable.volume_tags(state["request"], state["attempt"])
-        roots, token = [], None
-        for _ in range(10):
-            parameters = dict(Filters=[{"Name": "tag:" + key, "Values": [value]}
-                                      for key, value in sorted(expected.items())], MaxResults=500)
-            if token:
-                parameters["NextToken"] = token
-            response = self.api["ec2"].describe_volumes(**parameters)
-            for volume in response["Volumes"]:
-                observed = durable.instance_tags(volume)
-                require(all(observed.get(k) == v for k, v in expected.items()), "root volume tags differ")
-                require(re.fullmatch(r"vol-[0-9a-f]{17}", volume["VolumeId"]), "invalid root volume identity")
-                require(all(a.get("InstanceId") == identity and
-                            a.get("Device") == "/dev/sda1" for a in volume.get("Attachments", [])),
-                        "root volume attachment differs")
-                roots.append(volume["VolumeId"])
-            token = response.get("NextToken")
-            if not token:
-                require(len(roots) <= 1, "multiple tagged root volumes; manual reconciliation required")
-                if roots:
-                    seen["root_volumes"] = roots
-                return
-        raise ValueError("root inventory pagination exceeds bound")
+        # the data volumes carry the same tags: a volume is told by its size, which holds before
+        # it is attached too, and an attached one is on this instance at a device of its kind
+        roots, data = [], []
+        for volume in self.tagged_volumes(state):
+            size = volume.get("Size")
+            require(type(size) is int and size in (ROOT_VOLUME["VolumeSize"], DATA_VOLUME["VolumeSize"]),
+                    "tagged volume is not one the worker is launched with")
+            devices, kind = ((ROOT_DEVICE,), roots) if size == ROOT_VOLUME["VolumeSize"] else (DATA_DEVICES, data)
+            require(all(a.get("InstanceId") == identity and a.get("Device") in devices
+                        for a in volume.get("Attachments", [])), "worker volume attachment differs")
+            kind.append(volume["VolumeId"])
+        require(len(roots) <= 1 and len(data) <= len(DATA_DEVICES),
+                "more tagged volumes than a worker has; manual reconciliation required")
+        if roots:
+            seen["root_volumes"] = roots
 
     def admit_publication(self, state):
         request, binding = state["request"], state["binding"]
@@ -596,6 +616,10 @@ class Service:
                     continue
                 raise
             raise ValueError("worker root volume remains")
+        # the data volumes go with the worker as its root does, and no identity of theirs is
+        # recorded: they are gone when nothing carries the tags of the allocation any more
+        if state["attempt"]:
+            require(not self.tagged_volumes(state), "worker volume remains")
         return sorted(deleted)
 
     def receipt_bytes(self, state):

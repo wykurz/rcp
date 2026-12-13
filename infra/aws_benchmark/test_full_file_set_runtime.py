@@ -169,7 +169,7 @@ class InstanceGuardTests(unittest.TestCase):
         allocation = durable.attempt(cloud.request, 1, NOW)
         cloud.state.update(attempt=allocation, known_instance_ids=["i-" + "1" * 17],
             seen={"i-" + "1" * 17: dict(root_volumes=[], state="terminated", launch_at=common.timestamp(NOW))})
-        volume = dict(VolumeId="vol-" + "2" * 17,
+        volume = dict(VolumeId="vol-" + "2" * 17, Size=16,
             Tags=[{"Key": k, "Value": v} for k, v in durable.volume_tags(cloud.request, allocation).items()],
             Attachments=[])
         cloud.api["ec2"].describe_volumes.side_effect = lambda **kwargs: {"Volumes": [volume]}

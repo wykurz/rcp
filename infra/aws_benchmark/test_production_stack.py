@@ -108,7 +108,10 @@ def conditions_match(conditions, context):
                 if (key not in context) != (expected == "true"):
                     return False
             elif operator == "NumericEquals":
-                if key not in context or float(context[key]) != float(expected):
+                if key not in context or float(context[key]) not in [float(item) for item in sequence(expected)]:
+                    return False
+            elif operator == "NumericLessThanEqualsIfExists":
+                if key in context and not float(context[key]) <= float(expected):
                     return False
             elif operator == "StringEqualsIfExists":
                 if key in context and context[key] not in sequence(expected):
@@ -420,7 +423,8 @@ class ProductionStackTests(unittest.TestCase):
             equals = statement.get("Condition", {}).get("ArnEquals", {})
             if "ec2:InstanceProfile" in equals:
                 equals["ec2:InstanceProfile"] = {"Fn::GetAtt": ["WorkerInstanceProfile", "Arn"]}
-        # the only extension is an optional profile on instances, one of the two exact ones, never volumes
+        # the extensions: an optional profile on instances, one of the two exact ones, never volumes; and the
+        # two data volumes of a worker, a second exact size with the speed of their kind as its bound
         profiles = {"aws:RequestTag/rcp:runtime-profile": ["all-filesets-8h-v1", "all-filesets-12h-v1"]}
         expanded = []
         for statement in expected:
@@ -436,6 +440,12 @@ class ProductionStackTests(unittest.TestCase):
                         "instance/*" in str(resource) for resource in resources):
                     statement["Condition"]["StringEqualsIfExists"] = dict(profiles)
                     statement["Condition"]["ForAllValues:StringEquals"]["aws:TagKeys"].append("rcp:runtime-profile")
+                if statement["Action"] == "ec2:RunInstances" and any(
+                        "volume/*" in str(resource) for resource in resources):
+                    self.assertEqual(statement["Condition"]["NumericEquals"], {"ec2:VolumeSize": 16})
+                    statement["Condition"]["NumericEquals"] = {"ec2:VolumeSize": [16, 64]}
+                    statement["Condition"]["NumericLessThanEqualsIfExists"] = {
+                        "ec2:VolumeIops": 3000, "ec2:VolumeThroughput": 125}
                 expanded.append(statement)
         actual = [s for s in current if s["Action"] in ("ec2:RunInstances", "ec2:CreateTags", "iam:PassRole")]
         self.assertEqual(actual, expanded)

@@ -14,6 +14,8 @@ from infra.aws_benchmark import common, durable, durable_aws
 NOW = datetime(2026, 10, 21, 12, tzinfo=timezone.utc)
 INSTANCE = "i-" + "1" * 17
 ROOT = "vol-" + "2" * 17
+# the two data volumes of a worker, beside its root
+DATA = ("vol-" + "5" * 17, "vol-" + "6" * 17)
 
 
 class ApiError(Exception):
@@ -38,7 +40,11 @@ def launch_data(config):
     return dict(ImageId=config.ami, InstanceType="c5d.24xlarge", IamInstanceProfile={"Arn": config.profile_arn},
         MetadataOptions=dict(HttpTokens="required", HttpPutResponseHopLimit=1, HttpEndpoint="enabled", InstanceMetadataTags="disabled"),
         BlockDeviceMappings=[dict(DeviceName="/dev/sda1", Ebs=dict(VolumeType="gp3", VolumeSize=16, Encrypted=True,
-                                                                 KmsKeyId="alias/aws/ebs", DeleteOnTermination=True))],
+                                                                 KmsKeyId="alias/aws/ebs", DeleteOnTermination=True)),
+                             *(dict(DeviceName=device, Ebs=dict(VolumeType="gp3", VolumeSize=64, Iops=3000, Throughput=125,
+                                                                Encrypted=True, KmsKeyId="alias/aws/ebs",
+                                                                DeleteOnTermination=True))
+                               for device in ("/dev/sdf", "/dev/sdg"))],
         NetworkInterfaces=[dict(DeviceIndex=0, AssociatePublicIpAddress=True, DeleteOnTermination=True, Groups=[config.security_group])],
         InstanceInitiatedShutdownBehavior="terminate", UserData="")
 
@@ -104,7 +110,9 @@ class Cloud:
             ImageId=self.config.ami, InstanceType="c5d.24xlarge", ClientToken=allocation["token"],
             SubnetId=self.config.subnet, SecurityGroups=[{"GroupId": self.config.security_group}],
             IamInstanceProfile={"Arn": self.config.profile_arn}, RootDeviceName="/dev/sda1",
-            BlockDeviceMappings=[{"DeviceName": "/dev/sda1", "Ebs": {"VolumeId": ROOT, "DeleteOnTermination": True}}],
+            # as EC2 may list them: the root is told by its device name, not by its place
+            BlockDeviceMappings=[{"DeviceName": device, "Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}
+                                 for device, volume in (("/dev/sdf", DATA[0]), ("/dev/sda1", ROOT), ("/dev/sdg", DATA[1]))],
             State={"Name": state}, Tags=[{"Key": k, "Value": v} for k, v in durable.tags(self.request, allocation).items()])
 
     def run_instances(self, **kw):

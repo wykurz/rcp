@@ -269,7 +269,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_tag_discovery_recovers_root_then_exact_id_absence_proves_deletion(self):
         c = self.missing_root()
-        volume = dict(VolumeId=ROOT, Tags=c.instances[0]["Tags"],
+        volume = dict(VolumeId=ROOT, Size=16, Tags=c.instances[0]["Tags"],
                       Attachments=[dict(InstanceId=INSTANCE, Device="/dev/sda1")])
         c.api["ec2"].describe_volumes.side_effect = lambda **kw: {"Volumes": [volume]}
         c.service.watchdog()
@@ -281,7 +281,10 @@ class RecoveryTests(unittest.TestCase):
         c.now = common.utc(c.request["outer_deadline"]) + timedelta(seconds=durable.DELIVERY_DRAIN_SECONDS)
         c.service.watchdog()
         self.assertEqual(c.state["cleanup"]["deleted_roots"], [ROOT])
-        self.assertEqual(c.api["ec2"].describe_volumes.call_args.kwargs, {"VolumeIds": [ROOT]})
+        # the root by its own identity, then whatever else carries the tags of the allocation
+        self.assertEqual([sorted(call.kwargs) for call in c.api["ec2"].describe_volumes.call_args_list[-2:]],
+                         [["VolumeIds"], ["Filters", "MaxResults"]])
+        self.assertEqual(c.api["ec2"].describe_volumes.call_args_list[-2].kwargs, {"VolumeIds": [ROOT]})
 
     def test_empty_tag_search_cannot_prove_an_unobserved_root_never_existed(self):
         c = self.missing_root()
@@ -296,7 +299,7 @@ class RecoveryTests(unittest.TestCase):
         for kind in ("foreign-tag", "foreign-attachment", "multiple"):
             with self.subTest(kind=kind):
                 c = self.missing_root()
-                volume = dict(VolumeId=ROOT, Tags=copy.deepcopy(c.instances[0]["Tags"]), Attachments=[])
+                volume = dict(VolumeId=ROOT, Size=16, Tags=copy.deepcopy(c.instances[0]["Tags"]), Attachments=[])
                 if kind == "foreign-tag":
                     volume["Tags"][0]["Value"] = "wrong"
                 if kind == "foreign-attachment":
