@@ -903,6 +903,9 @@ class ReportSiteTests(unittest.TestCase):
         self.assertEqual(remove.count("<svg "), 12)
         self.assertEqual(pages[Path('aws-benchmarks/rcmp.html')].count("<svg "), 6)
         self.assertIn('<h1>Hard-link with rlink</h1>', pages[Path('aws-benchmarks/rlink.html')])
+        # on the arrays no cache is dropped before a tool runs, and the page says so and no more
+        self.assertIn('It runs after a copy, on what that copy left in memory; a point holds its runs after the local '
+                      'copies of a file set and, when the run has them, after the remote ones. The list of runs', remove)
         # the first page keeps its two rows of copies and gains one for the tools
         self.assertEqual((index.count("data-overview='local'"), index.count("data-overview='remote'")), (4, 4))
         self.assertEqual([index.count("data-overview='" + tool + "'") for tool in tools], [1, 1, 1])
@@ -1012,6 +1015,11 @@ class ReportSiteTests(unittest.TestCase):
             self.assertIn('<li><a href="remote.html">Remote copies</a></li>' + links +
                           '<li><a href="rcmp.html">Compare with rcmp</a></li>', page)
         self.assertIn('<li><a href="#report-content" aria-current="page">Copies between NFS mounts</a></li>', mounts)
+        # a tool does not find in memory what a copy between the mounts left: its page says where that is so
+        for name in ('rcmp.html', 'rlink.html', 'rrm.html'):
+            self.assertIn('after the remote ones. After a copy between NFS mounts the cache is dropped first: there the '
+                          'tool starts on a tree that is not in memory. The list of runs',
+                          pages[Path('aws-benchmarks') / name])
         page = pages[Path('aws-benchmarks/runs/repo-655073755-run-43200000002.html')]
         self.assertIn('<li><a href="../nfs.html">Copies between NFS mounts</a></li>', page)
         self.assertIn('<td>1 KB files on NFS</td><td>Copy between NFS mounts</td><td>measured</td>', page)
@@ -1264,6 +1272,8 @@ class ReportSiteTests(unittest.TestCase):
         self.assertIn('<strong>EBS volumes.</strong>', setup)
         self.assertIn('<tr><td>1 KB on EBS</td><td>716,800</td>', setup)
         self.assertIn("<h2 id='history-tiny-1k-700x1024-ebs-title'>1 KB files on EBS</h2>", pages[root / 'rrm.html'])
+        self.assertIn('After a copy between NFS mounts or EBS volumes the cache is dropped first: there the tool starts '
+                      'on a tree that is not in memory. The list of runs', pages[root / 'rrm.html'])
         # the pages of the copies that the weekly run measures plot what they did
         before = site([weekly])
         for name in ('local.html', 'remote.html', 'nfs.html'):
