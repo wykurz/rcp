@@ -187,12 +187,12 @@ impl SourceEndpoint {
                 hooks,
                 run(
                     self.settings,
-                    Default::default(),
+                    remote::protocol::ExtendedMetadataCapture::default(),
                     self.root,
                     self.control,
                     self.replies,
                     self.pool,
-                    Arc::new(Fatal::new(Default::default())),
+                    Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default())),
                     self.concurrency.max_connections().get(),
                     self.concurrency.max_pending_files().get(),
                     self.admission,
@@ -261,7 +261,7 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     let destination_admission = admission(destination_soft_limit)?;
     let (addresses, listening) = oneshot::channel();
     let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .min_message_latency(Duration::from_millis(2))
         .max_message_latency(Duration::from_millis(8))
         .rng_seed(42)
@@ -436,7 +436,7 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
             let (result_tx, mut job_results) = mpsc::unbounded_channel();
             let hooks = Arc::new(Hooks {
                 observe_directory_lifetimes: false,
-                events: Default::default(),
+                events: std::sync::Mutex::default(),
                 callback: Box::new(move |event, _, _| {
                     if event == "destination_done" {
                         receipt_trace.record_source_recv_done();
@@ -506,14 +506,14 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
                     "source returned with its sibling still live"
                 );
             }
-            if case != Case::DrainBoth {
+            if case == Case::DrainBoth {
+                result?;
+            } else {
                 let error = result.expect_err("source lost its late file error");
                 let cause = error
                     .downcast_ref::<io::Error>()
                     .context("source lost its original I/O error")?;
                 assert_eq!(cause.to_string(), FLUSH_FAILURE);
-            } else {
-                result?;
             }
             Ok(())
         },
@@ -542,7 +542,7 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
         }
         events.push(json!({"op": "SourceOutcome", "ok": source_ok}));
         let positions: Vec<_> = events
-            .into_iter()
+            .iter()
             .map(|event| trace.event_position(event))
             .collect();
         assert!(

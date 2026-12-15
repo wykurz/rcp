@@ -20,7 +20,7 @@ use turmoil::net::{TcpListener, TcpStream};
 ///
 /// A bound on a hang, never on speed. Stepping through 30 s of virtual time takes about 1 s on a
 /// developer's machine and has taken more than 8 s in a debug build on a loaded CI runner.
-const WALL_CLOCK_LIMIT: Duration = Duration::from_secs(60);
+const WALL_CLOCK_LIMIT: Duration = Duration::from_mins(1);
 
 struct TurmoilStream {
     inner: TcpStream,
@@ -261,16 +261,15 @@ fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_ti
         let (stalled, _) = control_listener.accept().await?;
         stall_accepted_src.notify_one();
         let sim_start = tokio::time::Instant::now();
-        let err = match accept_control_bounded(
+        let Err(err) = accept_control_bounded(
             &control_acceptor,
             TurmoilStream::direct(stalled),
             Duration::from_secs(15),
             "control",
         )
         .await
-        {
-            Ok(_) => panic!("held client handshake must time out"),
-            Err(err) => err,
+        else {
+            panic!("held client handshake must time out");
         };
         assert!(
             sim_start.elapsed() >= Duration::from_secs(15),
@@ -286,16 +285,15 @@ fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_ti
         //     accept_tls_stream) and then stalls: the same 15s bound must still fire in virtual time
         let (stalled_after_prefix, _) = control_listener.accept().await?;
         let sim_start = tokio::time::Instant::now();
-        let err = match accept_control_bounded(
+        let Err(err) = accept_control_bounded(
             &control_acceptor,
             TurmoilStream::direct(stalled_after_prefix),
             Duration::from_secs(15),
             "control",
         )
         .await
-        {
-            Ok(_) => panic!("post-prefix stalled TLS handshake must time out"),
-            Err(err) => err,
+        else {
+            panic!("post-prefix stalled TLS handshake must time out");
         };
         assert!(
             sim_start.elapsed() >= Duration::from_secs(15),
@@ -366,7 +364,7 @@ fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_ti
             "control",
         );
         tokio::select! {
-            _ = stall_done.notified() => {}
+            () = stall_done.notified() => {}
             res = stalled_connect => {
                 panic!("held client handshake unexpectedly completed: {res:?}");
             }
@@ -458,16 +456,15 @@ fn auto_control_rejects_non_loopback_ssh_auth_and_accepts_simulated_loopback() -
             ControlStreamAcceptor::from_peer_auth(Some(&src_cert_clone), &src_auth)?;
         // 1a. direct non-loopback Turmoil IP (192.168.0.x) attempting SSH HMAC must be refused
         let (non_loopback, _) = control_listener.accept().await?;
-        let err = match accept_control_bounded(
+        let Err(err) = accept_control_bounded(
             &control_acceptor,
             TurmoilStream::direct(non_loopback),
             Duration::from_secs(5),
             "control",
         )
         .await
-        {
-            Ok(_) => panic!("non-loopback SSH auth must fail closed"),
-            Err(err) => err,
+        else {
+            panic!("non-loopback SSH auth must fail closed");
         };
         assert!(
             format!("{err:#}").contains("non-loopback peer"),
@@ -476,16 +473,15 @@ fn auto_control_rejects_non_loopback_ssh_auth_and_accepts_simulated_loopback() -
         // 1b. when destination enforces client-side non-loopback rejection, it closes before
         //     sending any SSH HMAC bytes
         let (client_rejected, _) = control_listener.accept().await?;
-        let err = match accept_control_bounded(
+        let Err(err) = accept_control_bounded(
             &control_acceptor,
             TurmoilStream::direct(client_rejected),
             Duration::from_secs(5),
             "control",
         )
         .await
-        {
-            Ok(_) => panic!("aborted client-side non-loopback connection must not succeed"),
-            Err(err) => err,
+        else {
+            panic!("aborted client-side non-loopback connection must not succeed");
         };
         assert!(
             format!("{err:#}").contains("before starting handshake"),
@@ -547,7 +543,7 @@ fn auto_control_rejects_non_loopback_ssh_auth_and_accepts_simulated_loopback() -
         // 1b. client-side SshAuth connector must also refuse a non-loopback peer before writing
         let connector = StreamConnector::from_peer_auth(Some(&dst_cert), &dst_auth, true)?;
         let direct_ctrl = TcpStream::connect(("source", 2101)).await?;
-        let err = match connect_bounded(
+        let Err(err) = connect_bounded(
             &connector,
             SERVER_NAME_SOURCE,
             TurmoilStream::direct(direct_ctrl),
@@ -556,9 +552,8 @@ fn auto_control_rejects_non_loopback_ssh_auth_and_accepts_simulated_loopback() -
             "control",
         )
         .await
-        {
-            Ok(_) => panic!("client SshAuth connector must refuse non-loopback peer"),
-            Err(err) => err,
+        else {
+            panic!("client SshAuth connector must refuse non-loopback peer");
         };
         assert!(
             format!("{err:#}").contains("non-loopback peer"),

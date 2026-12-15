@@ -62,10 +62,10 @@ fn modified_before_spares_recent_removes_old() {
     let fresh = root.join("fresh.txt");
     std::fs::write(&old, b"x").unwrap();
     std::fs::write(&fresh, b"x").unwrap();
-    set_mtime_age(&old, std::time::Duration::from_secs(7200));
-    set_mtime_age(&fresh, std::time::Duration::from_secs(60));
+    set_mtime_age(&old, std::time::Duration::from_hours(2));
+    set_mtime_age(&fresh, std::time::Duration::from_mins(1));
     // set the directory's mtime last so the file writes above don't bump it back to "now"
-    set_mtime_age(&root, std::time::Duration::from_secs(7200));
+    set_mtime_age(&root, std::time::Duration::from_hours(2));
     let out = rrm()
         .args(["--modified-before", "1h", "--summary"])
         .arg(&root)
@@ -332,9 +332,12 @@ fn dial9_trace_writes_per_process_trace_directory() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".bin.gz"))
         })
         .collect();
     assert!(

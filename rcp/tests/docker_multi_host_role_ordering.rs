@@ -35,14 +35,11 @@ fn test_baseline_multi_host_copy() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/role-test-{}.txt", timestamp);
-    let dst_path = format!("/tmp/role-test-{}-dst.txt", timestamp);
+    let src_path = format!("/tmp/role-test-{timestamp}.txt");
+    let dst_path = format!("/tmp/role-test-{timestamp}-dst.txt");
     env.write_file("host-a", &src_path, b"role ordering test")?;
     // copy from host-a to host-b
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     if !output.status.success() {
         eprintln!("stdout: {}", String::from_utf8_lossy(&output.stdout));
         eprintln!("stderr: {}", String::from_utf8_lossy(&output.stderr));
@@ -75,13 +72,11 @@ fn test_rapid_multi_host_operations() -> Result<()> {
         .as_millis();
     // perform 3 rapid copy operations
     for i in 0..3 {
-        let src_path = format!("/tmp/rapid-test-{}-{}.txt", base_timestamp, i);
-        let dst_path = format!("/tmp/rapid-test-{}-{}-dst.txt", base_timestamp, i);
-        env.write_file("host-a", &src_path, format!("test {}", i).as_bytes())?;
-        let output = env.exec_rcp(&[
-            &format!("host-a:{}", src_path),
-            &format!("host-b:{}", dst_path),
-        ])?;
+        let src_path = format!("/tmp/rapid-test-{base_timestamp}-{i}.txt");
+        let dst_path = format!("/tmp/rapid-test-{base_timestamp}-{i}-dst.txt");
+        env.write_file("host-a", &src_path, format!("test {i}").as_bytes())?;
+        let output =
+            env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
         assert!(
             output.status.success(),
             "Copy {} should succeed. stderr: {}",
@@ -91,8 +86,7 @@ fn test_rapid_multi_host_operations() -> Result<()> {
         // verify
         assert!(
             env.file_exists("host-b", &dst_path)?,
-            "File {} should exist",
-            i
+            "File {i} should exist"
         );
         // cleanup this iteration's files
         env.remove_file("host-a", &src_path)?;
@@ -115,17 +109,17 @@ fn test_bidirectional_copies() -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
     // first: A -> B
-    let src1 = format!("/tmp/bidir-a-{}.txt", timestamp);
-    let dst1 = format!("/tmp/bidir-a-dst-{}.txt", timestamp);
+    let src1 = format!("/tmp/bidir-a-{timestamp}.txt");
+    let dst1 = format!("/tmp/bidir-a-dst-{timestamp}.txt");
     env.write_file("host-a", &src1, b"from A to B")?;
-    let output = env.exec_rcp(&[&format!("host-a:{}", src1), &format!("host-b:{}", dst1)])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src1}"), &format!("host-b:{dst1}")])?;
     assert!(output.status.success(), "A->B copy should succeed");
     std::thread::sleep(Duration::from_millis(200));
     // then: B -> A (reverse direction)
-    let src2 = format!("/tmp/bidir-b-{}.txt", timestamp);
-    let dst2 = format!("/tmp/bidir-b-dst-{}.txt", timestamp);
+    let src2 = format!("/tmp/bidir-b-{timestamp}.txt");
+    let dst2 = format!("/tmp/bidir-b-dst-{timestamp}.txt");
     env.write_file("host-b", &src2, b"from B to A")?;
-    let output = env.exec_rcp(&[&format!("host-b:{}", src2), &format!("host-a:{}", dst2)])?;
+    let output = env.exec_rcp(&[&format!("host-b:{src2}"), &format!("host-a:{dst2}")])?;
     assert!(output.status.success(), "B->A copy should succeed");
     // verify both
     let content1 = env.read_file("host-b", &dst1)?;
@@ -151,8 +145,8 @@ fn test_destination_waits_for_delayed_source_startup() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/role-delayed-source-{}.txt", timestamp);
-    let dst_path = format!("/tmp/role-delayed-source-{}-dst.txt", timestamp);
+    let src_path = format!("/tmp/role-delayed-source-{timestamp}.txt");
+    let dst_path = format!("/tmp/role-delayed-source-{timestamp}-dst.txt");
     // create test file on source
     env.write_file("host-a", &src_path, b"delayed source startup test")?;
     // delay source role startup by two seconds; destination must not start during that delay
@@ -160,10 +154,7 @@ fn test_destination_waits_for_delayed_source_startup() -> Result<()> {
         "host-a", // source host to delay
         "host-b", // destination host (no delay)
         2000,     // two-second delay on source
-        &[
-            &format!("host-a:{}", src_path),
-            &format!("host-b:{}", dst_path),
-        ],
+        &[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")],
     )?;
     if !output.status.success() {
         eprintln!("stdout: {}", String::from_utf8_lossy(&output.stdout));
@@ -212,43 +203,34 @@ fn test_consistent_role_assignment() -> Result<()> {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis();
-        let src_path = format!("/tmp/role-consistency-{}-{}.txt", timestamp, attempt);
-        let dst_path = format!("/tmp/role-consistency-{}-{}-dst.txt", timestamp, attempt);
-        env.write_file(
-            "host-a",
-            &src_path,
-            format!("attempt {}", attempt).as_bytes(),
-        )?;
+        let src_path = format!("/tmp/role-consistency-{timestamp}-{attempt}.txt");
+        let dst_path = format!("/tmp/role-consistency-{timestamp}-{attempt}-dst.txt");
+        env.write_file("host-a", &src_path, format!("attempt {attempt}").as_bytes())?;
         // copy should succeed regardless of connection timing
-        let output = env.exec_rcp(&[
-            &format!("host-a:{}", src_path),
-            &format!("host-b:{}", dst_path),
-        ])?;
+        let output =
+            env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
         if !output.status.success() {
-            eprintln!("Attempt {} failed", attempt);
+            eprintln!("Attempt {attempt} failed");
             eprintln!("stdout: {}", String::from_utf8_lossy(&output.stdout));
             eprintln!("stderr: {}", String::from_utf8_lossy(&output.stderr));
-            panic!("Copy should succeed on attempt {}", attempt);
+            panic!("Copy should succeed on attempt {attempt}");
         }
         // verify file arrived at correct destination
         assert!(
             env.file_exists("host-b", &dst_path)?,
-            "File should be on host-b (destination) for attempt {}",
-            attempt
+            "File should be on host-b (destination) for attempt {attempt}"
         );
         // verify it's NOT on the source (would indicate role swap)
         assert!(
             !env.file_exists("host-a", &dst_path)?,
-            "File should NOT be on host-a (source) for attempt {}",
-            attempt
+            "File should NOT be on host-a (source) for attempt {attempt}"
         );
         // verify content
         let content = env.read_file("host-b", &dst_path)?;
         assert_eq!(
-            format!("attempt {}", attempt).as_bytes(),
+            format!("attempt {attempt}").as_bytes(),
             content.as_slice(),
-            "Content mismatch on attempt {}",
-            attempt
+            "Content mismatch on attempt {attempt}"
         );
         // cleanup this iteration's files
         env.remove_file("host-a", &src_path)?;

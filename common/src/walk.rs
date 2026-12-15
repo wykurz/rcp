@@ -913,10 +913,10 @@ mod tests {
         }
     }
 
-    fn include_filter(pattern: &str) -> Option<FilterSettings> {
+    fn include_filter(pattern: &str) -> FilterSettings {
         let mut f = FilterSettings::new();
         f.add_include(pattern).unwrap();
-        Some(f)
+        f
     }
 
     // FIX B (PR #247 review): when the getdents `d_type` hint is unavailable (DT_UNKNOWN -> None)
@@ -934,12 +934,12 @@ mod tests {
         // DT_UNKNOWN + active filter on a real DIRECTORY -> must resolve to `true` via fstat, so an
         // include filter does NOT omit its subtree (the regression this fix closes).
         assert!(
-            filter_is_dir(filter.as_ref(), &dir, OsStr::new("bar"), None, false).await?,
+            filter_is_dir(Some(&filter), &dir, OsStr::new("bar"), None, false).await?,
             "a real directory reported as DT_UNKNOWN must classify as a directory for the filter"
         );
         // DT_UNKNOWN + active filter on a real FILE -> resolves to `false` authoritatively.
         assert!(
-            !filter_is_dir(filter.as_ref(), &dir, OsStr::new("0.txt"), None, false).await?,
+            !filter_is_dir(Some(&filter), &dir, OsStr::new("0.txt"), None, false).await?,
             "a real file reported as DT_UNKNOWN must classify as a non-directory"
         );
         Ok(())
@@ -956,7 +956,7 @@ mod tests {
         // reliable Dir hint -> true regardless of fstat.
         assert!(
             filter_is_dir(
-                filter.as_ref(),
+                Some(&filter),
                 &dir,
                 OsStr::new("bar"),
                 Some(EntryKind::Dir),
@@ -967,7 +967,7 @@ mod tests {
         // reliable File hint -> false.
         assert!(
             !filter_is_dir(
-                filter.as_ref(),
+                Some(&filter),
                 &dir,
                 OsStr::new("0.txt"),
                 Some(EntryKind::File),
@@ -1073,9 +1073,8 @@ mod tests {
             }
         };
 
-        let directory = match NonDirectoryHandle::try_from(handle) {
-            Ok(_) => anyhow::bail!("a directory was accepted as a non-directory handle"),
-            Err(directory) => directory,
+        let Err(directory) = NonDirectoryHandle::try_from(handle) else {
+            anyhow::bail!("a directory was accepted as a non-directory handle");
         };
         assert_eq!(directory.kind(), EntryKind::Dir);
         assert_eq!(directory.as_fd().as_raw_fd(), raw_fd);

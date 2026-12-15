@@ -410,12 +410,12 @@ impl Args {
         tcp_config: &remote::TcpConfig,
     ) -> common::copy::Settings {
         common::copy::Settings {
-            reflink: Default::default(),
+            reflink: common::copy_data::ReflinkMode::default(),
             sparse: self
                 .sparse
                 .resolve(self.sparse_min_size, self.sparse_zero_block_size),
-            local_copy_handoff: Default::default(),
-            local_copy_buffer_retention_limit: Default::default(),
+            local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+            local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
             dereference: self.dereference,
             fail_early: self.fail_early,
             overwrite: self.overwrite || self.delete,
@@ -469,13 +469,13 @@ async fn async_main(
         concurrency.max_connections()
     );
     // generate ephemeral TLS certificate for source↔destination mutual TLS (if encryption enabled)
-    let cert_key = if !args.no_encryption {
+    let cert_key = if args.no_encryption {
+        None
+    } else {
         Some(
             remote::tls::generate_self_signed_cert()
                 .context("failed to generate TLS certificate")?,
         )
-    } else {
-        None
     };
     // output readiness record to stderr (read by master via SSH)
     // stdout is owned by the framed binary master↔rcpd control and tracing protocol
@@ -548,7 +548,7 @@ fn main() -> Result<(), anyhow::Error> {
     if args_to_check.iter().any(|arg| arg == "--protocol-version") {
         let version = remote::version::ProtocolVersion::current();
         let json = version.to_json()?;
-        println!("{}", json);
+        println!("{json}");
         return Ok(());
     }
     let args = match Args::try_parse() {

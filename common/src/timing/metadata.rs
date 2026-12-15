@@ -1,5 +1,6 @@
 //! Shared static timing scopes for async and blocking metadata operations.
 
+#[derive(Clone, Copy)]
 pub(crate) enum Phase {
     Rate,
     Admission,

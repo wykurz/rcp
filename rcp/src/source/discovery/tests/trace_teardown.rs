@@ -90,7 +90,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
                 hooks,
                 run(
                     configuration.clone(),
-                    Default::default(),
+                    remote::protocol::ExtendedMetadataCapture::default(),
                     SrcDst {
                         src,
                         dst: dst.clone(),
@@ -100,7 +100,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
                     )))),
                     recv,
                     pool,
-                    Arc::new(Fatal::new(Default::default())),
+                    Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default())),
                     1,
                     8,
                     default_admission,
@@ -425,12 +425,12 @@ impl remote::transport::Transport for TurmoilTraceTransport {
         self.connect_control(addr, config)
     }
 
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         _profile: remote::NetworkProfile,
         _keepalive_sec: u64,
-    ) -> futures::future::BoxFuture<'a, std::io::Result<remote::transport::BoxedTransportStream>>
+    ) -> futures::future::BoxFuture<'_, std::io::Result<remote::transport::BoxedTransportStream>>
     {
         Box::pin(async move {
             let stream = turmoil::net::TcpStream::connect(addr).await?;
@@ -518,7 +518,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                     hooks,
                     run(
                         configuration.clone(),
-                        Default::default(),
+                        remote::protocol::ExtendedMetadataCapture::default(),
                         SrcDst {
                             src: src_for_source,
                             dst: dst_for_source.clone(),
@@ -528,7 +528,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                         )))),
                         recv,
                         pool,
-                        Arc::new(Fatal::new(Default::default())),
+                        Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default())),
                         1,
                         8,
                         default_admission,

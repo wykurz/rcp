@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn masking_strips_file_type_bits() {
         // source mode carries S_IFREG (0o100000); only permission bits may be returned
-        let meta = FakeMeta { mode: 0o100644 };
+        let meta = FakeMeta { mode: 0o100_644 };
         assert_eq!(masked_mode(0o7777, &meta), 0o0644);
         assert_eq!(masked_mode(0o0777, &meta), 0o0644);
     }
@@ -299,8 +299,8 @@ mod tests {
     fn out_of_range_mask_cannot_leak_file_type_bits() {
         // --preserve parses the mask as an arbitrary octal u32 (no upper bound), so a mask that
         // itself includes S_IF* bits must still not leak them into the returned mode
-        let meta = FakeMeta { mode: 0o100644 };
-        assert_eq!(masked_mode(0o100777, &meta), 0o0644);
+        let meta = FakeMeta { mode: 0o100_644 };
+        assert_eq!(masked_mode(0o100_777, &meta), 0o0644);
     }
     #[test]
     fn custom_mask_applies() {

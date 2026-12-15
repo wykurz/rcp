@@ -64,15 +64,14 @@ impl FilterPattern {
         let pattern_str = pattern.trim_start_matches('/').trim_end_matches('/');
         if pattern_str.is_empty() {
             return Err(anyhow!(
-                "pattern '{}' results in empty glob after stripping / markers",
-                pattern
+                "pattern '{pattern}' results in empty glob after stripping / markers"
             ));
         }
         // build glob with appropriate settings
         let glob = globset::GlobBuilder::new(pattern_str)
             .literal_separator(true) // * doesn't match /
             .build()
-            .with_context(|| format!("invalid glob pattern: {}", pattern))?;
+            .with_context(|| format!("invalid glob pattern: {pattern}"))?;
         let matcher = glob.compile_matcher();
         Ok(Self {
             original,
@@ -346,7 +345,7 @@ impl FilterSettings {
     /// ```
     pub fn from_file(path: &Path) -> Result<Self, anyhow::Error> {
         let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read filter file: {:?}", path))?;
+            .with_context(|| format!("failed to read filter file: {path:?}"))?;
         Self::parse_content(&content)
     }
     /// Build filter settings from CLI arguments. Either reads patterns from a
@@ -395,17 +394,15 @@ impl FilterSettings {
                 let pattern = pattern.trim();
                 settings
                     .add_include(pattern)
-                    .with_context(|| format!("line {}: invalid include pattern", line_num))?;
+                    .with_context(|| format!("line {line_num}: invalid include pattern"))?;
             } else if let Some(pattern) = line.strip_prefix("--exclude ") {
                 let pattern = pattern.trim();
                 settings
                     .add_exclude(pattern)
-                    .with_context(|| format!("line {}: invalid exclude pattern", line_num))?;
+                    .with_context(|| format!("line {line_num}: invalid exclude pattern"))?;
             } else {
                 return Err(anyhow!(
-                    "line {}: invalid syntax '{}', expected '--include PATTERN' or '--exclude PATTERN'",
-                    line_num,
-                    line
+                    "line {line_num}: invalid syntax '{line}', expected '--include PATTERN' or '--exclude PATTERN'"
                 ));
             }
         }
@@ -484,12 +481,9 @@ impl TimeFilterResult {
 fn parse_duration_arg(flag: &str, value: &str) -> anyhow::Result<std::time::Duration> {
     humantime::parse_duration(value).map_err(|err| {
         anyhow!(
-            "{} value {:?} is not a valid duration: {}\n\
+            "{flag} value {value:?} is not a valid duration: {err}\n\
              Hint: use suffixes like 1y, 6months, 30d, 12h, 30m, 45s. \
-             Note that 'M' means months and 'm' means minutes.",
-            flag,
-            value,
-            err
+             Note that 'M' means months and 'm' means minutes."
         )
     })
 }
@@ -737,11 +731,11 @@ mod tests {
         ));
         match settings.should_include(Path::new("debug.log"), false) {
             FilterResult::ExcludedByPattern(p) => assert_eq!(p, "*.log"),
-            other => panic!("expected ExcludedByPattern, got {:?}", other),
+            other => panic!("expected ExcludedByPattern, got {other:?}"),
         }
         match settings.should_include(Path::new("target"), true) {
             FilterResult::ExcludedByPattern(p) => assert_eq!(p, "target/"),
-            other => panic!("expected ExcludedByPattern, got {:?}", other),
+            other => panic!("expected ExcludedByPattern, got {other:?}"),
         }
     }
     #[test]
@@ -757,7 +751,7 @@ mod tests {
         // test_*.rs files are excluded even though they match *.rs
         match settings.should_include(Path::new("test_foo.rs"), false) {
             FilterResult::ExcludedByPattern(p) => assert_eq!(p, "test_*.rs"),
-            other => panic!("expected ExcludedByPattern, got {:?}", other),
+            other => panic!("expected ExcludedByPattern, got {other:?}"),
         }
         // non-.rs files are excluded by default
         assert!(matches!(
@@ -903,7 +897,7 @@ mod tests {
         // file matching both patterns should be excluded
         match settings.should_include(Path::new("test_main.rs"), false) {
             FilterResult::ExcludedByPattern(p) => assert_eq!(p, "test_*.rs"),
-            other => panic!("expected ExcludedByPattern, got {:?}", other),
+            other => panic!("expected ExcludedByPattern, got {other:?}"),
         }
         // file matching only include should be included
         assert!(matches!(
@@ -919,7 +913,7 @@ mod tests {
         // root file matching exclude pattern is excluded
         match settings.should_include_root_item(Path::new("debug.log"), false) {
             FilterResult::ExcludedByPattern(p) => assert_eq!(p, "*.log"),
-            other => panic!("expected ExcludedByPattern, got {:?}", other),
+            other => panic!("expected ExcludedByPattern, got {other:?}"),
         }
         // root file not matching exclude pattern is included
         assert!(matches!(
@@ -986,7 +980,7 @@ mod tests {
         // root test_*.rs file is excluded (non-anchored exclude)
         match settings.should_include_root_item(Path::new("test_foo.rs"), false) {
             FilterResult::ExcludedByPattern(p) => assert_eq!(p, "test_*.rs"),
-            other => panic!("expected ExcludedByPattern, got {:?}", other),
+            other => panic!("expected ExcludedByPattern, got {other:?}"),
         }
         // root directory "foo" is included (to traverse for /bar)
         assert!(matches!(
@@ -1137,7 +1131,7 @@ mod tests {
             let path = tmp.path().join("file");
             std::fs::write(&path, "x")?;
             let now = std::time::SystemTime::now();
-            let two_hours_ago = now - std::time::Duration::from_secs(7200);
+            let two_hours_ago = now - std::time::Duration::from_hours(2);
             filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(two_hours_ago))?;
             let side = congestion::Side::Source;
             let dir = crate::safedir::Dir::open_root_dir(tmp.path(), false, side).await?;
@@ -1169,7 +1163,7 @@ mod tests {
             let handle = dir.child(std::ffi::OsStr::new("file")).await?;
             // only the full metadata sample sees this old mtime. the birth time stays recent
             filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0))?;
-            let age = Some(std::time::Duration::from_secs(3600));
+            let age = Some(std::time::Duration::from_hours(1));
             for modified_before in [None, age] {
                 let filter = TimeFilter {
                     modified_before,
@@ -1181,7 +1175,8 @@ mod tests {
                     Err(expected) => {
                         let err = result.err().context("expected an unavailable birth time")?;
                         assert_eq!(
-                            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                            err.downcast_ref::<std::io::Error>()
+                                .map(std::io::Error::kind),
                             Some(expected.kind())
                         );
                     }
@@ -1228,10 +1223,10 @@ mod tests {
             #[test]
             fn and_logic_both_pass_is_matched() {
                 let filter = TimeFilter {
-                    modified_before: Some(std::time::Duration::from_secs(3600)),
-                    created_before: Some(std::time::Duration::from_secs(3600)),
+                    modified_before: Some(std::time::Duration::from_hours(1)),
+                    created_before: Some(std::time::Duration::from_hours(1)),
                 };
-                let old = age_before(now(), std::time::Duration::from_secs(7200));
+                let old = age_before(now(), std::time::Duration::from_hours(2));
                 assert_eq!(
                     filter.evaluate(Some(old), Some(old), now()),
                     TimeFilterResult::Matched
@@ -1241,11 +1236,11 @@ mod tests {
             #[test]
             fn and_logic_only_mtime_passes_reports_created_too_new() {
                 let filter = TimeFilter {
-                    modified_before: Some(std::time::Duration::from_secs(3600)),
-                    created_before: Some(std::time::Duration::from_secs(3600)),
+                    modified_before: Some(std::time::Duration::from_hours(1)),
+                    created_before: Some(std::time::Duration::from_hours(1)),
                 };
-                let old = age_before(now(), std::time::Duration::from_secs(7200));
-                let recent = age_before(now(), std::time::Duration::from_secs(60));
+                let old = age_before(now(), std::time::Duration::from_hours(2));
+                let recent = age_before(now(), std::time::Duration::from_mins(1));
                 assert_eq!(
                     filter.evaluate(Some(old), Some(recent), now()),
                     TimeFilterResult::TooNewCreated
@@ -1255,11 +1250,11 @@ mod tests {
             #[test]
             fn and_logic_only_btime_passes_reports_modified_too_new() {
                 let filter = TimeFilter {
-                    modified_before: Some(std::time::Duration::from_secs(3600)),
-                    created_before: Some(std::time::Duration::from_secs(3600)),
+                    modified_before: Some(std::time::Duration::from_hours(1)),
+                    created_before: Some(std::time::Duration::from_hours(1)),
                 };
-                let old = age_before(now(), std::time::Duration::from_secs(7200));
-                let recent = age_before(now(), std::time::Duration::from_secs(60));
+                let old = age_before(now(), std::time::Duration::from_hours(2));
+                let recent = age_before(now(), std::time::Duration::from_mins(1));
                 assert_eq!(
                     filter.evaluate(Some(recent), Some(old), now()),
                     TimeFilterResult::TooNewModified
@@ -1269,10 +1264,10 @@ mod tests {
             #[test]
             fn and_logic_neither_passes_reports_too_new_both() {
                 let filter = TimeFilter {
-                    modified_before: Some(std::time::Duration::from_secs(3600)),
-                    created_before: Some(std::time::Duration::from_secs(3600)),
+                    modified_before: Some(std::time::Duration::from_hours(1)),
+                    created_before: Some(std::time::Duration::from_hours(1)),
                 };
-                let recent = age_before(now(), std::time::Duration::from_secs(60));
+                let recent = age_before(now(), std::time::Duration::from_mins(1));
                 assert_eq!(
                     filter.evaluate(Some(recent), Some(recent), now()),
                     TimeFilterResult::TooNewBoth
@@ -1283,10 +1278,10 @@ mod tests {
             fn threshold_boundary_exactly_at_age_matches() {
                 // a timestamp exactly `threshold` ago is considered "at least threshold old"
                 let filter = TimeFilter {
-                    modified_before: Some(std::time::Duration::from_secs(3600)),
+                    modified_before: Some(std::time::Duration::from_hours(1)),
                     created_before: None,
                 };
-                let exact = age_before(now(), std::time::Duration::from_secs(3600));
+                let exact = age_before(now(), std::time::Duration::from_hours(1));
                 assert_eq!(
                     filter.evaluate(Some(exact), None, now()),
                     TimeFilterResult::Matched
@@ -1300,7 +1295,7 @@ mod tests {
                     modified_before: Some(std::time::Duration::from_secs(1)),
                     created_before: None,
                 };
-                let future = now() + std::time::Duration::from_secs(3600);
+                let future = now() + std::time::Duration::from_hours(1);
                 assert_eq!(
                     filter.evaluate(Some(future), None, now()),
                     TimeFilterResult::TooNewModified
@@ -1312,10 +1307,10 @@ mod tests {
                 // None with a configured threshold has no age signal; treat as too new
                 // (used when the OS can't produce the timestamp — see evaluate doc comment)
                 let filter = TimeFilter {
-                    modified_before: Some(std::time::Duration::from_secs(3600)),
-                    created_before: Some(std::time::Duration::from_secs(3600)),
+                    modified_before: Some(std::time::Duration::from_hours(1)),
+                    created_before: Some(std::time::Duration::from_hours(1)),
                 };
-                let old = age_before(now(), std::time::Duration::from_secs(7200));
+                let old = age_before(now(), std::time::Duration::from_hours(2));
                 assert_eq!(
                     filter.evaluate(Some(old), None, now()),
                     TimeFilterResult::TooNewCreated
@@ -1443,7 +1438,7 @@ mod tests {
         }
         #[test]
         fn propagates_invalid_include_pattern() {
-            let include = vec!["".to_string()];
+            let include = vec![String::new()];
             assert!(FilterSettings::from_args(None, &include, &[]).is_err());
         }
         #[test]

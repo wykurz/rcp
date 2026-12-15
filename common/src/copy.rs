@@ -409,7 +409,7 @@ impl CopySession {
         if settings.dereference && safedir::strict_operand_resolution() {
             return Err(Error::new(
                 anyhow!("--dereference cannot be combined with strict operand resolution"),
-                Default::default(),
+                Summary::default(),
             ));
         }
         let mut destination = DestinationContext::with_registry(
@@ -467,7 +467,7 @@ impl CopySession {
             })
             .await
             .with_context(|| format!("cannot prepare input {src:?}"))
-            .map_err(|error| Error::new(error, Default::default()))?;
+            .map_err(|error| Error::new(error, Summary::default()))?;
         }
         Ok(PreparedCopy {
             src: src.to_owned(),
@@ -542,7 +542,7 @@ async fn copy_root_admitted(
     if settings.dereference && safedir::strict_operand_resolution() {
         return Err(Error::new(
             anyhow!("--dereference cannot be combined with strict operand resolution"),
-            Default::default(),
+            Summary::default(),
         ));
     }
     let open_file_guard = match open_file_guard {
@@ -565,7 +565,7 @@ async fn copy_root_admitted(
         // rejected. (The helper also maps a single-component relative path's empty parent to ".".)
         let src_operand = crate::walk::split_root_operand(src)
             .await
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
         let src_parent_path = src_operand.parent.as_path();
         let src_name = src_operand.name.as_os_str();
         let src = src_operand.display.as_path();
@@ -593,10 +593,8 @@ async fn copy_root_admitted(
         let strict_src_parent: Option<Arc<Dir>> = if strict {
             let parent = Dir::open_parent_dir(src_parent_path, congestion::Side::Source)
                 .await
-                .with_context(|| {
-                    format!("cannot open source parent directory {:?}", src_parent_path)
-                })
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .with_context(|| format!("cannot open source parent directory {src_parent_path:?}"))
+                .map_err(|err| Error::new(err, Summary::default()))?;
             // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below here).
             Some(Arc::new(parent.into_tree()))
         } else {
@@ -610,7 +608,7 @@ async fn copy_root_admitted(
                         .with_context(|| {
                             format!("cannot open destination parent directory {path:?}")
                         })
-                        .map_err(|err| Error::new(err, Default::default()))?,
+                        .map_err(|err| Error::new(err, Summary::default()))?,
                 ),
                 None => None,
             }
@@ -636,7 +634,7 @@ async fn copy_root_admitted(
                                 anyhow::Error::new(err).context(format!(
                                     "cannot open destination parent directory {dst_parent_path:?}"
                                 )),
-                                Default::default(),
+                                Summary::default(),
                             ));
                         }
                     }
@@ -646,30 +644,27 @@ async fn copy_root_admitted(
             };
         // check filter for top-level source (files, directories, and symlinks)
         if let Some(ref filter) = settings.filter {
-            let (kind, is_dir) = match &strict_src_parent {
+            let (kind, is_dir) = if let Some(parent) = &strict_src_parent {
                 // strict: classify via the held parent fd (O_NOFOLLOW), never by path
-                Some(parent) => {
-                    let root_handle = parent
-                        .child(src_name)
-                        .await
-                        .with_context(|| format!("failed reading metadata from src: {:?}", &src))
-                        .map_err(|err| Error::new(err, Default::default()))?;
-                    (root_handle.kind(), root_handle.kind() == EntryKind::Dir)
-                }
-                None => {
-                    let src_metadata = crate::walk::run_metadata_probed(
-                        congestion::Side::Source,
-                        congestion::MetadataOp::Stat,
-                        tokio::fs::symlink_metadata(src),
-                    )
+                let root_handle = parent
+                    .child(src_name)
                     .await
                     .with_context(|| format!("failed reading metadata from src: {:?}", &src))
-                    .map_err(|err| Error::new(err, Default::default()))?;
-                    (
-                        EntryKind::from_metadata(&src_metadata),
-                        src_metadata.is_dir(),
-                    )
-                }
+                    .map_err(|err| Error::new(err, Summary::default()))?;
+                (root_handle.kind(), root_handle.kind() == EntryKind::Dir)
+            } else {
+                let src_metadata = crate::walk::run_metadata_probed(
+                    congestion::Side::Source,
+                    congestion::MetadataOp::Stat,
+                    tokio::fs::symlink_metadata(src),
+                )
+                .await
+                .with_context(|| format!("failed reading metadata from src: {:?}", &src))
+                .map_err(|err| Error::new(err, Summary::default()))?;
+                (
+                    EntryKind::from_metadata(&src_metadata),
+                    src_metadata.is_dir(),
+                )
             };
             let result = filter.should_include_root_item(std::path::Path::new(src_name), is_dir);
             match result {
@@ -685,17 +680,14 @@ async fn copy_root_admitted(
         }
         // Source parent for the walk: reuse the strict-validated fd, or open it following symlinks
         // (default mode; the trusted prefix up to and including the operand's container).
-        let src_parent = match strict_src_parent {
-            Some(parent) => parent,
-            None => {
-                let parent = Dir::open_parent_dir(src_parent_path, congestion::Side::Source)
-                    .await
-                    .with_context(|| {
-                        format!("cannot open source parent directory {:?}", src_parent_path)
-                    })
-                    .map_err(|err| Error::new(err, Default::default()))?;
-                Arc::new(parent.into_tree())
-            }
+        let src_parent = if let Some(parent) = strict_src_parent {
+            parent
+        } else {
+            let parent = Dir::open_parent_dir(src_parent_path, congestion::Side::Source)
+                .await
+                .with_context(|| format!("cannot open source parent directory {src_parent_path:?}"))
+                .map_err(|err| Error::new(err, Summary::default()))?;
+            Arc::new(parent.into_tree())
         };
         // One `listxattr` on the source ROOT per run — a constant, not a per-entry probe — warning that
         // a source root carrying an ACL is about to be copied by settings that drop it. Skipped
@@ -713,11 +705,8 @@ async fn copy_root_admitted(
         // the cwd. empty parent (a single-component relative path) means the current directory.
         let (Some(dst_parent_path), Some(_dst_name)) = (dst.parent(), dst.file_name()) else {
             return Err(Error::new(
-                anyhow!(
-                    "copy destination {:?} has no parent directory or file name",
-                    dst
-                ),
-                Default::default(),
+                anyhow!("copy destination {dst:?} has no parent directory or file name"),
+                Summary::default(),
             ));
         };
         let dst_parent_path = if dst_parent_path.as_os_str().is_empty() {
@@ -731,22 +720,18 @@ async fn copy_root_admitted(
         // only an unbound root opens the parent path, following symlinks in default mode.
         let dst_parent = if settings.dry_run.is_some() {
             None
+        } else if let Some(parent) =
+            strict_dst_parent.or_else(|| destination.real_parent().cloned())
+        {
+            Some(parent)
         } else {
-            match strict_dst_parent.or_else(|| destination.real_parent().cloned()) {
-                Some(parent) => Some(parent),
-                None => {
-                    let dir = Dir::open_parent_dir(dst_parent_path, congestion::Side::Destination)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "cannot open destination parent directory {:?}",
-                                dst_parent_path
-                            )
-                        })
-                        .map_err(|err| Error::new(err, Default::default()))?;
-                    Some(Arc::new(dir.into_tree()))
-                }
-            }
+            let dir = Dir::open_parent_dir(dst_parent_path, congestion::Side::Destination)
+                .await
+                .with_context(|| {
+                    format!("cannot open destination parent directory {dst_parent_path:?}")
+                })
+                .map_err(|err| Error::new(err, Summary::default()))?;
+            Some(Arc::new(dir.into_tree()))
         };
         Ok(CopyRootSetup::Ready {
             src_operand,
@@ -952,7 +937,7 @@ impl CopyVisitor {
             self.dst_root.file_name().ok_or_else(|| {
                 Error::new(
                     anyhow!("copy destination {:?} has no file name", &self.dst_root),
-                    Default::default(),
+                    Summary::default(),
                 )
             })
         } else {
@@ -1134,7 +1119,7 @@ impl CopyVisitor {
         }
         // no child failures, so the metadata error is the primary error.
         metadata_result
-            .with_context(|| format!("failed setting directory metadata on {:?}", dst_path))
+            .with_context(|| format!("failed setting directory metadata on {dst_path:?}"))
             .map_err(|err| Error::new(err, copy_summary))?;
         Ok(copy_summary)
     }
@@ -1238,7 +1223,7 @@ async fn run_copy_root(
                 )
                 .await
                 .with_context(|| format!("failed reading metadata from {:?}", &root_cx.real_path))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
                 return filter_and_process_admitted_root(
                     visitor, root_cx, root_ctx, entry, &filter,
                 )
@@ -1366,8 +1351,8 @@ impl WalkVisitor for CopyVisitor {
                     tokio::fs::canonicalize(src_path),
                 )
                 .await
-                .with_context(|| format!("failed reading src symlink {:?}", src_path))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .with_context(|| format!("failed reading src symlink {src_path:?}"))
+                .map_err(|err| Error::new(err, Summary::default()))?;
                 return copy_root_admitted(
                     self.prog_track,
                     &link,
@@ -1420,9 +1405,9 @@ impl WalkVisitor for CopyVisitor {
                         if let Some(mode) = self.settings.dry_run {
                             match mode {
                                 DryRunMode::Brief => {}
-                                DryRunMode::All => println!("skip special {:?}", src_path),
+                                DryRunMode::All => println!("skip special {src_path:?}"),
                                 DryRunMode::Explain => {
-                                    println!("skip special {:?} (unsupported file type)", src_path);
+                                    println!("skip special {src_path:?} (unsupported file type)");
                                 }
                             }
                         }
@@ -1434,11 +1419,9 @@ impl WalkVisitor for CopyVisitor {
                     }
                     Err(Error::new(
                         anyhow!(
-                            "copy: {:?} -> {:?} failed, unsupported src file type",
-                            src_path,
-                            dst_path
+                            "copy: {src_path:?} -> {dst_path:?} failed, unsupported src file type"
                         ),
-                        Default::default(),
+                        Summary::default(),
                     ))
                 }
                 // a directory never reaches `visit_leaf`: the driver dispatches it to dir_pre/dir_post.
@@ -1464,8 +1447,8 @@ impl WalkVisitor for CopyVisitor {
         let (src_dir, src_meta) = src_parent
             .open_dir_with_meta(name)
             .await
-            .with_context(|| format!("cannot open directory {:?} for reading", src_path))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .with_context(|| format!("cannot open directory {src_path:?} for reading"))
+            .map_err(|err| Error::new(err, Summary::default()))?;
         let src_dir = Arc::new(src_dir);
         let admission = parent_ctx
             .destination
@@ -1564,7 +1547,7 @@ impl WalkVisitor for CopyVisitor {
                 Ok((summary, processed)) => (base + summary, None, Some(processed)),
                 Err(error) => (base + error.summary, Some(error.source), None),
             };
-            if let Some(delete) = &self.settings.delete {
+            if let Some(delete) = self.settings.delete {
                 let dst_path = self.dst_path_for(cx);
                 if let Some(keep_set) =
                     crate::delete::DeleteDecision::from_processed(delete, processed.as_ref())
@@ -1630,7 +1613,7 @@ async fn strict_dry_run_dst_kind(dst_path: &std::path::Path) -> Result<Option<En
         .map_err(|err| {
             Error::new(
                 anyhow::Error::new(err).context(format!("cannot probe destination {dst_path:?}")),
-                Default::default(),
+                Summary::default(),
             )
         })
 }
@@ -1660,7 +1643,7 @@ async fn dry_run_dst_exists(dst_path: &std::path::Path) -> Result<bool, Error> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(Error::new(
             anyhow::Error::new(error).context(format!("cannot probe destination {dst_path:?}")),
-            Default::default(),
+            Summary::default(),
         )),
     }
 }
@@ -1704,9 +1687,9 @@ async fn copy_file_fd(
         if let Some(mode) = settings.dry_run {
             match mode {
                 DryRunMode::Brief => {}
-                DryRunMode::All => println!("skip file {:?}", dst_path),
+                DryRunMode::All => println!("skip file {dst_path:?}"),
                 DryRunMode::Explain => {
-                    println!("skip file {:?} (destination exists)", dst_path)
+                    println!("skip file {dst_path:?} (destination exists)");
                 }
             }
         }
@@ -1845,7 +1828,7 @@ struct CopyPayloadOptions {
 }
 
 fn copy_file_payload(
-    source: std::fs::File,
+    source: &std::fs::File,
     destination: std::fs::File,
     options: CopyPayloadOptions,
     #[cfg(test)] data_gate_path: &std::path::Path,
@@ -1859,7 +1842,7 @@ fn copy_file_payload(
         )
     };
     let result = match copy_file_data(
-        &source,
+        source,
         &destination,
         options.len,
         options.src_blocks,
@@ -1933,7 +1916,7 @@ async fn copy_current_regular(
     let (src_file, src_acls) = if preserve.file.acl {
         let (src_file, acls) = safedir::read_acls_owned(src_file, src_parent.side(), false)
             .await
-            .with_context(|| format!("failed reading ACLs from {:?}", src_path))
+            .with_context(|| format!("failed reading ACLs from {src_path:?}"))
             .map_err(|err| Error::new(err, copy_summary))?;
         (src_file, Some(acls))
     } else {
@@ -1977,7 +1960,7 @@ async fn copy_current_regular(
         dst_parent
             .create_file_and_then(dst_name, move |destination| match destination {
                 Ok(destination) => FileCopyStart::CreatedAndCopied(copy_file_payload(
-                    src_file,
+                    &src_file,
                     destination,
                     payload_options,
                     #[cfg(test)]
@@ -1989,7 +1972,7 @@ async fn copy_current_regular(
                 },
             })
             .await
-            .with_context(|| format!("failed creating or copying {:?}", dst_path))
+            .with_context(|| format!("failed creating or copying {dst_path:?}"))
             .map_err(|err| Error::new(err, copy_summary))?
     } else {
         FileCopyStart::CreateResult {
@@ -2092,13 +2075,12 @@ async fn copy_current_regular(
                     dst_parent
                         .create_file(dst_name)
                         .await
-                        .with_context(|| format!("failed creating {:?}", dst_path))
+                        .with_context(|| format!("failed creating {dst_path:?}"))
                         .map_err(|err| Error::new(err, copy_summary))?
                 }
                 Err(error) => {
                     return Err(Error::new(
-                        anyhow::Error::new(error)
-                            .context(format!("failed creating {:?}", dst_path)),
+                        anyhow::Error::new(error).context(format!("failed creating {dst_path:?}")),
                         copy_summary,
                     ));
                 }
@@ -2107,7 +2089,7 @@ async fn copy_current_regular(
             // boundary retains descriptor admission through work and abandoned output destruction.
             safedir::run_fd_admitted_blocking(move || {
                 Ok(copy_file_payload(
-                    source,
+                    &source,
                     dst_file,
                     payload_options,
                     #[cfg(test)]
@@ -2115,7 +2097,7 @@ async fn copy_current_regular(
                 ))
             })
             .await
-            .with_context(|| format!("failed copying data to {:?}", dst_path))
+            .with_context(|| format!("failed copying data to {dst_path:?}"))
             .map_err(|err| Error::new(err, copy_summary))?
         }
     };
@@ -2125,7 +2107,7 @@ async fn copy_current_regular(
             gate_visit: _gate_visit,
     } = data_output;
     let (copied, dst_file) = copy_result
-        .with_context(|| format!("failed copying data to {:?}", dst_path))
+        .with_context(|| format!("failed copying data to {dst_path:?}"))
         .map_err(|err| Error::new(err, copy_summary))?;
     tracing::debug!("setting permissions");
     if let Err(err) = safedir::set_file_metadata_owned(
@@ -2188,9 +2170,9 @@ async fn copy_symlink_fd(
         if let Some(mode) = settings.dry_run {
             match mode {
                 DryRunMode::Brief => {}
-                DryRunMode::All => println!("skip symlink {:?}", dst_path),
+                DryRunMode::All => println!("skip symlink {dst_path:?}"),
                 DryRunMode::Explain => {
-                    println!("skip symlink {:?} (destination exists)", dst_path)
+                    println!("skip symlink {dst_path:?} (destination exists)");
                 }
             }
         }
@@ -2215,8 +2197,8 @@ async fn copy_symlink_fd(
     let (target, src_meta) = src_handle
         .read_symlink(src_parent.side())
         .await
-        .with_context(|| format!("failed reading symlink {:?}", src_path))
-        .map_err(|err| Error::new(err, Default::default()))?;
+        .with_context(|| format!("failed reading symlink {src_path:?}"))
+        .map_err(|err| Error::new(err, Summary::default()))?;
     // fast path: the destination slot is empty, create the link directly.
     match dst_parent.symlink_at(dst_name, &target).await {
         Ok(link_handle) => {
@@ -2227,8 +2209,8 @@ async fn copy_symlink_fd(
                 congestion::Side::Destination,
             )
             .await
-            .with_context(|| format!("failed setting symlink metadata on {:?}", dst_path))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .with_context(|| format!("failed setting symlink metadata on {dst_path:?}"))
+            .map_err(|err| Error::new(err, Summary::default()))?;
             prog_track.symlinks_created.inc();
             Ok(Summary {
                 symlinks_created: 1,
@@ -2246,21 +2228,21 @@ async fn copy_symlink_fd(
             }
             if !settings.overwrite {
                 return Err(Error::new(
-                    anyhow!("failed creating symlink {:?}", dst_path),
-                    Default::default(),
+                    anyhow!("failed creating symlink {dst_path:?}"),
+                    Summary::default(),
                 ));
             }
             let dst_handle = dst_parent
                 .child(dst_name)
                 .await
-                .with_context(|| format!("failed reading metadata from dst: {:?}", dst_path))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .with_context(|| format!("failed reading metadata from dst: {dst_path:?}"))
+                .map_err(|err| Error::new(err, Summary::default()))?;
             if dst_handle.kind() == EntryKind::Symlink {
                 let dst_link = dst_parent
                     .read_link_at(dst_name) // rcp-toctou-allow: destination symlink (overwrite compare), not a source payload
                     .await
-                    .with_context(|| format!("failed reading dst symlink: {:?}", dst_path))
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .with_context(|| format!("failed reading dst symlink: {dst_path:?}"))
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 if dst_link == target {
                     tracing::debug!("'dst' is a symlink and points to the same location as 'src'");
                     if preserve.symlink.any()
@@ -2278,10 +2260,8 @@ async fn copy_symlink_fd(
                             congestion::Side::Destination,
                         )
                         .await
-                        .with_context(|| {
-                            format!("failed setting symlink metadata on {:?}", dst_path)
-                        })
-                        .map_err(|err| Error::new(err, Default::default()))?;
+                        .with_context(|| format!("failed setting symlink metadata on {dst_path:?}"))
+                        .map_err(|err| Error::new(err, Summary::default()))?;
                         prog_track.symlinks_removed.inc();
                         prog_track.symlinks_created.inc();
                         return Ok(Summary {
@@ -2308,7 +2288,7 @@ async fn copy_symlink_fd(
             destination
                 .check_leaf_replacement_parent(dst_parent, dst_path)
                 .await
-                .map_err(|error| Error::new(error.into(), Default::default()))?;
+                .map_err(|error| Error::new(error.into(), Summary::default()))?;
             let rm_summary = remove_existing_guarded(
                 prog_track,
                 dst_parent,
@@ -2326,7 +2306,7 @@ async fn copy_symlink_fd(
             let link_handle = dst_parent
                 .symlink_at(dst_name, &target)
                 .await
-                .with_context(|| format!("failed creating symlink {:?}", dst_path))
+                .with_context(|| format!("failed creating symlink {dst_path:?}"))
                 .map_err(|err| Error::new(err, copy_summary))?;
             safedir::set_symlink_metadata_fd(
                 preserve,
@@ -2335,7 +2315,7 @@ async fn copy_symlink_fd(
                 congestion::Side::Destination,
             )
             .await
-            .with_context(|| format!("failed setting symlink metadata on {:?}", dst_path))
+            .with_context(|| format!("failed setting symlink metadata on {dst_path:?}"))
             .map_err(|err| Error::new(err, copy_summary))?;
             prog_track.symlinks_created.inc();
             Ok(Summary {
@@ -2345,8 +2325,8 @@ async fn copy_symlink_fd(
             })
         }
         Err(error) => Err(Error::new(
-            anyhow::Error::new(error).context(format!("failed creating symlink {:?}", dst_path)),
-            Default::default(),
+            anyhow::Error::new(error).context(format!("failed creating symlink {dst_path:?}")),
+            Summary::default(),
         )),
     }
 }
@@ -2367,8 +2347,8 @@ impl CurrentRegular {
         let (file, meta) = src_parent
             .open_file_read(name)
             .await
-            .with_context(|| format!("failed opening src file {:?} for reading", src_path))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .with_context(|| format!("failed opening src file {src_path:?} for reading"))
+            .map_err(|err| Error::new(err, Summary::default()))?;
         Ok(Self { file, meta })
     }
 
@@ -2451,6 +2431,7 @@ async fn check_local_overwrite_content(
     dst_identity: (u64, u64),
     settings: &Settings,
 ) -> Result<LocalContentCheckOutcome, Error> {
+    use crate::preserve::Metadata as _;
     use std::io::{Seek, SeekFrom};
     // same-inode shortcut: point-in-time snapshot shows identical (dev, ino), so bytes are
     // trivially equal and leaving dst untouched avoids both reading and unlinking it.
@@ -2480,10 +2461,9 @@ async fn check_local_overwrite_content(
             .await;
             return Err(Error::new(
                 anyhow::Error::new(err).context(format!(
-                    "failed opening destination {:?} for content comparison",
-                    dst_path
+                    "failed opening destination {dst_path:?} for content comparison"
                 )),
-                Default::default(),
+                Summary::default(),
             ));
         }
     };
@@ -2530,7 +2510,6 @@ async fn check_local_overwrite_content(
         }
         OverwriteSkipDecision::CheckContent => {}
     }
-    use crate::preserve::Metadata as _;
     get_file_iops_tokens(settings.chunk_size, src_meta.size()).await;
     let result = safedir::run_fd_admitted_blocking(move || {
         let mut src_file = src_file;
@@ -2553,13 +2532,8 @@ async fn check_local_overwrite_content(
         }
     })
     .await
-    .with_context(|| {
-        format!(
-            "failed comparing contents of {:?} and {:?}",
-            src_path, dst_path
-        )
-    })
-    .map_err(|err| Error::new(err, Default::default()))?;
+    .with_context(|| format!("failed comparing contents of {src_path:?} and {dst_path:?}"))
+    .map_err(|err| Error::new(err, Summary::default()))?;
     match result {
         None => {
             tracing::debug!("file content is identical, skipping");
@@ -2669,8 +2643,8 @@ async fn preflight_dst_file(
         Err(error) => {
             return Err(Error::new(
                 anyhow::Error::new(error)
-                    .context(format!("failed looking up destination {:?}", dst_path)),
-                Default::default(),
+                    .context(format!("failed looking up destination {dst_path:?}")),
+                Summary::default(),
             ));
         }
     };
@@ -2685,10 +2659,9 @@ async fn preflight_dst_file(
     if !settings.overwrite {
         return Err(Error::new(
             anyhow!(
-                "destination {:?} already exists, did you intend to specify --overwrite?",
-                dst_path
+                "destination {dst_path:?} already exists, did you intend to specify --overwrite?"
             ),
-            Default::default(),
+            Summary::default(),
         ));
     }
     Ok(DestinationPreflight::OverwriteCandidate(dst_handle))
@@ -2804,8 +2777,8 @@ pub(crate) async fn resolve_dst_dir(
             let dst_handle = dst_parent
                 .child(name)
                 .await
-                .with_context(|| format!("failed reading metadata from dst: {:?}", dst_path))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .with_context(|| format!("failed reading metadata from dst: {dst_path:?}"))
+                .map_err(|err| Error::new(err, Summary::default()))?;
             if dst_handle.kind() == EntryKind::Dir {
                 // an existing directory: reuse it.
                 //
@@ -2818,12 +2791,12 @@ pub(crate) async fn resolve_dst_dir(
                 let (dir, meta) = dst_parent
                     .open_dir_with_meta(name)
                     .await
-                    .with_context(|| format!("cannot open existing directory {:?}", dst_path))
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .with_context(|| format!("cannot open existing directory {dst_path:?}"))
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 reservation
                     .output(&meta)
                     .with_context(|| format!("cannot use destination directory {dst_path:?}"))
-                    .map_err(|error| Error::new(error, Default::default()))?;
+                    .map_err(|error| Error::new(error, Summary::default()))?;
                 // strict-only lockdown: take over the reused directory and restrict it to 0o700 for
                 // the copy's duration (no-op / None in the default path). A recheck or EPERM failure
                 // surfaces as this directory's error, honoring --fail-early; `dir_pre` returning Err
@@ -2833,10 +2806,8 @@ pub(crate) async fn resolve_dst_dir(
                     mutation.commit();
                 })
                 .await
-                .with_context(|| {
-                    format!("cannot secure reused destination directory {:?}", dst_path)
-                })
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .with_context(|| format!("cannot secure reused destination directory {dst_path:?}"))
+                .map_err(|err| Error::new(err, Summary::default()))?;
                 prog_track.directories_unchanged.inc();
                 Ok(DirResolution::Proceed(DirSlot {
                     dir: Arc::new(dir),
@@ -2886,7 +2857,7 @@ pub(crate) async fn resolve_dst_dir(
                         move || mutation.commit(),
                     )
                     .await
-                    .with_context(|| format!("cannot create directory {:?}", dst_path))
+                    .with_context(|| format!("cannot create directory {dst_path:?}"))
                     .map_err(|err| {
                         Error::new(
                             err,
@@ -2913,18 +2884,17 @@ pub(crate) async fn resolve_dst_dir(
             } else {
                 Err(Error::new(
                     anyhow!(
-                        "destination {:?} already exists, did you intend to specify --overwrite?",
-                        dst_path
+                        "destination {dst_path:?} already exists, did you intend to specify --overwrite?"
                     ),
-                    Default::default(),
+                    Summary::default(),
                 ))
             }
         }
         Err(error) => {
-            let error = anyhow::Error::new(error)
-                .context(format!("cannot create directory {:?}", dst_path));
+            let error =
+                anyhow::Error::new(error).context(format!("cannot create directory {dst_path:?}"));
             tracing::error!("{:#}", &error);
-            Err(Error::new(error, Default::default()))
+            Err(Error::new(error, Summary::default()))
         }
     }
 }
@@ -2942,15 +2912,15 @@ async fn remove_existing_non_directory(
         protection
             .check_child(dst_parent, dst_name, dst_path)
             .await
-            .map_err(|error| Error::new(error.into(), Default::default()))?;
+            .map_err(|error| Error::new(error.into(), Summary::default()))?;
     }
     let removed_size = dst_snapshot.size();
     // single-entry, fd-relative removal contained to dst_parent; never follows a symlink.
     dst_parent
         .unlink_at_with(dst_name, after_unlink)
         .await
-        .with_context(|| format!("failed removing existing destination {:?}", dst_path))
-        .map_err(|err| Error::new(err, Default::default()))?;
+        .with_context(|| format!("failed removing existing destination {dst_path:?}"))
+        .map_err(|err| Error::new(err, Summary::default()))?;
     let is_symlink = dst_snapshot.kind() == EntryKind::Symlink;
     if is_symlink {
         prog_track.symlinks_removed.inc();
@@ -3028,7 +2998,7 @@ pub(crate) async fn remove_existing_guarded(
             .check_child(dst_parent, dst_name, dst_path)
             .await
             .and_then(|()| protection.check_directory_identity(dst_snapshot.identity(), dst_path))
-            .map_err(|error| Error::new(error.into(), Default::default()))?;
+            .map_err(|error| Error::new(error.into(), Summary::default()))?;
     }
     match dst_snapshot.kind() {
         EntryKind::File | EntryKind::Symlink | EntryKind::Special => {
@@ -3055,10 +3025,7 @@ pub(crate) async fn remove_existing_guarded(
                 }
                 // POSIX permits either ENOTEMPTY or EEXIST for a non-empty directory.
                 Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
-                    ) =>
+                    if matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) =>
                 {
                     // fd-relative recursive removal of the subtree on the held parent: descent uses
                     // O_NOFOLLOW, so a concurrent symlink swap cannot redirect it out of dst_parent.
@@ -3090,8 +3057,8 @@ pub(crate) async fn remove_existing_guarded(
                 }
                 Err(error) => Err(Error::new(
                     anyhow::Error::new(error)
-                        .context(format!("failed removing existing directory {:?}", dst_path)),
-                    Default::default(),
+                        .context(format!("failed removing existing directory {dst_path:?}")),
+                    Summary::default(),
                 )),
             }
         }
@@ -3100,6 +3067,7 @@ pub(crate) async fn remove_existing_guarded(
 
 #[cfg(test)]
 mod copy_tests {
+    use crate::copy_data;
     use crate::testutils;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
@@ -3167,10 +3135,10 @@ mod copy_tests {
 
     fn settings_with_delete(delete: Option<DeleteSettings>) -> Settings {
         Settings {
-            reflink: Default::default(),
-            sparse: Default::default(),
-            local_copy_handoff: Default::default(),
-            local_copy_buffer_retention_limit: Default::default(),
+            reflink: copy_data::ReflinkMode::default(),
+            sparse: copy_data::SparsePolicy::default(),
+            local_copy_handoff: LocalCopyHandoff::default(),
+            local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
             dereference: false,
             fail_early: false,
             overwrite: delete.is_some(), // --delete implies --overwrite
@@ -3375,7 +3343,7 @@ mod copy_tests {
                         source: root.path().join("next"),
                         update: None,
                         destination: src.join("out"),
-                        destination_ancestors: Default::default(),
+                        destination_ancestors: std::sync::OnceLock::new(),
                     }),
                 )
                 .is_err()
@@ -3420,7 +3388,7 @@ mod copy_tests {
                     &None,
                     &crate::link::Settings {
                         copy_settings: settings,
-                        update_compare: Default::default(),
+                        update_compare: filecmp::MetadataCmpSettings::default(),
                         update_exclusive: false,
                         filter: None,
                         dry_run: None,
@@ -3492,7 +3460,7 @@ mod copy_tests {
                         &task_update,
                         &crate::link::Settings {
                             copy_settings: settings,
-                            update_compare: Default::default(),
+                            update_compare: filecmp::MetadataCmpSettings::default(),
                             update_exclusive: false,
                             filter: None,
                             dry_run: None,
@@ -3577,10 +3545,10 @@ mod copy_tests {
         Ok(())
     }
 
-    fn delete_on() -> Option<DeleteSettings> {
-        Some(DeleteSettings {
+    fn delete_on() -> DeleteSettings {
+        DeleteSettings {
             delete_excluded: false,
-        })
+        }
     }
 
     /// Runs admission-sensitive work and proves its sole open-file permit is returned afterwards.
@@ -3718,7 +3686,7 @@ mod copy_tests {
         tokio::fs::write(dst.join("pipe"), "old").await?;
         tokio::fs::write(dst.join("stale.txt"), "junk").await?;
 
-        let mut settings = settings_with_delete(delete_on());
+        let mut settings = settings_with_delete(Some(delete_on()));
         settings.skip_specials = true;
         let summary = copy(
             &PROGRESS,
@@ -3830,7 +3798,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()),
+            &settings_with_delete(Some(delete_on())),
             &DO_PRESERVE_SETTINGS,
             false,
         )
@@ -3870,7 +3838,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()),
+            &settings_with_delete(Some(delete_on())),
             &DO_PRESERVE_SETTINGS,
             false,
         )
@@ -3906,7 +3874,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()),
+            &settings_with_delete(Some(delete_on())),
             &DO_PRESERVE_SETTINGS,
             false,
         )
@@ -3977,7 +3945,7 @@ mod copy_tests {
                 let alias = root.path().join("alias");
                 tokio::fs::symlink(root.path(), &alias).await?;
                 let dst = alias.join("src").join(suffix);
-                let mut settings = settings_with_delete(delete_on());
+                let mut settings = settings_with_delete(Some(delete_on()));
                 settings.dry_run = preview.then_some(crate::config::DryRunMode::Brief);
                 let mut filter = crate::filter::FilterSettings::new();
                 filter.add_exclude("nested/")?;
@@ -4044,7 +4012,7 @@ mod copy_tests {
                     &PROGRESS,
                     &task_src,
                     &task_dst,
-                    &settings_with_delete(delete_on()),
+                    &settings_with_delete(Some(delete_on())),
                     &NO_PRESERVE_SETTINGS,
                     false,
                 )
@@ -4122,7 +4090,7 @@ mod copy_tests {
             let task_src = src.clone();
             let task_dst = dst.clone();
             let task = tokio::spawn(async move {
-                let mut settings = settings_with_delete(delete_on());
+                let mut settings = settings_with_delete(Some(delete_on()));
                 settings.fail_early = fail_early;
                 copy(
                     &PROGRESS,
@@ -4191,7 +4159,7 @@ mod copy_tests {
         tokio::fs::write(dst.join("a/b/original"), b"ORIGINAL").await?;
         tokio::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o751)).await?;
         let mut gate = testutils::BlockingPathGate::install(dst.clone());
-        let mut settings = settings_with_delete(delete_on());
+        let mut settings = settings_with_delete(Some(delete_on()));
         settings.dry_run = Some(DryRunMode::Brief);
         settings.dereference = mode == PreviewOperation::Dereference;
         let task_root = root.to_path_buf();
@@ -4206,7 +4174,7 @@ mod copy_tests {
                     &(mode == PreviewOperation::DelegatedCopy).then_some(update),
                     &crate::link::Settings {
                         copy_settings: settings.clone(),
-                        update_compare: Default::default(),
+                        update_compare: filecmp::MetadataCmpSettings::default(),
                         update_exclusive: false,
                         filter: None,
                         dry_run: settings.dry_run,
@@ -4394,7 +4362,7 @@ mod copy_tests {
                 tokio::fs::write(dst.join(child).join("file"), b"abc").await?;
             }
             tokio::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o500)).await?;
-            let mut settings = settings_with_delete(delete_on());
+            let mut settings = settings_with_delete(Some(delete_on()));
             settings.fail_early = fail_early;
             let mut preserve = *NO_PRESERVE_SETTINGS;
             preserve.dir.mode_mask = 0o777;
@@ -4407,7 +4375,7 @@ mod copy_tests {
                     &None,
                     &crate::link::Settings {
                         copy_settings: settings.clone(),
-                        update_compare: Default::default(),
+                        update_compare: filecmp::MetadataCmpSettings::default(),
                         update_exclusive: false,
                         filter: None,
                         dry_run: None,
@@ -4478,7 +4446,7 @@ mod copy_tests {
             tokio::fs::write(dst.join("sentinel"), b"KEEP").await?;
             tokio::fs::set_permissions(dst.join("blocked"), std::fs::Permissions::from_mode(0o000))
                 .await?;
-            let mut settings = settings_with_delete(delete_on());
+            let mut settings = settings_with_delete(Some(delete_on()));
             settings.dry_run = dry_run.then_some(DryRunMode::Brief);
             let result = if use_link {
                 crate::link::link(
@@ -4489,7 +4457,7 @@ mod copy_tests {
                     &None,
                     &crate::link::Settings {
                         copy_settings: settings.clone(),
-                        update_compare: Default::default(),
+                        update_compare: filecmp::MetadataCmpSettings::default(),
                         update_exclusive: false,
                         filter: None,
                         dry_run: settings.dry_run,
@@ -4569,7 +4537,7 @@ mod copy_tests {
         tokio::fs::write(sub.join("a.txt"), b"excluded").await?;
         for fail_early in [false, true] {
             for through_parent in [false, true] {
-                let mut settings = settings_with_delete(delete_on());
+                let mut settings = settings_with_delete(Some(delete_on()));
                 settings.dry_run = Some(DryRunMode::Brief);
                 settings.fail_early = fail_early;
                 let mut filter = crate::filter::FilterSettings::new();
@@ -4641,7 +4609,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()),
+            &settings_with_delete(Some(delete_on())),
             &NO_PRESERVE_SETTINGS,
             false,
         )
@@ -4687,7 +4655,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()),
+            &settings_with_delete(Some(delete_on())),
             &DO_PRESERVE_SETTINGS,
             false,
         )
@@ -4719,10 +4687,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -4774,10 +4742,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -4860,10 +4828,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -4934,10 +4902,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -4988,10 +4956,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true, // <- important!
                 fail_early: false,
                 overwrite: false,
@@ -5090,10 +5058,10 @@ mod copy_tests {
         cp_compare(
             &["-r"],
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -5123,10 +5091,10 @@ mod copy_tests {
         cp_compare(
             &["-r", "-p"],
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -5156,10 +5124,10 @@ mod copy_tests {
         cp_compare(
             &["-r", "-L"],
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true,
                 fail_early: false,
                 overwrite: false,
@@ -5189,10 +5157,10 @@ mod copy_tests {
         cp_compare(
             &["-r", "-p", "-L"],
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true,
                 fail_early: false,
                 overwrite: false,
@@ -5224,10 +5192,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -5302,10 +5270,10 @@ mod copy_tests {
             &tmp_dir.join("foo"),
             output_path,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: true, // <- important!
@@ -5392,10 +5360,10 @@ mod copy_tests {
             &tmp_dir.join("foo"),
             output_path,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: true, // <- important!
@@ -5481,10 +5449,10 @@ mod copy_tests {
             &tmp_dir.join("foo"),
             output_path,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: true, // <- important!
@@ -5573,10 +5541,10 @@ mod copy_tests {
             &tmp_dir.join("foo"),
             output_path,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: true, // <- important!
@@ -5626,10 +5594,10 @@ mod copy_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -5679,10 +5647,10 @@ mod copy_tests {
             &tmp_dir.join("foo"),
             output_path,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: true, // <- important!
@@ -5754,10 +5722,10 @@ mod copy_tests {
             &src_dir,
             &test_path.join("dst_with_deref"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true, // <- important!
                 fail_early: false,
                 overwrite: false,
@@ -5831,10 +5799,10 @@ mod copy_tests {
             &dir_symlink,
             &test_path.join("copied_dir"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true, // <- important!
                 fail_early: false,
                 overwrite: false,
@@ -5901,10 +5869,10 @@ mod copy_tests {
             &symlink1,
             &test_path.join("copied_file1.txt"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true, // <- important!
                 fail_early: false,
                 overwrite: false,
@@ -5927,10 +5895,10 @@ mod copy_tests {
             &symlink2,
             &test_path.join("copied_file2.txt"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true,
                 fail_early: false,
                 overwrite: false,
@@ -5985,10 +5953,10 @@ mod copy_tests {
             &tmp_dir.join("foo"),
             &tmp_dir.join("bar"),
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: true, // <- important!
                 fail_early: false,
                 overwrite: false,
@@ -6048,14 +6016,14 @@ mod copy_tests {
                 &tmp_dir.join("does_not_exist.txt"),
                 &tmp_dir.join("dest.txt"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6077,8 +6045,7 @@ mod copy_tests {
                 err_msg.to_lowercase().contains("no such file")
                     || err_msg.to_lowercase().contains("not found")
                     || err_msg.contains("ENOENT"),
-                "Error message must include file not found text. Got: {}",
-                err_msg
+                "Error message must include file not found text. Got: {err_msg}"
             );
             Ok(())
         }
@@ -6097,14 +6064,14 @@ mod copy_tests {
                 &unreadable_dir,
                 &tmp_dir.join("dest"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: true,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6126,8 +6093,7 @@ mod copy_tests {
                 err_msg.to_lowercase().contains("permission")
                     || err_msg.contains("EACCES")
                     || err_msg.contains("denied"),
-                "Error message must include permission-related text. Got: {}",
-                err_msg
+                "Error message must include permission-related text. Got: {err_msg}"
             );
 
             // Clean up - restore permissions so cleanup can remove it
@@ -6152,14 +6118,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &readonly_parent.join("copy"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: true,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6183,8 +6149,7 @@ mod copy_tests {
 
             assert!(
                 err_msg.to_lowercase().contains("permission denied") || err_msg.contains("EACCES"),
-                "Error message must include permission denied text. Got: {}",
-                err_msg
+                "Error message must include permission denied text. Got: {err_msg}"
             );
             Ok(())
         }
@@ -6208,14 +6173,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: true,
                     overwrite: true,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6238,8 +6203,7 @@ mod copy_tests {
             let err_msg = get_full_error_message(&result.unwrap_err());
             assert!(
                 err_msg.to_lowercase().contains("permission denied") || err_msg.contains("EACCES"),
-                "error must be a permission error. Got: {}",
-                err_msg
+                "error must be a permission error. Got: {err_msg}"
             );
             Ok(())
         }
@@ -6355,14 +6319,14 @@ mod copy_tests {
             &src_dir,
             &dst_dir,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
-                overwrite_compare: Default::default(),
+                overwrite_compare: filecmp::MetadataCmpSettings::default(),
                 overwrite_filter: None,
                 ignore_existing: false,
                 chunk_size: 0,
@@ -6391,8 +6355,7 @@ mod copy_tests {
         let actual_mode = dst_metadata.permissions().mode() & 0o7777;
         assert_eq!(
             actual_mode, 0o750,
-            "directory should have preserved source permissions (0o750), got {:o}",
-            actual_mode
+            "directory should have preserved source permissions (0o750), got {actual_mode:o}"
         );
         Ok(())
     }
@@ -6421,14 +6384,14 @@ mod copy_tests {
             &src_dir,
             &dst_dir,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
-                overwrite_compare: Default::default(),
+                overwrite_compare: filecmp::MetadataCmpSettings::default(),
                 overwrite_filter: None,
                 ignore_existing: false,
                 chunk_size: 0,
@@ -6470,7 +6433,7 @@ mod copy_tests {
         tokio::fs::write(&unreadable_file, "secret").await?;
         tokio::fs::set_permissions(&unreadable_file, std::fs::Permissions::from_mode(0o000))
             .await?;
-        let fixed_secs = 946684800;
+        let fixed_secs = 946_684_800;
         let fixed_nsec = 123_456_789;
         let fixed_time = nix::sys::time::TimeSpec::new(fixed_secs, fixed_nsec);
         nix::sys::stat::utimensat(
@@ -6487,14 +6450,14 @@ mod copy_tests {
             &src_dir,
             &dst_dir,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: true,
                 overwrite: false,
-                overwrite_compare: Default::default(),
+                overwrite_compare: filecmp::MetadataCmpSettings::default(),
                 overwrite_filter: None,
                 ignore_existing: false,
                 chunk_size: 0,
@@ -6549,14 +6512,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6652,14 +6615,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6717,14 +6680,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6759,14 +6722,14 @@ mod copy_tests {
                 &test_path.join("foo/0.txt"), // single file source
                 &test_path.join("dst.txt"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6807,14 +6770,14 @@ mod copy_tests {
                 &test_path.join("excluded_dir"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -6953,7 +6916,7 @@ mod copy_tests {
                 Arc::new(Dir::open_root_dir(&src, false, congestion::Side::Source).await?);
             let dst_dir =
                 Arc::new(Dir::open_root_dir(&dst, false, congestion::Side::Destination).await?);
-            for delete in [None, delete_on()] {
+            for delete in [None, Some(delete_on())] {
                 let collect_names = delete.is_some();
                 let visitor = Arc::new(CopyVisitor {
                     prog_track: &PROGRESS,
@@ -7029,7 +6992,7 @@ mod copy_tests {
                 filter.should_include(std::path::Path::new("node"), false),
                 crate::filter::FilterResult::Included
             ));
-            let mut settings = settings_with_delete(delete_on());
+            let mut settings = settings_with_delete(Some(delete_on()));
             settings.filter = Some(filter);
 
             let admission = testutils::AdmissionLimit::new().await;
@@ -7076,7 +7039,7 @@ mod copy_tests {
                     .prune_finished_dir(
                         &mut summary,
                         &crate::delete::DeleteDecision::from_processed(
-                            visitor.settings.delete.as_ref().unwrap(),
+                            visitor.settings.delete.unwrap(),
                             Some(&processed),
                         )
                         .into_ready(&dst)
@@ -7190,14 +7153,14 @@ mod copy_tests {
                 &test_path.join("excluded_link"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7242,14 +7205,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7305,14 +7268,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7369,14 +7332,14 @@ mod copy_tests {
                 &src_path,
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7439,14 +7402,14 @@ mod copy_tests {
                 &src_path,
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7506,14 +7469,14 @@ mod copy_tests {
                 &src_path,
                 &test_path.join("dst"),
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7573,14 +7536,14 @@ mod copy_tests {
                 &src_path,
                 &dst_path,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: true, // enable overwrite mode
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7642,14 +7605,14 @@ mod copy_tests {
                 &test_path.join("foo"),
                 &dst_path,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7694,14 +7657,14 @@ mod copy_tests {
                 &src,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: true,
                     chunk_size: 0,
@@ -7744,14 +7707,14 @@ mod copy_tests {
                 &src,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: true,
                     chunk_size: 0,
@@ -7799,14 +7762,14 @@ mod copy_tests {
                 &src,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: true,
                     chunk_size: 0,
@@ -7873,14 +7836,14 @@ mod copy_tests {
                 &src,
                 &sealed,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: true,
                     chunk_size: 0,
@@ -7932,14 +7895,14 @@ mod copy_tests {
                 &src_path,
                 &dst_path,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -7986,14 +7949,14 @@ mod copy_tests {
                 &src_path,
                 &dst_path,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -8431,7 +8394,7 @@ mod copy_tests {
             tokio::fs::create_dir(&src).await?;
             let file_count = 200;
             for i in 0..file_count {
-                tokio::fs::write(src.join(format!("{}.txt", i)), format!("content-{}", i)).await?;
+                tokio::fs::write(src.join(format!("{i}.txt")), format!("content-{i}")).await?;
             }
             // set a very low limit to force permit contention
             let admission = testutils::AdmissionLimit::new().await;
@@ -8444,14 +8407,15 @@ mod copy_tests {
                         &src,
                         &dst,
                         &Settings {
-                            reflink: Default::default(),
-                            sparse: Default::default(),
-                            local_copy_handoff: Default::default(),
-                            local_copy_buffer_retention_limit: Default::default(),
+                            reflink: copy_data::ReflinkMode::default(),
+                            sparse: copy_data::SparsePolicy::default(),
+                            local_copy_handoff: LocalCopyHandoff::default(),
+                            local_copy_buffer_retention_limit:
+                                copy_data::BufferRetentionLimit::default(),
                             dereference: false,
                             fail_early: true,
                             overwrite: false,
-                            overwrite_compare: Default::default(),
+                            overwrite_compare: filecmp::MetadataCmpSettings::default(),
                             overwrite_filter: None,
                             ignore_existing: false,
                             chunk_size: 0,
@@ -8470,8 +8434,8 @@ mod copy_tests {
             assert_eq!(summary.files_copied, file_count);
             assert_eq!(summary.directories_created, 1);
             for i in 0..file_count {
-                let content = tokio::fs::read_to_string(dst.join(format!("{}.txt", i))).await?;
-                assert_eq!(content, format!("content-{}", i));
+                let content = tokio::fs::read_to_string(dst.join(format!("{i}.txt"))).await?;
+                assert_eq!(content, format!("content-{i}"));
             }
             Ok(())
         }
@@ -8494,12 +8458,12 @@ mod copy_tests {
                 tokio::fs::create_dir_all(&dir).await?;
                 for f in 0..files_per_level {
                     tokio::fs::write(
-                        dir.join(format!("f{}_{}.txt", level, f)),
-                        format!("L{}F{}", level, f),
+                        dir.join(format!("f{level}_{f}.txt")),
+                        format!("L{level}F{f}"),
                     )
                     .await?;
                 }
-                dir = dir.join(format!("d{}", level));
+                dir = dir.join(format!("d{level}"));
             }
             let admission = testutils::AdmissionLimit::new().await;
             admission.set_files_in_flight(limit);
@@ -8511,14 +8475,15 @@ mod copy_tests {
                         &src,
                         &dst,
                         &Settings {
-                            reflink: Default::default(),
-                            sparse: Default::default(),
-                            local_copy_handoff: Default::default(),
-                            local_copy_buffer_retention_limit: Default::default(),
+                            reflink: copy_data::ReflinkMode::default(),
+                            sparse: copy_data::SparsePolicy::default(),
+                            local_copy_handoff: LocalCopyHandoff::default(),
+                            local_copy_buffer_retention_limit:
+                                copy_data::BufferRetentionLimit::default(),
                             dereference: false,
                             fail_early: true,
                             overwrite: false,
-                            overwrite_compare: Default::default(),
+                            overwrite_compare: filecmp::MetadataCmpSettings::default(),
                             overwrite_filter: None,
                             ignore_existing: false,
                             chunk_size: 0,
@@ -8541,9 +8506,9 @@ mod copy_tests {
             let mut check_dir = dst.clone();
             for level in 0..depth {
                 let content =
-                    tokio::fs::read_to_string(check_dir.join(format!("f{}_0.txt", level))).await?;
-                assert_eq!(content, format!("L{}F0", level));
-                check_dir = check_dir.join(format!("d{}", level));
+                    tokio::fs::read_to_string(check_dir.join(format!("f{level}_0.txt"))).await?;
+                assert_eq!(content, format!("L{level}F0"));
+                check_dir = check_dir.join(format!("d{level}"));
             }
             Ok(())
         }
@@ -8568,13 +8533,13 @@ mod copy_tests {
             // forces rm of each dst directory tree from inside copy_file_fd.
             let n = 8;
             for i in 0..n {
-                tokio::fs::write(src.join(format!("e{}", i)), format!("file-{}", i)).await?;
-                let dst_subdir = dst.join(format!("e{}", i));
+                tokio::fs::write(src.join(format!("e{i}")), format!("file-{i}")).await?;
+                let dst_subdir = dst.join(format!("e{i}"));
                 tokio::fs::create_dir(&dst_subdir).await?;
                 for j in 0..3 {
                     tokio::fs::write(
-                        dst_subdir.join(format!("inner_{}.txt", j)),
-                        format!("inner-{}-{}", i, j),
+                        dst_subdir.join(format!("inner_{j}.txt")),
+                        format!("inner-{i}-{j}"),
                     )
                     .await?;
                 }
@@ -8591,14 +8556,15 @@ mod copy_tests {
                         &src,
                         &dst,
                         &Settings {
-                            reflink: Default::default(),
-                            sparse: Default::default(),
-                            local_copy_handoff: Default::default(),
-                            local_copy_buffer_retention_limit: Default::default(),
+                            reflink: copy_data::ReflinkMode::default(),
+                            sparse: copy_data::SparsePolicy::default(),
+                            local_copy_handoff: LocalCopyHandoff::default(),
+                            local_copy_buffer_retention_limit:
+                                copy_data::BufferRetentionLimit::default(),
                             dereference: false,
                             fail_early: true,
                             overwrite: true,
-                            overwrite_compare: Default::default(),
+                            overwrite_compare: filecmp::MetadataCmpSettings::default(),
                             overwrite_filter: None,
                             ignore_existing: false,
                             chunk_size: 0,
@@ -8621,9 +8587,9 @@ mod copy_tests {
             assert_eq!(summary.rm_summary.files_removed, n * 3);
             assert_eq!(summary.rm_summary.directories_removed, n);
             for i in 0..n {
-                let path = dst.join(format!("e{}", i));
+                let path = dst.join(format!("e{i}"));
                 let content = tokio::fs::read_to_string(&path).await?;
-                assert_eq!(content, format!("file-{}", i));
+                assert_eq!(content, format!("file-{i}"));
             }
             Ok(())
         }
@@ -8648,14 +8614,14 @@ mod copy_tests {
                 &src,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -8695,14 +8661,14 @@ mod copy_tests {
                 &src,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -8738,14 +8704,14 @@ mod copy_tests {
                 &src,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -8762,9 +8728,8 @@ mod copy_tests {
             assert!(result.is_err());
             let err = result.unwrap_err();
             assert!(
-                format!("{:#}", err).contains("unsupported src file type"),
-                "error should mention unsupported file type, got: {:#}",
-                err
+                format!("{err:#}").contains("unsupported src file type"),
+                "error should mention unsupported file type, got: {err:#}"
             );
             Ok(())
         }
@@ -8782,14 +8747,14 @@ mod copy_tests {
                 &src_socket,
                 &dst,
                 &Settings {
-                    reflink: Default::default(),
-                    sparse: Default::default(),
-                    local_copy_handoff: Default::default(),
-                    local_copy_buffer_retention_limit: Default::default(),
+                    reflink: copy_data::ReflinkMode::default(),
+                    sparse: copy_data::SparsePolicy::default(),
+                    local_copy_handoff: LocalCopyHandoff::default(),
+                    local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                     dereference: false,
                     fail_early: false,
                     overwrite: false,
-                    overwrite_compare: Default::default(),
+                    overwrite_compare: filecmp::MetadataCmpSettings::default(),
                     overwrite_filter: None,
                     ignore_existing: false,
                     chunk_size: 0,
@@ -8834,7 +8799,7 @@ mod copy_tests {
         filter.add_exclude("*.log")?;
 
         // default --delete: keep.log is protected
-        let mut settings = settings_with_delete(delete_on());
+        let mut settings = settings_with_delete(Some(delete_on()));
         settings.filter = Some(filter.clone());
         copy(
             &PROGRESS,
@@ -8886,7 +8851,7 @@ mod copy_tests {
         .await?;
         tokio::fs::write(dst.join("stale.txt"), b"junk").await?;
 
-        let mut settings = settings_with_delete(delete_on());
+        let mut settings = settings_with_delete(Some(delete_on()));
         settings.dry_run = Some(crate::config::DryRunMode::Brief);
         let summary = copy(
             &PROGRESS,
@@ -8920,7 +8885,7 @@ mod copy_tests {
         tokio::fs::create_dir_all(outside.join("sub")).await?;
         tokio::fs::write(outside.join("sub/stale"), "OUTSIDE").await?;
         tokio::fs::symlink(&outside, &dst).await?;
-        let mut settings = settings_with_delete(delete_on());
+        let mut settings = settings_with_delete(Some(delete_on()));
         settings.dry_run = Some(crate::config::DryRunMode::Brief);
         let summary = copy(
             &PROGRESS,
@@ -8953,7 +8918,7 @@ mod copy_tests {
         tokio::fs::symlink(&target, src.join("node")).await?;
         tokio::fs::create_dir_all(dst.join("node")).await?;
         tokio::fs::write(dst.join("node/stale"), "STALE").await?;
-        let mut settings = settings_with_delete(delete_on());
+        let mut settings = settings_with_delete(Some(delete_on()));
         settings.dry_run = Some(crate::config::DryRunMode::Brief);
         settings.dereference = true;
 
@@ -8998,7 +8963,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()),
+            &settings_with_delete(Some(delete_on())),
             &DO_PRESERVE_SETTINGS,
             false,
         )
@@ -9033,10 +8998,10 @@ mod copy_tests {
             &src_file,
             &dst_file,
             &Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference: false,
                 fail_early: false,
                 overwrite: true, // <- exercises the overwrite removal path
@@ -9474,10 +9439,10 @@ mod copy_tests {
     /// `overwrite` is on so a fresh destination per iteration is never required to be empty.
     fn toctou_settings() -> Settings {
         Settings {
-            reflink: Default::default(),
-            sparse: Default::default(),
-            local_copy_handoff: Default::default(),
-            local_copy_buffer_retention_limit: Default::default(),
+            reflink: copy_data::ReflinkMode::default(),
+            sparse: copy_data::SparsePolicy::default(),
+            local_copy_handoff: LocalCopyHandoff::default(),
+            local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
             dereference: false,
             fail_early: false,
             overwrite: true,
@@ -9838,8 +9803,7 @@ mod copy_tests {
                 let leaked = sub_dst.join("sentinel.txt");
                 let leaked_is_real_file = tokio::fs::symlink_metadata(&leaked)
                     .await
-                    .map(|m| m.file_type().is_file())
-                    .unwrap_or(false);
+                    .is_ok_and(|m| m.file_type().is_file());
                 assert!(
                     !leaked_is_real_file,
                     "iteration {i}: intermediate-dir symlink was followed; the outside \
@@ -10111,7 +10075,7 @@ mod copy_tests {
             &PROGRESS,
             &src,
             &dst,
-            &settings_with_delete(delete_on()), // --delete implies --overwrite
+            &settings_with_delete(Some(delete_on())), // --delete implies --overwrite
             &NO_PRESERVE_SETTINGS,
             true, // caller believes it is fresh, but another writer got here first
         )
@@ -10403,7 +10367,7 @@ mod copy_tests {
             ] {
                 tokio::runtime::Builder::new_current_thread()
                     .max_blocking_threads(1)
-                    .thread_keep_alive(std::time::Duration::from_secs(3600))
+                    .thread_keep_alive(std::time::Duration::from_hours(1))
                     .enable_all()
                     .build()?
                     .block_on(async {
@@ -10968,10 +10932,10 @@ mod copy_tests {
     // deep enough to stress the fd budget / hold-and-wait avoidance without risking a stack blowup
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn copy_deep_narrow_tree_completes() -> Result<(), anyhow::Error> {
+        const DEPTH: usize = 800;
         let tmp_dir = testutils::create_temp_dir().await?;
         let test_path = tmp_dir.as_path();
         let src = test_path.join("src");
-        const DEPTH: usize = 800;
         // build src/a/a/.../a/leaf.txt by appending one "a" per level.
         let mut cur = src.clone();
         for _ in 0..DEPTH {
@@ -10982,7 +10946,7 @@ mod copy_tests {
 
         let dst = test_path.join("dst");
         let summary = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_mins(2),
             copy(
                 &PROGRESS,
                 &src,
@@ -11015,17 +10979,17 @@ mod copy_tests {
     // fd exhaustion or a hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn copy_wide_tree_completes() -> Result<(), anyhow::Error> {
+        const WIDTH: usize = 2000;
         let tmp_dir = testutils::create_temp_dir().await?;
         let test_path = tmp_dir.as_path();
         let src = test_path.join("src");
         tokio::fs::create_dir(&src).await?;
-        const WIDTH: usize = 2000;
         for i in 0..WIDTH {
             tokio::fs::write(src.join(format!("f{i}.txt")), format!("content {i}")).await?;
         }
         let dst = test_path.join("dst");
         let summary = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_mins(2),
             copy(
                 &PROGRESS,
                 &src,

@@ -21,7 +21,7 @@ pub fn parse_metadata_cmp_settings(
             "ctime" => metadata_cmp_settings.ctime = true,
             "content" => metadata_cmp_settings.content = true,
             _ => {
-                return Err(anyhow!("Unknown metadata comparison setting: {}", setting));
+                return Err(anyhow!("Unknown metadata comparison setting: {setting}"));
             }
         }
     }
@@ -50,7 +50,7 @@ fn parse_type_settings(settings: &str) -> Result<TypeSettings, anyhow::Error> {
                 if let Ok(mask) = u32::from_str_radix(setting, 8) {
                     mode_mask = Some(mask);
                 } else {
-                    return Err(anyhow!("Unknown preserve attribute specified: {}", setting));
+                    return Err(anyhow!("Unknown preserve attribute specified: {setting}"));
                 }
             }
         }
@@ -167,11 +167,11 @@ fn parse_per_type_settings(settings: &str) -> Result<preserve::Settings, anyhow:
                     preserve_settings.symlink.user_and_time = parsed.user_and_time;
                 }
                 _ => {
-                    return Err(anyhow!("Unknown object type: {}", obj_type));
+                    return Err(anyhow!("Unknown object type: {obj_type}"));
                 }
             }
         } else {
-            return Err(anyhow!("Invalid preserve settings: {}", settings));
+            return Err(anyhow!("Invalid preserve settings: {settings}"));
         }
     }
     Ok(preserve_settings)
@@ -222,7 +222,7 @@ pub fn parse_compare_settings(settings: &str) -> Result<cmp::ObjSettings, anyhow
                 "l" | "link" | "symlink" => ObjType::Symlink,
                 "o" | "other" => ObjType::Other,
                 _ => {
-                    return Err(anyhow!("Unknown obj type: {}", raw_obj_type));
+                    return Err(anyhow!("Unknown obj type: {raw_obj_type}"));
                 }
             };
             if obj_cmp_settings.content && matches!(obj_type, ObjType::Dir | ObjType::Other) {
@@ -232,7 +232,7 @@ pub fn parse_compare_settings(settings: &str) -> Result<cmp::ObjSettings, anyhow
             }
             cmp_settings[obj_type] = obj_cmp_settings;
         } else {
-            return Err(anyhow!("Invalid compare settings: {}", settings));
+            return Err(anyhow!("Invalid compare settings: {settings}"));
         }
     }
     Ok(cmp_settings)

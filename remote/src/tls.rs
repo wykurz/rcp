@@ -503,17 +503,8 @@ impl StreamConnector {
     ) -> anyhow::Result<Self> {
         peer_auth.validate_cert_presence(cert_key.is_some())?;
         match (peer_auth, cert_key, via_ssh_tunnel) {
-            (crate::protocol::PeerAuth::Tls { peer_fingerprint }, Some(cert), _) => {
-                let client_config = create_client_config_with_cert(cert, *peer_fingerprint)
-                    .context("failed to create TLS client config")?;
-                Ok(Self::Tls(Arc::new(tokio_rustls::TlsConnector::from(
-                    client_config,
-                ))))
-            }
-            (crate::protocol::PeerAuth::SshSharedSecret { secret }, None, _) => {
-                Ok(Self::SshAuth(secret.clone()))
-            }
-            (
+            (crate::protocol::PeerAuth::Tls { peer_fingerprint }, Some(cert), _)
+            | (
                 crate::protocol::PeerAuth::AutoTlsOrSshSecret {
                     peer_fingerprint, ..
                 },
@@ -526,7 +517,8 @@ impl StreamConnector {
                     client_config,
                 ))))
             }
-            (crate::protocol::PeerAuth::AutoTlsOrSshSecret { secret, .. }, Some(_), true) => {
+            (crate::protocol::PeerAuth::SshSharedSecret { secret }, None, _)
+            | (crate::protocol::PeerAuth::AutoTlsOrSshSecret { secret, .. }, Some(_), true) => {
                 Ok(Self::SshAuth(secret.clone()))
             }
             (crate::protocol::PeerAuth::None, None, _) => Ok(Self::Plaintext),
@@ -1091,7 +1083,7 @@ mod tests {
         // verify it's the right error type
         match result {
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)) => {}
-            other => panic!("expected BadSignature error, got: {:?}", other),
+            other => panic!("expected BadSignature error, got: {other:?}"),
         }
     }
 
@@ -1118,7 +1110,7 @@ mod tests {
         // verify it's the right error type
         match result {
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)) => {}
-            other => panic!("expected BadSignature error, got: {:?}", other),
+            other => panic!("expected BadSignature error, got: {other:?}"),
         }
     }
 
@@ -1205,8 +1197,7 @@ mod integration_tests {
             err.to_string().contains("certificate")
                 || err.to_string().contains("Certificate")
                 || err.to_string().contains("invalid"),
-            "expected certificate error, got: {}",
-            err
+            "expected certificate error, got: {err}"
         );
         server_task.await.unwrap();
     }
@@ -1242,20 +1233,17 @@ mod integration_tests {
         let server_name = ServerName::try_from("rcp").unwrap();
         // in TLS 1.3, client cert verification happens after client considers handshake done.
         // the failure shows up as either: connect() error, or subsequent read/write error.
-        match connector.connect(server_name, stream).await {
-            Ok(mut tls_stream) => {
-                // handshake appeared to succeed from client's view, but server will reject.
-                // try to read - server's rejection will cause connection to fail.
-                let mut buf = [0u8; 1];
-                let read_result = tls_stream.read(&mut buf).await;
-                assert!(
-                    read_result.is_err() || read_result.unwrap() == 0,
-                    "expected read to fail or return EOF after server rejection"
-                );
-            }
-            Err(_) => {
-                // handshake failed directly - also acceptable
-            }
+        if let Ok(mut tls_stream) = connector.connect(server_name, stream).await {
+            // handshake appeared to succeed from client's view, but server will reject.
+            // try to read - server's rejection will cause connection to fail.
+            let mut buf = [0u8; 1];
+            let read_result = tls_stream.read(&mut buf).await;
+            assert!(
+                read_result.is_err() || read_result.unwrap() == 0,
+                "expected read to fail or return EOF after server rejection"
+            );
+        } else {
+            // handshake failed directly - also acceptable
         }
         server_task.await.unwrap();
     }
@@ -1303,6 +1291,16 @@ mod integration_tests {
     /// acceptance (which would reduce authentication to "presented a known certificate").
     #[tokio::test]
     async fn test_tls_handshake_fails_when_cert_replayed_without_private_key() {
+        #[derive(Debug)]
+        struct StaticResolver(std::sync::Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for StaticResolver {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
         install_crypto_provider();
         // the legitimate server certificate the client pins
         let legit_cert = generate_self_signed_cert().unwrap();
@@ -1319,16 +1317,6 @@ mod integration_tests {
             vec![CertificateDer::from(legit_cert.cert_der.clone())],
             attacker_signing_key,
         ));
-        #[derive(Debug)]
-        struct StaticResolver(std::sync::Arc<rustls::sign::CertifiedKey>);
-        impl rustls::server::ResolvesServerCert for StaticResolver {
-            fn resolve(
-                &self,
-                _client_hello: rustls::server::ClientHello<'_>,
-            ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
-                Some(self.0.clone())
-            }
-        }
         let server_config = ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(std::sync::Arc::new(StaticResolver(replayed)));
@@ -1361,6 +1349,20 @@ mod integration_tests {
     /// master<->rcpd client-auth direction.
     #[tokio::test]
     async fn test_mutual_tls_fails_when_client_cert_replayed_without_private_key() {
+        #[derive(Debug)]
+        struct ReplayResolver(std::sync::Arc<rustls::sign::CertifiedKey>);
+        impl rustls::client::ResolvesClientCert for ReplayResolver {
+            fn resolve(
+                &self,
+                _root_hint_subjects: &[&[u8]],
+                _sigschemes: &[SignatureScheme],
+            ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+            fn has_certs(&self) -> bool {
+                true
+            }
+        }
         install_crypto_provider();
         let server_cert = generate_self_signed_cert().unwrap();
         // the legitimate client certificate the server pins
@@ -1381,20 +1383,6 @@ mod integration_tests {
             vec![CertificateDer::from(legit_client_cert.cert_der.clone())],
             attacker_signing_key,
         ));
-        #[derive(Debug)]
-        struct ReplayResolver(std::sync::Arc<rustls::sign::CertifiedKey>);
-        impl rustls::client::ResolvesClientCert for ReplayResolver {
-            fn resolve(
-                &self,
-                _root_hint_subjects: &[&[u8]],
-                _sigschemes: &[SignatureScheme],
-            ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
-                Some(self.0.clone())
-            }
-            fn has_certs(&self) -> bool {
-                true
-            }
-        }
         // client pins the real server certificate (so the server side is authenticated normally)
         let server_verifier =
             std::sync::Arc::new(FingerprintServerCertVerifier::new(server_cert.fingerprint));

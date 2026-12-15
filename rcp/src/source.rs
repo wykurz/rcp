@@ -195,7 +195,7 @@ async fn check_remote_content(
 ) -> anyhow::Result<RemoteContentOutcome> {
     let open_file_guard = tokio::select! {
         biased;
-        _ = fatal.cancelled() => anyhow::bail!("content hash check cancelled"),
+        () = fatal.cancelled() => anyhow::bail!("content hash check cancelled"),
         guard = common::timing_scope!(trace, "source.file.wait_open")
             .measure(throttle::open_file_permit().instrument(tracing::trace_span!("open_file_permit"))) => guard,
     };
@@ -342,7 +342,7 @@ async fn check_remote_content(
                 loop {
                     tokio::select! {
                         biased;
-                        _ = fatal.cancelled() => {
+                        () = fatal.cancelled() => {
                             let _ = common::safedir::run_fd_admitted_blocking(move || {
                                 drop(file);
                                 Ok(())
@@ -351,7 +351,7 @@ async fn check_remote_content(
                             drop(open_file_guard.take());
                             anyhow::bail!("content hash check cancelled");
                         }
-                        _ = &mut iops_fut => break,
+                        () = &mut iops_fut => break,
                         resp = &mut resp_rx, if remote_outcome.is_none() => {
                             let outcome = match resp {
                                 Ok(outcome) => outcome,
@@ -410,7 +410,7 @@ async fn check_remote_content(
         while local_result.is_none() || remote_outcome.is_none() {
             tokio::select! {
                 biased;
-                _ = fatal.cancelled() => {
+                () = fatal.cancelled() => {
                     cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
                     if let Some(fut) = local_hash_fut.as_mut() {
                         let _ = fut.await;
@@ -738,15 +738,15 @@ impl AcceptingSendStreamPool {
         fatal: Arc<discovery::Fatal>,
         tasks: &mut tokio::task::JoinSet<anyhow::Result<()>>,
     ) -> Self {
-        let (send_tx, recv) = async_channel::bounded(pool_size);
-        let (return_tx, return_rx) =
-            async_channel::bounded::<remote::streams::BoxedSendStream>(pool_size);
-        let shutdown_token_clone = shutdown_token;
         // bound each data-connection accept handshake and run up to 16 handshakes concurrently so
         // high-RTT startups don't serialize E round-trips (and one stalled peer cannot block other
         // incoming connections or stream returns), while capping excess unauthenticated sockets
         // well inside SUPPORT_DESCRIPTORS headroom.
         const MAX_CONCURRENT_DATA_HANDSHAKES: usize = 16;
+        let (send_tx, recv) = async_channel::bounded(pool_size);
+        let (return_tx, return_rx) =
+            async_channel::bounded::<remote::streams::BoxedSendStream>(pool_size);
+        let shutdown_token_clone = shutdown_token;
         let max_handshakes = pool_size.clamp(1, MAX_CONCURRENT_DATA_HANDSHAKES);
         let (profile, keepalive_sec) = (tcp_config.network_profile, tcp_config.keepalive_sec);
         let accept_tls_timeout = std::time::Duration::from_secs(tcp_config.conn_timeout_sec);
@@ -763,9 +763,6 @@ impl AcceptingSendStreamPool {
             // wrap the main loop so we can handle shutdown
             tokio::select! {
                 result = async {
-                    let stream_acceptor = &stream_acceptor;
-                    let mut handshakes = futures::stream::FuturesUnordered::new();
-                    let mut accept_fut = data_listener.accept_data(profile, keepalive_sec);
                     // keep at most one async channel send in flight so backpressure on a full
                     // `send_tx` never parks the select loop and stalls other in-flight handshakes;
                     // `accept_fut` pauses while backed up, bounding `overflow_ready` to at most
@@ -780,6 +777,9 @@ impl AcceptingSendStreamPool {
                                 > + Send,
                         >,
                     >;
+                    let stream_acceptor = &stream_acceptor;
+                    let mut handshakes = futures::stream::FuturesUnordered::new();
+                    let mut accept_fut = data_listener.accept_data(profile, keepalive_sec);
                     let mut pending_send: Option<PendingSendFuture> = None;
                     let mut overflow_ready = std::collections::VecDeque::new();
                     let enqueue_stream =
@@ -901,7 +901,7 @@ impl AcceptingSendStreamPool {
                     anyhow::Ok(())
                 } => { result?; }
                 // shutdown signal received - close all streams
-                _ = shutdown_token_clone.cancelled() => {
+                () = shutdown_token_clone.cancelled() => {
                     tracing::debug!("Pool shutdown signal received");
                 }
             }
@@ -1068,10 +1068,9 @@ async fn handle_connection(
     accept_tasks.abort_all();
     while let Some(accepted) = accept_tasks.join_next().await {
         let error = match accepted {
-            Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),
             Err(error) if !error.is_cancelled() => Some(error.into()),
-            Err(_) => None,
+            Ok(Ok(())) | Err(_) => None,
         };
         if result.is_ok()
             && let Some(error) = error
@@ -1124,7 +1123,7 @@ async fn dry_run_traverse(
     // (anchored patterns match paths inside the source, not the source itself)
     let filter_result = if let Some(ref filter) = settings.filter {
         if is_root {
-            let file_name = src.file_name().map(std::path::Path::new).unwrap_or(src);
+            let file_name = src.file_name().map_or(src, std::path::Path::new);
             filter.should_include_root_item(file_name, is_dir)
         } else {
             let relative_path = src.strip_prefix(source_root).unwrap_or(src);
@@ -1259,7 +1258,7 @@ async fn dry_run_traverse(
             common::filter::FilterResult::ExcludedByDefault => {
                 if let Some(ref filter) = settings.filter {
                     let relative_path = if is_root {
-                        src.file_name().map(std::path::Path::new).unwrap_or(src)
+                        src.file_name().map_or(src, std::path::Path::new)
                     } else {
                         src.strip_prefix(source_root).unwrap_or(src)
                     };
@@ -1344,7 +1343,7 @@ async fn dry_run_traverse(
     if !is_root {
         let child_content_added = summary.files_copied > before_files
             || summary.symlinks_created > before_symlinks
-            || summary.directories_created > before_dirs + if should_process { 1 } else { 0 };
+            || summary.directories_created > before_dirs + usize::from(should_process);
         if should_process {
             // directly matched directory: un-count if nothing was added and not
             // directly matched by an include pattern
@@ -1455,7 +1454,7 @@ async fn dry_run_traverse_fd(
     // (anchored patterns match paths inside the source, not the source itself)
     let filter_result = if let Some(ref filter) = settings.filter {
         if is_root {
-            let file_name = src.file_name().map(std::path::Path::new).unwrap_or(src);
+            let file_name = src.file_name().map_or(src, std::path::Path::new);
             filter.should_include_root_item(file_name, is_dir)
         } else {
             let relative_path = src.strip_prefix(source_root).unwrap_or(src);
@@ -1594,11 +1593,8 @@ async fn dry_run_traverse_fd(
             } else {
                 // without --skip-specials, real copy would error on this file type — so the dry
                 // run must too. The parent traversal decides whether to continue with siblings.
-                let err = anyhow::anyhow!(
-                    "dry-run: {:?} -> {:?} unsupported (special) file type",
-                    src,
-                    dst
-                );
+                let err =
+                    anyhow::anyhow!("dry-run: {src:?} -> {dst:?} unsupported (special) file type");
                 tracing::error!("{:#}", &err);
                 return Err(err);
             }
@@ -1629,7 +1625,7 @@ async fn dry_run_traverse_fd(
                     common::filter::FilterResult::ExcludedByDefault => {
                         if let Some(ref filter) = settings.filter {
                             let relative_path = if is_root {
-                                src.file_name().map(std::path::Path::new).unwrap_or(src)
+                                src.file_name().map_or(src, std::path::Path::new)
                             } else {
                                 src.strip_prefix(source_root).unwrap_or(src)
                             };
@@ -1763,7 +1759,10 @@ async fn dry_run_traverse_fd(
                             dir_had_error |= child_had_error;
                         }
                         Err(error) => {
-                            if error.chain().any(|e| e.is::<DryRunControlSendError>()) {
+                            if error
+                                .chain()
+                                .any(<dyn std::error::Error>::is::<DryRunControlSendError>)
+                            {
                                 return Err(error);
                             }
                             tracing::error!("Failed to traverse {entry_src:?}: {error:#}");
@@ -1811,8 +1810,7 @@ async fn dry_run_traverse_fd(
             if !is_root {
                 let child_content_added = summary.files_copied > before_files
                     || summary.symlinks_created > before_symlinks
-                    || summary.directories_created
-                        > before_dirs + if should_process { 1 } else { 0 };
+                    || summary.directories_created > before_dirs + usize::from(should_process);
                 if should_process {
                     // directly matched directory: un-count if nothing was added and not
                     // directly matched by an include pattern
@@ -1871,6 +1869,10 @@ async fn handle_dry_run_connection(
     conn_timeout_sec: u64,
     peer_connected: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<(String, common::copy::Summary)> {
+    enum DryRunTraversalOutcome {
+        Completed(anyhow::Result<()>),
+        PeerLost(anyhow::Error),
+    }
     tracing::info!("Handling dry-run connection");
     // authenticate control stream; the handshake is bounded like every other (a peer that
     // establishes TCP then stalls would otherwise hang this connection indefinitely)
@@ -1906,10 +1908,6 @@ async fn handle_dry_run_connection(
     // keeps the path-based reporter (follows symlinks by request; documented not hardened).
     // monitor `control_recv_stream` concurrently so a dropped tunnel or failed destination stops
     // a slow dry-run preview promptly instead of walking the entire tree first.
-    enum DryRunTraversalOutcome {
-        Completed(anyhow::Result<()>),
-        PeerLost(anyhow::Error),
-    }
     let mut summary = common::copy::Summary::default();
     let errors = common::error_collector::ErrorCollector::default();
     let outcome = {
@@ -2006,7 +2004,11 @@ async fn handle_dry_run_connection(
             return Err(common::copy::Error { source, summary }.into());
         }
         DryRunTraversalOutcome::Completed(Err(source)) => {
-            if settings.fail_early || source.chain().any(|e| e.is::<DryRunControlSendError>()) {
+            if settings.fail_early
+                || source
+                    .chain()
+                    .any(<dyn std::error::Error>::is::<DryRunControlSendError>)
+            {
                 return Err(common::copy::Error { source, summary }.into());
             }
             errors.push(source);
@@ -2207,8 +2209,7 @@ pub async fn run_source_with_transport(
                 accept_timeout
             );
             return Err(anyhow::anyhow!(
-                "Timed out waiting for destination to connect after {:?}",
-                accept_timeout
+                "Timed out waiting for destination to connect after {accept_timeout:?}"
             ));
         }
     }

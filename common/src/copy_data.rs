@@ -497,7 +497,7 @@ pub fn seek_end(file: &File) -> std::io::Result<u64> {
 pub fn read_at_retry(src: &impl FileExt, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     loop {
         match src.read_at(buf, offset) {
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             result => return result,
         }
     }
@@ -516,7 +516,7 @@ pub fn write_all_at(dst: &impl FileExt, offset: u64, data: &[u8]) -> std::io::Re
         match dst.write_at(&data[written..], pos) {
             Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
             Ok(w) => written += w,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
         }
     }
@@ -528,7 +528,7 @@ pub fn set_len_fd(dst: &File, len: u64) -> std::io::Result<()> {
     let len = to_off_t(len)?;
     loop {
         match nix::unistd::ftruncate(dst.as_fd(), len) {
-            Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EINTR) => {}
             result => return result.map_err(std::io::Error::from),
         }
     }
@@ -715,7 +715,7 @@ fn copy_file_range_all_with(
             }
             Ok(n) if n > remaining => return Err(nix::errno::Errno::EIO.into()),
             Ok(n) => copied += n as u64,
-            Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EINTR) => {}
             Err(errno) => return Err(std::io::Error::from(errno)),
         }
     }
@@ -836,14 +836,14 @@ fn copy_sparse_fallback_with_seek(
         SparsePolicy::Always(_) => true,
     };
     while off < len {
-        let extent = if !walk_sparse {
-            off..len
-        } else {
+        let extent = if walk_sparse {
             match next_copy_extent(&mut seek, off, len)? {
                 SparseExtent::Data(extent) => extent,
                 SparseExtent::DenseRemainder => off..len,
                 SparseExtent::End => break,
             }
+        } else {
+            off..len
         };
         // allocate only for data, cap small extents, and reuse the buffer across the walk and,
         // through this thread, across files.
@@ -1701,7 +1701,7 @@ mod tests {
                 src_blocks,
                 ReflinkMode::Never,
                 SparsePolicy::default(),
-                Default::default(),
+                BufferRetentionLimit::default(),
             )
             .unwrap();
             let expected_len = len.min(contents.len() as u64);
@@ -1722,7 +1722,7 @@ mod tests {
             src_blocks,
             ReflinkMode::Auto,
             SparsePolicy::default(),
-            Default::default(),
+            BufferRetentionLimit::default(),
         )
         .unwrap();
         assert!(crate::testutils::copy_file_range_calls() > calls_before);
@@ -1751,7 +1751,7 @@ mod tests {
                 src_blocks,
                 policy,
                 SparsePolicy::default(),
-                Default::default(),
+                BufferRetentionLimit::default(),
             )
             .unwrap();
             let expected_len = len.min(contents.len() as u64);
@@ -1820,7 +1820,7 @@ mod tests {
             src_blocks,
             ReflinkMode::Auto,
             SparsePolicy::default(),
-            Default::default(),
+            BufferRetentionLimit::default(),
         )
         .unwrap();
         assert_eq!(copied, logical);
@@ -1878,7 +1878,7 @@ mod tests {
             src_blocks,
             ReflinkMode::Never,
             SparsePolicy::default(),
-            Default::default(),
+            BufferRetentionLimit::default(),
         )
         .unwrap();
         assert_eq!(copied, logical);
@@ -2056,7 +2056,7 @@ mod tests {
             src_blocks,
             ReflinkMode::Never,
             SparsePolicy::default(),
-            Default::default(),
+            BufferRetentionLimit::default(),
         )
         .unwrap();
         assert_eq!(copied, logical);
@@ -2574,7 +2574,7 @@ mod tests {
             src_blocks,
             ReflinkMode::Never,
             SparsePolicy::Never,
-            Default::default(),
+            BufferRetentionLimit::default(),
         )
         .unwrap();
         assert_eq!(copied, logical);
@@ -2783,7 +2783,7 @@ mod tests {
                 src_blocks,
                 ReflinkMode::Auto,
                 sparse,
-                Default::default(),
+                BufferRetentionLimit::default(),
             )
             .unwrap();
             assert_eq!(copied, contents.len() as u64);

@@ -183,27 +183,27 @@ impl Progress {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            ops: Default::default(),
-            bytes_copied: Default::default(),
-            hard_links_created: Default::default(),
-            files_copied: Default::default(),
-            symlinks_created: Default::default(),
-            directories_created: Default::default(),
-            files_changed: Default::default(),
-            symlinks_changed: Default::default(),
-            directories_changed: Default::default(),
-            files_unchanged: Default::default(),
-            symlinks_unchanged: Default::default(),
-            directories_unchanged: Default::default(),
-            hard_links_unchanged: Default::default(),
-            files_removed: Default::default(),
-            symlinks_removed: Default::default(),
-            directories_removed: Default::default(),
-            bytes_removed: Default::default(),
-            files_skipped: Default::default(),
-            symlinks_skipped: Default::default(),
-            directories_skipped: Default::default(),
-            specials_skipped: Default::default(),
+            ops: ProgressCounter::default(),
+            bytes_copied: TlsCounter::default(),
+            hard_links_created: TlsCounter::default(),
+            files_copied: TlsCounter::default(),
+            symlinks_created: TlsCounter::default(),
+            directories_created: TlsCounter::default(),
+            files_changed: TlsCounter::default(),
+            symlinks_changed: TlsCounter::default(),
+            directories_changed: TlsCounter::default(),
+            files_unchanged: TlsCounter::default(),
+            symlinks_unchanged: TlsCounter::default(),
+            directories_unchanged: TlsCounter::default(),
+            hard_links_unchanged: TlsCounter::default(),
+            files_removed: TlsCounter::default(),
+            symlinks_removed: TlsCounter::default(),
+            directories_removed: TlsCounter::default(),
+            bytes_removed: TlsCounter::default(),
+            files_skipped: TlsCounter::default(),
+            symlinks_skipped: TlsCounter::default(),
+            directories_skipped: TlsCounter::default(),
+            specials_skipped: TlsCounter::default(),
             start_time: std::time::Instant::now(),
         }
     }
@@ -887,7 +887,7 @@ impl RcpdProgressPrinter {
         }
     }
 
-    fn calculate_current_rate(&self, current: u64, last: u64, duration_secs: f64) -> f64 {
+    fn calculate_current_rate(current: u64, last: u64, duration_secs: f64) -> f64 {
         if duration_secs > 0.0 {
             (current - last) as f64 / duration_secs
         } else {
@@ -895,7 +895,7 @@ impl RcpdProgressPrinter {
         }
     }
 
-    fn calculate_average_rate(&self, total: u64, total_duration_secs: f64) -> f64 {
+    fn calculate_average_rate(total: u64, total_duration_secs: f64) -> f64 {
         if total_duration_secs > 0.0 {
             total as f64 / total_duration_secs
         } else {
@@ -912,44 +912,44 @@ impl RcpdProgressPrinter {
         let total_duration_secs = (time_now - self.start_time).as_secs_f64();
         let curr_duration_secs = (time_now - self.last_update).as_secs_f64();
         // source current rates
-        let source_ops_rate_curr = self.calculate_current_rate(
+        let source_ops_rate_curr = Self::calculate_current_rate(
             source_progress.ops_finished,
             self.last_source_ops,
             curr_duration_secs,
         );
-        let source_bytes_rate_curr = self.calculate_current_rate(
+        let source_bytes_rate_curr = Self::calculate_current_rate(
             source_progress.bytes_copied,
             self.last_source_bytes,
             curr_duration_secs,
         );
-        let source_files_rate_curr = self.calculate_current_rate(
+        let source_files_rate_curr = Self::calculate_current_rate(
             source_progress.files_copied,
             self.last_source_files,
             curr_duration_secs,
         );
         // source average rates
         let source_ops_rate_avg =
-            self.calculate_average_rate(source_progress.ops_finished, total_duration_secs);
+            Self::calculate_average_rate(source_progress.ops_finished, total_duration_secs);
         let source_bytes_rate_avg =
-            self.calculate_average_rate(source_progress.bytes_copied, total_duration_secs);
+            Self::calculate_average_rate(source_progress.bytes_copied, total_duration_secs);
         let source_files_rate_avg =
-            self.calculate_average_rate(source_progress.files_copied, total_duration_secs);
+            Self::calculate_average_rate(source_progress.files_copied, total_duration_secs);
         // destination current rates
-        let dest_ops_rate_curr = self.calculate_current_rate(
+        let dest_ops_rate_curr = Self::calculate_current_rate(
             dest_progress.ops_finished,
             self.last_dest_ops,
             curr_duration_secs,
         );
-        let dest_bytes_rate_curr = self.calculate_current_rate(
+        let dest_bytes_rate_curr = Self::calculate_current_rate(
             dest_progress.bytes_copied,
             self.last_dest_bytes,
             curr_duration_secs,
         );
         // destination average rates
         let dest_ops_rate_avg =
-            self.calculate_average_rate(dest_progress.ops_finished, total_duration_secs);
+            Self::calculate_average_rate(dest_progress.ops_finished, total_duration_secs);
         let dest_bytes_rate_avg =
-            self.calculate_average_rate(dest_progress.bytes_copied, total_duration_secs);
+            Self::calculate_average_rate(dest_progress.bytes_copied, total_duration_secs);
         // update last values
         self.last_source_ops = source_progress.ops_finished;
         self.last_source_bytes = source_progress.bytes_copied;
@@ -1069,7 +1069,7 @@ mod tests {
             crate::report_periodically(
                 &std::sync::Mutex::new(true),
                 &std::sync::Condvar::new(),
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_mins(1),
                 || true,
             );
             let _ = tx.send(());
@@ -1106,17 +1106,16 @@ mod tests {
     }
 
     #[test]
-    fn basic_counting() -> Result<()> {
+    fn basic_counting() {
         let tls_counter = TlsCounter::new();
         for _ in 0..10 {
             tls_counter.inc();
         }
         assert!(tls_counter.get() == 10);
-        Ok(())
     }
 
     #[test]
-    fn threaded_counting() -> Result<()> {
+    fn threaded_counting() {
         let tls_counter = TlsCounter::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -1129,18 +1128,16 @@ mod tests {
             }
         });
         assert!(tls_counter.get() == 1000);
-        Ok(())
     }
 
     #[test]
-    fn basic_guard() -> Result<()> {
+    fn basic_guard() {
         let tls_progress = ProgressCounter::new();
         let _guard = tls_progress.guard();
-        Ok(())
     }
 
     #[test]
-    fn test_serializable_progress() -> Result<()> {
+    fn test_serializable_progress() {
         let progress = Progress::new();
 
         // Add some test data
@@ -1155,9 +1152,10 @@ mod tests {
         assert_eq!(serializable.directories_created, 2);
 
         // Test that we can create a TracingMessage with progress
-        let _tracing_msg = TracingMessage::Progress(serializable);
-
-        Ok(())
+        assert!(matches!(
+            TracingMessage::Progress(serializable),
+            TracingMessage::Progress(p) if p.files_copied == 1
+        ));
     }
 
     #[test]
@@ -1212,13 +1210,13 @@ mod tests {
             .lines()
             .find(|line| line.trim_start().starts_with("files:"))
             .expect("source files line missing");
-        assert!(source_files_line.trim_start().ends_with("5"));
+        assert!(source_files_line.trim_start().ends_with('5'));
         assert!(!source_files_line.contains('.'));
         let dest_files_line = dest_section
             .lines()
             .find(|line| line.trim_start().starts_with("files:"))
             .expect("dest files line missing");
-        assert!(dest_files_line.trim_start().ends_with("8"));
+        assert!(dest_files_line.trim_start().ends_with('8'));
         assert!(!dest_files_line.contains('.'));
         // verify SKIPPED section appears in source
         assert!(source_section.contains("SKIPPED:"));
@@ -1231,17 +1229,17 @@ mod tests {
             .iter()
             .find(|line| line.trim_start().starts_with("files:"))
             .expect("skipped files line missing");
-        assert!(skipped_files_line.trim_start().ends_with("3"));
+        assert!(skipped_files_line.trim_start().ends_with('3'));
         let skipped_symlinks_line = skipped_lines
             .iter()
             .find(|line| line.trim_start().starts_with("symlinks:"))
             .expect("skipped symlinks line missing");
-        assert!(skipped_symlinks_line.trim_start().ends_with("1"));
+        assert!(skipped_symlinks_line.trim_start().ends_with('1'));
         let skipped_dirs_line = skipped_lines
             .iter()
             .find(|line| line.trim_start().starts_with("directories:"))
             .expect("skipped directories line missing");
-        assert!(skipped_dirs_line.trim_start().ends_with("2"));
+        assert!(skipped_dirs_line.trim_start().ends_with('2'));
 
         Ok(())
     }
@@ -1272,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_counter_access() -> Result<()> {
+    fn interleaved_counter_access() {
         // test that interleaved access to multiple counters works correctly
         // (this was problematic with the old single-slot cache design)
         let counter_a = TlsCounter::new();
@@ -1293,16 +1291,15 @@ mod tests {
         assert_eq!(counter_a.get(), 100);
         assert_eq!(counter_b.get(), 200);
         assert_eq!(counter_c.get(), 300);
-        Ok(())
     }
 
     #[test]
-    fn concurrent_multi_counter_access() -> Result<()> {
+    fn concurrent_multi_counter_access() {
+        const THREADS: usize = 4;
+        const ITERATIONS: u64 = 1000;
         // test concurrent access with multiple threads each using multiple counters
         let counter_a = std::sync::Arc::new(TlsCounter::new());
         let counter_b = std::sync::Arc::new(TlsCounter::new());
-        const THREADS: usize = 4;
-        const ITERATIONS: u64 = 1000;
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 let ca = counter_a.clone();
@@ -1321,27 +1318,25 @@ mod tests {
         // verify totals are correct (no lost increments)
         assert_eq!(counter_a.get(), THREADS as u64 * ITERATIONS);
         assert_eq!(counter_b.get(), THREADS as u64 * ITERATIONS * 2);
-        Ok(())
     }
 
     #[test]
-    fn repeated_counter_access() -> Result<()> {
+    fn repeated_counter_access() {
         // test that repeated access to the same counter works correctly
         let counter = TlsCounter::new();
         for i in 1..=1000 {
             counter.add(1);
             assert_eq!(counter.get(), i);
         }
-        Ok(())
     }
 
     #[test]
-    fn sharding_distributes_across_threads() -> Result<()> {
+    fn sharding_distributes_across_threads() {
+        const THREADS: usize = 16;
+        const ITERATIONS: u64 = 100;
         // test that different threads get assigned to different shards
         // and that all increments are correctly counted
         let counter = std::sync::Arc::new(TlsCounter::new());
-        const THREADS: usize = 16;
-        const ITERATIONS: u64 = 100;
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 let c = counter.clone();
@@ -1356,15 +1351,14 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(counter.get(), THREADS as u64 * ITERATIONS);
-        Ok(())
     }
 
     #[test]
-    fn sharding_handles_more_threads_than_shards() -> Result<()> {
-        // test that shard assignment wraps correctly when threads > NUM_SHARDS
-        let counter = std::sync::Arc::new(TlsCounter::new());
+    fn sharding_handles_more_threads_than_shards() {
         const THREADS: usize = 128; // 2x NUM_SHARDS to force wrap-around
         const ITERATIONS: u64 = 100;
+        // test that shard assignment wraps correctly when threads > NUM_SHARDS
+        let counter = std::sync::Arc::new(TlsCounter::new());
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 let c = counter.clone();
@@ -1379,11 +1373,10 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(counter.get(), THREADS as u64 * ITERATIONS);
-        Ok(())
     }
 
     #[test]
-    fn counter_independence() -> Result<()> {
+    fn counter_independence() {
         // test that multiple counters are completely independent
         let counters: Vec<_> = (0..10).map(|_| TlsCounter::new()).collect();
         for (i, counter) in counters.iter().enumerate() {
@@ -1392,7 +1385,6 @@ mod tests {
         for (i, counter) in counters.iter().enumerate() {
             assert_eq!(counter.get(), (i + 1) as u64 * 100);
         }
-        Ok(())
     }
 
     #[test]

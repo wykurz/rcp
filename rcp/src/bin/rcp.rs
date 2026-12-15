@@ -1018,9 +1018,7 @@ async fn async_main(
     for path_type in &parsed_srcs[1..] {
         if *path_type != first_src_path_type {
             return Err(anyhow!(
-                "Cannot mix different path types in the source list: {:?} and {:?}",
-                first_src_path_type,
-                path_type
+                "Cannot mix different path types in the source list: {first_src_path_type:?} and {path_type:?}"
             )
             .into());
         }
@@ -1059,7 +1057,7 @@ async fn async_main(
     }
     let preserve = if let Some(preserve_settings) = &args.preserve_settings {
         common::parse_preserve_settings(preserve_settings)
-            .map_err(|err| common::copy::Error::new(err, Default::default()))?
+            .map_err(|err| common::copy::Error::new(err, common::copy::Summary::default()))?
     } else if args.preserve {
         eprintln!("WARNING: --preserve is deprecated, use --preserve-settings=all instead");
         common::preserve::preserve_all()
@@ -1094,7 +1092,7 @@ async fn async_main(
                     && args.summary
                 {
                     return Err(common::RunError::new(
-                        anyhow!("{}", copy_error),
+                        anyhow!("{copy_error}"),
                         Some(copy_error.summary),
                     ));
                 }
@@ -1193,10 +1191,9 @@ async fn async_main(
         for (_, dst) in &src_dst {
             if !seen.insert(dst.as_path()) {
                 return Err(anyhow!(
-                    "multiple sources resolve to the same destination {:?} under \
+                    "multiple sources resolve to the same destination {dst:?} under \
                      --require-toctou-safe; run them as separate copies (concurrent copies sharing a \
-                     destination directory would race the reused-directory lockdown)",
-                    dst
+                     destination directory would race the reused-directory lockdown)"
                 )
                 .into());
             }
@@ -1208,7 +1205,7 @@ async fn async_main(
         &args.include,
         &args.exclude,
     )
-    .map_err(|err| common::copy::Error::new(err, Default::default()))?;
+    .map_err(|err| common::copy::Error::new(err, common::copy::Summary::default()))?;
     let delete = args.delete.then_some(common::copy::DeleteSettings {
         delete_excluded: args.delete_excluded,
     });
@@ -1223,7 +1220,7 @@ async fn async_main(
         fail_early: args.fail_early,
         overwrite: args.overwrite || args.delete,
         overwrite_compare: common::parse_metadata_cmp_settings(&args.overwrite_compare)
-            .map_err(|err| common::copy::Error::new(err, Default::default()))?,
+            .map_err(|err| common::copy::Error::new(err, common::copy::Summary::default()))?,
         overwrite_filter: args.overwrite_filter,
         ignore_existing: args.ignore_existing,
         chunk_size: args.chunk_size.0,
@@ -1292,7 +1289,7 @@ async fn async_main(
                 Err(error) => {
                     if fail_early {
                         return Err(common::RunError::new(
-                            anyhow!("{}", error),
+                            anyhow!("{error}"),
                             args.summary.then_some(copy_summary),
                         ));
                     }
@@ -1305,7 +1302,7 @@ async fn async_main(
         if args.summary {
             // beside a summary the error is its chain on one line, as it always was
             return Err(common::RunError::new(
-                anyhow!("{:#}", err),
+                anyhow!("{err:#}"),
                 Some(copy_summary),
             ));
         }
@@ -1337,7 +1334,7 @@ fn fold_copy_result(
             *copy_summary = *copy_summary + error.summary;
             if fail_early {
                 return Some(common::RunError::new(
-                    anyhow!("{}", error),
+                    anyhow!("{error}"),
                     want_summary.then_some(*copy_summary),
                 ));
             }
@@ -1376,7 +1373,7 @@ fn main() -> Result<(), anyhow::Error> {
     if args_to_check.iter().any(|arg| arg == "--protocol-version") {
         let version = remote::version::ProtocolVersion::current();
         let json = version.to_json()?;
-        println!("{}", json);
+        println!("{json}");
         return Ok(());
     }
 

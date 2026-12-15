@@ -130,7 +130,7 @@ impl ErrorCollector {
             }
             // first_error already taken by a previous call - synthesize from stored cause
             if let Some(cause) = inner.unique_causes.first() {
-                return Some(anyhow::anyhow!("{}", cause));
+                return Some(anyhow::anyhow!("{cause}"));
             }
             return None;
         }
@@ -141,10 +141,12 @@ impl ErrorCollector {
             msg.push_str(cause);
         }
         if inner.dropped_unique_count > 0 {
-            msg.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                msg,
                 "\n({} additional errors suppressed)",
                 inner.dropped_unique_count
-            ));
+            );
         }
         Some(anyhow::anyhow!("{msg}"))
     }
@@ -180,7 +182,7 @@ mod tests {
         collector.push(original);
         assert!(collector.has_errors());
         let err = collector.into_error().unwrap();
-        let msg = format!("{:#}", err);
+        let msg = format!("{err:#}");
         assert!(
             msg.contains("failed to create file"),
             "expected context in '{msg}'"
@@ -199,7 +201,7 @@ mod tests {
         collector.push(anyhow::anyhow!("Permission denied (os error 13)"));
         // single unique cause -> returns original first error
         let err = collector.into_error().unwrap();
-        let msg = format!("{:#}", err);
+        let msg = format!("{err:#}");
         assert!(
             msg.contains("Permission denied"),
             "expected root cause in '{msg}'"
@@ -216,7 +218,7 @@ mod tests {
         collector.push(anyhow::anyhow!("Permission denied (os error 13)"));
         collector.push(anyhow::anyhow!("No space left on device (os error 28)"));
         let err = collector.into_error().unwrap();
-        let msg = format!("{}", err);
+        let msg = format!("{err}");
         assert!(
             msg.contains("multiple errors occurred:"),
             "expected multi-error header in '{msg}'"
@@ -239,7 +241,7 @@ mod tests {
         collector.push(anyhow::anyhow!("error C")); // exceeds cap
         collector.push(anyhow::anyhow!("error C")); // not in seen_causes (bounded), counted again
         let err = collector.into_error().unwrap();
-        let msg = format!("{}", err);
+        let msg = format!("{err}");
         assert!(msg.contains("error A"), "expected first cause in '{msg}'");
         assert!(msg.contains("error B"), "expected second cause in '{msg}'");
         assert!(
@@ -258,7 +260,7 @@ mod tests {
         collector.push(anyhow::anyhow!("error A"));
         collector.push(anyhow::anyhow!("error B"));
         let err = collector.into_error().unwrap();
-        let msg = format!("{}", err);
+        let msg = format!("{err}");
         assert!(
             msg.contains("multiple errors occurred:"),
             "expected multi-error header in '{msg}'"
@@ -281,7 +283,7 @@ mod tests {
         collector.push(e2);
         // same root cause, different context -> single unique cause -> returns first error with chain
         let err = collector.into_error().unwrap();
-        let msg = format!("{:#}", err);
+        let msg = format!("{err:#}");
         assert!(
             msg.contains("failed to create /dst/foo/a.txt"),
             "expected first error's context in '{msg}'"

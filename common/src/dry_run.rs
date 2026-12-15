@@ -68,7 +68,7 @@ pub fn format_skip_reason(result: &FilterResult) -> Option<String> {
     match result {
         FilterResult::Included => None,
         FilterResult::ExcludedByDefault => Some("no include pattern matched".to_string()),
-        FilterResult::ExcludedByPattern(p) => Some(format!("excluded by '{}'", p)),
+        FilterResult::ExcludedByPattern(p) => Some(format!("excluded by '{p}'")),
     }
 }
 

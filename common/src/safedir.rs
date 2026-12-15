@@ -354,7 +354,7 @@ impl LinkChild {
 
     fn from_statx(
         fd: OwnedFd,
-        result: rustix::io::Result<rustix::fs::Statx>,
+        result: &rustix::io::Result<rustix::fs::Statx>,
     ) -> std::io::Result<Self> {
         use rustix::fs::{FileType, StatxFlags};
         use rustix::io::Errno;
@@ -372,7 +372,7 @@ impl LinkChild {
             Ok(_)
             | Err(Errno::NOSYS | Errno::OPNOTSUPP | Errno::INVAL | Errno::PERM | Errno::ACCESS) => {
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err((*error).into()),
         }
         // a stale hint, partial mask or unavailable statx still dispatches from the same inode
         let handle = Handle::from_fd(fd)?;
@@ -818,9 +818,8 @@ impl DirectoryCursor {
                 // refresh btrfs's open-time cutoff after all waits, before libc buffers entries.
                 // a FUSE seek need not refresh the server's separately held backing description
                 match seek(iterator.as_fd()) {
-                    Ok(_) => {}
                     // this independent stream has never been read, so ESPIPE needs no reopen
-                    Err(nix::errno::Errno::ESPIPE) => {}
+                    Ok(_) | Err(nix::errno::Errno::ESPIPE) => {}
                     Err(error) => return Err(nix_to_io(error)),
                 }
             }
@@ -1326,7 +1325,7 @@ impl Dir {
         self.classify_child_with(name, |fd| {
             let stat =
                 rustix::fs::statx(&fd, c"", rustix::fs::AtFlags::EMPTY_PATH, LinkChild::FIELDS);
-            LinkChild::from_statx(fd, stat)
+            LinkChild::from_statx(fd, &stat)
         })
         .await
     }
@@ -1384,12 +1383,11 @@ impl Dir {
 
     /// Reuse immutable identity captured from this fd, or read it when none was captured.
     pub(crate) async fn identity(&self) -> std::io::Result<(u64, u64)> {
-        Ok(match self.captured_identity {
-            Some(identity) => identity,
-            None => {
-                let meta = self.meta().await?;
-                (meta.dev(), meta.ino())
-            }
+        Ok(if let Some(identity) = self.captured_identity {
+            identity
+        } else {
+            let meta = self.meta().await?;
+            (meta.dev(), meta.ino())
         })
     }
 
@@ -2699,7 +2697,7 @@ impl Drop for ReusedDirLock {
                     // the restore anyway rather than silently dropping it
                     let guard = state
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     rollback_default_acl(guard, &fd, flag_note);
                 });
                 return;
@@ -2838,11 +2836,11 @@ pub(crate) async fn lockdown_reused_dir_with(
     handle: &Handle,
     on_mutation: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<Option<ReusedDirLock>> {
+    use crate::preserve::Metadata as _;
+    use std::os::unix::fs::PermissionsExt as _;
     if !strict_operand_resolution() {
         return Ok(None);
     }
-    use crate::preserve::Metadata as _;
-    use std::os::unix::fs::PermissionsExt as _;
     let orig_meta = handle.meta();
     let restore_owner = (orig_meta.uid(), orig_meta.gid());
     dir.verify_same_inode(handle).await?;
@@ -4288,6 +4286,8 @@ pub async fn set_reused_dir_metadata_fd<Meta: crate::preserve::Metadata>(
     lock: Option<ReusedDirLock>,
     dir: &Dir,
 ) -> std::io::Result<()> {
+    use crate::preserve::Metadata as _;
+    use std::os::unix::fs::PermissionsExt as _;
     // A fresh / non-strict directory (lock == None) uses the shared best-effort applier UNVERIFIED —
     // verifying it would regress legitimate non-root `--preserve` copies (which the kernel silently
     // strips setgid from, best-effort). Only a strict-mode LOCKED reused directory (lock == Some)
@@ -4344,8 +4344,6 @@ pub async fn set_reused_dir_metadata_fd<Meta: crate::preserve::Metadata>(
     // concurrent changes during capture can still make this verification fail. The destination's
     // rwx bits come from the applied ACL (USER_OBJ/MASK/OTHER), and its special bits from chmod,
     // so both are checked against the captured mode without double-counting
-    use crate::preserve::Metadata as _;
-    use std::os::unix::fs::PermissionsExt as _;
     let want_uid = if ut.uid { meta.uid() } else { orig_uid };
     let want_gid = if ut.gid { meta.gid() } else { orig_gid };
     let want_mode = crate::preserve::masked_mode(settings.dir.mode_mask, meta);
@@ -4378,8 +4376,7 @@ pub async fn set_reused_dir_metadata_fd<Meta: crate::preserve::Metadata>(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
                     "reused-directory finalize could not be verified: the directory shows \
-                     mode={:#o} (expected {:#o}); the filesystem may not honor chmod",
-                    got_mode, want_mode,
+                     mode={got_mode:#o} (expected {want_mode:#o}); the filesystem may not honor chmod",
                 ),
             ));
         }
@@ -5608,7 +5605,7 @@ mod tests {
         use futures::FutureExt as _;
 
         struct BlockingDropFd {
-            _file: std::fs::File,
+            file: std::fs::File,
             drop_started: Option<tokio::sync::oneshot::Sender<()>>,
             release_drop: std::sync::mpsc::Receiver<()>,
             _completion: crate::testutils::CompletionSignal,
@@ -5616,7 +5613,7 @@ mod tests {
 
         impl AsRawFd for BlockingDropFd {
             fn as_raw_fd(&self) -> RawFd {
-                self._file.as_raw_fd()
+                self.file.as_raw_fd()
             }
         }
 
@@ -5758,7 +5755,7 @@ mod tests {
             let (release_drop_tx, release_drop_rx) = std::sync::mpsc::channel();
             let (completion, completion_rx) = testutils::CompletionSignal::new();
             let owner = BlockingDropFd {
-                _file: file,
+                file,
                 drop_started: Some(drop_started_tx),
                 release_drop: release_drop_rx,
                 _completion: completion,
@@ -6994,12 +6991,12 @@ mod tests {
     // create_file: successfully creates a new writable file.
     #[tokio::test]
     async fn create_file_creates_new_writable_file() -> anyhow::Result<()> {
+        use std::io::Write;
         let tmp = testutils::setup_test_dir().await?;
         // use a dest-side dir for the write target
         let root =
             Dir::open_root_dir(&tmp.join("foo"), false, congestion::Side::Destination).await?;
         let mut file = root.create_file(OsStr::new("new.txt")).await?;
-        use std::io::Write;
         file.write_all(b"hello safedir")?;
         drop(file);
         // re-open via std and verify the content
@@ -7057,8 +7054,7 @@ mod tests {
             assert_eq!(
                 err.raw_os_error(),
                 Some(libc::EINVAL),
-                "expected EINVAL for {:?}, got {err:#}",
-                bad
+                "expected EINVAL for {bad:?}, got {err:#}"
             );
         }
         Ok(())
@@ -7598,6 +7594,7 @@ mod tests {
     // a symlink.
     #[tokio::test]
     async fn hard_link_at_does_not_follow_source_symlink() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let tmp = testutils::setup_test_dir().await?;
         tokio::fs::create_dir(tmp.join("foo/src_hl")).await?;
         tokio::fs::create_dir(tmp.join("foo/dst_hl")).await?;
@@ -7632,7 +7629,6 @@ mod tests {
                 );
                 // and real.txt must still have link-count 1 (no new hard link)
                 let real_meta = std::fs::metadata(tmp.join("foo/src_hl/real.txt"))?;
-                use std::os::unix::fs::MetadataExt;
                 assert_eq!(
                     real_meta.nlink(),
                     1,
@@ -7644,7 +7640,6 @@ mod tests {
                 // that it did NOT follow the symlink and link real.txt.
                 // real.txt must still have exactly 1 hard link.
                 let real_meta = std::fs::metadata(tmp.join("foo/src_hl/real.txt"))?;
-                use std::os::unix::fs::MetadataExt;
                 assert_eq!(
                     real_meta.nlink(),
                     1,
@@ -7853,7 +7848,7 @@ mod tests {
         let meta = file.metadata()?;
         let identity = (meta.dev(), meta.ino());
         let LinkChild::File(source) =
-            LinkChild::from_statx(file.into(), Err(rustix::io::Errno::NOSYS))?
+            LinkChild::from_statx(file.into(), &Err(rustix::io::Errno::NOSYS))?
         else {
             anyhow::bail!("expected a regular link source");
         };
@@ -7872,7 +7867,7 @@ mod tests {
             st.stx_ino = 0;
             st
         });
-        let LinkChild::File(source) = LinkChild::from_statx(file.into(), partial)? else {
+        let LinkChild::File(source) = LinkChild::from_statx(file.into(), &partial)? else {
             anyhow::bail!("expected a regular link source");
         };
         assert_eq!(source.identity, (meta.dev(), meta.ino()));
@@ -8411,7 +8406,8 @@ mod tests {
     #[tokio::test]
     async fn set_file_metadata_owned_applies_owner_mode_time() -> anyhow::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
+        // disambiguate below: both preserve::Metadata and std MetadataExt are in scope
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let tmp = testutils::setup_test_dir().await?;
         // source file with a distinctive mode and a known, old mtime
         let src_path = tmp.join("foo/src_meta.txt");
@@ -8462,7 +8458,6 @@ mod tests {
             "destination mode mismatch"
         );
         // disambiguate: both preserve::Metadata and std MetadataExt are in scope
-        use std::os::unix::fs::MetadataExt;
         assert_eq!(
             MetadataExt::mtime(&dst_md),
             1_000_000_000,
@@ -9357,8 +9352,8 @@ mod tests {
         );
         let dst_dir = root.make_dir(OsStr::new("setgid_acl_dst"), 0o700).await?;
         let (uid, gid) = {
-            let meta = dst_dir.meta().await?;
             use crate::preserve::Metadata as _;
+            let meta = dst_dir.meta().await?;
             (meta.uid(), meta.gid())
         };
         // `Some(lock)` is the strict-mode locked path — the one that verifies. The snapshot is

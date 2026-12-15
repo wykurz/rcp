@@ -178,14 +178,14 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn overwrite_copy_settings() -> common::copy::Settings {
     common::copy::Settings {
-        reflink: Default::default(),
-        sparse: Default::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
+        sparse: common::copy_data::SparsePolicy::default(),
+        local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: true,
         overwrite: true,
-        overwrite_compare: Default::default(),
+        overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
         overwrite_filter: None,
         ignore_existing: false,
         chunk_size: 0,
@@ -364,7 +364,7 @@ async fn strict_reuse_rlink_owned_readonly_dir_becomes_writable() -> anyhow::Res
     tokio::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o500)).await?;
     let link_settings = common::link::Settings {
         copy_settings: overwrite_copy_settings(),
-        update_compare: Default::default(),
+        update_compare: common::filecmp::MetadataCmpSettings::default(),
         update_exclusive: false,
         filter: None,
         dry_run: None,
@@ -518,7 +518,7 @@ async fn strict_reuse_rlink_restores_a_reused_dirs_acls() -> anyhow::Result<()> 
     set_acl(&dst, ACL_DEFAULT, &default);
     let link_settings = common::link::Settings {
         copy_settings: overwrite_copy_settings(),
-        update_compare: Default::default(),
+        update_compare: common::filecmp::MetadataCmpSettings::default(),
         update_exclusive: false,
         filter: None,
         dry_run: None,
@@ -1041,7 +1041,7 @@ async fn strict_plain_preview_needs_only_destination_parent_search_access() -> a
             &None,
             &common::link::Settings {
                 copy_settings: settings,
-                update_compare: Default::default(),
+                update_compare: common::filecmp::MetadataCmpSettings::default(),
                 update_exclusive: false,
                 filter: None,
                 dry_run: Some(common::config::DryRunMode::Brief),

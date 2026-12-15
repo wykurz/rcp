@@ -77,14 +77,14 @@ async fn spend_root_acl_probe() {
 
 fn default_copy_settings() -> copy::Settings {
     copy::Settings {
-        reflink: Default::default(),
-        sparse: Default::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
+        sparse: common::copy_data::SparsePolicy::default(),
+        local_copy_handoff: copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,
         overwrite: false,
-        overwrite_compare: Default::default(),
+        overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
         overwrite_filter: None,
         ignore_existing: false,
         chunk_size: 0,
@@ -147,11 +147,10 @@ async fn rm_emits_one_metadata_sample_per_tree_entry() {
     assert_eq!(sink.metadata_count_for(congestion::Side::Destination), 6);
     // every sample should have a non-zero latency; an all-zero result would
     // mean the probe is bracketing something that isn't a syscall.
-    for s in sink.metadata_samples().iter() {
+    for s in &sink.metadata_samples() {
         assert!(
             s.latency() > std::time::Duration::ZERO,
-            "sample latency must be non-zero: {:?}",
-            s,
+            "sample latency must be non-zero: {s:?}",
         );
     }
 }
@@ -189,7 +188,7 @@ async fn rm_modified_before_reuses_classification_metadata() -> anyhow::Result<(
     };
     let unfiltered = preview(None).await?;
     let modified = preview(Some(common::filter::TimeFilter {
-        modified_before: Some(std::time::Duration::from_secs(3600)),
+        modified_before: Some(std::time::Duration::from_hours(1)),
         created_before: None,
     }))
     .await?;
@@ -217,8 +216,8 @@ async fn chmod_age_filters_probe_only_for_birth_time() -> anyhow::Result<()> {
     }
     let mut settings = chmod::Settings {
         mode: chmod::parse_mode_dsl("f:000 d:000")?,
-        owner: Default::default(),
-        group: Default::default(),
+        owner: chmod::OwnerProgram::default(),
+        group: chmod::OwnerProgram::default(),
         no_setid: false,
         fail_early: false,
         defer_dir_changes: false,
@@ -457,9 +456,7 @@ async fn auto_meta_pipeline_propagates_probes_to_controller() {
     let samples_after = final_snapshot.samples_seen;
     assert!(
         samples_after > samples_before,
-        "controller must consume samples — saw {} before rm and {} after",
-        samples_before,
-        samples_after,
+        "controller must consume samples — saw {samples_before} before rm and {samples_after} after",
     );
     assert!(
         final_decision.max_in_flight.is_some(),
@@ -522,7 +519,7 @@ async fn cmp_emits_metadata_samples_per_tree_entry() {
             exit_early: false,
             expand_missing: false,
             is_subset: false,
-            compare: Default::default(),
+            compare: enum_map::EnumMap::default(),
             filter: None,
             chunk_size: 0,
         },
@@ -632,7 +629,7 @@ async fn link_update_path_emits_probes_for_update_tree() {
         &Some(update),
         &link::Settings {
             copy_settings: default_copy_settings(),
-            update_compare: Default::default(),
+            update_compare: common::filecmp::MetadataCmpSettings::default(),
             update_exclusive: false,
             filter: None,
             dry_run: None,
@@ -686,7 +683,7 @@ async fn link_emits_one_metadata_sample_per_tree_entry() {
         &None,
         &link::Settings {
             copy_settings: default_copy_settings(),
-            update_compare: Default::default(),
+            update_compare: common::filecmp::MetadataCmpSettings::default(),
             update_exclusive: false,
             filter: None,
             dry_run: None,
@@ -830,7 +827,7 @@ async fn overwrite_protection_adds_only_constant_root_probes() {
                 if use_link {
                     let settings = link::Settings {
                         copy_settings: settings,
-                        update_compare: Default::default(),
+                        update_compare: common::filecmp::MetadataCmpSettings::default(),
                         update_exclusive: false,
                         preserve: preserve::preserve_none(),
                         filter: None,

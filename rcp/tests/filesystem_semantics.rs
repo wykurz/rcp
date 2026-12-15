@@ -30,6 +30,10 @@ const FIEMAP_MAX_EXTENTS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches Linux kernel struct fiemap_extent field names"
+)]
 struct FiemapExtent {
     fe_logical: u64,
     fe_physical: u64,
@@ -41,6 +45,10 @@ struct FiemapExtent {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches Linux kernel struct fiemap field names"
+)]
 struct FiemapHeader {
     fm_start: u64,
     fm_length: u64,
@@ -223,14 +231,14 @@ fn write_sparse_pattern(path: &Path) -> Vec<u8> {
 
 fn base_copy_settings() -> common::copy::Settings {
     common::copy::Settings {
-        reflink: Default::default(),
-        sparse: Default::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
+        sparse: common::copy_data::SparsePolicy::default(),
+        local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,
         overwrite: true,
-        overwrite_compare: Default::default(),
+        overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
         overwrite_filter: None,
         ignore_existing: false,
         chunk_size: 0,

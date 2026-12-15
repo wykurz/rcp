@@ -40,7 +40,7 @@ mod tests {
     #[tokio::test]
     async fn scope_progress_isolates_counters_across_spawn_tracked() {
         assert!(std::ptr::eq(
-            &*crate::current_progress(),
+            &raw const *crate::current_progress(),
             crate::get_progress()
         ));
         let a = Arc::new(crate::progress::Progress::new());
@@ -53,7 +53,7 @@ mod tests {
                         let expected = Arc::clone(&prog);
                         spawn_tracked(&mut set, async move {
                             let current = crate::current_progress();
-                            assert!(std::ptr::eq(&*current, Arc::as_ptr(&expected)));
+                            assert!(std::ptr::eq(&raw const *current, Arc::as_ptr(&expected)));
                             current.files_copied.inc();
                         });
                     }
@@ -72,7 +72,7 @@ mod tests {
         assert_eq!(a.files_copied.get(), 3);
         assert_eq!(b.files_copied.get(), 5);
         assert!(std::ptr::eq(
-            &*crate::current_progress(),
+            &raw const *crate::current_progress(),
             crate::get_progress()
         ));
     }

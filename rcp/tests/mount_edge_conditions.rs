@@ -54,8 +54,8 @@ fn default_copy_settings() -> copy::Settings {
     copy::Settings {
         reflink: copy_data::ReflinkMode::Auto,
         sparse: copy_data::SparsePolicy::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        local_copy_handoff: copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,
         overwrite: false,
@@ -97,8 +97,8 @@ fn file_mode_chmod_settings(mode: u32, fail_early: bool, dry_run: bool) -> chmod
             file: Some(chmod::ModeSpec::Octal(mode)),
             dir: None,
         },
-        owner: Default::default(),
-        group: Default::default(),
+        owner: chmod::OwnerProgram::default(),
+        group: chmod::OwnerProgram::default(),
         no_setid: false,
         fail_early,
         defer_dir_changes: false,
@@ -110,7 +110,7 @@ fn file_mode_chmod_settings(mode: u32, fail_early: bool, dry_run: bool) -> chmod
 
 fn write_filled_file(path: &Path, len: usize, fill: u8) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
-    let chunk = [fill; 64 * 1024];
+    let chunk = vec![fill; 64 * 1024];
     let mut remaining = len;
     while remaining > 0 {
         let to_write = remaining.min(chunk.len());
@@ -1102,7 +1102,7 @@ async fn eacces_unwritable_parent_and_unreadable_source_preserve_existing_destin
     std::fs::write(dst.join("a.txt"), b"original")?;
     // 1. copy and copy --overwrite into a 0o555 destination directory must fail with EACCES and
     // leave the pre-existing destination intact
-    let _ro_dst = RestoreMode::set(&dst, 0o555)?;
+    let ro_dst = RestoreMode::set(&dst, 0o555)?;
     let err = copy::copy(
         &PROGRESS,
         &src.join("a.txt"),
@@ -1128,7 +1128,7 @@ async fn eacces_unwritable_parent_and_unreadable_source_preserve_existing_destin
     .expect_err("copy --overwrite in 0o555 dir must fail with EACCES");
     assert!(has_os_error(&err.source, libc::EACCES), "{:#}", err.source);
     assert_eq!(std::fs::read(dst.join("a.txt"))?, b"original");
-    drop(_ro_dst);
+    drop(ro_dst);
     // 2. unreadable source (0o000) under --overwrite must fail with EACCES BEFORE unlinking dst
     let _no_read = RestoreMode::set(&src.join("a.txt"), 0o000)?;
     let err = copy::copy(

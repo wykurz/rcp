@@ -754,7 +754,7 @@ impl TransferTraceRecorder {
                 let id = Self::rel_id(&dst_root, dst);
                 s.dirs.insert(id.clone());
                 if *is_root {
-                    s.root_dir = id.clone();
+                    s.root_dir.clone_from(&id);
                 } else {
                     let parent = Self::parent_id(&dst_root, dst, false);
                     s.parent.insert(id.clone(), parent);
@@ -1033,16 +1033,16 @@ impl TransferTraceRecorder {
             .any(|ev| ev.get("op").and_then(Value::as_str) == Some(op))
     }
 
-    pub(crate) fn saw_event(&self, expected: Value) -> bool {
+    pub(crate) fn saw_event(&self, expected: &Value) -> bool {
         let s = self.inner.lock().unwrap();
-        s.events.iter().any(|ev| ev == &expected)
+        s.events.iter().any(|ev| ev == expected)
     }
 
-    pub(crate) fn event_position(&self, expected: Value) -> usize {
+    pub(crate) fn event_position(&self, expected: &Value) -> usize {
         let s = self.inner.lock().unwrap();
         s.events
             .iter()
-            .position(|event| *event == expected)
+            .position(|event| event == expected)
             .unwrap_or_else(|| panic!("missing {expected} in {:?}", s.events))
     }
 

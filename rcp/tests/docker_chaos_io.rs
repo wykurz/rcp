@@ -85,9 +85,9 @@ fn test_chaos_io_enospc_reports_error() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let tmpfs_path = format!("/tmp/chaos-small-{}", timestamp);
-    let src_path = format!("/tmp/chaos-enospc-src-{}.bin", timestamp);
-    let dst_path = format!("{}/dst.bin", tmpfs_path);
+    let tmpfs_path = format!("/tmp/chaos-small-{timestamp}");
+    let src_path = format!("/tmp/chaos-enospc-src-{timestamp}.bin");
+    let dst_path = format!("{tmpfs_path}/dst.bin");
     // set up cleanup guard
     let _guard = IoCleanupGuard::new(&env)
         .unmount_tmpfs("host-b", tmpfs_path.clone())
@@ -98,14 +98,11 @@ fn test_chaos_io_enospc_reports_error() -> Result<()> {
     // create a source file larger than the tmpfs (1MB)
     env.create_file_with_size("host-a", &src_path, 1024)?;
     // attempt to copy - should fail with ENOSPC
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     // check both stdout (verbose logs) and stderr for the error
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{}\n{}", stdout, stderr);
+    let combined = format!("{stdout}\n{stderr}");
     assert_clean_failure(
         output.status,
         &combined,
@@ -114,8 +111,7 @@ fn test_chaos_io_enospc_reports_error() -> Result<()> {
     // verify error message mentions the root cause
     assert!(
         combined.contains("No space left on device") || combined.contains("ENOSPC"),
-        "error should mention 'No space left on device' somewhere in output, got stderr: {}",
-        stderr
+        "error should mention 'No space left on device' somewhere in output, got stderr: {stderr}"
     );
     eprintln!("✓ ENOSPC error reporting test passed");
     Ok(())
@@ -131,9 +127,9 @@ fn test_chaos_io_permission_denied_destination() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-perm-src-{}.txt", timestamp);
-    let dst_dir = format!("/tmp/chaos-perm-dst-{}", timestamp);
-    let dst_path = format!("{}/file.txt", dst_dir);
+    let src_path = format!("/tmp/chaos-perm-src-{timestamp}.txt");
+    let dst_dir = format!("/tmp/chaos-perm-dst-{timestamp}");
+    let dst_path = format!("{dst_dir}/file.txt");
     // set up cleanup guard - restore permissions before removing
     let _guard = IoCleanupGuard::new(&env)
         .restore_permission("host-b", dst_dir.clone(), "755".to_string())
@@ -145,14 +141,11 @@ fn test_chaos_io_permission_denied_destination() -> Result<()> {
     env.exec("host-b", Some("testuser"), &["mkdir", "-p", &dst_dir])?;
     env.chmod("host-b", &dst_dir, "555")?;
     // attempt to copy - should fail with permission denied
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     // check both stdout (verbose logs) and stderr for the error
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{}\n{}", stdout, stderr);
+    let combined = format!("{stdout}\n{stderr}");
     assert_clean_failure(
         output.status,
         &combined,
@@ -161,8 +154,7 @@ fn test_chaos_io_permission_denied_destination() -> Result<()> {
     // verify error message mentions permission denied
     assert!(
         combined.contains("Permission denied") || combined.contains("permission denied"),
-        "error should mention 'Permission denied' somewhere in output, got stderr: {}",
-        stderr
+        "error should mention 'Permission denied' somewhere in output, got stderr: {stderr}"
     );
     eprintln!("✓ Permission denied (destination) error reporting test passed");
     Ok(())
@@ -178,8 +170,8 @@ fn test_chaos_io_permission_denied_source() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-perm-src-{}.txt", timestamp);
-    let dst_path = format!("/tmp/chaos-perm-dst-{}.txt", timestamp);
+    let src_path = format!("/tmp/chaos-perm-src-{timestamp}.txt");
+    let dst_path = format!("/tmp/chaos-perm-dst-{timestamp}.txt");
     // set up cleanup guard - restore permissions before removing
     let _guard = IoCleanupGuard::new(&env)
         .restore_permission("host-a", src_path.clone(), "644".to_string())
@@ -189,14 +181,11 @@ fn test_chaos_io_permission_denied_source() -> Result<()> {
     env.write_file("host-a", &src_path, b"test content")?;
     env.chmod("host-a", &src_path, "000")?;
     // attempt to copy - should fail with permission denied
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     // check both stdout (verbose logs) and stderr for the error
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{}\n{}", stdout, stderr);
+    let combined = format!("{stdout}\n{stderr}");
     assert_clean_failure(
         output.status,
         &combined,
@@ -205,8 +194,7 @@ fn test_chaos_io_permission_denied_source() -> Result<()> {
     // verify error message mentions permission denied
     assert!(
         combined.contains("Permission denied") || combined.contains("permission denied"),
-        "error should mention 'Permission denied' somewhere in output, got stderr: {}",
-        stderr
+        "error should mention 'Permission denied' somewhere in output, got stderr: {stderr}"
     );
     eprintln!("✓ Permission denied (source) error reporting test passed");
     Ok(())
@@ -222,7 +210,7 @@ fn test_chaos_io_helpers_work() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let tmpfs_path = format!("/tmp/chaos-helper-{}", timestamp);
+    let tmpfs_path = format!("/tmp/chaos-helper-{timestamp}");
     // set up cleanup guard in case assertions fail
     let _guard = IoCleanupGuard::new(&env)
         .unmount_tmpfs("host-b", tmpfs_path.clone())
@@ -233,11 +221,10 @@ fn test_chaos_io_helpers_work() -> Result<()> {
     let avail = env.available_space("host-b", &tmpfs_path)?;
     assert!(
         avail > 500 * 1024 && avail < 1500 * 1024,
-        "available space should be around 1MB, got {} bytes",
-        avail
+        "available space should be around 1MB, got {avail} bytes"
     );
     // write a file to it
-    let test_file = format!("{}/test.txt", tmpfs_path);
+    let test_file = format!("{tmpfs_path}/test.txt");
     env.write_file("host-b", &test_file, b"hello from tmpfs")?;
     assert!(env.file_exists("host-b", &test_file)?);
     // unmount

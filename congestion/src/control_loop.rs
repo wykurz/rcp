@@ -289,13 +289,12 @@ impl SampleSink for RoutingSink {
         };
         if let Some(tx) = tx {
             match tx.try_send(*sample) {
-                Ok(()) => {}
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    // sample delivered, or ControlUnit exited; nothing to do
+                }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     self.dropped
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    // ControlUnit exited; nothing to do.
                 }
             }
         }

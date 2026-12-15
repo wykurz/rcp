@@ -1072,6 +1072,11 @@ where
             Output = anyhow::Result<(std::net::SocketAddr, Vec<std::net::SocketAddr>)>,
         >,
 {
+    enum FallbackSelect {
+        Opened(anyhow::Result<(std::net::SocketAddr, Vec<std::net::SocketAddr>)>),
+        SourceFinished(anyhow::Result<Option<remote::protocol::RcpdResult>>),
+        DestEvent(anyhow::Result<Option<remote::stdio::DestinationControlEvent>>),
+    }
     let source_fut = source_control_rx.recv_result();
     tokio::pin!(source_fut);
     loop {
@@ -1102,15 +1107,6 @@ where
                                 "destination rcpd on '{dest_host}' requested unexpected SSH fallback: {reason}"
                             );
                         };
-                        enum FallbackSelect {
-                            Opened(
-                                anyhow::Result<(std::net::SocketAddr, Vec<std::net::SocketAddr>)>,
-                            ),
-                            SourceFinished(anyhow::Result<Option<remote::protocol::RcpdResult>>),
-                            DestEvent(
-                                anyhow::Result<Option<remote::stdio::DestinationControlEvent>>,
-                            ),
-                        }
                         let selected = {
                             let open_fut = opener(reason.clone());
                             tokio::pin!(open_fut);
@@ -1435,7 +1431,9 @@ pub async fn run_master_session(
                 // server endpoint so `source rcpd` follows the forwarding server's actual address
                 // family (handling both client `any` + server `inet6` and client `inet6` +
                 // ProxyCommand -> IPv4 server)
-                let src_ep = if !source_is_local {
+                let src_ep = if source_is_local {
+                    None
+                } else {
                     match backend
                         .probe_peer_identity(remote::protocol::RcpdRole::Source, probe_timeout)
                         .await
@@ -1449,8 +1447,6 @@ pub async fn run_master_session(
                             None
                         }
                     }
-                } else {
-                    None
                 };
                 (topology, src_ep)
             }

@@ -23,7 +23,7 @@ impl InputProtection {
     pub(crate) fn new(registry: Arc<DirectoryOverlap>) -> Self {
         Self {
             registry,
-            roots: Default::default(),
+            roots: std::sync::Mutex::default(),
         }
     }
 

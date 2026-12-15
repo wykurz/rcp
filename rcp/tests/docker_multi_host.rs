@@ -225,11 +225,10 @@ fn test_overwrite_protection() -> Result<()> {
     // verify error message mentions overwrite
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined_output = format!("stdout:\n{}\nstderr:\n{}", stdout, stderr);
+    let combined_output = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
         combined_output.contains("overwrite") || combined_output.contains("already exists"),
-        "Error should mention overwrite requirement. Actual output:\n{}",
-        combined_output
+        "Error should mention overwrite requirement. Actual output:\n{combined_output}"
     );
     // copy with --overwrite should succeed
     let output = env.exec_rcp(&[
@@ -350,13 +349,12 @@ fn test_nonexistent_source_file() -> Result<()> {
     // error should be clear
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
+    let combined = format!("{stdout}{stderr}");
     assert!(
         combined.contains("No such file")
             || combined.contains("does-not-exist")
             || combined.contains("not found"),
-        "Error should mention missing file. Output:\n{}",
-        combined
+        "Error should mention missing file. Output:\n{combined}"
     );
     Ok(())
 }
@@ -417,22 +415,20 @@ fn test_progress_reporting_multi_host() -> Result<()> {
     // progress output should contain the separator lines
     assert!(
         stderr.contains("======================="),
-        "Progress output should contain separator lines. stderr:\n{}",
-        stderr
+        "Progress output should contain separator lines. stderr:\n{stderr}"
     );
     // progress should show that files were copied (files: followed by non-zero count)
     let has_files_progress = stderr.lines().any(|line| {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("files:") {
-            rest.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false)
+            rest.trim().parse::<u64>().is_ok_and(|n| n > 0)
         } else {
             false
         }
     });
     assert!(
         has_files_progress,
-        "Progress output should show files being copied (files: N where N > 0). stderr:\n{}",
-        stderr
+        "Progress output should show files being copied (files: N where N > 0). stderr:\n{stderr}"
     );
     // cleanup
     let _ = env.exec("host-a", None, &["rm", "-rf", "/tmp/progress_test"]);
@@ -457,6 +453,22 @@ fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
                     "sh",
                     "-c",
                     "if [ -f ~/.ssh/id_ed25519.bak ]; then mv -f ~/.ssh/id_ed25519.bak ~/.ssh/id_ed25519; fi",
+                ],
+            );
+        }
+    }
+    struct RestoreMasterSshConfig<'a>(&'a DockerEnv);
+    impl Drop for RestoreMasterSshConfig<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.exec(
+                "master",
+                Some("testuser"),
+                &[
+                    "bash",
+                    "-c",
+                    "if [ -f /home/testuser/.ssh/config.bak ]; then \
+                       mv -f /home/testuser/.ssh/config.bak /home/testuser/.ssh/config; \
+                     fi",
                 ],
             );
         }
@@ -511,7 +523,7 @@ fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
     );
     assert_eq!(env.read_file("host-b", "/tmp/ssh-3h-dst.txt")?, payload);
     // 4. 3-Host without a key on host-b: fails with guidance unless --ssh-forward-agent is used
-    let _restore_key = RestoreHostBKey(&env);
+    let restore_key = RestoreHostBKey(&env);
     let moved = env.exec(
         "host-b",
         Some("testuser"),
@@ -568,23 +580,7 @@ fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
     assert_eq!(env.read_file("host-b", "/tmp/ssh-3h-agent.txt")?, payload);
     // 5. 3-Host without --ssh-forward-agent, relying on ~/.ssh/config `ForwardAgent yes`
     //    (AgentForwardMode::InheritConfig)
-    struct RestoreMasterSshConfig<'a>(&'a DockerEnv);
-    impl Drop for RestoreMasterSshConfig<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.exec(
-                "master",
-                Some("testuser"),
-                &[
-                    "bash",
-                    "-c",
-                    "if [ -f /home/testuser/.ssh/config.bak ]; then \
-                       mv -f /home/testuser/.ssh/config.bak /home/testuser/.ssh/config; \
-                     fi",
-                ],
-            );
-        }
-    }
-    let _restore_config = RestoreMasterSshConfig(&env);
+    let restore_config = RestoreMasterSshConfig(&env);
     let enable_cfg = env.exec(
         "master",
         Some("testuser"),
@@ -626,8 +622,8 @@ fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
         env.read_file("host-b", "/tmp/ssh-3h-inherit-agent.txt")?,
         payload
     );
-    drop(_restore_config);
-    drop(_restore_key);
+    drop(restore_config);
+    drop(restore_key);
     let _ = env.remove_file("host-a", "/tmp/ssh-dl-src.txt");
     let _ = env.remove_file("master", "/tmp/ssh-dl-dst.txt");
     let _ = env.remove_file("master", "/tmp/ssh-ul-src.txt");

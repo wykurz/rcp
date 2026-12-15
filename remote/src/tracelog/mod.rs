@@ -26,9 +26,9 @@ pub(crate) fn dispatch_message(
             let log_level = match level.as_str() {
                 "ERROR" => tracing::Level::ERROR,
                 "WARN" => tracing::Level::WARN,
-                "INFO" => tracing::Level::INFO,
                 "DEBUG" => tracing::Level::DEBUG,
                 "TRACE" => tracing::Level::TRACE,
+                // "INFO" and any unrecognized level default to INFO
                 _ => tracing::Level::INFO,
             };
             let remote_target = format!("remote::{rcpd_type}::{target}");
@@ -45,7 +45,7 @@ pub(crate) fn dispatch_message(
             };
             match log_level {
                 tracing::Level::ERROR => {
-                    tracing::error!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
+                    tracing::error!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message);
                 }
                 // A forwarded NOTICE keeps its own target instead of the blanket `remote` one.
                 // Re-emitting it as `remote` would hand it to the master's filter, which at the
@@ -55,10 +55,10 @@ pub(crate) fn dispatch_message(
                 // is invisible unless a test runs a real remote copy. The `remote::<role>::`
                 // provenance stays in the message text, as for every other forwarded line.
                 tracing::Level::WARN if target == common::NOTICE_TARGET => {
-                    tracing::warn!(target: common::NOTICE_TARGET, "[{}] {}: {}", timestamp_str, remote_target, message)
+                    tracing::warn!(target: common::NOTICE_TARGET, "[{}] {}: {}", timestamp_str, remote_target, message);
                 }
                 tracing::Level::WARN => {
-                    tracing::warn!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
+                    tracing::warn!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message);
                 }
                 // remote dry-run preview lines print directly to master stdout regardless of
                 // verbosity, matching local `--dry-run` output.
@@ -66,13 +66,13 @@ pub(crate) fn dispatch_message(
                     println!("{message}");
                 }
                 tracing::Level::INFO => {
-                    tracing::info!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
+                    tracing::info!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message);
                 }
                 tracing::Level::DEBUG => {
-                    tracing::debug!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
+                    tracing::debug!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message);
                 }
                 tracing::Level::TRACE => {
-                    tracing::trace!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message)
+                    tracing::trace!(target: "remote", "[{}] {}: {}", timestamp_str, remote_target, message);
                 }
             }
         }

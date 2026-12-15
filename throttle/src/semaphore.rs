@@ -277,19 +277,16 @@ impl Semaphore {
     pub(crate) async fn acquire(&self) -> Option<Permit> {
         loop {
             let epoch = self.enabled_epoch()?;
-            match epoch.sem.clone().acquire_owned().await {
-                Ok(permit) => {
-                    epoch.wait_for_shrink_to_finish().await;
-                    if epoch.pay_one_forget_debt() {
-                        permit.forget();
-                        continue;
-                    }
-                    return Some(Permit {
-                        epoch,
-                        permit: Some(permit),
-                    });
+            if let Ok(permit) = epoch.sem.clone().acquire_owned().await {
+                epoch.wait_for_shrink_to_finish().await;
+                if epoch.pay_one_forget_debt() {
+                    permit.forget();
+                    continue;
                 }
-                Err(_) => continue,
+                return Some(Permit {
+                    epoch,
+                    permit: Some(permit),
+                });
             }
         }
     }
@@ -299,12 +296,9 @@ impl Semaphore {
             let Some(epoch) = self.enabled_epoch() else {
                 return;
             };
-            match epoch.sem.clone().acquire_owned().await {
-                Ok(permit) => {
-                    permit.forget();
-                    return;
-                }
-                Err(_) => continue,
+            if let Ok(permit) = epoch.sem.clone().acquire_owned().await {
+                permit.forget();
+                return;
             }
         }
     }
@@ -314,12 +308,9 @@ impl Semaphore {
             let Some(epoch) = self.enabled_epoch() else {
                 return;
             };
-            match epoch.sem.clone().acquire_many_owned(value).await {
-                Ok(permit) => {
-                    permit.forget();
-                    return;
-                }
-                Err(_) => continue,
+            if let Ok(permit) = epoch.sem.clone().acquire_many_owned(value).await {
+                permit.forget();
+                return;
             }
         }
     }

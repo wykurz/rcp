@@ -66,7 +66,6 @@ const FUSE_OPENDIR: u32 = 27;
 const FUSE_READDIR: u32 = 28;
 const FUSE_RELEASEDIR: u32 = 29;
 const FUSE_FSYNCDIR: u32 = 30;
-const FUSE_ACCESS: u32 = 34;
 const FUSE_CREATE: u32 = 35;
 const FUSE_INTERRUPT: u32 = 36;
 const FUSE_DESTROY: u32 = 38;
@@ -75,7 +74,6 @@ const FUSE_FALLOCATE: u32 = 43;
 const FUSE_RENAME2: u32 = 45;
 const FUSE_LSEEK: u32 = 46;
 const FUSE_COPY_FILE_RANGE: u32 = 47;
-const FUSE_STATX: u32 = 52;
 const FUSE_COPY_FILE_RANGE_64: u32 = 53;
 
 // FUSE INIT capability flags
@@ -856,11 +854,11 @@ impl InodeTable {
         self.by_key.insert(key, id);
         id
     }
-    fn update_path_by_key(&mut self, key: (u64, u64), old_path: &str, new_path: String) {
+    fn update_path_by_key(&mut self, key: (u64, u64), old_path: &str, new_path: &str) {
         if let Some(&id) = self.by_key.get(&key)
             && let Some(entry) = self.by_id.get_mut(&id)
         {
-            entry.rel_path = new_path.clone();
+            new_path.clone_into(&mut entry.rel_path);
         }
         if !old_path.is_empty() && old_path != new_path {
             let old_prefix = format!("{old_path}/");
@@ -1146,10 +1144,10 @@ fn read_all_dir_records(dir_fd: RawFd, force_dt_unknown: bool) -> Result<Vec<Dir
         // SAFETY: `d_name` is a NUL-terminated C string populated by `readdir`.
         let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes().to_vec();
         let d_type = if force_dt_unknown {
-            libc::DT_UNKNOWN as u32
+            u32::from(libc::DT_UNKNOWN)
         } else {
             // SAFETY: `entry` is non-null and `d_type` is initialized by `readdir`.
-            unsafe { (*entry).d_type as u32 }
+            unsafe { u32::from((*entry).d_type) }
         };
         // SAFETY: `entry` is non-null and `d_ino` is initialized by `readdir`.
         let ino = unsafe { (*entry).d_ino };
@@ -1334,7 +1332,7 @@ impl Server {
                 self.send_reply(hdr.unique, -err, &[]);
             }
             FUSE_FALLOCATE => self.send_reply(hdr.unique, -libc::EOPNOTSUPP, &[]),
-            FUSE_ACCESS | FUSE_STATX => self.send_reply(hdr.unique, -libc::ENOSYS, &[]),
+            // FUSE_ACCESS, FUSE_STATX, and any other unhandled opcodes return ENOSYS
             _ => self.send_reply(hdr.unique, -libc::ENOSYS, &[]),
         }
     }
@@ -1514,7 +1512,7 @@ impl Server {
             } else if (req.valid & FATTR_ATIME) != 0 {
                 libc::timespec {
                     tv_sec: req.atime as i64,
-                    tv_nsec: req.atimensec as libc::c_long,
+                    tv_nsec: libc::c_long::from(req.atimensec),
                 }
             } else {
                 libc::timespec {
@@ -1530,7 +1528,7 @@ impl Server {
             } else if (req.valid & FATTR_MTIME) != 0 {
                 libc::timespec {
                     tv_sec: req.mtime as i64,
-                    tv_nsec: req.mtimensec as libc::c_long,
+                    tv_nsec: libc::c_long::from(req.mtimensec),
                 }
             } else {
                 libc::timespec {
@@ -1605,7 +1603,7 @@ impl Server {
                 parent_fd.as_raw_fd(),
                 name.as_ptr(),
                 mode,
-                req.rdev as libc::dev_t,
+                libc::dev_t::from(req.rdev),
             )
         } != 0
         {
@@ -1690,10 +1688,10 @@ impl Server {
         if moved_key.is_some() || exchanged_key.is_some() {
             let mut table = self.inodes.lock().expect("inode table lock poisoned");
             if let Some(key) = moved_key {
-                table.update_path_by_key(key, &old_path, new_path.clone());
+                table.update_path_by_key(key, &old_path, &new_path);
             }
             if let Some(key) = exchanged_key {
-                table.update_path_by_key(key, &new_path, old_path);
+                table.update_path_by_key(key, &new_path, &old_path);
             }
         }
         Ok(())
@@ -2299,6 +2297,12 @@ fn mount_fuse_privileged(mount: &Path, uid: u32, gid: u32) -> Result<OwnedFd, St
 }
 
 fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
+    // aligned control message buffer for SCM_RIGHTS carrying one RawFd
+    #[repr(C)]
+    struct CmsgSpace {
+        _align: [libc::cmsghdr; 0],
+        buf: [u8; 64],
+    }
     let mut sv = [0i32; 2];
     // SAFETY: `sv` is a valid 2-int array.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
@@ -2356,12 +2360,6 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
         iov_base: data.as_mut_ptr().cast::<libc::c_void>(),
         iov_len: data.len(),
     };
-    // allocate aligned control message buffer for SCM_RIGHTS carrying one RawFd
-    #[repr(C)]
-    struct CmsgSpace {
-        _align: [libc::cmsghdr; 0],
-        buf: [u8; 64],
-    }
     let mut cmsg_space = CmsgSpace {
         _align: [],
         buf: [0u8; 64],

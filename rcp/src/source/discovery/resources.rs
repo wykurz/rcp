@@ -33,7 +33,7 @@ pub(super) enum Scan {
 #[derive(Debug)]
 pub(super) struct ReservedScan {
     // active continuations retain the scan slot; directory lifetimes retain only the lane.
-    _lane: Arc<OwnedSemaphorePermit>,
+    lane: Arc<OwnedSemaphorePermit>,
     _scan: OwnedSemaphorePermit,
 }
 
@@ -186,7 +186,7 @@ impl DirectoryBudget {
         Ok(DirectoryAdmission {
             credit: Arc::new(DirectoryCredit {
                 _permit: permit,
-                _reserve: Some(owner._lane.clone()),
+                _reserve: Some(owner.lane.clone()),
                 #[cfg(test)]
                 observation,
             }),
@@ -224,7 +224,7 @@ impl DirectoryBudget {
                         scan: Some(Scan::Normal(scan)),
                     }),
                     lane = self.lane.clone().acquire_owned() => self.reserve_level(
-                        Arc::new(ReservedScan { _lane: Arc::new(lane?), _scan: scan }), 1,
+                        Arc::new(ReservedScan { lane: Arc::new(lane?), _scan: scan }), 1,
                         #[cfg(test)]
                         observation,
                     ).await,
@@ -512,12 +512,11 @@ mod tests {
             "an ended sibling must wait while its lifetime is still owned"
         );
         budget.reserve.close();
-        let error = match next
+        let Err(error) = next
             .now_or_never()
             .expect("closed admission must wake its waiter")
-        {
-            Ok(_) => anyhow::bail!("closed reserve admitted another sibling"),
-            Err(error) => error,
+        else {
+            anyhow::bail!("closed reserve admitted another sibling")
         };
         assert!(error.is::<tokio::sync::AcquireError>());
         assert!(!error.is::<ReservedDepthExhausted>());

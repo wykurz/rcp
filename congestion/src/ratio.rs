@@ -305,8 +305,7 @@ impl Controller for RatioController {
             .unwrap_or_else(|| {
                 self.samples
                     .front()
-                    .map(|&(_, observed_at)| observed_at)
-                    .unwrap_or(now)
+                    .map_or(now, |&(_, observed_at)| observed_at)
             });
         let mut short_lat: Vec<u64> = self
             .samples
@@ -521,7 +520,7 @@ mod tests {
             c.on_sample(&sample(observed_at, std::time::Duration::from_millis(2)));
         }
         // Phase 2: a burst of slow samples in the last 200ms.
-        let burst_start = t0 + std::time::Duration::from_millis(5_000);
+        let burst_start = t0 + std::time::Duration::from_secs(5);
         for i in 0..100 {
             let observed_at = burst_start + std::time::Duration::from_millis(i * 2);
             c.on_sample(&sample(observed_at, std::time::Duration::from_millis(10)));
@@ -578,7 +577,7 @@ mod tests {
             decrease_step: 10,
             beta: 1.1,
             short_window: std::time::Duration::from_millis(200),
-            long_window: std::time::Duration::from_millis(2_000),
+            long_window: std::time::Duration::from_secs(2),
             ..RatioConfig::default()
         });
         let t0 = std::time::Instant::now();
@@ -587,7 +586,7 @@ mod tests {
             let observed_at = t0 + std::time::Duration::from_millis(i * 10);
             c.on_sample(&sample(observed_at, std::time::Duration::from_millis(2)));
         }
-        c.on_tick(t0 + std::time::Duration::from_millis(1_000));
+        c.on_tick(t0 + std::time::Duration::from_secs(1));
         // Then a burst of slow samples — ratio rockets, but cwnd cannot
         // drop below the floor.
         let burst_start = t0 + std::time::Duration::from_millis(1_900);
@@ -614,7 +613,7 @@ mod tests {
             let observed_at = t0 + std::time::Duration::from_millis(i * 10);
             c.on_sample(&sample(observed_at, std::time::Duration::from_millis(2)));
         }
-        c.on_tick(t0 + std::time::Duration::from_millis(2_000));
+        c.on_tick(t0 + std::time::Duration::from_secs(2));
         assert_eq!(c.cwnd(), 6);
     }
 

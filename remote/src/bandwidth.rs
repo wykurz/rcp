@@ -96,8 +96,7 @@ fn classify_unit(unit: &str) -> Option<RateUnit> {
     }
     let byte_base = lower
         .strip_suffix("/s")
-        .map(str::trim_end)
-        .unwrap_or(lower.as_str());
+        .map_or(lower.as_str(), str::trim_end);
     if byte_base.is_empty() {
         return Some(RateUnit::Bytes(1));
     }

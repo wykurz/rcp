@@ -88,8 +88,7 @@ impl PartialEq for PathType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local(_), Self::Local(_)) => true, // Local paths are always equal
-            (Self::Local(_), Self::Remote(_)) => false,
-            (Self::Remote(_), Self::Local(_)) => false,
+            (Self::Local(_), Self::Remote(_)) | (Self::Remote(_), Self::Local(_)) => false,
             (Self::Remote(remote1), Self::Remote(remote2)) => {
                 remote1.session() == remote2.session()
             }
@@ -363,11 +362,10 @@ pub fn resolve_destination(
                 .map(std::ffi::OsStr::to_owned)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Remote source path {:?} does not have a basename that can be \
+                        "Remote source path {src_path:?} does not have a basename that can be \
                          resolved locally (e.g. a bare `host:~` or a path ending in `..`); \
                          use a destination without a trailing slash to name the result \
-                         explicitly",
-                        src_path
+                         explicitly"
                     )
                 })?
         }
@@ -419,7 +417,7 @@ mod tests {
     fn test_parse_path_local() {
         match parse_path("/path/to/file").unwrap() {
             PathType::Local(path) => assert_eq!(path.to_str().unwrap(), "/path/to/file"),
-            _ => panic!("Expected local path"),
+            PathType::Remote(_) => panic!("Expected local path"),
         }
     }
 
@@ -432,7 +430,7 @@ mod tests {
                 assert_eq!(remote_path.session().port, None);
                 assert_eq!(remote_path.path().to_str().unwrap(), "/path/to/file");
             }
-            _ => panic!("Expected remote path"),
+            PathType::Local(_) => panic!("Expected remote path"),
         }
     }
 
@@ -445,7 +443,7 @@ mod tests {
                 assert_eq!(remote_path.session().port, Some(22));
                 assert_eq!(remote_path.path().to_str().unwrap(), "/path/to/file");
             }
-            _ => panic!("Expected remote path"),
+            PathType::Local(_) => panic!("Expected remote path"),
         }
     }
 
@@ -458,7 +456,7 @@ mod tests {
                 assert_eq!(remote_path.session().port, None);
                 assert_eq!(remote_path.path().to_str().unwrap(), "/path/to/file");
             }
-            _ => panic!("Expected remote path"),
+            PathType::Local(_) => panic!("Expected remote path"),
         }
     }
 
@@ -544,7 +542,7 @@ mod tests {
                 assert!(remote_path.needs_remote_home());
                 assert_eq!(remote_path.path(), std::path::Path::new("file.txt"));
             }
-            _ => panic!("Expected remote path"),
+            PathType::Local(_) => panic!("Expected remote path"),
         }
     }
 
@@ -555,7 +553,7 @@ mod tests {
                 assert!(remote_path.needs_remote_home());
                 assert_eq!(remote_path.path(), std::path::Path::new(""));
             }
-            _ => panic!("Expected remote path"),
+            PathType::Local(_) => panic!("Expected remote path"),
         }
     }
 
@@ -566,7 +564,7 @@ mod tests {
                 assert!(remote_path.needs_remote_home());
                 assert_eq!(remote_path.path(), std::path::Path::new(""));
             }
-            _ => panic!("Expected remote path"),
+            PathType::Local(_) => panic!("Expected remote path"),
         }
     }
 

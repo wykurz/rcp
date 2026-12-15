@@ -789,8 +789,7 @@ fn passwordless_sudo_available() -> bool {
     let ok = std::process::Command::new("sudo")
         .args(["-n", "true"])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if !ok {
         eprintln!("Skipping test: passwordless sudo not available");
     }

@@ -97,6 +97,7 @@ pub(crate) fn timing_filter(detail: bool) -> tracing_subscriber::filter::Targets
     )
 }
 
+#[derive(Clone, Copy)]
 struct ActiveScope {
     name: &'static str,
     start: std::time::Instant,
@@ -522,7 +523,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 task.abort();
                 assert!(task.await.unwrap_err().is_cancelled());
-            })
+            });
         });
         let result = report(&guard, &file);
         let scopes = result["scopes"].as_array().unwrap();
@@ -550,7 +551,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 task.abort();
                 assert!(task.await.unwrap_err().is_cancelled());
-            })
+            });
         });
         let result = report(&guard, &file);
         let scopes = result["scopes"].as_array().unwrap();
@@ -578,7 +579,7 @@ mod tests {
                             crate::timing_scope!("parallel").finish();
                             drop(crate::timing_scope!("parallel"));
                         }
-                    })
+                    });
                 });
             }
         });
@@ -595,11 +596,11 @@ mod tests {
         aggregate.record(std::time::Duration::from_secs(3), false);
         let summary = aggregate.summary("distribution");
         assert_eq!(summary.count, 2);
-        assert_eq!(summary.total_seconds, 4.0);
-        assert_eq!(summary.mean_seconds, 2.0);
+        assert!((summary.total_seconds - 4.0).abs() < f64::EPSILON);
+        assert!((summary.mean_seconds - 2.0).abs() < f64::EPSILON);
         assert!((summary.p50_seconds - 1.0).abs() < 0.01);
         assert!((summary.p95_seconds - 3.0).abs() < 0.03);
-        assert_eq!(summary.max_seconds, 3.0);
+        assert!((summary.max_seconds - 3.0).abs() < f64::EPSILON);
     }
 
     #[test]

@@ -120,11 +120,11 @@ pub trait TransportListener: Send + Sync + 'static {
     /// Implementors must be cancel-safe across `tokio::select!` polls (matching
     /// `tokio::net::TcpListener::accept`) so dropping a pending future never discards an accepted
     /// connection.
-    fn accept_data<'a>(
-        &'a self,
+    fn accept_data(
+        &self,
         profile: crate::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>>;
+    ) -> BoxFuture<'_, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>>;
 }
 
 /// Factory for source↔destination control and data listeners and connections.
@@ -155,12 +155,12 @@ pub trait Transport: Send + Sync + 'static {
         timeout: std::time::Duration,
     ) -> BoxFuture<'a, anyhow::Result<BoxedTransportStream>>;
     /// Connect one data stream to the source's data listener.
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         profile: crate::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>>;
+    ) -> BoxFuture<'_, std::io::Result<BoxedTransportStream>>;
 }
 
 struct ConfiguredTcpListener(tokio::net::TcpListener);
@@ -184,11 +184,11 @@ impl TransportListener for ConfiguredTcpListener {
         })
     }
 
-    fn accept_data<'a>(
-        &'a self,
+    fn accept_data(
+        &self,
         profile: crate::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
+    ) -> BoxFuture<'_, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
         Box::pin(async move {
             let (stream, addr) = crate::accept_tcp_data(&self.0, profile, keepalive_sec).await?;
             Ok((BoxedTransportStream::from(stream), addr))
@@ -246,12 +246,12 @@ impl Transport for ConfiguredTcpTransport {
         })
     }
 
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         profile: crate::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
+    ) -> BoxFuture<'_, std::io::Result<BoxedTransportStream>> {
         Box::pin(async move {
             let stream = crate::connect_tcp_data(addr, profile, keepalive_sec).await?;
             Ok(BoxedTransportStream::from(stream))

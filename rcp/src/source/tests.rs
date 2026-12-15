@@ -84,14 +84,14 @@ impl tokio::io::AsyncWrite for HeaderMutation {
 
 fn settings(dereference: bool) -> common::copy::Settings {
     common::copy::Settings {
-        reflink: Default::default(),
-        sparse: Default::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
+        sparse: common::copy_data::SparsePolicy::default(),
+        local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference,
         fail_early: false,
         overwrite: false,
-        overwrite_compare: Default::default(),
+        overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
         overwrite_filter: None,
         ignore_existing: false,
         chunk_size: 0,
@@ -260,7 +260,7 @@ async fn dry_run_aborts_promptly_when_peer_control_drops_during_slow_preview() -
             ),
         );
         let peer_drop = async move {
-            let (_send, mut receive) = remote::tls::connect_bounded(
+            let (send, mut receive) = remote::tls::connect_bounded(
                 &remote::tls::StreamConnector::Plaintext,
                 remote::tls::SERVER_NAME_SOURCE,
                 peer,
@@ -278,7 +278,7 @@ async fn dry_run_aborts_promptly_when_peer_control_drops_during_slow_preview() -
                 Some(remote::protocol::SourceMessage::DryRunReady)
             ));
             seen_first.notified().await;
-            drop((_send, receive));
+            drop((send, receive));
         };
         let started = std::time::Instant::now();
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -330,16 +330,16 @@ async fn send(
         let (parent, name) = open_root_parent(path).await?;
         FileRead::Hardened(parent, name)
     };
-    let fatal = discovery::Fatal::new(Default::default());
+    let fatal = discovery::Fatal::new(tokio_util::sync::CancellationToken::default());
     let result = send_file_tcp(
         settings,
-        Default::default(),
+        remote::protocol::ExtendedMetadataCapture::default(),
         path,
         std::path::Path::new("/destination/file"),
         0,
         true,
         pool,
-        &Default::default(),
+        &Arc::default(),
         Arc::new(tokio::sync::Mutex::new(
             remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
         )),
@@ -647,7 +647,7 @@ async fn payload_failure_precedes_stream_drop(panic_on_write: bool) -> anyhow::R
     let fatal = Arc::new(discovery::Fatal::new(shutdown.clone()));
     let source = discovery::run(
         settings(false),
-        Default::default(),
+        remote::protocol::ExtendedMetadataCapture::default(),
         remote::protocol::SrcDst {
             src: path.clone(),
             dst: "/destination/file".into(),
@@ -666,7 +666,7 @@ async fn payload_failure_precedes_stream_drop(panic_on_write: bool) -> anyhow::R
             normal: std::num::NonZeroUsize::new(2).unwrap(),
             reserve: std::num::NonZeroUsize::MIN,
         },
-        Default::default(),
+        Arc::default(),
     );
     let peer = async move {
         close_requested.await?;
@@ -780,10 +780,10 @@ async fn completion_panic_is_published_before_the_poisoned_stream_drops() -> any
     }));
     let (parent, name) = open_root_parent(&path).await?;
     let settings = settings(false);
-    let errors = Default::default();
+    let errors = Arc::default();
     let send = send_file_tcp(
         &settings,
-        Default::default(),
+        remote::protocol::ExtendedMetadataCapture::default(),
         &path,
         std::path::Path::new("/destination/file"),
         0,
@@ -926,14 +926,14 @@ async fn cancelled_network_write_or_flush_closes_source_and_returns_admission() 
 {
     const NAME: &str =
         "source::tests::cancelled_network_write_or_flush_closes_source_and_returns_admission";
-    if crate::test_process::run_in_child(NAME) {
-        return Ok(());
-    }
     struct ResetAdmission;
     impl Drop for ResetAdmission {
         fn drop(&mut self) {
             throttle::set_admission_limits(None);
         }
+    }
+    if crate::test_process::run_in_child(NAME) {
+        return Ok(());
     }
     let _reset = ResetAdmission;
     throttle::set_admission_limits(std::num::NonZeroUsize::new(1));
@@ -1057,7 +1057,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
             reader.read_to_end(&mut buf).await?;
             anyhow::Ok(buf)
         };
-        let (_, wire) = tokio::try_join!(
+        let ((), wire) = tokio::try_join!(
             async {
                 send_fut.await?;
                 // drop pooled stream so reader sees EOF
@@ -1088,7 +1088,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         let (writer, mut reader) = tokio::io::duplex(256 * 1024);
         let p = pool(Box::new(writer));
         let send_fut = send(p.clone(), &dense_path, &s);
-        let (_, wire) = tokio::try_join!(
+        let ((), wire) = tokio::try_join!(
             async {
                 send_fut.await?;
                 let _ = p.recv.recv().await;
@@ -1111,7 +1111,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         s_never.sparse = common::copy_data::SparsePolicy::Never;
         s_never.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &sparse_path, &s_never);
-        let (_, wire) = tokio::try_join!(
+        let ((), wire) = tokio::try_join!(
             async {
                 send_fut.await?;
                 let _ = p.recv.recv().await;
@@ -1137,7 +1137,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         );
         s_always.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &zeros_path, &s_always);
-        let (_, wire) = tokio::try_join!(
+        let ((), wire) = tokio::try_join!(
             async {
                 send_fut.await?;
                 let _ = p.recv.recv().await;
@@ -1177,7 +1177,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         );
         s_above.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &sparse_path, &s_above);
-        let (_, wire) = tokio::try_join!(
+        let ((), wire) = tokio::try_join!(
             async {
                 send_fut.await?;
                 let _ = p.recv.recv().await;
@@ -1211,7 +1211,7 @@ async fn run_send_file_tcp_sparse_modes() -> anyhow::Result<()> {
         );
         s_exact.remote_copy_buffer_size = 64 * 1024;
         let send_fut = send(p.clone(), &sparse_path, &s_exact);
-        let (_, wire) = tokio::try_join!(
+        let ((), wire) = tokio::try_join!(
             async {
                 send_fut.await?;
                 let _ = p.recv.recv().await;

@@ -30,22 +30,12 @@ pub(crate) struct DisplayedRemovalSummary {
     pub directories_skipped: usize,
 }
 
+#[derive(Clone, Copy)]
 enum Section {
     Copy,
     Delete,
 }
 
-macro_rules! parse_field {
-    ($line:expr, $prefix:expr, $target:expr, $found_any:expr) => {
-        if let Some(value) = $line.strip_prefix($prefix) {
-            $target = value.parse().ok()?;
-            $found_any = true;
-            continue;
-        }
-    };
-}
-
-#[rustfmt::skip]
 pub(crate) fn parse_summary_from_output(output: &std::process::Output) -> Option<DisplayedSummary> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut summary = DisplayedSummary::default();
@@ -53,34 +43,57 @@ pub(crate) fn parse_summary_from_output(output: &std::process::Output) -> Option
     let mut found_any = false;
     for line in stdout.lines() {
         match line {
-            "copy:" => section = Some(Section::Copy),
-            "delete:" => section = Some(Section::Delete),
+            "copy:" => {
+                section = Some(Section::Copy);
+                continue;
+            }
+            "delete:" => {
+                section = Some(Section::Delete);
+                continue;
+            }
             _ => {}
         }
-        match section {
-            Some(Section::Copy) => {
-                parse_field!(line, "bytes copied: ", summary.bytes_copied, found_any);
-                parse_field!(line, "files copied: ", summary.files_copied, found_any);
-                parse_field!(line, "symlinks created: ", summary.symlinks_created, found_any);
-                parse_field!(line, "directories created: ", summary.directories_created, found_any);
-                parse_field!(line, "files unchanged: ", summary.files_unchanged, found_any);
-                parse_field!(line, "symlinks unchanged: ", summary.symlinks_unchanged, found_any);
-                parse_field!(line, "directories unchanged: ", summary.directories_unchanged, found_any);
-                parse_field!(line, "files skipped: ", summary.files_skipped, found_any);
-                parse_field!(line, "symlinks skipped: ", summary.symlinks_skipped, found_any);
-                parse_field!(line, "directories skipped: ", summary.directories_skipped, found_any);
-                parse_field!(line, "specials skipped: ", summary.specials_skipped, found_any);
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        if let Some(target) = match (section, key) {
+            (Some(Section::Copy), "bytes copied") => Some(&mut summary.bytes_copied),
+            (Some(Section::Delete), "bytes removed") => Some(&mut summary.rm_summary.bytes_removed),
+            _ => None,
+        } {
+            value.clone_into(target);
+            found_any = true;
+        } else if let Some(target) = match (section, key) {
+            (Some(Section::Copy), "files copied") => Some(&mut summary.files_copied),
+            (Some(Section::Copy), "symlinks created") => Some(&mut summary.symlinks_created),
+            (Some(Section::Copy), "directories created") => Some(&mut summary.directories_created),
+            (Some(Section::Copy), "files unchanged") => Some(&mut summary.files_unchanged),
+            (Some(Section::Copy), "symlinks unchanged") => Some(&mut summary.symlinks_unchanged),
+            (Some(Section::Copy), "directories unchanged") => {
+                Some(&mut summary.directories_unchanged)
             }
-            Some(Section::Delete) => {
-                parse_field!(line, "bytes removed: ", summary.rm_summary.bytes_removed, found_any);
-                parse_field!(line, "files removed: ", summary.rm_summary.files_removed, found_any);
-                parse_field!(line, "symlinks removed: ", summary.rm_summary.symlinks_removed, found_any);
-                parse_field!(line, "directories removed: ", summary.rm_summary.directories_removed, found_any);
-                parse_field!(line, "files skipped: ", summary.rm_summary.files_skipped, found_any);
-                parse_field!(line, "symlinks skipped: ", summary.rm_summary.symlinks_skipped, found_any);
-                parse_field!(line, "directories skipped: ", summary.rm_summary.directories_skipped, found_any);
+            (Some(Section::Copy), "files skipped") => Some(&mut summary.files_skipped),
+            (Some(Section::Copy), "symlinks skipped") => Some(&mut summary.symlinks_skipped),
+            (Some(Section::Copy), "directories skipped") => Some(&mut summary.directories_skipped),
+            (Some(Section::Copy), "specials skipped") => Some(&mut summary.specials_skipped),
+            (Some(Section::Delete), "files removed") => Some(&mut summary.rm_summary.files_removed),
+            (Some(Section::Delete), "symlinks removed") => {
+                Some(&mut summary.rm_summary.symlinks_removed)
             }
-            None => {}
+            (Some(Section::Delete), "directories removed") => {
+                Some(&mut summary.rm_summary.directories_removed)
+            }
+            (Some(Section::Delete), "files skipped") => Some(&mut summary.rm_summary.files_skipped),
+            (Some(Section::Delete), "symlinks skipped") => {
+                Some(&mut summary.rm_summary.symlinks_skipped)
+            }
+            (Some(Section::Delete), "directories skipped") => {
+                Some(&mut summary.rm_summary.directories_skipped)
+            }
+            _ => None,
+        } {
+            *target = value.parse().ok()?;
+            found_any = true;
         }
     }
     found_any.then_some(summary)

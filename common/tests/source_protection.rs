@@ -25,14 +25,14 @@ impl Drop for RestoreMode {
 
 fn settings(delete: bool, preview: bool) -> copy::Settings {
     copy::Settings {
-        reflink: Default::default(),
-        sparse: Default::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
+        sparse: common::copy_data::SparsePolicy::default(),
+        local_copy_handoff: copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,
         overwrite: true,
-        overwrite_compare: Default::default(),
+        overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
         overwrite_filter: None,
         ignore_existing: false,
         chunk_size: 0,
@@ -67,7 +67,7 @@ async fn run(
             filter: settings.filter.clone(),
             dry_run: settings.dry_run,
             copy_settings: settings,
-            update_compare: Default::default(),
+            update_compare: common::filecmp::MetadataCmpSettings::default(),
             update_exclusive: exclusive,
             preserve: preserve::preserve_none(),
         };

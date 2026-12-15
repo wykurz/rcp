@@ -107,7 +107,7 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
             let (observed, mut events) = mpsc::unbounded_channel();
             let hooks = Arc::new(Hooks {
                 observe_directory_lifetimes: true,
-                events: Default::default(),
+                events: std::sync::Mutex::default(),
                 callback: Box::new(move |event, _, _| {
                     if event == "destination_done" {
                         done_trace.record_source_recv_done();
@@ -142,7 +142,7 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
                 let finish_file = || {
                     flush
                         .send(Ok(()))
-                        .expect("source dropped its payload flush")
+                        .expect("source dropped its payload flush");
                 };
                 match case {
                     Case::LocalClose => {
@@ -241,7 +241,7 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
         assert_eq!(config[name], expected, "{name}");
     }
     if case == Case::Disconnect {
-        let eof = trace.event_position(json!({"op": "ControlDestEOF"}));
+        let eof = trace.event_position(&json!({"op": "ControlDestEOF"}));
         let events = snapshot["events"].as_array().expect("trace events");
         let waiting = events[..eof]
             .iter()
@@ -259,7 +259,7 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
                 && !trace.saw_op("SourceRecvDone")
         );
         for op in ["SourceOutcome", "DestOutcome"] {
-            assert!(eof < trace.event_position(json!({"op": op, "ok": false})));
+            assert!(eof < trace.event_position(&json!({"op": op, "ok": false})));
         }
         trace.write_if_enabled(scenario);
         return Ok(());
@@ -274,12 +274,13 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
     let other = second
         .strip_suffix("/payload")
         .expect("second payload directory");
-    let close = trace.event_position(json!({"op": "SourceDropDirectoryDescriptors", "dir": owner}));
-    let release = trace.event_position(json!({"op": "SourceRecvRelease", "dir": owner}));
-    let wait = trace.event_position(json!({"op": "SourceWaitDirectory", "dir": other}));
-    let returned = trace.event_position(json!({"op": "SourceReturnDirectory", "dir": owner}));
+    let close =
+        trace.event_position(&json!({"op": "SourceDropDirectoryDescriptors", "dir": owner}));
+    let release = trace.event_position(&json!({"op": "SourceRecvRelease", "dir": owner}));
+    let wait = trace.event_position(&json!({"op": "SourceWaitDirectory", "dir": other}));
+    let returned = trace.event_position(&json!({"op": "SourceReturnDirectory", "dir": owner}));
     let acquired = trace
-        .event_position(json!({"op": "SourceAcquireDirectory", "dir": other, "class": "Reserve"}));
+        .event_position(&json!({"op": "SourceAcquireDirectory", "dir": other, "class": "Reserve"}));
     let (earlier, later) = match case {
         Case::LocalClose => (release, close),
         Case::PeerRelease | Case::DereferencedJob => (close, release),
@@ -291,7 +292,7 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
     );
     if case == Case::DereferencedJob {
         let result =
-            trace.event_position(json!({"op": "SourceJobResult", "file": first, "ok": true}));
+            trace.event_position(&json!({"op": "SourceJobResult", "file": first, "ok": true}));
         assert!(
             acquired < result,
             "sibling acquired after the path-only file job finished"

@@ -407,7 +407,7 @@ async fn async_main(
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
     let args = Args::parse();
     let files_in_flight = args.common.resolve_files_in_flight();
 
@@ -471,5 +471,4 @@ fn main() -> Result<()> {
     if res.is_none() {
         std::process::exit(1);
     }
-    Ok(())
 }

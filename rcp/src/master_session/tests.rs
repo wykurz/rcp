@@ -603,7 +603,7 @@ async fn cancelling_remote_teardown_aborts_owned_receivers() {
         .unwrap();
 }
 
-async fn spawn_test_daemon_channels() -> (
+type TestDaemonChannels = (
     remote::stdio::DaemonControlSender,
     remote::stdio::MasterControlReceiver,
     remote::stdio::MasterStdinSender<tokio::io::DuplexStream>,
@@ -611,7 +611,9 @@ async fn spawn_test_daemon_channels() -> (
     tokio_util::sync::CancellationToken,
     tokio::task::JoinHandle<anyhow::Result<()>>,
     remote::AbortOnDropTask<()>,
-) {
+);
+
+fn spawn_test_daemon_channels() -> TestDaemonChannels {
     let (daemon_out_w, master_out_r) = tokio::io::duplex(4096);
     let (master_in_w, daemon_in_r) = tokio::io::duplex(4096);
     let (control_tx, control_rx) = remote::stdio::daemon_control_channel();
@@ -649,9 +651,9 @@ type TestFallbackOpener = fn(
 #[tokio::test]
 async fn await_daemon_results_preserves_source_failure_when_dest_sends_direct_connect_failed() {
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, mut dst_in_r, dst_stop, dst_w, dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     let expected_summary = common::copy::Summary {
@@ -662,7 +664,7 @@ async fn await_daemon_results_preserves_source_failure_when_dest_sends_direct_co
         .send_result(remote::protocol::RcpdResult::Failure {
             error: "source read denied".to_owned(),
             summary: expected_summary,
-            runtime_stats: Default::default(),
+            runtime_stats: common::RuntimeStats::default(),
             peer_connected: false,
         })
         .await
@@ -711,9 +713,9 @@ async fn await_daemon_results_preserves_source_failure_when_dest_sends_direct_co
 #[tokio::test]
 async fn await_daemon_results_applies_grace_on_source_failure_without_master_fallback() {
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (_dst_tx, mut dst_rx, dst_stdin, mut dst_in_r, _dst_stop, _dst_w, _dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     src_tx
@@ -723,7 +725,7 @@ async fn await_daemon_results_applies_grace_on_source_failure_without_master_fal
                 files_copied: 2,
                 ..Default::default()
             },
-            runtime_stats: Default::default(),
+            runtime_stats: common::RuntimeStats::default(),
             peer_connected: false,
         })
         .await
@@ -772,9 +774,9 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_source_fails() {
         }
     }
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, _src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, mut dst_in_r, _dst_stop, _dst_w, _dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     dst_tx
@@ -799,7 +801,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_source_fails() {
                     files_copied: 7,
                     ..Default::default()
                 },
-                runtime_stats: Default::default(),
+                runtime_stats: common::RuntimeStats::default(),
                 peer_connected: false,
             })
             .await
@@ -846,9 +848,9 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_source_fails() {
 #[tokio::test]
 async fn await_daemon_results_delivers_fallback_endpoints_and_completes() {
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, _src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, mut dst_in_r, dst_stop, dst_w, _dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     let fallback_ctrl: std::net::SocketAddr = "127.0.0.1:46001".parse().unwrap();
@@ -879,16 +881,16 @@ async fn await_daemon_results_delivers_fallback_endpoints_and_completes() {
         src_tx
             .send_result(remote::protocol::RcpdResult::Success {
                 message: "src ok".to_owned(),
-                summary: Default::default(),
-                runtime_stats: Default::default(),
+                summary: common::copy::Summary::default(),
+                runtime_stats: common::RuntimeStats::default(),
             })
             .await
             .unwrap();
         dst_tx
             .send_result(remote::protocol::RcpdResult::Success {
                 message: "dst ok".to_owned(),
-                summary: Default::default(),
-                runtime_stats: Default::default(),
+                summary: common::copy::Summary::default(),
+                runtime_stats: common::RuntimeStats::default(),
             })
             .await
             .unwrap();
@@ -929,9 +931,9 @@ async fn await_daemon_results_delivers_fallback_endpoints_and_completes() {
 async fn await_daemon_results_preserves_destination_partial_summary_on_established_source_failure()
 {
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, _dst_in_r, dst_stop, dst_w, _dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     src_tx
@@ -941,7 +943,7 @@ async fn await_daemon_results_preserves_destination_partial_summary_on_establish
                 files_skipped: 4,
                 ..Default::default()
             },
-            runtime_stats: Default::default(),
+            runtime_stats: common::RuntimeStats::default(),
             peer_connected: true,
         })
         .await
@@ -962,7 +964,7 @@ async fn await_daemon_results_preserves_destination_partial_summary_on_establish
                     bytes_copied: 8192,
                     ..Default::default()
                 },
-                runtime_stats: Default::default(),
+                runtime_stats: common::RuntimeStats::default(),
             })
             .await
             .unwrap();
@@ -999,14 +1001,18 @@ async fn await_daemon_results_preserves_destination_partial_summary_on_establish
             assert!(error.contains("source permission denied on one file"));
             assert_eq!(summary.files_skipped, 4);
         }
-        other => panic!("expected source Failure, got {other:?}"),
+        other @ remote::protocol::RcpdResult::Success { .. } => {
+            panic!("expected source Failure, got {other:?}")
+        }
     }
     match dst_res {
         remote::protocol::RcpdResult::Success { summary, .. } => {
             assert_eq!(summary.files_copied, 12);
             assert_eq!(summary.bytes_copied, 8192);
         }
-        other => panic!("expected destination Success with partial counts, got {other:?}"),
+        other @ remote::protocol::RcpdResult::Failure { .. } => {
+            panic!("expected destination Success with partial counts, got {other:?}")
+        }
     }
 }
 
@@ -1015,9 +1021,9 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
     // 1. destination failure after connection establishment (peer_connected: true) must wait
     // past peer_failure_grace so source can report its skip counts
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, _src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, _dst_in_r, dst_stop, dst_w, dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     dst_tx
@@ -1028,7 +1034,7 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
                 bytes_copied: 4096,
                 ..Default::default()
             },
-            runtime_stats: Default::default(),
+            runtime_stats: common::RuntimeStats::default(),
             peer_connected: true,
         })
         .await
@@ -1047,7 +1053,7 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
                     files_skipped: 3,
                     ..Default::default()
                 },
-                runtime_stats: Default::default(),
+                runtime_stats: common::RuntimeStats::default(),
                 peer_connected: true,
             })
             .await
@@ -1078,28 +1084,32 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
         remote::protocol::RcpdResult::Failure { summary, .. } => {
             assert_eq!(summary.files_skipped, 3);
         }
-        other => panic!("expected source Failure with skip counts, got {other:?}"),
+        other @ remote::protocol::RcpdResult::Success { .. } => {
+            panic!("expected source Failure with skip counts, got {other:?}")
+        }
     }
     match dst_res {
         remote::protocol::RcpdResult::Failure { summary, .. } => {
             assert_eq!(summary.files_copied, 7);
             assert_eq!(summary.bytes_copied, 4096);
         }
-        other => panic!("expected destination Failure with partial counts, got {other:?}"),
+        other @ remote::protocol::RcpdResult::Success { .. } => {
+            panic!("expected destination Failure with partial counts, got {other:?}")
+        }
     }
     // 2. destination failure before connecting (peer_connected: false) must cancel source
     // stdin after peer_failure_grace instead of stalling on source's accept timeout
     let (_src_tx2, mut src_rx2, src_stdin2, mut src_in_r2, _src_stop2, _src_w2, _src_d2) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx2, mut dst_rx2, dst_stdin2, _dst_in_r2, dst_stop2, dst_w2, dst_d2) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin2 = Some(src_stdin2);
     let mut dst_stdin2 = Some(dst_stdin2);
     dst_tx2
         .send_result(remote::protocol::RcpdResult::Failure {
             error: "could not establish 3-host SSH tunnel".to_owned(),
             summary: common::copy::Summary::default(),
-            runtime_stats: Default::default(),
+            runtime_stats: common::RuntimeStats::default(),
             peer_connected: false,
         })
         .await
@@ -1152,9 +1162,9 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_dest_dies() {
         }
     }
     let (_src_tx, mut src_rx, src_stdin, mut src_in_r, _src_stop, _src_w, _src_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, _dst_in_r, dst_stop, dst_w, _dst_d) =
-        spawn_test_daemon_channels().await;
+        spawn_test_daemon_channels();
     let mut src_stdin = Some(src_stdin);
     let mut dst_stdin = Some(dst_stdin);
     dst_tx
@@ -1261,7 +1271,7 @@ impl Ending {
                         files_skipped,
                         ..Default::default()
                     },
-                    runtime_stats: Default::default(),
+                    runtime_stats: common::RuntimeStats::default(),
                     peer_connected: true,
                 };
                 remote::streams::SendStream::new(&mut stdout)

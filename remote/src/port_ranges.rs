@@ -30,9 +30,7 @@ impl PortRanges {
                     .with_context(|| format!("Invalid end port in range: {end_str}"))?;
                 if start > end {
                     return Err(anyhow!(
-                        "Invalid port range: start port {} > end port {}",
-                        start,
-                        end
+                        "Invalid port range: start port {start} > end port {end}"
                     ));
                 }
                 if start == 0 {
@@ -120,9 +118,7 @@ impl PortRanges {
             "Failed to bind to any port in the specified ranges after {} attempts in {:?}: {}",
             attempts,
             start_time.elapsed(),
-            last_error
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "no ports available".to_string())
+            last_error.map_or_else(|| "no ports available".to_string(), |e| e.to_string())
         ))
     }
 
@@ -193,9 +189,7 @@ impl PortRanges {
             "Failed to bind TCP to any port in the specified ranges after {} attempts in {:?}: {}",
             attempts,
             start_time.elapsed(),
-            last_error
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "no ports available".to_string())
+            last_error.map_or_else(|| "no ports available".to_string(), |e| e.to_string())
         ))
     }
 }

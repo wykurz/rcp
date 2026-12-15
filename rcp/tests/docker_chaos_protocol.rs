@@ -90,8 +90,8 @@ fn test_chaos_protocol_backpressure_slow_destination() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-bp-src-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-bp-dst-{}.bin", timestamp);
+    let src_path = format!("/tmp/chaos-bp-src-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-bp-dst-{timestamp}.bin");
     // set up cleanup guard
     let _guard = NetworkCleanupGuard::new(&env)
         .clear_network("host-b")
@@ -104,10 +104,7 @@ fn test_chaos_protocol_backpressure_slow_destination() -> Result<()> {
     env.add_bandwidth_limit("host-b", 64)?;
     let start = std::time::Instant::now();
     // attempt transfer
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     let elapsed = start.elapsed();
     // verify transfer succeeded
     assert!(
@@ -124,14 +121,10 @@ fn test_chaos_protocol_backpressure_slow_destination() -> Result<()> {
     assert_eq!(
         dst_size,
         256 * 1024,
-        "destination file should be 256KB, got {} bytes",
-        dst_size
+        "destination file should be 256KB, got {dst_size} bytes"
     );
     assert_limit_refused_nothing(&env, "host-b")?;
-    eprintln!(
-        "✓ Backpressure test passed (256KB transferred in {:?} with 64kbit limit)",
-        elapsed
-    );
+    eprintln!("✓ Backpressure test passed (256KB transferred in {elapsed:?} with 64kbit limit)");
     Ok(())
 }
 
@@ -146,8 +139,8 @@ fn test_chaos_protocol_backpressure_slow_source() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-bp2-src-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-bp2-dst-{}.bin", timestamp);
+    let src_path = format!("/tmp/chaos-bp2-src-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-bp2-dst-{timestamp}.bin");
     // set up cleanup guard
     let _guard = NetworkCleanupGuard::new(&env)
         .clear_network("host-a")
@@ -159,10 +152,7 @@ fn test_chaos_protocol_backpressure_slow_source() -> Result<()> {
     env.add_bandwidth_limit("host-a", 64)?;
     let start = std::time::Instant::now();
     // attempt transfer
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     let elapsed = start.elapsed();
     // verify transfer succeeded
     assert!(
@@ -178,13 +168,11 @@ fn test_chaos_protocol_backpressure_slow_source() -> Result<()> {
     assert_eq!(
         dst_size,
         256 * 1024,
-        "destination file should be 256KB, got {} bytes",
-        dst_size
+        "destination file should be 256KB, got {dst_size} bytes"
     );
     assert_limit_refused_nothing(&env, "host-a")?;
     eprintln!(
-        "✓ Slow source backpressure test passed (256KB transferred in {:?} with 64kbit limit)",
-        elapsed
+        "✓ Slow source backpressure test passed (256KB transferred in {elapsed:?} with 64kbit limit)"
     );
     Ok(())
 }
@@ -200,8 +188,8 @@ fn test_chaos_protocol_many_files() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-many-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-many-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-many-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-many-dst-{timestamp}");
     // set up cleanup guard
     let _guard = NetworkCleanupGuard::new(&env)
         .remove_dir("host-a", src_dir.clone())
@@ -210,19 +198,16 @@ fn test_chaos_protocol_many_files() -> Result<()> {
     let file_count = 150;
     env.exec("host-a", Some("testuser"), &["mkdir", "-p", &src_dir])?;
     for i in 0..file_count {
-        let file_path = format!("{}/file_{:04}.txt", src_dir, i);
+        let file_path = format!("{src_dir}/file_{i:04}.txt");
         env.write_file(
             "host-a",
             &file_path,
-            format!("content of file {}", i).as_bytes(),
+            format!("content of file {i}").as_bytes(),
         )?;
     }
     let start = std::time::Instant::now();
     // copy the directory
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_dir}"), &format!("host-b:{dst_dir}")])?;
     let elapsed = start.elapsed();
     // verify transfer succeeded
     assert!(
@@ -233,19 +218,15 @@ fn test_chaos_protocol_many_files() -> Result<()> {
     let count_output = env.exec(
         "host-b",
         None,
-        &["sh", "-c", &format!("ls -1 {}/ | wc -l", dst_dir)],
+        &["sh", "-c", &format!("ls -1 {dst_dir}/ | wc -l")],
     )?;
     let count_str = String::from_utf8_lossy(&count_output.stdout);
     let copied_count: u32 = count_str.trim().parse().unwrap_or(0);
     assert_eq!(
         copied_count, file_count,
-        "all {} files should be copied, got {}",
-        file_count, copied_count
+        "all {file_count} files should be copied, got {copied_count}"
     );
-    eprintln!(
-        "✓ Many files test passed ({} files transferred in {:?})",
-        file_count, elapsed
-    );
+    eprintln!("✓ Many files test passed ({file_count} files transferred in {elapsed:?})");
     Ok(())
 }
 
@@ -260,8 +241,8 @@ fn test_chaos_protocol_limited_connections() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-limited-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-limited-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-limited-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-limited-dst-{timestamp}");
     // set up cleanup guard
     let _guard = NetworkCleanupGuard::new(&env)
         .remove_dir("host-a", src_dir.clone())
@@ -270,19 +251,19 @@ fn test_chaos_protocol_limited_connections() -> Result<()> {
     let file_count = 50;
     env.exec("host-a", Some("testuser"), &["mkdir", "-p", &src_dir])?;
     for i in 0..file_count {
-        let file_path = format!("{}/file_{:04}.txt", src_dir, i);
+        let file_path = format!("{src_dir}/file_{i:04}.txt");
         env.write_file(
             "host-a",
             &file_path,
-            format!("content of file {}", i).as_bytes(),
+            format!("content of file {i}").as_bytes(),
         )?;
     }
     let start = std::time::Instant::now();
     // copy with limited connections
     let output = env.exec_rcp(&[
         "--max-connections=10",
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
+        &format!("host-a:{src_dir}"),
+        &format!("host-b:{dst_dir}"),
     ])?;
     let elapsed = start.elapsed();
     // verify transfer succeeded
@@ -294,18 +275,16 @@ fn test_chaos_protocol_limited_connections() -> Result<()> {
     let count_output = env.exec(
         "host-b",
         None,
-        &["sh", "-c", &format!("ls -1 {}/ | wc -l", dst_dir)],
+        &["sh", "-c", &format!("ls -1 {dst_dir}/ | wc -l")],
     )?;
     let count_str = String::from_utf8_lossy(&count_output.stdout);
     let copied_count: u32 = count_str.trim().parse().unwrap_or(0);
     assert_eq!(
         copied_count, file_count,
-        "all {} files should be copied, got {}",
-        file_count, copied_count
+        "all {file_count} files should be copied, got {copied_count}"
     );
     eprintln!(
-        "✓ Limited connections test passed ({} files with max-connections=10 in {:?})",
-        file_count, elapsed
+        "✓ Limited connections test passed ({file_count} files with max-connections=10 in {elapsed:?})"
     );
     Ok(())
 }
@@ -321,8 +300,8 @@ fn test_chaos_protocol_large_file() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-large-src-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-large-dst-{}.bin", timestamp);
+    let src_path = format!("/tmp/chaos-large-src-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-large-dst-{timestamp}.bin");
     // set up cleanup guard
     let _guard = NetworkCleanupGuard::new(&env)
         .remove_file("host-a", src_path.clone())
@@ -332,10 +311,7 @@ fn test_chaos_protocol_large_file() -> Result<()> {
     env.create_file_with_size("host-a", &src_path, size_kb)?;
     let start = std::time::Instant::now();
     // transfer the file
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     let elapsed = start.elapsed();
     // verify transfer succeeded
     assert!(
@@ -349,7 +325,7 @@ fn test_chaos_protocol_large_file() -> Result<()> {
     );
     // verify file size matches
     let dst_size = env.file_size("host-b", &dst_path)?;
-    let expected_size = size_kb as u64 * 1024;
+    let expected_size = u64::from(size_kb) * 1024;
     assert_eq!(
         dst_size,
         expected_size,
@@ -377,8 +353,8 @@ fn test_chaos_protocol_combined_stress() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-stress-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-stress-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-stress-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-stress-dst-{timestamp}");
     // set up cleanup guard
     let _guard = NetworkCleanupGuard::new(&env)
         .clear_network("host-b")
@@ -388,7 +364,7 @@ fn test_chaos_protocol_combined_stress() -> Result<()> {
     let file_count = 30;
     env.exec("host-a", Some("testuser"), &["mkdir", "-p", &src_dir])?;
     for i in 0..file_count {
-        let file_path = format!("{}/file_{:04}.txt", src_dir, i);
+        let file_path = format!("{src_dir}/file_{i:04}.txt");
         // each file is 4KB to make the test meaningful
         let content = "x".repeat(4096);
         env.write_file("host-a", &file_path, content.as_bytes())?;
@@ -400,8 +376,8 @@ fn test_chaos_protocol_combined_stress() -> Result<()> {
     // copy with limited connections to add more stress
     let output = env.exec_rcp(&[
         "--max-connections=5",
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
+        &format!("host-a:{src_dir}"),
+        &format!("host-b:{dst_dir}"),
     ])?;
     let elapsed = start.elapsed();
     // verify transfer succeeded
@@ -413,19 +389,17 @@ fn test_chaos_protocol_combined_stress() -> Result<()> {
     let count_output = env.exec(
         "host-b",
         None,
-        &["sh", "-c", &format!("ls -1 {}/ | wc -l", dst_dir)],
+        &["sh", "-c", &format!("ls -1 {dst_dir}/ | wc -l")],
     )?;
     let count_str = String::from_utf8_lossy(&count_output.stdout);
     let copied_count: u32 = count_str.trim().parse().unwrap_or(0);
     assert_eq!(
         copied_count, file_count,
-        "all {} files should be copied, got {}",
-        file_count, copied_count
+        "all {file_count} files should be copied, got {copied_count}"
     );
     assert_limit_refused_nothing(&env, "host-b")?;
     eprintln!(
-        "✓ Combined stress test passed ({} files with bandwidth limit and limited connections in {:?})",
-        file_count, elapsed
+        "✓ Combined stress test passed ({file_count} files with bandwidth limit and limited connections in {elapsed:?})"
     );
     Ok(())
 }

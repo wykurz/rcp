@@ -167,7 +167,7 @@ impl ProtocolVersion {
     /// Returns an error if JSON serialization fails.
     pub fn to_json(&self) -> anyhow::Result<String> {
         serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("failed to serialize version: {:#}", e))
+            .map_err(|e| anyhow::anyhow!("failed to serialize version: {e:#}"))
     }
 
     /// Deserialize from JSON string
@@ -177,7 +177,7 @@ impl ProtocolVersion {
     /// Returns an error if JSON deserialization fails or the format is invalid.
     pub fn from_json(json: &str) -> anyhow::Result<Self> {
         serde_json::from_str(json)
-            .map_err(|e| anyhow::anyhow!("failed to parse version JSON: {:#}", e))
+            .map_err(|e| anyhow::anyhow!("failed to parse version JSON: {e:#}"))
     }
 }
 

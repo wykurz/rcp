@@ -165,7 +165,7 @@ struct Registry {
 impl Registry {
     fn new(capacity: usize) -> Self {
         Self {
-            state: Default::default(),
+            state: std::sync::Mutex::default(),
             credit: Arc::new(tokio::sync::Semaphore::new(capacity)),
         }
     }
@@ -360,10 +360,10 @@ pub(super) struct Fatal {
 impl Fatal {
     pub(super) fn new(pool_shutdown: super::PoolShutdownToken) -> Self {
         Self {
-            error: Default::default(),
-            cancel: Default::default(),
+            error: std::sync::Mutex::default(),
+            cancel: tokio_util::sync::CancellationToken::default(),
             pool_shutdown,
-            gates: Default::default(),
+            gates: std::sync::Mutex::default(),
         }
     }
     fn publish(&self, error: anyhow::Error) {
@@ -382,7 +382,7 @@ impl Fatal {
         self.error.lock().unwrap().take()
     }
     pub(super) async fn cancelled(&self) {
-        self.cancel.cancelled().await
+        self.cancel.cancelled().await;
     }
 }
 
@@ -716,8 +716,7 @@ impl DiscoveryContext {
                 .pair
                 .src
                 .file_name()
-                .map(Path::new)
-                .unwrap_or(&observation.pair.src)
+                .map_or(observation.pair.src.as_path(), Path::new)
         } else {
             common::walk::relative_to_root(&observation.pair.src, &self.root)
         };
@@ -830,7 +829,7 @@ impl DiscoveryContext {
             }),
         )
     }
-    fn log_unchanged(&self, observation: &Observation, reason: &str) {
+    fn log_unchanged(observation: &Observation, reason: &str) {
         tracing::info!(
             "destination already has identical file, skipping transfer ({reason}): {:?} -> {:?}",
             observation.pair.src,
@@ -843,7 +842,7 @@ impl DiscoveryContext {
         is_root: bool,
         reason: &str,
     ) -> anyhow::Result<()> {
-        self.log_unchanged(observation, reason);
+        Self::log_unchanged(observation, reason);
         self.send(SourceMessage::FileUnchanged {
             src: observation.pair.src.clone(),
             dst: observation.pair.dst.clone(),
@@ -1315,16 +1314,15 @@ async fn directory_body(
             .checkpoint("drain", &pair.src, classifications.len())
             .await?;
         loop {
-            let result = match classifications.try_join_next() {
-                Some(result) => result,
-                None => {
-                    // never wait to fill a group: release ready outcomes before any blocking join
-                    unchanged.flush(&context.control).await?;
-                    let Some(result) = classifications.join_next().await else {
-                        break;
-                    };
-                    result
-                }
+            let result = if let Some(result) = classifications.try_join_next() {
+                result
+            } else {
+                // never wait to fill a group: release ready outcomes before any blocking join
+                unchanged.flush(&context.control).await?;
+                let Some(result) = classifications.join_next().await else {
+                    break;
+                };
+                result
             };
             let result = result?;
             if readiness.rejected() {
@@ -1380,7 +1378,7 @@ async fn directory_body(
             let obligation = Obligation::new(context.fatal.clone(), observation.pair.src.clone());
             if immediate_unchanged {
                 unchanged.push(&observation, obligation);
-                context.log_unchanged(&observation, "manifest");
+                DiscoveryContext::log_unchanged(&observation, "manifest");
                 if unchanged.outcomes.len() == UNCHANGED_GROUP_LIMIT {
                     unchanged.flush(&context.control).await?;
                 }
@@ -1396,7 +1394,7 @@ async fn directory_body(
                             obligation,
                             false,
                         )
-                        .await?
+                        .await?;
                 }
                 EntryKind::Symlink => {
                     obligated(
@@ -1417,34 +1415,33 @@ async fn directory_body(
                     let parent = opened.clone();
                     let context = context.clone();
                     let fork = admission.try_fork(&context.branches)?;
-                    match fork {
-                        Some(scan) => common::task_scope::spawn_tracked(children, async move {
+                    if let Some(scan) = fork {
+                        common::task_scope::spawn_tracked(children, async move {
                             obligated(
                                 obligation,
                                 directory(context, parent, observation, false, scan),
                             )
                             .await
-                        }),
-                        None => {
-                            // move normal scan credit into the continuation. The suspended
-                            // ancestor owns none once its child finishes scanning. Reserved
-                            // descendants instead inherit their guaranteed sequential lane.
-                            let scan = admission.descend();
-                            let resumed = context.clone();
-                            let mut continuation = tokio::task::JoinSet::new();
-                            common::task_scope::spawn_tracked(&mut continuation, async move {
-                                obligated(
-                                    obligation,
-                                    directory(context, parent, observation, false, scan),
-                                )
-                                .await
-                            });
-                            continuation
-                                .join_next()
-                                .await
-                                .context("inline directory continuation disappeared")???;
-                            admission.resume(&resumed.branches).await?;
-                        }
+                        });
+                    } else {
+                        // move normal scan credit into the continuation. The suspended
+                        // ancestor owns none once its child finishes scanning. Reserved
+                        // descendants instead inherit their guaranteed sequential lane.
+                        let scan = admission.descend();
+                        let resumed = context.clone();
+                        let mut continuation = tokio::task::JoinSet::new();
+                        common::task_scope::spawn_tracked(&mut continuation, async move {
+                            obligated(
+                                obligation,
+                                directory(context, parent, observation, false, scan),
+                            )
+                            .await
+                        });
+                        continuation
+                            .join_next()
+                            .await
+                            .context("inline directory continuation disappeared")???;
+                        admission.resume(&resumed.branches).await?;
                     }
                 }
                 EntryKind::Special => unreachable!(),
@@ -1503,9 +1500,7 @@ async fn discover(context: Arc<DiscoveryContext>, root: SrcDst) -> anyhow::Resul
     let observation = classify(&context, &parent, root, name, true).await?;
     let included = observation.included;
     let has_root_item = included && observation.kind != EntryKind::Special;
-    if !included {
-        observation.kind.inc_skipped(&super::progress());
-    } else {
+    if included {
         match observation.kind {
             EntryKind::Dir => {
                 directory(
@@ -1515,7 +1510,7 @@ async fn discover(context: Arc<DiscoveryContext>, root: SrcDst) -> anyhow::Resul
                     true,
                     resources::Scan::Normal(branch),
                 )
-                .await?
+                .await?;
             }
             EntryKind::File => {
                 let obligation =
@@ -1535,7 +1530,7 @@ async fn discover(context: Arc<DiscoveryContext>, root: SrcDst) -> anyhow::Resul
                         metadata: observation.metadata,
                         is_root: true,
                     })
-                    .await?
+                    .await?;
             }
             EntryKind::Special if context.settings.skip_specials => {
                 super::progress().specials_skipped.inc();
@@ -1544,6 +1539,8 @@ async fn discover(context: Arc<DiscoveryContext>, root: SrcDst) -> anyhow::Resul
                 anyhow::bail!("unsupported src file type: {:?}", observation.pair.src)
             }
         }
+    } else {
+        observation.kind.inc_skipped(&super::progress());
     }
     context
         .discovery_sealed
@@ -1715,7 +1712,7 @@ pub(super) async fn run(
             }
             tokio::select! {
                 biased;
-                _ = fatal.cancel.cancelled() => anyhow::bail!("source operation cancelled"),
+                () = fatal.cancel.cancelled() => anyhow::bail!("source operation cancelled"),
                 result = discovery.join_next(), if !discovery_done => {
                     result.context("discovery task disappeared")???;
                     discovery_done = true;
@@ -1765,10 +1762,9 @@ pub(super) async fn run(
     readers.abort_all();
     while let Some(result) = readers.join_next().await {
         match result {
-            Ok(Ok(())) => {}
             Ok(Err(error)) => fatal.publish(error),
             Err(error) if !error.is_cancelled() => fatal.publish(error.into()),
-            Err(_) => {}
+            Ok(Ok(())) | Err(_) => {}
         }
     }
     while discovery.join_next().await.is_some() {}
@@ -1788,7 +1784,7 @@ mod tests {
     ///
     /// A bound on a hang, never on speed. The suite runs many tests at once on small CI runners,
     /// where a run that usually takes three or four seconds has taken more than ten.
-    const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+    const HANG: std::time::Duration = std::time::Duration::from_mins(1);
     tokio::task_local! { pub(super) static DIRECTORY_LIMITS: remote::protocol::DirectoryLimits; }
     tokio::task_local! { pub(super) static SCAN_CREDIT: Arc<tokio::sync::Semaphore>; }
 
@@ -1808,7 +1804,7 @@ mod tests {
         (
             Arc::new(DiscoveryContext {
                 settings: configuration,
-                capture: Default::default(),
+                capture: remote::protocol::ExtendedMetadataCapture::default(),
                 root: "/source".into(),
                 control: Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
                     writer,
@@ -1820,9 +1816,9 @@ mod tests {
                 classifiers: Arc::new(tokio::sync::Semaphore::new(1)),
                 files: Arc::new(tokio::sync::Semaphore::new(1)),
                 file_tx,
-                fatal: Arc::new(Fatal::new(Default::default())),
-                errors: Default::default(),
-                discovery_sealed: Default::default(),
+                fatal: Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default())),
+                errors: Arc::default(),
+                discovery_sealed: std::sync::atomic::AtomicBool::default(),
                 hooks: None,
             }),
             file_rx,
@@ -1842,7 +1838,7 @@ mod tests {
             kind: EntryKind::File,
             size: 1024,
             metadata: Metadata {
-                mode: 0o100644,
+                mode: 0o100_644,
                 uid: 1000,
                 gid: 1000,
                 atime: 1,
@@ -2818,14 +2814,14 @@ mod tests {
     }
     fn settings(dereference: bool) -> common::copy::Settings {
         common::copy::Settings {
-            reflink: Default::default(),
-            sparse: Default::default(),
-            local_copy_handoff: Default::default(),
-            local_copy_buffer_retention_limit: Default::default(),
+            reflink: common::copy_data::ReflinkMode::default(),
+            sparse: common::copy_data::SparsePolicy::default(),
+            local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+            local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
             dereference,
             fail_early: false,
             overwrite: false,
-            overwrite_compare: Default::default(),
+            overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
             overwrite_filter: None,
             ignore_existing: false,
             chunk_size: 0,
@@ -2862,7 +2858,7 @@ mod tests {
             Arc::new(Self {
                 observe: None,
                 observe_directory_lifetimes: false,
-                events: Default::default(),
+                events: std::sync::Mutex::default(),
                 callback: Box::new(callback),
             })
         }
@@ -2911,7 +2907,7 @@ mod tests {
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let future = run(
             configuration,
-            Default::default(),
+            remote::protocol::ExtendedMetadataCapture::default(),
             SrcDst {
                 src: root.to_owned(),
                 dst: PathBuf::from("/destination"),
@@ -2921,7 +2917,7 @@ mod tests {
             )),
             remote::streams::BoxedRecvStream::new(Box::new(source_read)),
             pool,
-            Arc::new(Fatal::new(Default::default())),
+            Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default())),
             e,
             p,
             common::EndpointAdmission::Remote(
@@ -3083,7 +3079,7 @@ mod tests {
     #[tokio::test]
     async fn original_worker_error_and_panic_precede_obligation_drop() {
         for panic in [false, true] {
-            let fatal = Arc::new(Fatal::new(Default::default()));
+            let fatal = Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default()));
             let guard = Obligation::new(fatal.clone(), "admitted".into());
             let result = obligated(guard, async move {
                 assert!(!panic, "original worker panic");
@@ -3707,7 +3703,7 @@ mod tests {
             return_tx: send,
         });
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
-        let fatal = Arc::new(Fatal::new(Default::default()));
+        let fatal = Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default()));
         let missing = temp.path().join("missing");
         let guard = Obligation::new(fatal.clone(), missing.clone());
         let configuration = settings(false);
@@ -3715,7 +3711,7 @@ mod tests {
             guard,
             super::super::send_file_tcp(
                 &configuration,
-                Default::default(),
+                remote::protocol::ExtendedMetadataCapture::default(),
                 &missing,
                 Path::new("/destination/missing"),
                 1,
@@ -3831,7 +3827,7 @@ mod tests {
             return_tx: send,
         });
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
-        let fatal = Arc::new(Fatal::new(Default::default()));
+        let fatal = Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default()));
         let path = temp.path().join("file");
         let guard = Obligation::new(fatal.clone(), path.clone());
         let configuration = settings(false);
@@ -3839,7 +3835,7 @@ mod tests {
             guard,
             super::super::send_file_tcp(
                 &configuration,
-                Default::default(),
+                remote::protocol::ExtendedMetadataCapture::default(),
                 &path,
                 Path::new("/destination/file"),
                 7,
@@ -4323,7 +4319,7 @@ mod tests {
         });
         let source = run(
             settings(false),
-            Default::default(),
+            remote::protocol::ExtendedMetadataCapture::default(),
             SrcDst {
                 src: temp.path().to_owned(),
                 dst: "/destination".into(),
@@ -4333,7 +4329,7 @@ mod tests {
             )),
             remote::streams::BoxedRecvStream::new(Box::new(PanicReader)),
             pool,
-            Arc::new(Fatal::new(Default::default())),
+            Arc::new(Fatal::new(tokio_util::sync::CancellationToken::default())),
             1,
             1,
             common::EndpointAdmission::Disabled,
@@ -4342,7 +4338,7 @@ mod tests {
                 normal: std::num::NonZeroUsize::new(2).unwrap(),
                 reserve: std::num::NonZeroUsize::MIN,
             },
-            Default::default(),
+            Arc::default(),
         );
         let error = tokio::time::timeout(HANG, common::task_scope::scope_tasks(source))
             .await?
@@ -4397,6 +4393,13 @@ mod tests {
                     Vec::new(),
                 );
                 let peer = async {
+                    async fn delayed(
+                        pair: (PathBuf, PathBuf),
+                        delay_ms: u64,
+                    ) -> (PathBuf, PathBuf) {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        pair
+                    }
                     let mut initial = Vec::new();
                     let mut first_batch = true;
                     let mut replies = futures::stream::FuturesUnordered::<
@@ -4406,13 +4409,6 @@ mod tests {
                     let mut unchanged = 0;
                     let mut discovered = false;
                     let mut lifetimes = PeerLifetimes::default();
-                    async fn delayed(
-                        pair: (PathBuf, PathBuf),
-                        delay_ms: u64,
-                    ) -> (PathBuf, PathBuf) {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                        pair
-                    }
                     while !discovered || unchanged != 256 || !replies.is_empty() {
                         tokio::select! {
                             Some((src, dst)) = replies.next(), if !replies.is_empty() => {

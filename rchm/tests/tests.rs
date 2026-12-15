@@ -688,8 +688,7 @@ fn sudo_owner_and_group_change_to_root() {
     let sudo_ok = std::process::Command::new("sudo")
         .args(["-n", "true"])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if !sudo_ok {
         eprintln!("Skipping test: passwordless sudo not available");
         return;
@@ -722,8 +721,7 @@ fn sudo_no_setid_does_not_create_root_setid_executable() {
     let sudo_ok = std::process::Command::new("sudo")
         .args(["-n", "true"])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if !sudo_ok {
         eprintln!("Skipping test: passwordless sudo not available");
         return;

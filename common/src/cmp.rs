@@ -448,9 +448,10 @@ async fn expand_missing_tree(
     // passed in (the only two call sites pass the `*Missing` variants),
     // but be defensive and default to source.
     let side = match result {
-        CompareResult::DstMissing => congestion::Side::Source,
         CompareResult::SrcMissing => congestion::Side::Destination,
-        CompareResult::Same | CompareResult::Different => congestion::Side::Source,
+        CompareResult::DstMissing | CompareResult::Same | CompareResult::Different => {
+            congestion::Side::Source
+        }
     };
     let metadata = crate::walk::run_metadata_probed(
         side,
@@ -525,7 +526,7 @@ async fn expand_missing_tree(
             let relative_path = entry_path
                 .strip_prefix(existing_root)
                 .unwrap_or(&entry_path);
-            let is_dir = entry_file_type.map(|ft| ft.is_dir()).unwrap_or(false);
+            let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
             if !matches!(
                 filter.should_include(relative_path, is_dir),
                 crate::filter::FilterResult::Included
@@ -533,7 +534,7 @@ async fn expand_missing_tree(
                 // increment skipped counter based on entry type
                 let entry_obj_type = if is_dir {
                     ObjType::Dir
-                } else if entry_file_type.map(|ft| ft.is_symlink()).unwrap_or(false) {
+                } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
                     ObjType::Symlink
                 } else {
                     ObjType::File
@@ -651,8 +652,7 @@ async fn compare_file_contents(
                 Ok(pair) => pair,
                 Err(err) => {
                     return Ok(Err(anyhow::Error::new(err).context(format!(
-                        "failed opening {:?} for content comparison",
-                        src_path
+                        "failed opening {src_path:?} for content comparison"
                     ))));
                 }
             };
@@ -661,8 +661,7 @@ async fn compare_file_contents(
                 Err(err) => {
                     drop(src_file);
                     return Ok(Err(anyhow::Error::new(err).context(format!(
-                        "failed opening {:?} for content comparison",
-                        dst_path
+                        "failed opening {dst_path:?} for content comparison"
                     ))));
                 }
             };
@@ -678,10 +677,7 @@ async fn compare_file_contents(
             }
             let equal = filecmp::files_content_equal_sync(&mut src_file, &mut dst_file)
                 .with_context(|| {
-                    format!(
-                        "failed comparing contents of {:?} and {:?}",
-                        src_path, dst_path
-                    )
+                    format!("failed comparing contents of {src_path:?} and {dst_path:?}")
                 });
             // close both files on the blocking thread before returning
             drop(src_file);
@@ -690,10 +686,7 @@ async fn compare_file_contents(
         })
         .await
         .with_context(|| {
-            format!(
-                "failed comparing contents of {:?} and {:?}",
-                src_err_path, dst_err_path
-            )
+            format!("failed comparing contents of {src_err_path:?} and {dst_err_path:?}")
         })?;
     drop(open_file_guard);
     outcome
@@ -707,14 +700,14 @@ async fn compare_symlink_targets(src: &std::path::Path, dst: &std::path::Path) -
         tokio::fs::read_link(src),
     )
     .await
-    .with_context(|| format!("failed reading symlink {:?}", src))?;
+    .with_context(|| format!("failed reading symlink {src:?}"))?;
     let dst_target = crate::walk::run_metadata_probed(
         congestion::Side::Destination,
         congestion::MetadataOp::ReadLink,
         tokio::fs::read_link(dst),
     )
     .await
-    .with_context(|| format!("failed reading symlink {:?}", dst))?;
+    .with_context(|| format!("failed reading symlink {dst:?}"))?;
     // compare raw OsStr bytes without PathBuf component normalization (`a/` != `a`, `a//b` != `a/b`)
     Ok(src_target.as_os_str() == dst_target.as_os_str())
 }
@@ -839,7 +832,9 @@ async fn cmp_internal(
             ObjType::Dir | ObjType::Other => true,
         }
     };
-    if !is_same {
+    if is_same {
+        cmp_summary.mismatch[src_obj_type][CompareResult::Same] += 1;
+    } else {
         // we use the src type for the summary attribution
         cmp_summary.mismatch[src_obj_type][CompareResult::Different] += 1;
         let dst_obj_type = obj_type(&dst_metadata);
@@ -854,8 +849,6 @@ async fn cmp_internal(
         if settings.exit_early {
             return Ok(cmp_summary);
         }
-    } else {
-        cmp_summary.mismatch[src_obj_type][CompareResult::Same] += 1;
     }
     if !src_metadata.is_dir() || !dst_metadata.is_dir() {
         // nothing more to do
@@ -892,7 +885,7 @@ async fn cmp_internal(
         if let Some(ref filter) = settings.filter {
             // compute relative path from source_root for filter matching
             let relative_path = crate::walk::relative_to_root(&entry_path, source_root);
-            let is_dir = entry_file_type.map(|ft| ft.is_dir()).unwrap_or(false);
+            let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
             if !matches!(
                 filter.should_include(relative_path, is_dir),
                 crate::filter::FilterResult::Included
@@ -900,7 +893,7 @@ async fn cmp_internal(
                 // increment skipped counter based on entry type
                 let entry_obj_type = if is_dir {
                     ObjType::Dir
-                } else if entry_file_type.map(|ft| ft.is_symlink()).unwrap_or(false) {
+                } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
                     ObjType::Symlink
                 } else {
                     ObjType::File
@@ -984,7 +977,7 @@ async fn cmp_internal(
             if let Some(ref filter) = settings.filter {
                 // compute relative path from dest_root for filter matching
                 let relative_path = crate::walk::relative_to_root(&entry_path, dest_root);
-                let is_dir = entry_file_type.map(|ft| ft.is_dir()).unwrap_or(false);
+                let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
                 if !matches!(
                     filter.should_include(relative_path, is_dir),
                     crate::filter::FilterResult::Included
@@ -992,7 +985,7 @@ async fn cmp_internal(
                     // increment skipped counter based on entry type
                     let entry_obj_type = if is_dir {
                         ObjType::Dir
-                    } else if entry_file_type.map(|ft| ft.is_symlink()).unwrap_or(false) {
+                    } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
                         ObjType::Symlink
                     } else {
                         ObjType::File
@@ -1116,7 +1109,9 @@ mod cmp_tests {
                 .expect_err("fail-early must return the completed child error");
             assert_eq!(error.to_string(), "could not compare the child");
             assert_eq!(
-                error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
                 Some(std::io::ErrorKind::PermissionDenied)
             );
             assert!(!release.is_closed());
@@ -1136,10 +1131,11 @@ mod cmp_tests {
             &test_path.join("foo"),
             &test_path.join("bar"),
             &copy::Settings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: crate::copy_data::ReflinkMode::default(),
+                sparse: crate::copy_data::SparsePolicy::default(),
+                local_copy_handoff: copy::LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: crate::copy_data::BufferRetentionLimit::default(
+                ),
                 dereference: false,
                 fail_early: false,
                 overwrite: false,
@@ -2492,13 +2488,13 @@ mod cmp_tests {
                 tokio::fs::create_dir_all(&src_dir).await?;
                 tokio::fs::create_dir_all(&dst_dir).await?;
                 for f in 0..files_per_level {
-                    let name = format!("f{}_{}.txt", level, f);
-                    let content = format!("L{}F{}", level, f);
+                    let name = format!("f{level}_{f}.txt");
+                    let content = format!("L{level}F{f}");
                     tokio::fs::write(src_dir.join(&name), &content).await?;
                     tokio::fs::write(dst_dir.join(&name), &content).await?;
                 }
-                src_dir = src_dir.join(format!("d{}", level));
-                dst_dir = dst_dir.join(format!("d{}", level));
+                src_dir = src_dir.join(format!("d{level}"));
+                dst_dir = dst_dir.join(format!("d{level}"));
             }
             let admission = crate::testutils::AdmissionLimit::new().await;
             admission.set_files_in_flight(limit);
@@ -2553,9 +2549,9 @@ mod cmp_tests {
             for level in 0..depth {
                 tokio::fs::create_dir_all(&dir).await?;
                 for f in 0..files_per_level {
-                    tokio::fs::write(dir.join(format!("f{}_{}.txt", level, f)), "x").await?;
+                    tokio::fs::write(dir.join(format!("f{level}_{f}.txt")), "x").await?;
                 }
-                dir = dir.join(format!("d{}", level));
+                dir = dir.join(format!("d{level}"));
             }
             tokio::fs::create_dir(&dst).await?;
             let admission = crate::testutils::AdmissionLimit::new().await;

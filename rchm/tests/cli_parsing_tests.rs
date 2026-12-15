@@ -210,11 +210,11 @@ fn require_toctou_safe_rejects_dotdot_operand() {
 #[cfg(target_os = "linux")]
 #[test]
 fn require_toctou_safe_chmods_with_resolved_absolute_operand() {
+    use std::os::unix::fs::PermissionsExt;
     if !common::safedir::openat2_available() {
         eprintln!("skipping: this kernel lacks openat2(2), --require-toctou-safe refuses");
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     // canonicalize: TMPDIR itself may contain symlinked components (e.g. under
     // nix-shell), which strict resolution would — correctly — refuse

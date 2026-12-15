@@ -67,15 +67,13 @@ impl SshAddressFamily {
         direction: ForwardDirection,
     ) -> Option<std::net::IpAddr> {
         match (direction, self) {
-            (ForwardDirection::Local, Self::Any) => {
+            (ForwardDirection::Local, Self::Any)
+            | (ForwardDirection::Remote, Self::Any | Self::Inet) => {
                 Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
             }
             (ForwardDirection::Local, Self::Inet | Self::Inet6) => None,
             (ForwardDirection::Remote, Self::Inet6) => {
                 Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-            }
-            (ForwardDirection::Remote, Self::Any | Self::Inet) => {
-                Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
             }
         }
     }
@@ -144,10 +142,9 @@ fn contains_unexpanded_alias_token(value: &str) -> bool {
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
         if ch == '%' {
-            match chars.next() {
-                Some('%') => {}
-                Some('n' | 'k' | 'C') => return true,
-                _ => {}
+            // consume the escaped character (including `%%` so `%%n` is not treated as `%n`)
+            if matches!(chars.next(), Some('n' | 'k' | 'C')) {
+                return true;
             }
         }
     }
@@ -856,7 +853,7 @@ impl std::fmt::Debug for SshTunnelSet {
             .field("data_addrs", &self.data_addrs)
             .field("requested_tunnels", &self.requested_tunnels)
             .field("owned_sessions", &self.owned_sessions.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1487,7 +1484,7 @@ impl PrimaryForwards {
             match result {
                 Ok(()) => *lease = PrimaryForwardStatus::Ready,
                 Err(error) => {
-                    tracing::debug!("SSH port forward cleanup was not confirmed: {error:#}")
+                    tracing::debug!("SSH port forward cleanup was not confirmed: {error:#}");
                 }
             }
             let _ = done.send(());
@@ -1757,25 +1754,24 @@ async fn open_one_extra_data_tunnel(
             pinned_failed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    let extra_session = match extra_session {
-        Some(session) => session,
-        None => {
-            let fallback_remaining = match extra_deadline {
-                Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
-                None => EXTRA_TUNNEL_MAX_WAIT,
-            };
-            connect_and_verify_extra_session(
-                base_session,
-                base_options,
-                expected_peer,
-                &preparation,
-                mux_semaphore,
-                fallback_remaining,
-                idx + 2,
-                "configured",
-            )
-            .await?
-        }
+    let extra_session = if let Some(session) = extra_session {
+        session
+    } else {
+        let fallback_remaining = match extra_deadline {
+            Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+            None => EXTRA_TUNNEL_MAX_WAIT,
+        };
+        connect_and_verify_extra_session(
+            base_session,
+            base_options,
+            expected_peer,
+            &preparation,
+            mux_semaphore,
+            fallback_remaining,
+            idx + 2,
+            "configured",
+        )
+        .await?
     };
     let fwd_remaining = match extra_deadline {
         Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),

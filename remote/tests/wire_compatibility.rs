@@ -71,20 +71,20 @@ impl Fixtures {
 
 fn metadata(acls: WireAcls) -> Metadata {
     Metadata {
-        mode: 0o105640,
+        mode: 0o105_640,
         uid: 1001,
         gid: 2002,
-        atime: -123456789,
-        mtime: 1700000001,
-        atime_nsec: 123456789,
-        mtime_nsec: 987654321,
+        atime: -123_456_789,
+        mtime: 1_700_000_001,
+        atime_nsec: 123_456_789,
+        mtime_nsec: 987_654_321,
         acls,
     }
 }
 
 fn summary() -> common::copy::Summary {
     common::copy::Summary {
-        bytes_copied: 0x123456789,
+        bytes_copied: 0x1_2345_6789,
         files_copied: 2,
         symlinks_created: 3,
         directories_created: 4,
@@ -96,7 +96,7 @@ fn summary() -> common::copy::Summary {
         directories_skipped: 10,
         specials_skipped: 11,
         rm_summary: common::rm::Summary {
-            bytes_removed: 0x23456789a,
+            bytes_removed: 0x2_3456_789a,
             files_removed: 12,
             symlinks_removed: 13,
             directories_removed: 14,
@@ -111,7 +111,7 @@ fn runtime_stats() -> RuntimeStats {
     RuntimeStats {
         cpu_time_user_ms: 257,
         cpu_time_kernel_ms: 65538,
-        peak_rss_bytes: 0x3456789ab,
+        peak_rss_bytes: 0x3_4567_89ab,
         voluntary_context_switches: 1027,
         involuntary_context_switches: 2053,
         minor_page_faults: 4099,
@@ -516,7 +516,7 @@ fn check_messages(direction: Direction) {
                     name: "α.rs".into(),
                     is_file: true,
                     metadata: metadata(WireAcls::Unknown),
-                    size: 0x456789abc,
+                    size: 0x4_5678_9abc,
                 },
                 ExistingEntry {
                     name: "subdir".into(),
@@ -596,14 +596,14 @@ fn check_messages(direction: Direction) {
             File {
                 src: "/src/file".into(),
                 dst: "/dst/file".into(),
-                size: 0x56789abcd,
+                size: 0x5_6789_abcd,
                 metadata: metadata(acls),
                 is_root,
                 payload_mode,
             },
         );
     }
-    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::new(1700000123, 456789123);
+    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_123, 456_789_123);
     fixtures.check(
         "tracing-log",
         RcpdToMaster::Tracing(common::remote_tracing::TracingMessage::Log {
@@ -619,7 +619,7 @@ fn check_messages(direction: Direction) {
             common::progress::SerializableProgress {
                 ops_started: 101,
                 ops_finished: 99,
-                bytes_copied: 0x6789abcde,
+                bytes_copied: 0x6_789a_bcde,
                 hard_links_created: 2,
                 files_copied: 3,
                 symlinks_created: 4,
@@ -631,7 +631,7 @@ fn check_messages(direction: Direction) {
                 files_removed: 10,
                 symlinks_removed: 11,
                 directories_removed: 12,
-                bytes_removed: 0x789abcdef,
+                bytes_removed: 0x7_89ab_cdef,
                 files_skipped: 13,
                 symlinks_skipped: 14,
                 directories_skipped: 15,

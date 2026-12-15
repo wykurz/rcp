@@ -893,11 +893,7 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
             total_copied += n as u64;
         }
         if total_copied != size {
-            anyhow::bail!(
-                "unexpected EOF: expected {} bytes, got {}",
-                size,
-                total_copied
-            );
+            anyhow::bail!("unexpected EOF: expected {size} bytes, got {total_copied}");
         }
         Ok(size)
     }
@@ -1177,7 +1173,7 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
         }
     }
 
-    pub async fn close(&mut self) {
+    pub fn close(self) {
         // for TCP, we just let the stream drop - no special cleanup needed
     }
 }

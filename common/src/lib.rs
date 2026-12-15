@@ -420,7 +420,7 @@ fn report_periodically(
 fn progress_bar(
     lock: &std::sync::Mutex<bool>,
     cvar: &std::sync::Condvar,
-    delay_opt: &Option<std::time::Duration>,
+    delay_opt: Option<std::time::Duration>,
     kind: progress::LocalProgressKind,
 ) {
     let delay = delay_opt.unwrap_or(std::time::Duration::from_millis(200));
@@ -450,7 +450,7 @@ fn get_datetime_prefix() -> String {
 fn text_updates(
     lock: &std::sync::Mutex<bool>,
     cvar: &std::sync::Condvar,
-    delay_opt: &Option<std::time::Duration>,
+    delay_opt: Option<std::time::Duration>,
     kind: progress::LocalProgressKind,
 ) {
     let delay = delay_opt.unwrap_or(NON_INTERACTIVE_PROGRESS_DELAY);
@@ -471,13 +471,13 @@ fn text_updates(
 fn rcpd_updates(
     lock: &std::sync::Mutex<bool>,
     cvar: &std::sync::Condvar,
-    delay_opt: &Option<std::time::Duration>,
-    sender: tokio::sync::mpsc::UnboundedSender<remote_tracing::TracingMessage>,
+    delay_opt: Option<std::time::Duration>,
+    sender: &tokio::sync::mpsc::UnboundedSender<remote_tracing::TracingMessage>,
 ) {
     tracing::debug!("Starting rcpd progress updates");
     let delay = delay_opt.unwrap_or(std::time::Duration::from_millis(200));
     report_periodically(lock, cvar, delay, || {
-        if remote_tracing::send_progress_update(&sender, &PROGRESS).is_err() {
+        if remote_tracing::send_progress_update(sender, &PROGRESS).is_err() {
             // channel closed, receiver is done
             tracing::debug!("Progress update channel closed, stopping progress updates");
             return false;
@@ -489,7 +489,7 @@ fn rcpd_updates(
 fn remote_master_updates<F>(
     lock: &std::sync::Mutex<bool>,
     cvar: &std::sync::Condvar,
-    delay_opt: &Option<std::time::Duration>,
+    delay_opt: Option<std::time::Duration>,
     take_progress_snapshot: F,
     progress_type: ProgressType,
 ) where
@@ -560,7 +560,7 @@ impl ProgressTracker {
             let (lock, cvar) = &*lock_cvar_clone;
             match progress_type {
                 GeneralProgressType::Remote(sender) => {
-                    rcpd_updates(lock, cvar, &delay_opt, sender);
+                    rcpd_updates(lock, cvar, delay_opt, &sender);
                 }
                 GeneralProgressType::RemoteMaster {
                     progress_type,
@@ -569,7 +569,7 @@ impl ProgressTracker {
                     remote_master_updates(
                         lock,
                         cvar,
-                        &delay_opt,
+                        delay_opt,
                         take_progress_snapshot,
                         progress_type,
                     );
@@ -593,9 +593,9 @@ impl ProgressTracker {
                             },
                         );
                     } else if progress_type.interactive() {
-                        progress_bar(lock, cvar, &delay_opt, kind);
+                        progress_bar(lock, cvar, delay_opt, kind);
                     } else {
-                        text_updates(lock, cvar, &delay_opt, kind);
+                        text_updates(lock, cvar, delay_opt, kind);
                     }
                 }
             }
@@ -726,6 +726,10 @@ fn print_startup_configuration_error(
 /// [`RunError`] carries, if any: a summary that was asked for is printed whether or not the
 /// error is.
 #[instrument(skip(func))] // "func" is not Debug printable
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "entry point takes all startup config structs uniformly by value"
+)]
 pub fn run<Fut, Summary, Error>(
     progress: Option<ProgressSettings>,
     output: OutputConfig,

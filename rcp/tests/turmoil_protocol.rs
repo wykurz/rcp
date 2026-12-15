@@ -44,7 +44,7 @@ type FinishHookFn = Arc<dyn Fn(&EndpointResult) + Send + Sync>;
 ///
 /// A bound on a hang, never on speed. Stepping through 18 s of virtual time takes about 1 s on a
 /// developer's machine and has taken 15 s in a debug build on a loaded CI runner.
-const WALL_CLOCK_LIMIT: Duration = Duration::from_secs(60);
+const WALL_CLOCK_LIMIT: Duration = Duration::from_mins(1);
 
 fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -332,11 +332,11 @@ impl TransportListener for TurmoilListener {
         })
     }
 
-    fn accept_data<'a>(
-        &'a self,
+    fn accept_data(
+        &self,
         _profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
+    ) -> BoxFuture<'_, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
         Box::pin(async move {
             let (stream, addr) = self.inner.accept().await?;
             if let Some(hook) = &self.on_accept_data {
@@ -498,12 +498,12 @@ impl Transport for TurmoilTransport {
         })
     }
 
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         _profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
+    ) -> BoxFuture<'_, std::io::Result<BoxedTransportStream>> {
         Box::pin(async move {
             let stream = TcpStream::connect(addr).await?;
             let idle_timeout =
@@ -641,7 +641,7 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
             .unwrap()
             .map(|e| e.unwrap())
             .collect();
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let path = entry.path();
             let rel = path.strip_prefix(base).unwrap().to_path_buf();
@@ -907,7 +907,7 @@ fn simulated_mtls_full_tree_copy_preserves_contents_and_isolates_summaries() -> 
     let dst = tmp.path().join("dst");
     populate_sample_tree(&src, 9, 12 * 1024);
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(101)
         .build();
     let health = TurmoilLinkHealth::healthy();
@@ -956,7 +956,7 @@ fn simulated_ssh_hmac_and_auto_modes_enforce_loopback_and_transfer_tree() -> tur
         let dst = tmp.path().join("dst");
         populate_sample_tree(&src, 4, 4096);
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(seed)
             .build();
         let health = TurmoilLinkHealth::healthy();
@@ -1046,7 +1046,7 @@ fn simulated_mid_transfer_partition_tears_down_cleanly_without_hang() -> turmoil
         }
     });
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .min_message_latency(Duration::from_millis(5))
         .max_message_latency(Duration::from_millis(15))
         .rng_seed(301)
@@ -1122,7 +1122,7 @@ fn simulated_asymmetric_oneway_blackhole_tears_down_both_directions() -> turmoil
             }
         });
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .min_message_latency(Duration::from_millis(5))
             .max_message_latency(Duration::from_millis(10))
             .rng_seed(seed)
@@ -1182,7 +1182,7 @@ fn simulated_stalled_control_and_data_handshakes_time_out_in_virtual_time() -> t
             turmoil::hold("destination", "source");
         });
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(501)
             .build();
         let outcome = run_simulated_pair(
@@ -1240,7 +1240,7 @@ fn simulated_stalled_control_and_data_handshakes_time_out_in_virtual_time() -> t
             Box::pin(std::future::ready(()))
         });
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(502)
             .build();
         let outcome = run_simulated_pair(
@@ -1310,7 +1310,7 @@ fn simulated_transient_link_hold_pauses_and_recovers_byte_identically() -> turmo
         }
     });
     let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .min_message_latency(Duration::from_millis(2))
         .max_message_latency(Duration::from_millis(8))
         .rng_seed(601)
@@ -1378,7 +1378,7 @@ fn simulated_overwrite_manifest_skips_unchanged_and_updates_changed_under_latenc
     let mut settings = default_copy_settings();
     settings.overwrite = true;
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .min_message_latency(Duration::from_millis(15))
         .max_message_latency(Duration::from_millis(40))
         .rng_seed(701)
@@ -1436,7 +1436,7 @@ fn simulated_unreadable_source_file_best_effort_vs_fail_early() -> turmoil::Resu
         let mut settings = default_copy_settings();
         settings.fail_early = fail_early;
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(if fail_early { 802 } else { 801 })
             .build();
         let health = TurmoilLinkHealth::healthy();
@@ -1463,7 +1463,12 @@ fn simulated_unreadable_source_file_best_effort_vs_fail_early() -> turmoil::Resu
             src_err_text.contains("Permission denied") || src_err_text.contains("unreadable.txt"),
             "expected permission error for unreadable.txt (fail_early={fail_early}), got: {src_err_text}"
         );
-        if !fail_early {
+        if fail_early {
+            assert!(
+                outcome.destination_result.is_err(),
+                "fail-early must abort destination instead of completing cleanly"
+            );
+        } else {
             let (_, dst_summary) = outcome
                 .destination_result
                 .expect("best-effort destination must complete remaining files cleanly");
@@ -1471,11 +1476,6 @@ fn simulated_unreadable_source_file_best_effort_vs_fail_early() -> turmoil::Resu
             assert_eq!(std::fs::read(dst.join("dir/ok_a.txt")).unwrap(), b"alpha");
             assert_eq!(std::fs::read(dst.join("dir/ok_b.txt")).unwrap(), b"beta");
             assert!(!dst.join("dir/unreadable.txt").exists());
-        } else {
-            assert!(
-                outcome.destination_result.is_err(),
-                "fail-early must abort destination instead of completing cleanly"
-            );
         }
     }
     Ok(())
@@ -1492,7 +1492,7 @@ fn simulated_dry_run_completes_and_aborts_cleanly_on_partition() -> turmoil::Res
         let mut settings = default_copy_settings();
         settings.dry_run = Some(common::config::DryRunMode::Brief);
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(901)
             .build();
         let health = TurmoilLinkHealth::healthy();
@@ -1545,7 +1545,7 @@ fn simulated_dry_run_completes_and_aborts_cleanly_on_partition() -> turmoil::Res
             }
         });
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .min_message_latency(Duration::from_millis(5))
             .max_message_latency(Duration::from_millis(10))
             .rng_seed(902)
@@ -1753,11 +1753,11 @@ impl TransportListener for TeardownFaultListener {
         })
     }
 
-    fn accept_data<'a>(
-        &'a self,
+    fn accept_data(
+        &self,
         profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
+    ) -> BoxFuture<'_, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
         self.inner.accept_data(profile, keepalive_sec)
     }
 }
@@ -1804,12 +1804,12 @@ impl Transport for TeardownFaultTransport {
             .connect_control_with_timeout(addr, config, timeout)
     }
 
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
+    ) -> BoxFuture<'_, std::io::Result<BoxedTransportStream>> {
         self.inner.connect_data(addr, profile, keepalive_sec)
     }
 }
@@ -1886,7 +1886,7 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
     let tla_for_src = tla_recorder.clone();
     let tla_for_dst = tla_recorder.clone();
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(1001)
         .build();
     let outcome = run_simulated_pair(
@@ -1945,9 +1945,9 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
         headers.next().is_none(),
         "truncation must stop the first file"
     );
-    let header = tla_recorder.event_position(json!({"op": "SourceSendFile", "file": file}));
-    let short = tla_recorder.event_position(json!({"op": "DestShortData", "file": file}));
-    let failed = tla_recorder.event_position(json!({"op": "DestOutcome", "ok": false}));
+    let header = tla_recorder.event_position(&json!({"op": "SourceSendFile", "file": file}));
+    let short = tla_recorder.event_position(&json!({"op": "DestShortData", "file": file}));
+    let failed = tla_recorder.event_position(&json!({"op": "DestOutcome", "ok": false}));
     assert!(header < short && short < failed);
     tla_recorder.write_if_enabled("short_data_teardown");
     Ok(())
@@ -1984,7 +1984,7 @@ fn simulated_seeded_chaos_upholds_no_hang_and_no_silent_corruption_invariants() 
         populate_sample_tree(&src, 6, 8 * 1024);
         let expected_tree = snapshot_tree(&src);
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .min_message_latency(Duration::from_millis(2))
             .max_message_latency(Duration::from_millis(25))
             .fail_rate(fail_rate)
@@ -2116,7 +2116,7 @@ fn simulated_source_host_crash_fails_destination_cleanly() -> turmoil::Result {
     let preserve = common::preserve::preserve_none();
     let tcp_config = default_tcp_config(5, 3);
     let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .min_message_latency(Duration::from_millis(5))
         .max_message_latency(Duration::from_millis(15))
         .rng_seed(1101)
@@ -2394,12 +2394,12 @@ impl Transport for TransferTapTransport {
         })
     }
 
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
+    ) -> BoxFuture<'_, std::io::Result<BoxedTransportStream>> {
         Box::pin(async move {
             let stream = self
                 .inner
@@ -2453,7 +2453,7 @@ fn traced_transfer_endpoints(
     let rec_dst = recorder.clone();
     let hooks = EndpointHooks {
         on_source_finish: Some(Arc::new(move |res| {
-            rec_src.record_source_outcome(res.is_ok())
+            rec_src.record_source_outcome(res.is_ok());
         })),
         on_destination_finish: Some(Arc::new(move |res| rec_dst.record_dest_result(res))),
         fd_budget,
@@ -2480,7 +2480,7 @@ fn run_traced_transfer_case(
     let (recorder, dst_transport, hooks) =
         traced_transfer_endpoints(&dst, &settings, fd_budget, health);
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .min_message_latency(Duration::from_millis(2))
         .max_message_latency(Duration::from_millis(8))
         .rng_seed(seed)
@@ -2581,8 +2581,8 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
                 .raw_os_error(),
             Some(libc::EFBIG)
         );
-        let done = rec.event_position(json!({"op": "DestSendDone"}));
-        let succeeded = rec.event_position(json!({"op": "SourceOutcome", "ok": true}));
+        let done = rec.event_position(&json!({"op": "DestSendDone"}));
+        let succeeded = rec.event_position(&json!({"op": "SourceOutcome", "ok": true}));
         assert!(done < succeeded);
         Ok((error.summary, rec, done))
     };
@@ -2593,9 +2593,9 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
         2010,
     )?;
     assert_eq!((summary.files_copied, summary.bytes_copied), (0, 0));
-    let header = rec.event_position(json!({"op": "SourceSendFile", "file": "."}));
-    let payload = rec.event_position(json!({"op": "DestRecvFilePayload", "file": "."}));
-    let failed = rec.event_position(json!({
+    let header = rec.event_position(&json!({"op": "SourceSendFile", "file": "."}));
+    let payload = rec.event_position(&json!({"op": "DestRecvFilePayload", "file": "."}));
+    let failed = rec.event_position(&json!({
         "op": "DestOutcome", "ok": false, "recoverable_files": ["."]
     }));
     assert!(header < payload && payload < done && done < failed);
@@ -2611,18 +2611,18 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
         (1, SMALL.len() as u64)
     );
     assert_eq!(summary.directories_created, 1);
-    let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "."}));
-    let release = rec.event_position(json!({"op": "DestSendRelease", "dir": "."}));
+    let ready = rec.event_position(&json!({"op": "DestSendReady", "dir": "."}));
+    let release = rec.event_position(&json!({"op": "DestSendRelease", "dir": "."}));
     for file in ["large", "small"] {
-        let header = rec.event_position(json!({"op": "SourceSendFile", "file": file}));
-        let payload = rec.event_position(json!({"op": "DestRecvFilePayload", "file": file}));
+        let header = rec.event_position(&json!({"op": "SourceSendFile", "file": file}));
+        let payload = rec.event_position(&json!({"op": "DestRecvFilePayload", "file": file}));
         assert!(
             ready < header && header < payload && payload < release,
             "{file}"
         );
     }
     // the directory's error carries no file path. Both complete payloads were visible on the wire.
-    let failed = rec.event_position(json!({"op": "DestOutcome", "ok": false}));
+    let failed = rec.event_position(&json!({"op": "DestOutcome", "ok": false}));
     assert!(release < done && done < failed);
     Ok(())
 }
@@ -2669,10 +2669,10 @@ fn simulated_tla_symlink_creation_failure() -> turmoil::Result {
     );
     assert!(std::fs::symlink_metadata(&dst)?.is_file());
     assert_eq!(std::fs::read(&dst)?, b"existing file");
-    let link = rec.event_position(json!({"op": "DestRecvSymlink", "file": "."}));
-    let done = rec.event_position(json!({"op": "DestSendDone"}));
-    let failed = rec.event_position(json!({"op": "DestOutcome", "ok": false}));
-    let succeeded = rec.event_position(json!({"op": "SourceOutcome", "ok": true}));
+    let link = rec.event_position(&json!({"op": "DestRecvSymlink", "file": "."}));
+    let done = rec.event_position(&json!({"op": "DestSendDone"}));
+    let failed = rec.event_position(&json!({"op": "DestOutcome", "ok": false}));
+    let succeeded = rec.event_position(&json!({"op": "SourceOutcome", "ok": true}));
     assert!(link < done && done < failed && done < succeeded);
     Ok(())
 }
@@ -2706,14 +2706,14 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         );
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
         assert!(rec.saw_op("DestSendLimits"));
-        let done = rec.event_position(json!({"op": "DestSendDone"}));
+        let done = rec.event_position(&json!({"op": "DestSendDone"}));
         for file in ["alpha/file_00.bin", "zero.bin"] {
-            let header = rec.event_position(json!({"op": "SourceSendFile", "file": file}));
-            let bytes = rec.event_position(json!({"op": "DestRecvFilePayload", "file": file}));
+            let header = rec.event_position(&json!({"op": "SourceSendFile", "file": file}));
+            let bytes = rec.event_position(&json!({"op": "DestRecvFilePayload", "file": file}));
             assert!(header < bytes && bytes < done, "{file}");
         }
         let link =
-            rec.event_position(json!({"op": "DestRecvSymlink", "file": "alpha/link_to_first"}));
+            rec.event_position(&json!({"op": "DestRecvSymlink", "file": "alpha/link_to_first"}));
         assert!(link < done);
         assert_eq!(outcome.destination_progress.symlinks_created.get(), 1);
     }
@@ -2759,10 +2759,10 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
         assert_eq!(rec.limits(), (2, 3));
         let begin = |dir, class| {
-            rec.event_position(json!({"op": "DestRecvBegin", "dir": dir, "class": class}))
+            rec.event_position(&json!({"op": "DestRecvBegin", "dir": dir, "class": class}))
         };
         let end = |dir, count| {
-            rec.event_position(json!({"op": "DestRecvEnd", "dir": dir, "count": count}))
+            rec.event_position(&json!({"op": "DestRecvEnd", "dir": dir, "count": count}))
         };
         assert!(begin(".", "Normal") < begin("d1", "Normal"));
         assert!(begin("d1", "Normal") < begin("d1/d2", "Reserve"));
@@ -2773,7 +2773,7 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         assert!(end(first, 1) < begin(second, "Reserve"));
         assert!(begin(second, "Reserve") < end(second, 1));
         assert!(end(second, 1) < end("d1/d2", 2));
-        let release = rec.event_position(json!({"op": "DestSendRelease", "dir": first}));
+        let release = rec.event_position(&json!({"op": "DestSendRelease", "dir": first}));
         assert!(begin(second, "Reserve") < release);
     }
     // 3. overwrite mode emitting DirectoryManifestChunk before DirectoryReady and FileUnchanged
@@ -2819,9 +2819,9 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             outcome.destination_result
         );
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
-        let manifest = rec.event_position(json!({"op": "DestSendManifestChunk", "dir": "dir"}));
-        let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "dir"}));
-        let unchanged = rec.event_position(json!({
+        let manifest = rec.event_position(&json!({"op": "DestSendManifestChunk", "dir": "dir"}));
+        let ready = rec.event_position(&json!({"op": "DestSendReady", "dir": "dir"}));
+        let unchanged = rec.event_position(&json!({
             "op": "DestProcessLeaf", "file": "dir/same.bin", "outcome": "unchanged"
         }));
         assert!(manifest < ready && ready < unchanged);
@@ -2862,11 +2862,12 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             std::fs::read(dst.join("blocked"))?,
             b"existing-file-blocks-dir"
         );
-        let skipped = rec.event_position(json!({"op": "DestSendSkipped", "dir": "blocked"}));
-        let release = rec.event_position(json!({"op": "DestSendRelease", "dir": "blocked"}));
-        let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "ok_dir"}));
-        let header = rec.event_position(json!({"op": "SourceSendFile", "file": "ok_dir/good.bin"}));
-        let done = rec.event_position(json!({"op": "DestSendDone"}));
+        let skipped = rec.event_position(&json!({"op": "DestSendSkipped", "dir": "blocked"}));
+        let release = rec.event_position(&json!({"op": "DestSendRelease", "dir": "blocked"}));
+        let ready = rec.event_position(&json!({"op": "DestSendReady", "dir": "ok_dir"}));
+        let header =
+            rec.event_position(&json!({"op": "SourceSendFile", "file": "ok_dir/good.bin"}));
+        let done = rec.event_position(&json!({"op": "DestSendDone"}));
         assert!(skipped < release && release < done);
         assert!(ready < header && header < done);
     }
@@ -3381,31 +3382,31 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             payload.len() as u64 + b"longer-bytes".len() as u64 + b"brand-new".len() as u64
         );
         // verify wire event ordering for both hashed files
-        let ready = rec.event_position(json!({"op": "DestSendReady", "dir": "dir"}));
-        let same_req = rec.event_position(json!({
+        let ready = rec.event_position(&json!({"op": "DestSendReady", "dir": "dir"}));
+        let same_req = rec.event_position(&json!({
             "op": "DestRecvContentHashRequest", "file": "dir/same_bytes.bin"
         }));
-        let same_resp = rec.event_position(json!({
+        let same_resp = rec.event_position(&json!({
             "op": "DestSendContentHashResponse", "file": "dir/same_bytes.bin"
         }));
-        let same_unchanged = rec.event_position(json!({
+        let same_unchanged = rec.event_position(&json!({
             "op": "DestProcessLeaf", "file": "dir/same_bytes.bin", "outcome": "unchanged"
         }));
         assert!(ready < same_req && same_req < same_resp && same_resp < same_unchanged);
-        let diff_req = rec.event_position(json!({
+        let diff_req = rec.event_position(&json!({
             "op": "DestRecvContentHashRequest", "file": "dir/diff_bytes.bin"
         }));
-        let diff_resp = rec.event_position(json!({
+        let diff_resp = rec.event_position(&json!({
             "op": "DestSendContentHashResponse", "file": "dir/diff_bytes.bin"
         }));
-        let diff_send = rec.event_position(json!({
+        let diff_send = rec.event_position(&json!({
             "op": "SourceSendFile", "file": "dir/diff_bytes.bin"
         }));
         assert!(ready < diff_req && diff_req < diff_resp && diff_resp < diff_send);
         // non-candidates (different size, new file, 0-byte manifest skip) must not send ContentHashRequest
         for skipped_hash in ["dir/diff_size.bin", "dir/new_file.bin", "dir/empty.bin"] {
             assert!(
-                !rec.saw_event(json!({
+                !rec.saw_event(&json!({
                     "op": "DestRecvContentHashRequest",
                     "file": skipped_hash,
                 })),
@@ -3457,16 +3458,16 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
             rec.received_payloads().is_empty() && !rec.saw_op("SourceSendFile"),
             "unchanged root file must not send any file header or payload over data streams"
         );
-        let req = rec.event_position(json!({
+        let req = rec.event_position(&json!({
             "op": "DestRecvContentHashRequest", "file": "."
         }));
-        let resp = rec.event_position(json!({
+        let resp = rec.event_position(&json!({
             "op": "DestSendContentHashResponse", "file": "."
         }));
-        let unchanged = rec.event_position(json!({
+        let unchanged = rec.event_position(&json!({
             "op": "DestProcessLeaf", "file": ".", "outcome": "unchanged"
         }));
-        let done = rec.event_position(json!({"op": "DestSendDone"}));
+        let done = rec.event_position(&json!({"op": "DestSendDone"}));
         assert!(req < resp && resp < unchanged && unchanged < done);
     }
     Ok(())
@@ -3499,7 +3500,7 @@ fn simulated_remote_delete_unreadable_child_dir_file_skipped_never_wipes_destina
     std::fs::write(dst.join("locked/precious.txt"), b"must-survive").unwrap();
     std::fs::write(dst.join("root-stale.txt"), b"must-survive").unwrap();
     std::fs::write(dst.join("healthy/stale.txt"), b"delete-me").unwrap();
-    let _restore = RestoreMode {
+    let restore = RestoreMode {
         path: src.join("locked"),
         mode: 0o755,
     };
@@ -3514,7 +3515,7 @@ fn simulated_remote_delete_unreadable_child_dir_file_skipped_never_wipes_destina
     });
     let health = TurmoilLinkHealth::healthy();
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(3001)
         .build();
     let outcome = run_simulated_pair(
@@ -3530,7 +3531,7 @@ fn simulated_remote_delete_unreadable_child_dir_file_skipped_never_wipes_destina
         TurmoilTransport::direct("destination", health),
         EndpointHooks::default(),
     )?;
-    drop(_restore);
+    drop(restore);
     assert!(outcome.source_result.is_err());
     assert!(outcome.destination_result.is_ok());
     assert!(
@@ -3559,11 +3560,11 @@ fn simulated_remote_delete_unreadable_root_dir_tombstone_never_wipes_destination
     std::fs::create_dir_all(&dst).unwrap();
     std::fs::write(src.join("hidden.txt"), b"src").unwrap();
     std::fs::write(dst.join("precious.txt"), b"must-survive").unwrap();
-    let _restore_src = RestoreMode {
+    let restore_src = RestoreMode {
         path: src.clone(),
         mode: 0o755,
     };
-    let _restore_dst = RestoreMode {
+    let restore_dst = RestoreMode {
         path: dst.clone(),
         mode: 0o755,
     };
@@ -3578,7 +3579,7 @@ fn simulated_remote_delete_unreadable_root_dir_tombstone_never_wipes_destination
     });
     let health = TurmoilLinkHealth::healthy();
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(3011)
         .build();
     let outcome = run_simulated_pair(
@@ -3595,8 +3596,8 @@ fn simulated_remote_delete_unreadable_root_dir_tombstone_never_wipes_destination
         EndpointHooks::default(),
     )?;
     // restore permissions before inspecting dst (tombstone metadata applies src's 0o000 mode)
-    drop(_restore_src);
-    drop(_restore_dst);
+    drop(restore_src);
+    drop(restore_dst);
     assert!(outcome.source_result.is_err());
     let (_, dst_summary) = outcome
         .destination_result
@@ -3625,7 +3626,7 @@ fn simulated_remote_delete_destination_write_error_blocks_ancestor_and_prunes_si
     std::fs::write(dst.join("ro/stale.txt"), b"must-survive").unwrap();
     std::fs::write(dst.join("root-stale.txt"), b"must-survive").unwrap();
     std::fs::write(dst.join("healthy/stale.txt"), b"delete-me").unwrap();
-    let _restore = RestoreMode {
+    let restore = RestoreMode {
         path: dst.join("ro"),
         mode: 0o755,
     };
@@ -3646,7 +3647,7 @@ fn simulated_remote_delete_destination_write_error_blocks_ancestor_and_prunes_si
     });
     let health = TurmoilLinkHealth::healthy();
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(3002)
         .build();
     let outcome = run_simulated_pair(
@@ -3662,7 +3663,7 @@ fn simulated_remote_delete_destination_write_error_blocks_ancestor_and_prunes_si
         TurmoilTransport::direct("destination", health),
         EndpointHooks::default(),
     )?;
-    drop(_restore);
+    drop(restore);
     assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
     assert!(outcome.destination_result.is_err());
     assert!(dst.join("ro/stale.txt").exists());
@@ -3705,7 +3706,7 @@ fn simulated_remote_delete_partition_mid_transfer_never_prunes_incomplete_direct
         Some(on_data_write),
     );
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(3003)
         .build();
     let outcome = run_simulated_pair(
@@ -3750,7 +3751,7 @@ fn simulated_remote_delete_excluded_removes_excluded_entries_and_subdirs() -> tu
     });
     let health = TurmoilLinkHealth::healthy();
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(3004)
         .build();
     let outcome = run_simulated_pair(
@@ -3801,7 +3802,7 @@ fn simulated_remote_delete_dry_run_skips_pruning_on_source_error_and_propagates_
     });
     let health = TurmoilLinkHealth::healthy();
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(3005)
         .build();
     let outcome = run_simulated_pair(
@@ -3861,7 +3862,7 @@ fn simulated_remote_delete_include_filter_and_empty_traversal_dir() -> turmoil::
         settings.delete = Some(common::copy::DeleteSettings { delete_excluded });
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(seed)
             .build();
         let outcome = run_simulated_pair(
@@ -3944,7 +3945,7 @@ fn simulated_remote_delete_fail_early_real_and_dry_run() -> turmoil::Result {
         });
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(seed)
             .build();
         let outcome = run_simulated_pair(
@@ -3996,7 +3997,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
         });
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(3040)
             .build();
         let outcome = run_simulated_pair(
@@ -4031,7 +4032,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
         std::fs::write(src.join("healthy/keep.txt"), b"ok").unwrap();
         std::fs::write(dst.join("root-stale.txt"), b"blocked-by-child-err").unwrap();
         std::fs::write(dst.join("healthy/stale.txt"), b"would-delete").unwrap();
-        let _restore = RestoreMode {
+        let restore = RestoreMode {
             path: dst.join("locked_dst"),
             mode: 0o755,
         };
@@ -4052,7 +4053,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
         });
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(seed)
             .build();
         let outcome = run_simulated_pair(
@@ -4068,7 +4069,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
             TurmoilTransport::direct("destination", health),
             EndpointHooks::default(),
         )?;
-        drop(_restore);
+        drop(restore);
         let dst_err = outcome
             .destination_result
             .expect_err("unreadable dst dir must fail dry-run destination");
@@ -4104,7 +4105,7 @@ fn simulated_remote_delete_root_file_real_and_dry_run() -> turmoil::Result {
         });
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(seed)
             .build();
         let outcome = run_simulated_pair(
@@ -4313,7 +4314,7 @@ fn simulated_tla_disconnect_with_unanswered_content_hash() -> turmoil::Result {
         turmoil::partition("source", "destination");
     });
     let sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
+        .simulation_duration(Duration::from_mins(1))
         .rng_seed(4105)
         .build();
     let outcome = run_simulated_pair(
@@ -4330,7 +4331,7 @@ fn simulated_tla_disconnect_with_unanswered_content_hash() -> turmoil::Result {
         hooks,
     )?;
     assert!(health.impaired.load(Ordering::Acquire), "link stayed up");
-    assert!(rec.saw_event(json!({"op": "DestRecvContentHashRequest", "file": "."})));
+    assert!(rec.saw_event(&json!({"op": "DestRecvContentHashRequest", "file": "."})));
     assert!(
         !rec.saw_op("DestSendContentHashResponse"),
         "destination sent the hash reply during the partition"
@@ -4376,7 +4377,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         settings.overwrite_compare = content_only;
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(4101)
             .build();
         let outcome = run_simulated_pair(
@@ -4407,7 +4408,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         std::fs::write(&dst_file, b"newer-dst").unwrap();
         filetime::set_file_mtime(&src_file, old).unwrap();
         filetime::set_file_mtime(&dst_file, new).unwrap();
-        let _restore = RestoreMode {
+        let restore = RestoreMode {
             path: dst_file.clone(),
             mode: 0o644,
         };
@@ -4432,7 +4433,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
             Arc::clone(&health),
             TurmoilTransport::direct("source", health),
         )?;
-        drop(_restore);
+        drop(restore);
         assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
         let (_, dst_summary) = outcome.destination_result.unwrap();
         assert_eq!(dst_summary.files_unchanged, 1);
@@ -4466,7 +4467,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         // mode 0000 unreadable dst without newer -> destination replies Mismatch -> replaced
         // SAFETY: `libc::geteuid` has no preconditions and is always safe to call.
         let has_unreadable = unsafe { libc::geteuid() } != 0;
-        let _restore_unreadable = has_unreadable.then(|| {
+        let restore_unreadable = has_unreadable.then(|| {
             std::fs::write(src.join("unreadable.bin"), b"replacement").unwrap();
             std::fs::write(dst.join("unreadable.bin"), b"replacement").unwrap();
             std::fs::set_permissions(
@@ -4487,7 +4488,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         });
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(4103)
             .build();
         let outcome = run_simulated_pair(
@@ -4507,7 +4508,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
                 ..EndpointHooks::default()
             },
         )?;
-        drop(_restore_unreadable);
+        drop(restore_unreadable);
         assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
         let (_, dst_summary) = outcome.destination_result.unwrap();
         assert_eq!(snapshot_tree(&dst), snapshot_tree(&src));
@@ -4639,11 +4640,11 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         assert_eq!(dst_summary.files_unchanged, 1);
         assert_eq!(dst_summary.files_copied, 1);
         assert_eq!(std::fs::read(dst.join("diff.bin")).unwrap(), payload);
-        assert!(rec.saw_event(json!({
+        assert!(rec.saw_event(&json!({
             "op": "DestRecvContentHashRequest",
             "file": "same.bin",
         })));
-        assert!(rec.saw_event(json!({
+        assert!(rec.saw_event(&json!({
             "op": "DestRecvContentHashRequest",
             "file": "diff.bin",
         })));
@@ -4694,7 +4695,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
                 outcome.destination_result
             );
             assert_eq!(std::fs::read(dst.join("good.bin")).unwrap(), b"good-new");
-            assert!(rec.saw_event(json!({
+            assert!(rec.saw_event(&json!({
                 "op": "DestProcessLeaf",
                 "file": "locked.bin",
                 "outcome": "skipped",
@@ -4702,7 +4703,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
             // root unreadable file fails both endpoints
             let health_root = TurmoilLinkHealth::healthy();
             let sim_root = turmoil::Builder::new()
-                .simulation_duration(Duration::from_secs(60))
+                .simulation_duration(Duration::from_mins(1))
                 .rng_seed(4109)
                 .build();
             let root_outcome = run_simulated_pair(
@@ -4737,7 +4738,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         settings.overwrite_compare = content_only;
         let health = TurmoilLinkHealth::healthy();
         let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_secs(60))
+            .simulation_duration(Duration::from_mins(1))
             .rng_seed(if dst_is_dir { 4111 } else { 4110 })
             .build();
         let outcome = run_simulated_pair(

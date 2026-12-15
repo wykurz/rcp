@@ -55,8 +55,8 @@ fn test_chaos_filesystem_files_deleted_during_copy_no_hang() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-fsdel-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-fsdel-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-fsdel-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-fsdel-dst-{timestamp}");
     // set up cleanup guard
     let _guard = FsCleanupGuard::new(&env)
         .remove_dir("host-a", src_dir.clone())
@@ -64,15 +64,15 @@ fn test_chaos_filesystem_files_deleted_during_copy_no_hang() -> Result<()> {
     // create source directory with many files
     env.exec("host-a", Some("testuser"), &["mkdir", "-p", &src_dir])?;
     for i in 0..20 {
-        let file_path = format!("{}/file{:02}.dat", src_dir, i);
+        let file_path = format!("{src_dir}/file{i:02}.dat");
         env.write_file(
             "host-a",
             &file_path,
-            format!("content of file {}", i).as_bytes(),
+            format!("content of file {i}").as_bytes(),
         )?;
     }
     // start a background process on host-a that deletes files after a short delay
-    let delete_cmd = format!("sleep 0.5 && rm -f {}/file1*.dat", src_dir);
+    let delete_cmd = format!("sleep 0.5 && rm -f {src_dir}/file1*.dat");
     std::process::Command::new("docker")
         .args([
             "exec",
@@ -86,10 +86,7 @@ fn test_chaos_filesystem_files_deleted_during_copy_no_hang() -> Result<()> {
         ])
         .output()?;
     // run rcp - it may succeed or fail, but must not hang
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_dir}"), &format!("host-b:{dst_dir}")])?;
     // the critical check: rcp completed (didn't hang). `docker exec` has no timeout, so a
     // genuine hang would stall here (and the CI job) rather than fail cleanly.
     eprintln!(
@@ -126,8 +123,8 @@ fn test_chaos_filesystem_files_added_during_copy_no_hang() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-fsadd-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-fsadd-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-fsadd-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-fsadd-dst-{timestamp}");
     // set up cleanup guard
     let _guard = FsCleanupGuard::new(&env)
         .remove_dir("host-a", src_dir.clone())
@@ -135,17 +132,16 @@ fn test_chaos_filesystem_files_added_during_copy_no_hang() -> Result<()> {
     // create source directory with a few files
     env.exec("host-a", Some("testuser"), &["mkdir", "-p", &src_dir])?;
     for i in 0..5 {
-        let file_path = format!("{}/file{:02}.dat", src_dir, i);
+        let file_path = format!("{src_dir}/file{i:02}.dat");
         env.write_file(
             "host-a",
             &file_path,
-            format!("content of file {}", i).as_bytes(),
+            format!("content of file {i}").as_bytes(),
         )?;
     }
     // start a background process on host-a that adds more files after a short delay
     let add_cmd = format!(
-        "sleep 0.3 && for i in $(seq 10 25); do printf 'extra content' > {}/extra_$i.dat; done",
-        src_dir
+        "sleep 0.3 && for i in $(seq 10 25); do printf 'extra content' > {src_dir}/extra_$i.dat; done"
     );
     std::process::Command::new("docker")
         .args([
@@ -161,10 +157,7 @@ fn test_chaos_filesystem_files_added_during_copy_no_hang() -> Result<()> {
         .output()?;
     // run rcp - it may copy only the original files or include some extras,
     // but must not hang
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_dir}"), &format!("host-b:{dst_dir}")])?;
     // the critical check: rcp completed (didn't hang)
     eprintln!(
         "rcp exited with code: {:?} (success={}) - filesystem addition race handled",
@@ -200,8 +193,8 @@ fn test_chaos_filesystem_directory_removed_during_copy_no_hang() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-fsrmdir-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-fsrmdir-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-fsrmdir-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-fsrmdir-dst-{timestamp}");
     // set up cleanup guard
     let _guard = FsCleanupGuard::new(&env)
         .remove_dir("host-a", src_dir.clone())
@@ -210,22 +203,22 @@ fn test_chaos_filesystem_directory_removed_during_copy_no_hang() -> Result<()> {
     env.exec(
         "host-a",
         Some("testuser"),
-        &["mkdir", "-p", &format!("{}/subdir/nested", src_dir)],
+        &["mkdir", "-p", &format!("{src_dir}/subdir/nested")],
     )?;
     for i in 0..5 {
-        let file_path = format!("{}/top{}.dat", src_dir, i);
-        env.write_file("host-a", &file_path, format!("top {}", i).as_bytes())?;
+        let file_path = format!("{src_dir}/top{i}.dat");
+        env.write_file("host-a", &file_path, format!("top {i}").as_bytes())?;
     }
     for i in 0..5 {
-        let file_path = format!("{}/subdir/mid{}.dat", src_dir, i);
-        env.write_file("host-a", &file_path, format!("mid {}", i).as_bytes())?;
+        let file_path = format!("{src_dir}/subdir/mid{i}.dat");
+        env.write_file("host-a", &file_path, format!("mid {i}").as_bytes())?;
     }
     for i in 0..5 {
-        let file_path = format!("{}/subdir/nested/deep{}.dat", src_dir, i);
-        env.write_file("host-a", &file_path, format!("deep {}", i).as_bytes())?;
+        let file_path = format!("{src_dir}/subdir/nested/deep{i}.dat");
+        env.write_file("host-a", &file_path, format!("deep {i}").as_bytes())?;
     }
     // start a background process that removes the subdirectory tree after a short delay
-    let rm_cmd = format!("sleep 0.5 && rm -rf {}/subdir", src_dir);
+    let rm_cmd = format!("sleep 0.5 && rm -rf {src_dir}/subdir");
     std::process::Command::new("docker")
         .args([
             "exec",
@@ -239,10 +232,7 @@ fn test_chaos_filesystem_directory_removed_during_copy_no_hang() -> Result<()> {
         ])
         .output()?;
     // run rcp - may report errors for missing files, but must not hang
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_dir}"), &format!("host-b:{dst_dir}")])?;
     // the critical check: rcp completed (didn't hang)
     eprintln!(
         "rcp exited with code: {:?} (success={}) - directory removal race handled",
@@ -278,8 +268,8 @@ fn test_chaos_filesystem_deficit_with_filter_no_hang() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_dir = format!("/tmp/chaos-fsfilt-src-{}", timestamp);
-    let dst_dir = format!("/tmp/chaos-fsfilt-dst-{}", timestamp);
+    let src_dir = format!("/tmp/chaos-fsfilt-src-{timestamp}");
+    let dst_dir = format!("/tmp/chaos-fsfilt-dst-{timestamp}");
     // set up cleanup guard
     let _guard = FsCleanupGuard::new(&env)
         .remove_dir("host-a", src_dir.clone())
@@ -287,13 +277,13 @@ fn test_chaos_filesystem_deficit_with_filter_no_hang() -> Result<()> {
     // create source directory with a mix of .txt and .log files
     env.exec("host-a", Some("testuser"), &["mkdir", "-p", &src_dir])?;
     for i in 0..10 {
-        let txt_path = format!("{}/data{:02}.txt", src_dir, i);
-        env.write_file("host-a", &txt_path, format!("txt {}", i).as_bytes())?;
-        let log_path = format!("{}/data{:02}.log", src_dir, i);
-        env.write_file("host-a", &log_path, format!("log {}", i).as_bytes())?;
+        let txt_path = format!("{src_dir}/data{i:02}.txt");
+        env.write_file("host-a", &txt_path, format!("txt {i}").as_bytes())?;
+        let log_path = format!("{src_dir}/data{i:02}.log");
+        env.write_file("host-a", &log_path, format!("log {i}").as_bytes())?;
     }
     // start a background process that deletes some .txt files after a short delay
-    let delete_cmd = format!("sleep 0.3 && rm -f {}/data0[5-9].txt", src_dir);
+    let delete_cmd = format!("sleep 0.3 && rm -f {src_dir}/data0[5-9].txt");
     std::process::Command::new("docker")
         .args([
             "exec",
@@ -309,8 +299,8 @@ fn test_chaos_filesystem_deficit_with_filter_no_hang() -> Result<()> {
     // run rcp with include filter - only .txt files. some will vanish during copy.
     let output = env.exec_rcp(&[
         "--include=*.txt",
-        &format!("host-a:{}", src_dir),
-        &format!("host-b:{}", dst_dir),
+        &format!("host-a:{src_dir}"),
+        &format!("host-b:{dst_dir}"),
     ])?;
     // the critical check: rcp completed (didn't hang)
     eprintln!(

@@ -213,12 +213,20 @@ impl AdmissionLimit {
     }
 
     /// Sets the shared file-in-flight limits.
+    #[expect(
+        clippy::unused_self,
+        reason = "witnesses that the caller holds the AdmissionLimit lock before mutating process-wide limits"
+    )]
     pub(crate) fn set_files_in_flight(&self, files_in_flight: usize) {
         let files_in_flight = std::num::NonZeroUsize::new(files_in_flight);
         throttle::set_admission_limits(files_in_flight);
     }
 
     /// Sets one metadata operation's in-flight limit.
+    #[expect(
+        clippy::unused_self,
+        reason = "witnesses that the caller holds the AdmissionLimit lock before mutating process-wide limits"
+    )]
     pub(crate) fn set_max_ops_in_flight(&self, resource: throttle::Resource, max_in_flight: usize) {
         throttle::set_max_ops_in_flight(resource, max_in_flight);
     }
@@ -1070,7 +1078,6 @@ pub(crate) async fn create_temp_dir() -> Result<TestDir> {
 
 #[cfg(test)]
 pub(crate) fn backdate_tree(root: &std::path::Path, age: std::time::Duration) -> Result<()> {
-    let target = filetime::FileTime::from_system_time(std::time::SystemTime::now() - age);
     fn visit(path: &std::path::Path, target: filetime::FileTime) -> Result<()> {
         let md = std::fs::symlink_metadata(path)?;
         if md.file_type().is_dir() {
@@ -1082,6 +1089,7 @@ pub(crate) fn backdate_tree(root: &std::path::Path, age: std::time::Duration) ->
         filetime::set_symlink_file_times(path, target, target)?;
         Ok(())
     }
+    let target = filetime::FileTime::from_system_time(std::time::SystemTime::now() - age);
     visit(root, target)
 }
 
@@ -1336,7 +1344,7 @@ mod tests {
 
     fn report_swapper_stopped(
         stop: &std::sync::atomic::AtomicBool,
-        finished: std::sync::mpsc::Sender<()>,
+        finished: &std::sync::mpsc::Sender<()>,
     ) {
         // bound a broken guard's worker lifetime; correct cleanup needs no timing assumption
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1355,7 +1363,7 @@ mod tests {
     #[test]
     fn swapper_stops_and_joins_on_drop() {
         let (finished, completed) = std::sync::mpsc::channel();
-        let swapper = SwapperGuard::spawn(move |stop| report_swapper_stopped(stop, finished));
+        let swapper = SwapperGuard::spawn(move |stop| report_swapper_stopped(stop, &finished));
         drop(swapper);
         assert_eq!(completed.try_recv(), Ok(()));
     }
@@ -1364,7 +1372,7 @@ mod tests {
     fn swapper_stops_and_joins_when_test_panics() {
         let (finished, completed) = std::sync::mpsc::channel();
         let panic = std::panic::catch_unwind(move || {
-            let _swapper = SwapperGuard::spawn(move |stop| report_swapper_stopped(stop, finished));
+            let _swapper = SwapperGuard::spawn(move |stop| report_swapper_stopped(stop, &finished));
             panic!("original test panic");
         })
         .expect_err("the test panic must propagate");
@@ -1502,9 +1510,8 @@ mod tests {
         let task_finished = tokio::time::timeout(Duration::from_secs(5), task_finished_rx).await;
         let cleanup_result = tokio::fs::remove_dir_all(root).await;
 
-        let error = match result {
-            Ok(_) => anyhow::bail!("the injected identity probe error was not returned"),
-            Err(error) => error,
+        let Err(error) = result else {
+            anyhow::bail!("the injected identity probe error was not returned");
         };
         cleanup_result?;
         assert!(

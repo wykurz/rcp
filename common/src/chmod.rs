@@ -879,7 +879,7 @@ async fn apply_entry_change(
             }
             Err(err) => {
                 if settings.fail_early {
-                    return Err(Error::new(err, Default::default()));
+                    return Err(Error::new(err, Summary::default()));
                 }
                 tracing::warn!("time filter failed for {:?}, skipping: {:#}", path, &err);
                 kind.inc_skipped(prog);
@@ -903,7 +903,7 @@ async fn apply_entry_change(
     }
     apply_plan(handle, &plan)
         .await
-        .map_err(|err| Error::new(err, Default::default()))?;
+        .map_err(|err| Error::new(err, Summary::default()))?;
     Ok(inc_changed(prog, kind))
 }
 
@@ -942,7 +942,7 @@ pub async fn chmod(
             // rejected.
             let operand = crate::walk::split_root_operand(path)
                 .await
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             let parent_path = operand.parent.as_path();
             let name = operand.name.as_os_str();
             let path = operand.display.as_path();
@@ -954,7 +954,7 @@ pub async fn chmod(
             let parent = Dir::open_parent_dir(parent_path, congestion::Side::Destination)
                 .await
                 .with_context(|| format!("cannot open parent directory {parent_path:?}"))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below here).
             let parent = Arc::new(parent.into_tree());
             if let Some(ref filter) = settings.filter {
@@ -964,7 +964,7 @@ pub async fn chmod(
                     .child(name)
                     .await
                     .with_context(|| format!("failed reading metadata from {path:?}"))
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 let name_path = std::path::Path::new(name);
                 match filter
                     .should_include_root_item(name_path, root_handle.kind() == EntryKind::Dir)

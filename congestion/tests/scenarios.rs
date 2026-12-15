@@ -60,14 +60,11 @@ fn noop_controller_inflates_latency_when_saturated() {
     let actual_secs = mean.as_secs_f64();
     assert!(
         actual_secs > bottleneck.min_latency.as_secs_f64() * 10.0,
-        "expected latency inflation, got {:?}",
-        mean,
+        "expected latency inflation, got {mean:?}",
     );
     assert!(
         approx_eq(actual_secs, expected_secs, 30.0),
-        "expected mean latency near {:.3}s, got {:?}",
-        expected_secs,
-        mean,
+        "expected mean latency near {expected_secs:.3}s, got {mean:?}",
     );
 }
 
@@ -85,9 +82,7 @@ fn fixed_controller_below_bdp_is_concurrency_capped() {
     let throughput = result.throughput_ops_per_sec(duration);
     assert!(
         approx_eq(throughput, expected_throughput, 5.0),
-        "expected ~{} ops/sec, got {}",
-        expected_throughput,
-        throughput,
+        "expected ~{expected_throughput} ops/sec, got {throughput}",
     );
     let mean = result.mean_latency().expect("samples were produced");
     assert_eq!(
@@ -108,8 +103,7 @@ fn fixed_controller_above_bdp_saturates_bottleneck() {
     let throughput = result.throughput_ops_per_sec(duration);
     assert!(
         approx_eq(throughput, bottleneck.capacity_per_sec, 5.0),
-        "expected near-capacity throughput, got {}",
-        throughput,
+        "expected near-capacity throughput, got {throughput}",
     );
 }
 
@@ -125,16 +119,13 @@ fn fixed_controller_rate_limited_below_capacity() {
     let throughput = result.throughput_ops_per_sec(duration);
     assert!(
         approx_eq(throughput, rate, 5.0),
-        "expected ~{} ops/sec, got {}",
-        rate,
-        throughput,
+        "expected ~{rate} ops/sec, got {throughput}",
     );
     let mean = result.mean_latency().expect("samples were produced");
     // paced submissions keep in-flight ≈ 1 so there's no queueing.
     assert!(
         mean <= bottleneck.min_latency + std::time::Duration::from_micros(100),
-        "paced workload should not inflate latency, got {:?}",
-        mean,
+        "paced workload should not inflate latency, got {mean:?}",
     );
 }
 
@@ -149,8 +140,7 @@ fn fixed_controller_rate_above_capacity_caps_at_bottleneck() {
     let throughput = result.throughput_ops_per_sec(duration);
     assert!(
         approx_eq(throughput, bottleneck.capacity_per_sec, 5.0),
-        "expected near-capacity throughput, got {}",
-        throughput,
+        "expected near-capacity throughput, got {throughput}",
     );
 }
 
@@ -260,8 +250,7 @@ fn ratio_achieves_near_capacity_throughput() {
     // over a long enough run.
     assert!(
         throughput >= bottleneck.capacity_per_sec * 0.7,
-        "expected throughput >= 70% of capacity, got {}",
-        throughput,
+        "expected throughput >= 70% of capacity, got {throughput}",
     );
 }
 

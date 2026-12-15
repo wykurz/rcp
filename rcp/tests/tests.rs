@@ -847,7 +847,7 @@ fn test_flamegraph_output() {
     // find the generated flamegraph file
     let entries: Vec<_> = std::fs::read_dir(flame_dir.path())
         .unwrap()
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "folded"))
         .collect();
     assert_eq!(entries.len(), 1, "Expected exactly one flamegraph file");
@@ -944,18 +944,20 @@ fn read_dial9_trace_dir(
     assert_eq!(
         subdirs.len(),
         1,
-        "expected one dial9 trace dir matching '{expected_prefix}' in {:?}, got {subdirs:?}",
-        directory
+        "expected one dial9 trace dir matching '{expected_prefix}' in {directory:?}, got {subdirs:?}"
     );
     let mut segments: Vec<_> = std::fs::read_dir(&subdirs[0])
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
             path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+                && (path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+                    || path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".bin.gz")))
         })
         .collect();
     segments.sort();
@@ -1420,8 +1422,7 @@ fn test_preserve_settings_symlink_uses_symlink_settings() {
     // set symlink mtime to year 2000 so it's clearly distinguishable
     let old_time = filetime::FileTime::from_unix_time(946_684_800, 0);
     filetime::set_symlink_file_times(src_subdir.join("link"), old_time, old_time).unwrap();
-    let threshold =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    let threshold = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(438_288);
     let src_link_mtime = std::fs::symlink_metadata(src_subdir.join("link"))
         .unwrap()
         .modified()
@@ -1596,8 +1597,7 @@ fn passwordless_sudo_available() -> bool {
     let ok = std::process::Command::new("sudo")
         .args(["-n", "true"])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if !ok {
         eprintln!("Skipping test: passwordless sudo not available");
     }
@@ -1689,8 +1689,7 @@ fn test_sudo_strict_reused_setgid_foreign_group_fails_closed() {
             reused.to_str().unwrap(),
         ])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if !chown_ok {
         eprintln!("Skipping test: cannot chown to a foreign group");
         return;
@@ -1698,8 +1697,7 @@ fn test_sudo_strict_reused_setgid_foreign_group_fails_closed() {
     let setgid_ok = std::process::Command::new("sudo")
         .args(["-n", "chmod", "2700", reused.to_str().unwrap()])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     assert!(setgid_ok, "sudo chmod 2700 must succeed");
     // run the copy as ourselves (non-root, no CAP_FSETID, not in group 0): reusing the setgid
     // dst/src, the interim chmod silently drops setgid → the lockdown re-stat fails closed.

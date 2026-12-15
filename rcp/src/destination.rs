@@ -211,7 +211,7 @@ impl DataConnectionPool {
         // bounds TCP/TLS setup after admission, without charging time spent waiting for a permit
         tokio::select! {
             biased;
-            _ = self.shutdown.cancelled() => ConnectOutcome::PoolClosed,
+            () = self.shutdown.cancelled() => ConnectOutcome::PoolClosed,
             result = async {
                 let permit = self.semaphore.clone().acquire_owned().await
                     .expect("connection admission semaphore is never closed");
@@ -802,7 +802,7 @@ async fn handle_file_stream(
             }
         };
         if file_header.is_root {
-            directory_tracker.with_state(|state| state.observe_root())?;
+            directory_tracker.with_state(directory_tracker::DirectoryTracker::observe_root)?;
         }
         tracing::info!(
             "Received file: {:?} -> {:?}",
@@ -897,7 +897,8 @@ async fn handle_file_stream(
                 }
                 if file_header.is_root {
                     tracing::info!("Root file processed (success={})", !stream_corrupted);
-                    directory_tracker.with_state(|state| state.set_root_complete());
+                    directory_tracker
+                        .with_state(directory_tracker::DirectoryTracker::set_root_complete);
                 } else {
                     let (parent_dir, file_name) = destination_parent_and_name(&file_header.dst)?;
                     directory_tracker
@@ -914,7 +915,7 @@ async fn handle_file_stream(
             .await?;
         // now handle stream corruption after tracking is updated
         if stream_corrupted {
-            file_recv_stream.close().await;
+            file_recv_stream.close();
             // always return error for corrupted stream - protocol is out of sync and
             // remaining files on this stream are lost without tracker updates.
             return Err(anyhow::anyhow!(
@@ -922,7 +923,7 @@ async fn handle_file_stream(
             ));
         }
     }
-    file_recv_stream.close().await;
+    file_recv_stream.close();
     tracing::info!("File stream processing complete");
     Ok(())
 }
@@ -1465,7 +1466,7 @@ async fn wait_for_directory_parent(
                 }
                 tokio::select! {
                     biased;
-                    _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                    () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
                     result = creation.changed() => {
                         // an abandoned creator owns the real cause; dependent cancellation must not
                         // race it into the error collector with a synthetic missing-parent error
@@ -1724,7 +1725,7 @@ async fn handle_content_hash_request(
 ) -> anyhow::Result<()> {
     let open_file_guard = tokio::select! {
         biased;
-        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
         guard = common::timing_scope!(trace, "destination.file.wait_open")
             .measure(throttle::open_file_permit().instrument(tracing::trace_span!("open_file_permit"))) => guard,
     };
@@ -1734,26 +1735,25 @@ async fn handle_content_hash_request(
     };
     let outcome: remote::protocol::ContentHashOutcome =
         common::safedir::with_fd_admission(open_file_guard.admission(), async {
-            let (dst_parent, dst_name) = match parent_dir {
-                Some(dir) => match destination_child_name(&dst) {
+            let (dst_parent, dst_name) = if let Some(dir) = parent_dir {
+                match destination_child_name(&dst) {
                     Ok(name) => (dir, name),
                     Err(_) => return Ok(remote::protocol::ContentHashOutcome::Mismatch),
-                },
-                None => {
-                    let resolved = tokio::select! {
-                        biased;
-                        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
-                        res = resolve_root_destination(tracker, &dst) => res,
-                    };
-                    match resolved {
-                        Ok(resolved) => resolved,
-                        Err(_) => return Ok(remote::protocol::ContentHashOutcome::Mismatch),
-                    }
+                }
+            } else {
+                let resolved = tokio::select! {
+                    biased;
+                    () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                    res = resolve_root_destination(tracker, &dst) => res,
+                };
+                match resolved {
+                    Ok(resolved) => resolved,
+                    Err(_) => return Ok(remote::protocol::ContentHashOutcome::Mismatch),
                 }
             };
             let opened = tokio::select! {
                 biased;
-                _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
                 res = dst_parent.open_file_read(dst_name) => res,
             };
             match opened {
@@ -1787,8 +1787,8 @@ async fn handle_content_hash_request(
                         common::copy::OverwriteSkipDecision::CheckContent => {
                             let iops_ok = tokio::select! {
                                 biased;
-                                _ = pool.shutdown.cancelled() => false,
-                                _ = common::timing_scope!(trace, "destination.file.wait_iops")
+                                () = pool.shutdown.cancelled() => false,
+                                () = common::timing_scope!(trace, "destination.file.wait_iops")
                                     .measure(
                                         throttle::get_file_iops_tokens(settings.chunk_size, size)
                                             .instrument(tracing::trace_span!("iops_throttle", size)),
@@ -1817,7 +1817,7 @@ async fn handle_content_hash_request(
                             );
                             let res = tokio::select! {
                                 biased;
-                                _ = pool.shutdown.cancelled() => {
+                                () = pool.shutdown.cancelled() => {
                                     hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                                     let _ = hash_fut.as_mut().await;
                                     return Err(anyhow::Error::from(ControlReplyDuringTeardown));
@@ -1843,7 +1843,7 @@ async fn handle_content_hash_request(
                     // preserve --overwrite-filter=newer even when dst is mode 0000
                     let child = tokio::select! {
                         biased;
-                        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+                        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
                         res = dst_parent.child(dst_name) => res,
                     };
                     if let Ok(handle) = child
@@ -1863,7 +1863,7 @@ async fn handle_content_hash_request(
     let reply = remote::protocol::DestinationMessage::ContentHashResponse { id, outcome };
     let mut locked = tokio::select! {
         biased;
-        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
         guard = send.lock() => guard,
     };
     if pool.shutdown.is_cancelled() {
@@ -1871,7 +1871,7 @@ async fn handle_content_hash_request(
     }
     tokio::select! {
         biased;
-        _ = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
         res = locked.send_control_message(&reply) => {
             res.map_err(|error| classify_control_reply_error(error, pool))
                 .context("Failed to send ContentHashResponse")?;
@@ -2166,7 +2166,7 @@ async fn process_control_stream(
                         tokio::select! {
                             biased;
                             message = &mut receive => break message,
-                            _ = data_pool.shutdown.cancelled() => {
+                            () = data_pool.shutdown.cancelled() => {
                                 hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                                 return Ok(());
                             }
@@ -2198,7 +2198,7 @@ async fn process_control_stream(
                                     return Ok(());
                                 }
                             },
-                            _ = directory_tracker.wait_for_completion(), if watch_completion => {
+                            () = directory_tracker.wait_for_completion(), if watch_completion => {
                                 if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
                                     directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
                                     return Ok(());
@@ -2265,7 +2265,7 @@ async fn process_control_stream(
                             while directory_jobs.len() >= max_directory_jobs.get() {
                                 let joined = tokio::select! {
                                     biased;
-                                    _ = data_pool.shutdown.cancelled() => return Ok(()),
+                                    () = data_pool.shutdown.cancelled() => return Ok(()),
                                     joined = common::timing_scope!("destination.directory.wait_job")
                                         .measure(directory_jobs.join_next()) => joined,
                                 };
@@ -2300,7 +2300,7 @@ async fn process_control_stream(
                                 let announcement = async {
                                     tokio::select! {
                                         biased;
-                                        _ = pool.shutdown.cancelled() => Err(ControlReplyDuringTeardown.into()),
+                                        () = pool.shutdown.cancelled() => Err(ControlReplyDuringTeardown.into()),
                                         result = prepare_and_announce_directory(&settings, &tracker, &send, &pool, &errors,
                                             &mut admission, &src, &dst, metadata, is_root, keep_if_empty, slots, build_slot,
                                             overwrite_manifest_max_entries, manifest_lookup_concurrency, directory_credit) => result,
@@ -2427,7 +2427,9 @@ async fn process_control_stream(
                             }
                             // mark root symlink complete
                             if is_root {
-                                directory_tracker.with_state(|state| state.set_root_complete());
+                                directory_tracker.with_state(
+                                    directory_tracker::DirectoryTracker::set_root_complete,
+                                );
                             }
                             // count this symlink as a processed child entry for its parent
                             if !is_root {
@@ -2682,7 +2684,7 @@ async fn process_control_stream(
             directory_jobs.shutdown().await;
         }
         // close recv stream
-        control_recv_stream.close().await;
+        control_recv_stream.close();
         tracing::info!("Control stream processing completed");
         result
     };
@@ -3084,7 +3086,7 @@ pub async fn run_destination(
 pub async fn run_destination_with_transport(
     src_control_addr: &std::net::SocketAddr,
     src_data_addrs: &[std::net::SocketAddr],
-    _src_server_name: &str,
+    src_server_name: &str,
     settings: &common::copy::Settings,
     overwrite_manifest_max_entries: usize,
     preserve: &common::preserve::Settings,
@@ -3572,7 +3574,7 @@ mod teardown_tests {
         assert!(
             receiver
                 .tracker
-                .with_state(|state| state.observe_root())
+                .with_state(directory_tracker::DirectoryTracker::observe_root)
                 .is_ok(),
             "cancelled receiver must not reserve buffered Begins"
         );
@@ -4095,10 +4097,10 @@ mod teardown_tests {
     #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox cannot write POSIX ACL xattrs")]
     #[tokio::test]
     async fn early_eof_restores_secured_reused_directory_acl_on_the_held_inode() {
+        const TEST_NAME: &str = "destination::teardown_tests::early_eof_restores_secured_reused_directory_acl_on_the_held_inode";
         if !common::safedir::openat2_available() {
             return;
         }
-        const TEST_NAME: &str = "destination::teardown_tests::early_eof_restores_secured_reused_directory_acl_on_the_held_inode";
         if crate::test_process::run_in_child(TEST_NAME) {
             return;
         }
@@ -4514,7 +4516,7 @@ mod teardown_tests {
             .with_state(|state| state.finish_discovery(true))
             .unwrap();
         if completes_before_rejection {
-            tracker.with_state(|state| state.set_root_complete());
+            tracker.with_state(directory_tracker::DirectoryTracker::set_root_complete);
         }
         let control_result = process_control_stream(
             None,
@@ -4535,7 +4537,7 @@ mod teardown_tests {
             "the receiver must reject the control message"
         );
         if !completes_before_rejection {
-            tracker.with_state(|state| state.set_root_complete());
+            tracker.with_state(directory_tracker::DirectoryTracker::set_root_complete);
         }
         assert!(
             tracker.with_state(|state| state.is_done()),
@@ -5705,7 +5707,7 @@ mod teardown_tests {
             (Some(4096), None, 4096),
             (Some(32 * 1024 * 1024), None, 16 * 1024 * 1024),
             (None, Some(0), 0),
-            (None, Some(262144), 262144),
+            (None, Some(262_144), 262_144),
             (None, Some(64 * 1024 * 1024), 64 * 1024 * 1024),
         ] {
             let tcp = remote::TcpConfig {
@@ -7708,18 +7710,6 @@ mod ssh_transport_tests {
     #[tokio::test]
     async fn control_stream_rejects_dry_run_delete_outside_mode_and_mutations_during_dry_run() {
         use remote::protocol::{DirectoryClass, Metadata, SourceMessage, WireAcls};
-        let tmp = tempfile::tempdir().unwrap();
-        let dst = tmp.path().join("dst");
-        let dummy_meta = Metadata {
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
-            atime: 0,
-            mtime: 0,
-            atime_nsec: 0,
-            mtime_nsec: 0,
-            acls: WireAcls::Unknown,
-        };
         async fn feed_control(
             settings: &common::copy::Settings,
             directory_limits: Option<remote::protocol::DirectoryLimits>,
@@ -7772,6 +7762,18 @@ mod ssh_transport_tests {
             let _ = writer.await;
             res
         }
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        let dummy_meta = Metadata {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            atime: 0,
+            mtime: 0,
+            atime_nsec: 0,
+            mtime_nsec: 0,
+            acls: WireAcls::Unknown,
+        };
 
         let limits = Some(remote::protocol::DirectoryLimits {
             normal: std::num::NonZeroUsize::new(2).unwrap(),

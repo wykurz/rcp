@@ -39,17 +39,18 @@ pub struct Verdict {
 impl Verdict {
     /// Render a human-readable summary of this verdict.
     pub fn render(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
         if self.safe {
             out.push_str("TOCTOU status: SAFE\n");
         } else {
             out.push_str("TOCTOU status: NOT SAFE\n");
             for reason in &self.reasons {
-                out.push_str(&format!("  Reason: {}\n", reason));
+                let _ = writeln!(out, "  Reason: {reason}");
             }
         }
         for caveat in &self.caveats {
-            out.push_str(&format!("  Note: {}\n", caveat));
+            let _ = writeln!(out, "  Note: {caveat}");
         }
         out
     }
@@ -191,6 +192,7 @@ pub fn run_linter(
     require_toctou_safe: bool,
     operands: &[std::path::PathBuf],
 ) -> LinterAction {
+    use std::fmt::Write as _;
     if !toctou_check && !require_toctou_safe {
         return LinterAction::Proceed;
     }
@@ -202,14 +204,14 @@ pub fn run_linter(
         // print verdict and exit — no operation performed. The exit code reflects
         // only the verdict; strict-form notes below are informational, telling the
         // caller whether --require-toctou-safe would accept these operands.
-        let code = if verdict.safe { 0 } else { 1 };
+        let code = i32::from(!verdict.safe);
         let mut output = verdict.render();
         for operand in operands {
             if let Some(violation) = strict_operand_violation(operand) {
-                output.push_str(&format!(
-                    "  Note: --require-toctou-safe would refuse this invocation: {}\n",
-                    violation
-                ));
+                let _ = writeln!(
+                    output,
+                    "  Note: --require-toctou-safe would refuse this invocation: {violation}"
+                );
             }
         }
         // the openat2 note only makes sense on Linux (where a pre-5.6 kernel is the reason strict
@@ -241,7 +243,7 @@ pub fn run_linter(
     if !reasons.is_empty() {
         let mut msg = "Refusing to run: invocation is not TOCTOU-safe.\n".to_string();
         for reason in &reasons {
-            msg.push_str(&format!("  Reason: {}\n", reason));
+            let _ = writeln!(msg, "  Reason: {reason}");
         }
         return LinterAction::Exit {
             output: msg,
@@ -272,7 +274,7 @@ pub fn enforce_or_exit(
 ) {
     match run_linter(dereference, toctou_check, require_toctou_safe, operands) {
         LinterAction::Exit { output, code } => {
-            print!("{}", output);
+            print!("{output}");
             std::process::exit(code);
         }
         LinterAction::Proceed => {}
@@ -327,8 +329,7 @@ mod tests {
             let v = toctou_verdict(&VerdictInputs { dereference: deref });
             assert!(
                 !v.caveats.is_empty(),
-                "caveats must be present regardless of verdict (deref={})",
-                deref
+                "caveats must be present regardless of verdict (deref={deref})"
             );
             // the trusted-boundary caveat must be there
             assert!(
