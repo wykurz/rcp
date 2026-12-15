@@ -84,7 +84,7 @@ jobs:
     - name: Install musl toolchain deps
       if: needs.scope.outputs.mode == 'full'
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         # openssh-server: the benchmark harness tests start a private, unprivileged sshd
         sudo apt-get install -y jq musl-tools openssh-server pkg-config python3-yaml
         sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
@@ -92,7 +92,7 @@ jobs:
     - name: Install lightweight check dependencies
       if: needs.scope.outputs.mode != 'full'
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         sudo apt-get install -y jq python3-yaml
 
     - name: Install just
@@ -277,7 +277,7 @@ jobs:
 
     - name: Install musl toolchain deps
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         sudo apt-get install -y musl-tools pkg-config
         sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
 
@@ -311,7 +311,7 @@ jobs:
 
     - name: Install musl toolchain deps
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         # strace tests in rcp/tests/cli/acls.rs check opt-in ACL probe costs; those in
         # rcp/tests/cli/reflink.rs and rlink/tests/reflink.rs verify copy_file_range use.
         # native test runs fail without it; copied bytes cannot prove either property.
@@ -492,7 +492,7 @@ jobs:
 
     - name: Install musl toolchain deps
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         # strace tests in rcp/tests/cli/acls.rs check opt-in ACL probe costs; those in
         # rcp/tests/cli/reflink.rs and rlink/tests/reflink.rs verify copy_file_range use.
         # native test runs fail without it; copied bytes cannot prove either property.
@@ -566,7 +566,7 @@ jobs:
 
     - name: Install musl toolchain deps
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         sudo apt-get install -y musl-tools pkg-config
         sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
 
@@ -645,7 +645,7 @@ jobs:
 
     - name: Build the benchmark binaries
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         # gcc-9 and make are for a revision whose script still compiles the libc itself
         sudo apt-get install -y binutils gcc-9 make musl-tools pkg-config
         sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
@@ -739,7 +739,7 @@ jobs:
 
     - name: Install musl toolchain deps
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
         sudo apt-get install -y musl-tools pkg-config
         sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
 

@@ -141,7 +141,7 @@ jobs:
           kvm: false
       - name: Build one immutable A/A artifact before admission
         run: |
-          sudo apt-get update
+          sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
           # gcc-9 and make are for a revision whose script still compiles the libc itself
           sudo apt-get install -y binutils gcc-9 make musl-tools pkg-config
           sudo ln -sf /usr/bin/musl-gcc /usr/bin/x86_64-unknown-linux-musl-gcc
@@ -232,7 +232,7 @@ jobs:
         env:
           BENCHMARK_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          sudo apt-get update
+          sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
           sudo apt-get install -y openssh-server openssh-client
           chmod +x "$RUNNER_TEMP/binaries/rcp" "$RUNNER_TEMP/binaries/rcpd" "$RUNNER_TEMP/binaries/filegen"
           python3 -m benchmarks.weekly_preserve --bin-dir "$RUNNER_TEMP/binaries" \

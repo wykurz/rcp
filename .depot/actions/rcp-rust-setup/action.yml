@@ -52,7 +52,7 @@ runs:
       if [[ "${{ inputs.localhost-ssh }}" == "true" || "${{ inputs.install-openssh }}" == "true" ]]; then
         packages+=(openssh-server)
       fi
-      sudo apt-get update
+      sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
       sudo apt-get install -y --no-install-recommends "${packages[@]}"
       sudo ln -sf /usr/bin/musl-gcc \
         "/usr/bin/${{ steps.architecture.outputs.linker_alias }}"
