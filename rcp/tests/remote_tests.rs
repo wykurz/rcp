@@ -5274,9 +5274,9 @@ fn test_remote_force_remote_flag_uses_rcpd() {
 /// Test that child symlink creation failure with --fail-early doesn't cause a hang.
 ///
 /// Bug scenario: When a symlink inside a directory fails to create on the destination
-/// and --fail-early is set, the destination should still call decrement_entry() for
+/// and `--fail-early` is set, the destination should still call `decrement_entry()` for
 /// the parent directory before returning the error. Otherwise, the source hangs
-/// waiting for DirectoryComplete.
+/// waiting for `DirectoryComplete`.
 #[test]
 fn test_remote_child_symlink_fail_early_no_hang() {
     require_local_ssh();
@@ -5313,7 +5313,7 @@ fn test_remote_child_symlink_fail_early_no_hang() {
     );
 }
 
-/// Same as test_remote_child_symlink_fail_early_no_hang but with --no-encryption.
+/// Same as `test_remote_child_symlink_fail_early_no_hang` but with `--no-encryption`.
 /// Used to isolate TLS-related issues from protocol issues.
 #[test]
 fn test_remote_child_symlink_fail_early_no_hang_no_encryption() {
@@ -5472,9 +5472,9 @@ fn test_remote_multiple_empty_files_fail_early_no_hang() {
 /// Test that root symlink creation failure with --fail-early doesn't cause a hang.
 ///
 /// Bug scenario: When copying a single symlink as root and it fails to create on
-/// the destination with --fail-early, the destination should still call
-/// send_root_done() before returning the error. Otherwise, the source hangs
-/// waiting for DestinationDone.
+/// the destination with `--fail-early`, the destination should still call
+/// `send_root_done()` before returning the error. Otherwise, the source hangs
+/// waiting for `DestinationDone`.
 #[test]
 fn test_remote_root_symlink_fail_early_no_hang() {
     require_local_ssh();
@@ -5669,8 +5669,8 @@ fn test_remote_nested_directory_symlink_fail_early_no_hang() {
 
 /// Test that directory metadata is applied when a child file fails WITHOUT --fail-early.
 ///
-/// This is a regression test for ensuring that the DirectoryTracker is properly
-/// updated even when errors occur. The test verifies that with --preserve (but
+/// This is a regression test for ensuring that the `DirectoryTracker` is properly
+/// updated even when errors occur. The test verifies that with `--preserve` (but
 /// without --fail-early), directory permissions are correctly applied even when
 /// a child file fails to copy (e.g., due to permission errors).
 ///
@@ -5730,8 +5730,8 @@ fn test_remote_file_failure_still_applies_parent_directory_metadata() {
 /// doesn't cause a hang.
 ///
 /// Bug scenario: When the root directory can't be created because destination already
-/// exists as a file (and --overwrite is not set), the destination must still set
-/// root_complete to avoid hanging forever waiting for DestinationDone.
+/// exists as a file (and `--overwrite` is not set), the destination must still set
+/// `root_complete` to avoid hanging forever waiting for `DestinationDone`.
 #[test]
 fn test_remote_root_directory_exists_as_file_no_hang() {
     require_local_ssh();
@@ -7020,9 +7020,9 @@ fn test_remote_include_filter_dry_run_root_counted_when_nothing_matches() {
     );
 }
 
-/// Test that multiple --include patterns correctly include both file globs and
-/// entire subdirectories. Structure: src/ with links_dir/ containing only symlinks,
-/// plus a file.txt. The links_dir/ is explicitly included via pattern matching.
+/// Test that multiple `--include` patterns correctly include both file globs and
+/// entire subdirectories. Structure: `src/` with `links_dir/` containing only symlinks,
+/// plus a `file.txt`. The `links_dir/` is explicitly included via pattern matching.
 #[test]
 fn test_remote_filter_include_with_symlinks_only_dir() {
     require_local_ssh();
@@ -7256,15 +7256,17 @@ fn test_remote_filter_include_dir_with_only_subdirs_no_files() {
 /// so parent directories can correctly decide to clean up when all children are gone.
 ///
 /// Structure:
-///   src/
-///     parent/
-///       child_match/
-///         file.txt     (matches *.txt)
-///       child_empty/
-///         subchild/    (no matching files)
+/// ```text
+/// src/
+///   parent/
+///     child_match/
+///       file.txt     (matches *.txt)
+///     child_empty/
+///       subchild/    (no matching files)
+/// ```
 ///
-/// With --include=*.txt, child_empty/ and subchild/ should both be removed.
-/// parent/ is kept because child_match/ has matching content.
+/// With `--include=*.txt`, `child_empty/` and `subchild/` should both be removed.
+/// `parent/` is kept because `child_match/` has matching content.
 #[test]
 fn test_remote_filter_include_nested_empty_dirs_cleaned_up() {
     require_local_ssh();
@@ -9093,7 +9095,7 @@ int main(int argc, char **argv) {
 "#;
 
 /// A source-only syscall tracer replaces an admitted name immediately before its data/directory
-/// open. O_PATH classification is left intact, and a marker proves the intended open occurred.
+/// open. `O_PATH` classification is left intact, and a marker proves the intended open occurred.
 /// This works with static musl daemons and avoids entry order, log delivery, and timing windows.
 #[cfg(target_os = "linux")]
 fn source_open_mutation_tracer() -> tempfile::TempDir {
@@ -9528,8 +9530,8 @@ fn test_remote_dest_symlink_at_file_path_not_followed_out_of_tree() {
     );
 }
 
-/// re-syncing a directory whose files are byte-and-mtime identical must transfer NO file data:
-/// every file is files_unchanged, bytes_copied is 0, and the source-skip marker proves the data
+/// Re-syncing a directory whose files are byte-and-mtime identical must transfer NO file data:
+/// every file is `files_unchanged`, `bytes_copied` is 0, and the source-skip marker proves the data
 /// path was never opened (vs today's "send then drain").
 #[test]
 fn test_remote_overwrite_skips_identical_files_in_directory() {
@@ -9671,8 +9673,8 @@ fn test_remote_ignore_existing_skips_colliding_files_in_directory() {
     );
 }
 
-/// type mismatch under --overwrite: dest has a SYMLINK where source has a file => must send and
-/// replace (the manifest marks it is_file=false, so the source does not skip).
+/// Type mismatch under `--overwrite`: dest has a SYMLINK where source has a file => must send and
+/// replace (the manifest marks it `is_file=false`, so the source does not skip).
 #[test]
 fn test_remote_overwrite_sends_when_dest_entry_is_symlink() {
     require_local_ssh();
@@ -9873,8 +9875,8 @@ fn test_remote_require_toctou_safe_copies() {
 /// The remote reused-destination-directory lockdown+restore path, end-to-end over
 /// the real protocol: a `--require-toctou-safe --overwrite` remote copy INTO a
 /// PRE-EXISTING (reused) destination directory locks it down for the copy
-/// (`create_directory`: verify_same_inode → secure_as_copier → 0o700) and restores
-/// it at completion (`DirectoryFinalization::execute`: chown_to + the tracker threading
+/// (`create_directory`: `verify_same_inode` → `secure_as_copier` → 0o700) and restores
+/// it at completion (`DirectoryFinalization::execute`: `chown_to` + the tracker threading
 /// through the owned `DirectoryFinalization.reused_lock`). The reused dir starts NON-WRITABLE at
 /// 0o500 (like the local test): without the lockdown (which fchmods it to 0o700) the
 /// copier could not write the child into it, so a successful copy PROVES the lockdown
@@ -10051,8 +10053,8 @@ fn test_remote_sudo_strict_reuse_restores_foreign_owned_dir() {
     );
 }
 
-/// --require-toctou-safe fails closed when a remote source operand path crosses a
-/// symlink: the source rcpd resolves it RESOLVE_NO_SYMLINKS and gets ELOOP
+/// `--require-toctou-safe` fails closed when a remote source operand path crosses a
+/// symlink: the source `rcpd` resolves it with `RESOLVE_NO_SYMLINKS` and gets `ELOOP`.
 #[test]
 fn test_remote_require_toctou_safe_refuses_symlinked_src_prefix() {
     require_local_ssh();
@@ -10074,8 +10076,8 @@ fn test_remote_require_toctou_safe_refuses_symlinked_src_prefix() {
     );
 }
 
-/// --require-toctou-safe fails closed when the remote DESTINATION operand path
-/// crosses a symlink: the destination rcpd resolves it RESOLVE_NO_SYMLINKS
+/// `--require-toctou-safe` fails closed when the remote DESTINATION operand path
+/// crosses a symlink: the destination `rcpd` resolves it with `RESOLVE_NO_SYMLINKS`.
 #[test]
 fn test_remote_require_toctou_safe_refuses_symlinked_dst_prefix() {
     require_local_ssh();

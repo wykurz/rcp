@@ -1,3 +1,5 @@
+//! Integration tests for the `rchm` CLI binary.
+
 use assert_cmd::Command;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 

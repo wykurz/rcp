@@ -33,6 +33,11 @@ pub struct HistogramAccumulator {
 
 impl HistogramAccumulator {
     /// Construct a fresh empty accumulator using the workspace HDR settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the configured `HDR_*` constants fail `hdrhistogram`'s
+    /// bound validation (invariant guaranteed by the crate's constants).
     #[must_use]
     pub fn new() -> Self {
         // Histogram::new_with_bounds returns Result; the configured bounds

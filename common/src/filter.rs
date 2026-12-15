@@ -52,7 +52,12 @@ pub struct FilterPattern {
 }
 
 impl FilterPattern {
-    /// Parse a pattern string into a FilterPattern
+    /// Parse a pattern string into a [`FilterPattern`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pattern` is empty, reduces to an empty glob after stripping leading
+    /// or trailing `/` markers, or fails glob compilation.
     pub fn parse(pattern: &str) -> Result<Self, anyhow::Error> {
         if pattern.is_empty() {
             return Err(anyhow!("empty pattern is not allowed"));
@@ -87,7 +92,8 @@ impl FilterPattern {
         let core = self.original.trim_start_matches('/').trim_end_matches('/');
         core.contains('/')
     }
-    /// Check if this pattern matches the given path
+    /// Check if this pattern matches the given path.
+    #[must_use]
     pub fn matches(&self, relative_path: &Path, is_dir: bool) -> bool {
         // directory-only patterns only match directories
         if self.dir_only && !is_dir {
@@ -136,25 +142,36 @@ pub struct FilterSettings {
 }
 
 impl FilterSettings {
-    /// Create new empty filter settings
+    /// Create new empty filter settings.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
-    /// Add an include pattern
+    /// Add an include pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pattern` fails [`FilterPattern::parse`].
     pub fn add_include(&mut self, pattern: &str) -> Result<(), anyhow::Error> {
         self.includes.push(FilterPattern::parse(pattern)?);
         Ok(())
     }
-    /// Add an exclude pattern
+    /// Add an exclude pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pattern` fails [`FilterPattern::parse`].
     pub fn add_exclude(&mut self, pattern: &str) -> Result<(), anyhow::Error> {
         self.excludes.push(FilterPattern::parse(pattern)?);
         Ok(())
     }
-    /// Check if this filter has any patterns
+    /// Check if this filter has any patterns.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.includes.is_empty() && self.excludes.is_empty()
     }
-    /// Check if this filter has any include patterns
+    /// Check if this filter has any include patterns.
+    #[must_use]
     pub fn has_includes(&self) -> bool {
         !self.includes.is_empty()
     }
@@ -169,6 +186,7 @@ impl FilterSettings {
     /// matching content inside).
     ///
     /// For example, pattern `/bar` on source `foo/` should match `foo/bar`, not filter out `foo`.
+    #[must_use]
     pub fn should_include_root_item(&self, name: &Path, is_dir: bool) -> FilterResult {
         // check excludes first - only non-anchored, simple patterns apply to root items
         // (patterns with path separators like `bar/baz` match content inside, not the root)
@@ -212,6 +230,7 @@ impl FilterSettings {
     /// Directories are traversed when include patterns exist if they could potentially contain
     /// matching files. For non-anchored patterns (like `*.txt`), all directories are traversed.
     /// For anchored patterns (like `/bar`), only directories matching the pattern prefix are traversed.
+    #[must_use]
     pub fn should_include(&self, relative_path: &Path, is_dir: bool) -> FilterResult {
         // check excludes first - if matched, path is excluded
         for pattern in &self.excludes {
@@ -240,7 +259,8 @@ impl FilterSettings {
         // no includes specified and not excluded = included
         FilterResult::Included
     }
-    /// Check if a path directly matches any include pattern (not just could_contain_matches).
+    /// Check if a path directly matches any include pattern (not just [`Self::could_contain_matches`]).
+    ///
     /// Used to determine if an empty directory should be kept.
     ///
     /// Returns true if:
@@ -249,6 +269,7 @@ impl FilterSettings {
     ///
     /// Returns false if:
     /// - Include patterns exist but none match the path (directory was only traversed)
+    #[must_use]
     pub fn directly_matches_include(&self, relative_path: &std::path::Path, is_dir: bool) -> bool {
         if self.includes.is_empty() {
             return true; // no includes = everything directly included
@@ -260,7 +281,8 @@ impl FilterSettings {
         }
         false
     }
-    /// Check if a directory could potentially contain files matching the pattern
+    /// Check if a directory could potentially contain files matching the pattern.
+    #[must_use]
     pub fn could_contain_matches(&self, dir_path: &Path, pattern: &FilterPattern) -> bool {
         // non-anchored simple patterns (no path separators) can match anywhere
         if !pattern.anchored && !pattern.is_path_pattern() {
@@ -333,7 +355,7 @@ impl FilterSettings {
             }
         }
     }
-    /// Parse filter settings from a file
+    /// Parse filter settings from a file.
     ///
     /// # File Format
     /// ```text
@@ -343,18 +365,28 @@ impl FilterSettings {
     /// --exclude target/
     /// --exclude *.log
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading `path` fails or if its contents fail [`Self::parse_content`].
     pub fn from_file(path: &Path) -> Result<Self, anyhow::Error> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read filter file: {path:?}"))?;
         Self::parse_content(&content)
     }
-    /// Build filter settings from CLI arguments. Either reads patterns from a
-    /// filter file, builds them from --include/--exclude lists, or returns
-    /// `None` when no filtering was requested.
+    /// Build filter settings from CLI arguments.
+    ///
+    /// Either reads patterns from a filter file, builds them from `--include`/`--exclude` lists,
+    /// or returns `None` when no filtering was requested.
     ///
     /// The file path and the include/exclude lists are mutually exclusive: the
     /// CLI layer enforces this via clap's `conflicts_with_all`, and this helper
     /// returns an error if a non-clap caller passes both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if both `filter_file` and inline include/exclude patterns are supplied,
+    /// if reading or parsing `filter_file` fails, or if any inline pattern is invalid.
     pub fn from_args(
         filter_file: Option<&std::path::Path>,
         include: &[String],
@@ -380,7 +412,12 @@ impl FilterSettings {
         }
         Ok(Some(settings))
     }
-    /// Parse filter settings from a string (filter file format)
+    /// Parse filter settings from a string (filter file format).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any non-empty, non-comment line is not a valid `--include PATTERN` or
+    /// `--exclude PATTERN` directive, or if any glob pattern fails to compile.
     pub fn parse_content(content: &str) -> Result<Self, anyhow::Error> {
         let mut settings = Self::new();
         for (line_num, line) in content.lines().enumerate() {
@@ -468,6 +505,7 @@ pub enum TimeSkipReason {
 
 impl TimeFilterResult {
     /// Returns the skip reason when this result represents a skip, or `None` when matched.
+    #[must_use]
     pub fn as_skip_reason(self) -> Option<TimeSkipReason> {
         match self {
             Self::Matched => None,
@@ -488,9 +526,15 @@ fn parse_duration_arg(flag: &str, value: &str) -> anyhow::Result<std::time::Dura
     })
 }
 
-/// Reject `--created-before` on musl builds, where birth time (btime) is unreadable via
-/// `std::fs::Metadata::created()` so every entry would fail evaluation and be skipped. No-op on
-/// glibc. `tool` names the binary for the error message.
+/// Reject `--created-before` on musl builds where birth time is unreadable.
+///
+/// Under musl, `std::fs::Metadata::created()` cannot read birth time (btime), so every entry
+/// would fail evaluation and be skipped. No-op on glibc. `tool` names the binary in the error
+/// message.
+///
+/// # Errors
+///
+/// Returns an error on `target_env = "musl"` when `created_before` is `Some`.
 pub fn reject_created_before_on_musl(
     tool: &str,
     created_before: Option<&str>,
@@ -510,9 +554,14 @@ pub fn reject_created_before_on_musl(
 }
 
 impl TimeFilter {
-    /// Build a `TimeFilter` from the raw CLI duration strings used by `rrm`/`rchm`
-    /// (`--modified-before` / `--created-before`). Returns `Ok(None)` when neither is set.
-    /// Durations use humantime syntax; note `M` means months and `m` means minutes.
+    /// Build a [`TimeFilter`] from raw CLI duration strings (`--modified-before` / `--created-before`).
+    ///
+    /// Returns `Ok(None)` when neither flag is set. Durations use humantime syntax; note `M`
+    /// means months and `m` means minutes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either duration string cannot be parsed by `humantime`.
     pub fn from_cli_args(
         modified_before: Option<&str>,
         created_before: Option<&str>,
@@ -531,7 +580,8 @@ impl TimeFilter {
             created_before,
         }))
     }
-    /// Returns true when no time thresholds are configured.
+    /// Returns `true` when no time thresholds are configured.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.modified_before.is_none() && self.created_before.is_none()
     }
@@ -614,8 +664,8 @@ fn is_at_least_age(
     }
 }
 
-/// Data transfer object for FilterSettings serialization.
-/// Used for passing filter settings across process boundaries (e.g., to rcpd).
+/// Data transfer object for [`FilterSettings`] serialization.
+/// Used for passing filter settings across process boundaries (e.g., to `rcpd`).
 #[derive(Serialize, Deserialize)]
 struct FilterSettingsDto {
     includes: Vec<String>,

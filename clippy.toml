@@ -1,0 +1,12 @@
+# Keep Clippy's built-in valid doc identifiers ("..") and add domain terms that
+# appear as prose (not Rust identifiers) in doc comments.
+doc-valid-idents = [
+    "..",
+    "ACKed",
+    "NFSv3",
+    "NFSv4",
+    "OverlayFS",
+    "PascalCase",
+    "RTprop",
+    "ServerAlive",
+]

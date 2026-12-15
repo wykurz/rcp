@@ -232,7 +232,7 @@ fn test_chaos_protocol_many_files() -> Result<()> {
 
 /// Test connection pool with limited max connections.
 ///
-/// Same as test_chaos_protocol_many_files but with --max-connections=10
+/// Same as `test_chaos_protocol_many_files` but with `--max-connections=10`
 /// to test that the connection limiting works correctly.
 #[test]
 #[ignore = "requires Docker containers (run: just docker-up)"]

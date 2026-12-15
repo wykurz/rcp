@@ -46,7 +46,10 @@ pub enum SparseReadPlan {
     /// Entire `[0, size)` is a hole: emit no data extents, verify file length, and send `(0, 0)`.
     HoleOnly,
     /// Read `current` first and continue discovering subsequent extents via `SEEK_DATA`/`SEEK_HOLE`.
-    Extents { current: std::ops::Range<u64> },
+    Extents {
+        /// First non-empty data byte range `[start, end)` already located in the source file.
+        current: std::ops::Range<u64>,
+    },
     /// `SEEK_DATA`/`SEEK_HOLE` is unavailable; read `[0, size)` sequentially.
     Dense,
 }
@@ -294,6 +297,7 @@ fn clamp_u64_to_usize(value: u64, limit: usize) -> usize {
 }
 
 /// Bound a transfer chunk by configuration, snapshot length, and representable byte lengths.
+#[must_use]
 pub fn file_buffer_size(size: u64, configured: usize) -> usize {
     // clamp before narrowing; this is a representability bound, not an available-memory limit
     clamp_u64_to_usize(size, configured.min(isize::MAX.cast_unsigned())).max(1)
@@ -314,7 +318,7 @@ impl std::fmt::Display for PayloadConsumedOnWriteError {
 
 /// Framed send stream for length-delimited messages.
 ///
-/// Generic over the underlying writer type - works with TCP, TLS, or any AsyncWrite.
+/// Generic over the underlying writer type - works with TCP, TLS, or any `AsyncWrite`.
 pub struct SendStream<W = OwnedWriteHalf> {
     framed: tokio_util::codec::FramedWrite<W, tokio_util::codec::LengthDelimitedCodec>,
     // initialized payload storage kept between files; its whole capacity fits the retention limit
@@ -339,6 +343,8 @@ impl<W> std::fmt::Debug for SendStream<W> {
 }
 
 impl<W: AsyncWrite + Unpin> SendStream<W> {
+    /// Wrap an async writer in a length-delimited [`SendStream`].
+    #[must_use]
     pub fn new(stream: W) -> Self {
         let framed = tokio_util::codec::FramedWrite::new(
             stream,
@@ -356,6 +362,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     ///
     /// Intended for source data connections only; control streams should leave this unset so
     /// directory messages and liveness heartbeats are never throttled.
+    #[must_use]
     pub fn with_bandwidth_limiter(
         mut self,
         limiter: Option<std::sync::Arc<throttle::BandwidthLimiter>>,
@@ -407,6 +414,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     ///
     /// Retention is disabled until configured. Zero disables it; a file whose chunk exceeds the
     /// limit uses temporary storage without shrinking its reads. No storage is allocated here.
+    #[must_use]
     pub fn with_payload_buffer_retention_limit(mut self, limit: usize) -> Self {
         self.payload_buffer_retention_limit = limit;
         if self.payload_buffer.capacity() > limit {
@@ -416,6 +424,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     }
 
     /// Return the retention limit configured on this send stream.
+    #[must_use]
     pub fn payload_buffer_retention_limit(&self) -> usize {
         self.payload_buffer_retention_limit
     }
@@ -438,11 +447,22 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
         Ok(())
     }
 
+    /// Serialize `obj` with `bitcode` and send it as a length-delimited frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails or writing or flushing the frame to the underlying
+    /// stream fails.
     pub async fn send_batch_message<T: serde::Serialize>(&mut self, obj: &T) -> anyhow::Result<()> {
         let bytes = bitcode::serialize(obj).map_err(anyhow::Error::from)?;
         self.send_serialized_frame(bytes::Bytes::from(bytes)).await
     }
 
+    /// Serialize and flush a single control message frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails or writing or flushing the frame fails.
     pub async fn send_control_message<T: serde::Serialize>(
         &mut self,
         obj: &T,
@@ -452,6 +472,11 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     }
 
     /// Sends individual control frames with a shared final flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any message fails to serialize or if writing or flushing the underlying
+    /// stream fails.
     pub async fn send_control_messages<'a, T: serde::Serialize + 'a>(
         &mut self,
         objects: impl IntoIterator<Item = &'a T>,
@@ -473,6 +498,11 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     /// Borrowing the caller's guard retains admission through this future; each read also retains
     /// admission for detached work. The caller must discard the stream on failure or a returned
     /// count below `size`; a failed or cancelled send keeps no storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sending the header, reading from `file`, running the blocking read job,
+    /// or writing or flushing payload bytes to the stream fails.
     #[instrument(level = "trace", skip(self, obj, file, admission))]
     pub async fn send_message_with_file<T: serde::Serialize, R: std::io::Read + Send + 'static>(
         &mut self,
@@ -566,6 +596,12 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     /// the source was not truncated below `size` (including across trailing holes). All-hole files
     /// allocate no payload buffer. On error, the source descriptor is dropped on an admitted
     /// blocking thread. The caller must discard the stream on failure or cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `plan` specifies an out-of-bounds initial extent, sending the header
+    /// fails, reading or verifying the source file fails (including truncation below `size`), or
+    /// writing or flushing extent records or the terminator fails.
     #[instrument(level = "trace", skip(self, obj, file, admission))]
     #[expect(
         clippy::too_many_arguments,
@@ -708,12 +744,18 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
         }
     }
 
+    /// Flush and shut down the underlying framed sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing pending bytes or shutting down the underlying writer fails.
     pub async fn close(&mut self) -> anyhow::Result<()> {
         SinkExt::<bytes::Bytes>::close(&mut self.framed).await?;
         Ok(())
     }
 }
 
+/// Thread-safe handle for sharing a [`SendStream`] across concurrent tasks.
 pub type SharedSendStream<W = OwnedWriteHalf> = std::sync::Arc<tokio::sync::Mutex<SendStream<W>>>;
 
 /// Type alias for boxed write stream (supports both TLS and plain TCP)
@@ -750,6 +792,13 @@ impl BufferedFile<'_> {
     /// transfer error either marks an ordinary final write failure with [`PayloadConsumedOnWriteError`]
     /// or reports a worker failure that requires discarding the stream. Cancellation abandons
     /// the transfer. Only the current file's bytes leave the decoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer error if the blocking worker fails or writing the buffered payload to the
+    /// newly created file fails (tagged with [`PayloadConsumedOnWriteError`]). File creation
+    /// failures are returned as `Ok(Err(io_error))` with the payload restored to the decoder
+    /// buffer.
     pub async fn create_at(
         self,
         parent: &common::safedir::Dir,
@@ -780,7 +829,7 @@ impl BufferedFile<'_> {
 
 /// Framed receive stream for length-delimited messages.
 ///
-/// Generic over the underlying reader type - works with TCP, TLS, or any AsyncRead.
+/// Generic over the underlying reader type - works with TCP, TLS, or any `AsyncRead`.
 pub struct RecvStream<R = OwnedReadHalf> {
     framed: tokio_util::codec::FramedRead<R, tokio_util::codec::LengthDelimitedCodec>,
     // a boxed slice has no spare capacity: the retention bound covers the whole allocation
@@ -802,6 +851,8 @@ impl<R> std::fmt::Debug for RecvStream<R> {
 }
 
 impl<R: AsyncRead + Unpin> RecvStream<R> {
+    /// Wrap an async reader in a length-delimited [`RecvStream`].
+    #[must_use]
     pub fn new(stream: R) -> Self {
         let framed = tokio_util::codec::FramedRead::new(
             stream,
@@ -818,6 +869,7 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
     ///
     /// Retention is disabled until configured. Zero disables it; chunks exceeding the limit
     /// use temporary storage without shrinking I/O requests. No storage is allocated here.
+    #[must_use]
     pub fn with_copy_buffer_retention_limit(mut self, limit: usize) -> Self {
         self.copy_buffer_retention_limit = limit;
         if self.copy_buffer.len() > limit {
@@ -827,6 +879,7 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
     }
 
     /// Return the retention limit configured on this receive stream.
+    #[must_use]
     pub fn copy_buffer_retention_limit(&self) -> usize {
         self.copy_buffer_retention_limit
     }
@@ -838,6 +891,12 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
         (len != 0 && len <= chunk && len <= buffer.len()).then_some(BufferedFile { buffer, len })
     }
 
+    /// Receive and deserialize the next length-delimited frame, returning `Ok(None)` on clean EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the next frame fails, exceeds the codec frame limit, or fails
+    /// `bitcode` deserialization.
     pub async fn recv_object<T: serde::de::DeserializeOwned>(
         &mut self,
     ) -> anyhow::Result<Option<T>> {
@@ -856,6 +915,11 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
     /// reading subsequent messages. Initialized scratch storage up to the configured
     /// retention limit is allocated lazily and reused by this connection. Larger chunks
     /// use temporary storage without reducing the requested buffer size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading from the stream fails, writing to `writer` fails, or the stream
+    /// reaches EOF before `size` bytes are copied.
     #[instrument(level = "trace", skip(self, writer))]
     pub async fn copy_exact_to_buffered<W: tokio::io::AsyncWrite + Unpin>(
         &mut self,
@@ -925,6 +989,12 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
     /// drops it and keeps no scratch. Only an ordinary final-chunk write error carries
     /// [`PayloadConsumedOnWriteError`], allowing the next frame to be read; other errors require
     /// discarding the stream. A chunk that never filled is not written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading from the stream fails, EOF occurs before `size` bytes arrive,
+    /// the blocking write job fails, or writing a chunk fails (with [`PayloadConsumedOnWriteError`]
+    /// attached only when the final chunk write fails).
     #[instrument(level = "trace", skip(self, writer, admission))]
     pub async fn copy_exact_to_blocking_writer<W: std::io::Write + Send + 'static>(
         &mut self,
@@ -1074,6 +1144,13 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
     /// and the error does not carry [`PayloadConsumedOnWriteError`] (stream must be discarded).
     /// Only an ordinary post-terminator `ftruncate` failure carries [`PayloadConsumedOnWriteError`],
     /// leaving the stream at a clean frame boundary for the next file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading an extent header or payload fails, extent framing is malformed
+    /// (zero-length non-terminator, overlapping offset, overflow, or exceeding `logical_size`), a
+    /// positioned write or blocking job fails, or the trailing `ftruncate` fails (tagged with
+    /// [`PayloadConsumedOnWriteError`]).
     #[instrument(level = "trace", skip(self, file, admission))]
     pub async fn copy_sparse_extents_to_blocking_file(
         &mut self,
@@ -1170,6 +1247,11 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
 
     /// Consume and discard a [`crate::protocol::FilePayloadMode::SparseExtents`] payload up to its
     /// `(0, 0)` terminator, validating extent framing along the way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading fails, EOF occurs before the `(0, 0)` terminator, or any extent
+    /// header violates sparse framing bounds.
     #[instrument(level = "trace", skip(self))]
     pub async fn drain_sparse_extents(&mut self, logical_size: u64) -> anyhow::Result<()> {
         let mut prev_end: u64 = 0;
@@ -1186,6 +1268,7 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
         }
     }
 
+    /// Consume and drop this receive stream.
     pub fn close(self) {
         // for TCP, we just let the stream drop - no special cleanup needed
     }

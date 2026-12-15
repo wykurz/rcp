@@ -43,104 +43,151 @@ pub const FORMAT_VERSION: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RecordKind {
+    /// Latency histogram snapshot for one `(Side, MetadataOp)` resource.
     Histogram = 0,
+    /// Opaque JSON progress snapshot.
     Progress = 1,
 }
 
-/// Fixed-prefix size of a Histogram record body, *including* the kind
-/// byte: kind(1) + unix_micros(8) + side(1) + op(1) + samples_count(8).
+/// Fixed-prefix size of a Histogram record body, *including* the kind byte:
+/// `kind(1) + unix_micros(8) + side(1) + op(1) + samples_count(8)`.
 pub const HISTOGRAM_RECORD_FIXED_BYTES: usize = 1 + 8 + 1 + 1 + 8;
 
-/// Fixed-prefix size of a Progress record body, *including* the kind
-/// byte: kind(1) + unix_micros(8). The JSON payload occupies the rest.
+/// Fixed-prefix size of a Progress record body, *including* the kind byte:
+/// `kind(1) + unix_micros(8)`. The JSON payload occupies the rest.
 pub const PROGRESS_RECORD_FIXED_BYTES: usize = 1 + 8;
 
-/// Maximum accepted size of the JSON header in bytes. Real headers
-/// are a few hundred bytes; this cap is generous enough that any
-/// realistic configuration fits, but tight enough to refuse a
-/// malicious or corrupt file that claims a multi-GiB header.
+/// Maximum accepted size of the JSON header in bytes.
+///
+/// Real headers are a few hundred bytes; this cap is generous enough that any
+/// realistic configuration fits, but tight enough to refuse a malicious or
+/// corrupt file that claims a multi-GiB header.
 pub const MAX_HEADER_BYTES: u32 = 1 << 20; // 1 MiB
 
-/// Maximum accepted size of a single record in bytes. HDR v2 blobs
-/// at the configured range and precision are ~few KiB; progress JSON
-/// payloads are a few hundred bytes; this cap catches obvious
-/// corruption while leaving generous headroom.
+/// Maximum accepted size of a single record in bytes.
+///
+/// HDR v2 blobs at the configured range and precision are a few KiB and progress
+/// JSON payloads are a few hundred bytes; this cap catches obvious corruption
+/// while leaving generous headroom.
 pub const MAX_RECORD_BYTES: u32 = 1 << 20; // 1 MiB
 
-/// Top-level header captured at file start. Mirrors the fields a reader
-/// needs to interpret records; `auto_meta` carries a snapshot of the
-/// `AutoMetaThrottleConfig` that drove the run.
+/// Top-level header captured at file start.
+///
+/// Mirrors the fields a reader needs to interpret records; `auto_meta` carries a
+/// snapshot of the `AutoMetaThrottleConfig` that drove the run.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct LogHeader {
+    /// On-disk format version (must match [`FORMAT_VERSION`]).
     pub format_version: u32,
+    /// Name of the RCP tool that produced the recording (for example `"rcp"`).
     pub tool: String,
+    /// Version string of the tool that produced the recording.
     pub tool_version: String,
+    /// Hostname of the machine where the recording was captured.
     pub hostname: String,
+    /// Process ID of the recording process.
     pub pid: u32,
+    /// Run start timestamp in microseconds since the Unix epoch.
     pub start_unix_micros: u64,
+    /// Interval between periodic histogram snapshots, in microseconds.
     pub snapshot_interval_micros: u64,
+    /// Snapshot of the auto-meta controller configuration used for the run.
     pub auto_meta: AutoMetaSnapshot,
+    /// Bounds and precision of the encoded HDR histograms.
     pub hdr: HdrSnapshot,
+    /// Mapping from `(side, op)` discriminants to human-readable unit labels.
     pub unit_labels: Vec<UnitLabel>,
 }
 
+/// Serializable snapshot of the auto-meta ratio controller parameters.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct AutoMetaSnapshot {
+    /// Starting concurrency window before any samples arrive.
     pub initial_cwnd: u32,
+    /// Minimum allowed concurrency window.
     pub min_cwnd: u32,
+    /// Maximum allowed concurrency window.
     pub max_cwnd: u32,
+    /// Latency ratio threshold below which concurrency grows.
     pub alpha: f64,
+    /// Latency ratio threshold above which concurrency shrinks.
     pub beta: f64,
+    /// Concurrency increment applied on each growth tick.
     pub increase_step: u32,
+    /// Concurrency decrement applied on each shrink tick.
     pub decrease_step: u32,
+    /// Percentile in `(0.0, 1.0)` computed over the long window.
     pub baseline_percentile: f64,
+    /// Percentile in `(0.0, 1.0)` computed over the short window.
     pub current_percentile: f64,
+    /// Long-horizon baseline window duration, in microseconds.
     pub long_window_micros: u64,
+    /// Short-horizon current window duration, in microseconds.
     pub short_window_micros: u64,
+    /// Control-loop tick interval, in microseconds.
     pub tick_interval_micros: u64,
 }
 
+/// Serializable snapshot of the HDR histogram configuration.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct HdrSnapshot {
+    /// Lowest discernible latency value tracked by the histogram, in microseconds.
     pub lowest_discernible_micros: u64,
+    /// Highest trackable latency value in the histogram, in microseconds.
     pub highest_trackable_micros: u64,
+    /// Number of significant decimal digits preserved in histogram buckets.
     pub significant_figures: u8,
+    /// Human-readable unit name for recorded histogram values (for example `"microseconds"`).
     pub unit: String,
 }
 
+/// Mapping from numeric `(side, op)` discriminants to a display label.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct UnitLabel {
+    /// Numeric [`Side`] discriminant.
     pub side: u8,
+    /// Numeric [`MetadataOp`] discriminant.
     pub op: u8,
+    /// Human-readable control-unit label (for example `"src-stat"`).
     pub label: String,
 }
 
 /// One decoded histogram record.
 #[derive(Debug)]
 pub struct HistogramRecord {
+    /// Snapshot timestamp in microseconds since the Unix epoch.
     pub unix_micros: u64,
+    /// Filesystem side the recorded operations targeted.
     pub side: Side,
+    /// Metadata operation kind represented by the histogram.
     pub op: MetadataOp,
     /// What the writer recorded in the fixed prefix; equals
     /// `histogram.len()` for valid records and is exposed redundantly
     /// for tools that want to scan a log without parsing each blob.
     pub samples_count: u64,
+    /// Decoded HDR latency histogram in microseconds.
     pub histogram: hdrhistogram::Histogram<u64>,
 }
 
-/// One decoded progress record. `json` is the raw `SerializableProgress`
-/// payload bytes — the format crate does not depend on the snapshot
-/// type, so the caller deserializes with the structure it expects.
+/// One decoded progress record.
+///
+/// `json` is the raw `SerializableProgress` payload bytes — the format crate
+/// does not depend on the snapshot type, so the caller deserializes with the
+/// structure it expects.
 #[derive(Debug)]
 pub struct ProgressRecord {
+    /// Snapshot timestamp in microseconds since the Unix epoch.
     pub unix_micros: u64,
+    /// Raw JSON payload bytes for the progress snapshot.
     pub json: Vec<u8>,
 }
 
 /// One record's worth of decoded data after parsing the binary frame.
 #[derive(Debug)]
 pub enum Record {
+    /// Decoded per-resource latency histogram snapshot.
     Histogram(HistogramRecord),
+    /// Decoded progress snapshot carrying raw JSON bytes.
     Progress(ProgressRecord),
 }
 
@@ -158,24 +205,34 @@ impl Record {
 /// Errors returned by the binary format reader.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
+    /// Underlying I/O error while reading the stream.
     #[error("io: {0:#}")]
     Io(#[from] std::io::Error),
+    /// File did not begin with [`MAGIC`].
     #[error("bad magic: expected {MAGIC:?}, found {0:?}")]
     BadMagic([u8; 21]),
+    /// Header reported a format version other than [`FORMAT_VERSION`].
     #[error("unsupported format version {0}")]
     UnsupportedVersion(u32),
+    /// Record contained an unrecognized [`Side`] discriminant.
     #[error("invalid Side discriminant {0}")]
     BadSide(u8),
+    /// Record contained an unrecognized [`MetadataOp`] discriminant.
     #[error("invalid MetadataOp discriminant {0}")]
     BadOp(u8),
+    /// Record began with an unrecognized [`RecordKind`] discriminant.
     #[error("invalid record kind {0}")]
     BadRecordKind(u8),
+    /// HDR v2 histogram blob failed to deserialize.
     #[error("hdr deserialization failed: {0}")]
     Hdr(String),
+    /// JSON header failed to deserialize.
     #[error("json: {0:#}")]
     Json(#[from] serde_json::Error),
+    /// Declared header length exceeded [`MAX_HEADER_BYTES`].
     #[error("header length {0} exceeds max {MAX_HEADER_BYTES}")]
     HeaderTooLarge(u32),
+    /// Declared record length exceeded [`MAX_RECORD_BYTES`].
     #[error("record length {0} exceeds max {MAX_RECORD_BYTES}")]
     RecordTooLarge(u32),
 }
@@ -183,15 +240,27 @@ pub enum ReadError {
 /// Errors returned by the binary format writer.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
+    /// Underlying I/O error while writing the stream.
     #[error("io: {0:#}")]
     Io(#[from] std::io::Error),
+    /// HDR v2 histogram serialization failed.
     #[error("hdr serialization failed: {0}")]
     Hdr(String),
+    /// JSON header serialization failed.
     #[error("json: {0:#}")]
     Json(#[from] serde_json::Error),
 }
 
 /// Write the file header (magic + length + JSON header) to `out`.
+///
+/// # Errors
+///
+/// Returns [`WriteError::Json`] if serializing `header` fails, or [`WriteError::Io`]
+/// if writing to `out` fails.
+///
+/// # Panics
+///
+/// Panics if the serialized JSON header exceeds `u32::MAX` bytes.
 pub fn write_file_header<W: std::io::Write>(
     out: &mut W,
     header: &LogHeader,
@@ -205,6 +274,14 @@ pub fn write_file_header<W: std::io::Write>(
 }
 
 /// Read and validate the file header, returning the deserialized struct.
+///
+/// # Errors
+///
+/// Returns [`ReadError`] if reading fails ([`ReadError::Io`]), the magic bytes do not
+/// match [`MAGIC`] ([`ReadError::BadMagic`]), the declared length exceeds
+/// [`MAX_HEADER_BYTES`] ([`ReadError::HeaderTooLarge`]), JSON deserialization fails
+/// ([`ReadError::Json`]), or `format_version` differs from [`FORMAT_VERSION`]
+/// ([`ReadError::UnsupportedVersion`]).
 pub fn read_file_header<R: std::io::Read>(input: &mut R) -> Result<LogHeader, ReadError> {
     let mut magic = [0u8; 21];
     input.read_exact(&mut magic)?;
@@ -227,10 +304,19 @@ pub fn read_file_header<R: std::io::Read>(input: &mut R) -> Result<LogHeader, Re
     Ok(header)
 }
 
-/// Append one histogram record to `out`, encoding `histogram` as HDR v2
-/// binary. The record body's fixed prefix (kind + unix_micros + side +
-/// op + samples_count) occupies [`HISTOGRAM_RECORD_FIXED_BYTES`] bytes;
-/// the rest is the HDR blob.
+/// Append one histogram record to `out`, encoding `histogram` as HDR v2 binary.
+///
+/// The record body's fixed prefix (`kind + unix_micros + side + op + samples_count`)
+/// occupies [`HISTOGRAM_RECORD_FIXED_BYTES`] bytes; the rest is the HDR blob.
+///
+/// # Errors
+///
+/// Returns [`WriteError::Hdr`] if HDR v2 serialization fails, or [`WriteError::Io`]
+/// if writing to `out` fails.
+///
+/// # Panics
+///
+/// Panics if the encoded record body exceeds `u32::MAX` bytes.
 pub fn write_histogram_record<W: std::io::Write>(
     out: &mut W,
     unix_micros: u64,
@@ -255,9 +341,18 @@ pub fn write_histogram_record<W: std::io::Write>(
     Ok(())
 }
 
-/// Append one progress record to `out`. The body is the kind byte plus
-/// an 8-byte timestamp followed by an opaque JSON payload — readers
-/// pass `json` through to a `serde_json::from_slice` of their choice.
+/// Append one progress record to `out`.
+///
+/// The body is the kind byte plus an 8-byte timestamp followed by an opaque JSON
+/// payload — readers pass `json` through to a `serde_json::from_slice` of their choice.
+///
+/// # Errors
+///
+/// Returns [`WriteError::Io`] if writing to `out` fails.
+///
+/// # Panics
+///
+/// Panics if the encoded record body exceeds `u32::MAX` bytes.
 pub fn write_progress_record<W: std::io::Write>(
     out: &mut W,
     unix_micros: u64,
@@ -271,9 +366,17 @@ pub fn write_progress_record<W: std::io::Write>(
     Ok(())
 }
 
-/// Read one record. Returns `Ok(None)` at EOF *or* on truncation
-/// (partial-record tail): the caller treats this as "stop cleanly,
-/// every prior record is valid".
+/// Read one record from `input`.
+///
+/// Returns `Ok(None)` at EOF *or* on truncation (partial-record tail): the caller
+/// treats this as "stop cleanly, every prior record is valid".
+///
+/// # Errors
+///
+/// Returns [`ReadError`] on a non-EOF I/O failure ([`ReadError::Io`]), a record
+/// length exceeding [`MAX_RECORD_BYTES`] ([`ReadError::RecordTooLarge`]), an invalid
+/// discriminant ([`ReadError::BadRecordKind`], [`ReadError::BadSide`],
+/// [`ReadError::BadOp`]), or HDR v2 deserialization failure ([`ReadError::Hdr`]).
 pub fn read_record<R: std::io::Read>(input: &mut R) -> Result<Option<Record>, ReadError> {
     let mut len_bytes = [0u8; 4];
     match input.read_exact(&mut len_bytes) {
@@ -289,7 +392,7 @@ pub fn read_record<R: std::io::Read>(input: &mut R) -> Result<Option<Record>, Re
     // every record body starts with at least kind(1) + unix_micros(8); a
     // shorter prefix is either truncation or corruption — bail without
     // erroring so callers preserve any earlier good records.
-    if rec_len < 1 + 8 {
+    if rec_len < PROGRESS_RECORD_FIXED_BYTES {
         return Ok(None);
     }
     let mut body = vec![0u8; rec_len];
@@ -299,19 +402,34 @@ pub fn read_record<R: std::io::Read>(input: &mut R) -> Result<Option<Record>, Re
         }
         return Err(ReadError::Io(e));
     }
-    let kind = body[0];
-    let unix_micros = u64::from_le_bytes(body[1..9].try_into().unwrap());
+    let &[kind, ts0, ts1, ts2, ts3, ts4, ts5, ts6, ts7, ref rest @ ..] = body.as_slice() else {
+        return Ok(None);
+    };
+    let unix_micros = u64::from_le_bytes([ts0, ts1, ts2, ts3, ts4, ts5, ts6, ts7]);
     match kind {
         k if k == RecordKind::Histogram as u8 => {
-            if rec_len < HISTOGRAM_RECORD_FIXED_BYTES {
+            let &[
+                side_byte,
+                op_byte,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                ref blob @ ..,
+            ] = rest
+            else {
                 return Ok(None);
-            }
-            let side = match body[9] {
+            };
+            let side = match side_byte {
                 0 => Side::Source,
                 1 => Side::Destination,
                 x => return Err(ReadError::BadSide(x)),
             };
-            let op = match body[10] {
+            let op = match op_byte {
                 0 => MetadataOp::Stat,
                 1 => MetadataOp::ReadLink,
                 2 => MetadataOp::MkDir,
@@ -323,8 +441,7 @@ pub fn read_record<R: std::io::Read>(input: &mut R) -> Result<Option<Record>, Re
                 8 => MetadataOp::OpenCreate,
                 x => return Err(ReadError::BadOp(x)),
             };
-            let samples_count = u64::from_le_bytes(body[11..19].try_into().unwrap());
-            let blob = &body[HISTOGRAM_RECORD_FIXED_BYTES..];
+            let samples_count = u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
             let mut deserializer = hdrhistogram::serialization::Deserializer::new();
             let mut blob_cursor = std::io::Cursor::new(blob);
             let histogram: hdrhistogram::Histogram<u64> = deserializer
@@ -339,7 +456,7 @@ pub fn read_record<R: std::io::Read>(input: &mut R) -> Result<Option<Record>, Re
             })))
         }
         k if k == RecordKind::Progress as u8 => {
-            let json = body[PROGRESS_RECORD_FIXED_BYTES..].to_vec();
+            let json = rest.to_vec();
             Ok(Some(Record::Progress(ProgressRecord { unix_micros, json })))
         }
         x => Err(ReadError::BadRecordKind(x)),

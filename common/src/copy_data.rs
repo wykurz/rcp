@@ -431,6 +431,12 @@ pub enum InitialSparseProbe {
 /// Find the next data extent at or after `off` within `[0, len)` using `SEEK_DATA`/`SEEK_HOLE`.
 ///
 /// The file cursor position of `src` after calling this function is unspecified.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `off` cannot fit in `off_t` or if `lseek` fails with an
+/// unexpected error other than unsupported sparse-seek `errno` values (`EINVAL`, `EOPNOTSUPP`,
+/// `ENOSYS`, `ESPIPE`, `ENXIO`).
 pub fn next_sparse_extent(src: &File, off: u64, len: u64) -> std::io::Result<SparseExtent> {
     next_copy_extent(
         &mut |offset, whence| nix::unistd::lseek(src.as_fd(), offset, whence),
@@ -444,6 +450,11 @@ pub fn next_sparse_extent(src: &File, off: u64, len: u64) -> std::io::Result<Spa
 /// Rewinds `src`'s file offset back to `0` before returning [`InitialSparseProbe::Dense`] so
 /// callers can safely fall back to sequential `Read` I/O. When returning
 /// [`InitialSparseProbe::Sparse`], the file offset is unspecified.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if probing with `SEEK_DATA`/`SEEK_HOLE` or rewinding the file
+/// offset back to `0` fails.
 pub fn probe_initial_sparse_extent(src: &File, size: u64) -> std::io::Result<InitialSparseProbe> {
     if size == 0 {
         return Ok(InitialSparseProbe::Dense);
@@ -483,6 +494,10 @@ pub fn probe_initial_sparse_extent(src: &File, size: u64) -> std::io::Result<Ini
 /// Query the current logical end of `file` via `lseek(SEEK_END)`.
 ///
 /// Leaves `file`'s cursor positioned at the end of the file.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `lseek(SEEK_END)` fails or yields a negative offset.
 pub fn seek_end(file: &File) -> std::io::Result<u64> {
     let end = nix::unistd::lseek(file.as_fd(), 0, nix::unistd::Whence::SeekEnd)
         .map_err(std::io::Error::from)?;
@@ -495,6 +510,10 @@ pub fn seek_end(file: &File) -> std::io::Result<u64> {
 }
 
 /// Read once at `offset`, retrying `EINTR`.
+///
+/// # Errors
+///
+/// Returns any non-`EINTR` [`std::io::Error`] reported by `read_at`.
 pub fn read_at_retry(src: &impl FileExt, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     loop {
         match src.read_at(buf, offset) {
@@ -505,6 +524,11 @@ pub fn read_at_retry(src: &impl FileExt, buf: &mut [u8], offset: u64) -> std::io
 }
 
 /// Write all of `data` at `offset`, retrying `EINTR` and handling short writes.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if the computed write offset overflows `u64`, if `write_at`
+/// returns `Ok(0)` (`WriteZero`), or if `write_at` fails with a non-`EINTR` error.
 pub fn write_all_at(dst: &impl FileExt, offset: u64, data: &[u8]) -> std::io::Result<()> {
     let mut written = 0;
     while written < data.len() {
@@ -525,6 +549,11 @@ pub fn write_all_at(dst: &impl FileExt, offset: u64, data: &[u8]) -> std::io::Re
 }
 
 /// Set the logical size of an open file descriptor via `ftruncate`, retrying `EINTR`.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `len` cannot fit in `off_t` or if `ftruncate` fails with a
+/// non-`EINTR` error.
 pub fn set_len_fd(dst: &File, len: u64) -> std::io::Result<()> {
     let len = to_off_t(len)?;
     loop {
@@ -622,6 +651,11 @@ pub fn split_nonzero_runs(
 ///
 /// The userspace path copies through a buffer that the calling thread keeps for its next file
 /// unless it is larger than `retention` allows.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `copy_file_range` fails with a non-fallback error, or if
+/// seeking, reading `src`, writing `dst`, or finalizing `dst`'s size via `ftruncate` fails.
 pub fn copy_file_data(
     src: &File,
     dst: &File,

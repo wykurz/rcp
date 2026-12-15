@@ -804,10 +804,10 @@ async fn strict_finalize_installs_source_default_acl_and_keeps_it() -> anyhow::R
 /// the lockdown recorded is RE-ARMED by the guard (store before the restore syscall). Without the
 /// re-arm, a create landing after a fail-early rollback — including one whose blocking closure was
 /// already submitted when the guard dropped — inherited the restored ACL with the strip skipped:
-/// mask-inert at the create mode, activated by any later chmod. The mid-flight interleaving is not
-/// deterministically schedulable from a test; this pins the reachable end state that decides both
-/// (create_file consults the flag after its openat, so an openat that sees the restored ACL also
-/// sees the re-armed flag).
+/// mask-inert at the create mode, activated by any later `chmod`. The mid-flight interleaving is
+/// not deterministically schedulable from a test; this pins the reachable end state that decides
+/// both (`create_file` consults the flag after its `openat`, so an `openat` that sees the restored
+/// ACL also sees the re-armed flag).
 #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox cannot write POSIX ACL xattrs")]
 #[tokio::test]
 async fn create_after_reused_dir_rollback_strips_inherited_acl() -> anyhow::Result<()> {

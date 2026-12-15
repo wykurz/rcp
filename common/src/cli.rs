@@ -14,6 +14,7 @@
 /// Shared help for the file-like operation concurrency setting.
 pub const FILES_IN_FLIGHT_HELP: &str = "Maximum concurrent file-like operations. Local automatic defaults resolve from available CPU parallelism on this host, with a floor of 4. Use a positive integer for a finite ceiling or 'unlimited' to remove the user ceiling; lower internal safety ceilings may still apply. This applies to file copy, link, comparison, removal, chmod, and generation work.";
 
+/// Common CLI flags flattened into every RCP binary.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat clap Args struct flattened into every RCP binary CLI"
@@ -125,6 +126,7 @@ pub struct CommonArgs {
           help_heading = "Performance & throttling",
           conflicts_with = "max_open_files")]
     pub max_files_in_flight: Option<crate::ConcurrencyLimit>,
+    /// Legacy alias for `--max-files-in-flight` (`0` means automatic).
     #[arg(
         long,
         value_name = "N",
@@ -316,6 +318,8 @@ impl CommonArgs {
             ..crate::TracingConfig::local(identifier)
         }
     }
+    /// Resolves the effective file-like concurrency limit from `--max-files-in-flight` and
+    /// the legacy `--max-open-files` flag.
     #[must_use]
     pub fn resolve_files_in_flight(&self) -> crate::ResolvedFilesInFlight {
         match (self.max_files_in_flight, self.max_open_files) {
@@ -425,11 +429,21 @@ impl CommonArgs {
     }
 }
 
+/// Parses a strictly positive `usize` CLI argument.
+///
+/// # Errors
+///
+/// Returns an error string if `value` cannot be parsed as a `usize` or is zero.
 pub fn parse_positive_usize(value: &str) -> Result<std::num::NonZeroUsize, String> {
     let value = value.parse::<usize>().map_err(|error| error.to_string())?;
     std::num::NonZeroUsize::new(value).ok_or_else(|| "value must be at least 1".to_string())
 }
 
+/// Parses a `--max-files-in-flight` value (`unlimited` or a positive integer).
+///
+/// # Errors
+///
+/// Returns an error string if `value` is neither `"unlimited"` nor a positive `usize`.
 pub fn parse_files_in_flight_limit(value: &str) -> Result<crate::ConcurrencyLimit, String> {
     if value == "unlimited" {
         return Ok(crate::ConcurrencyLimit::Unlimited);
@@ -437,6 +451,11 @@ pub fn parse_files_in_flight_limit(value: &str) -> Result<crate::ConcurrencyLimi
     parse_positive_usize(value).map(crate::ConcurrencyLimit::Limited)
 }
 
+/// Parses a strictly positive `u64` CLI argument.
+///
+/// # Errors
+///
+/// Returns an error string if `value` cannot be parsed as a `u64` or is zero.
 pub fn parse_positive_u64(value: &str) -> Result<u64, String> {
     let value = value.parse::<u64>().map_err(|error| error.to_string())?;
     (value > 0)

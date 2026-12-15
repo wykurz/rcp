@@ -289,7 +289,7 @@ fn rejects_invalid_created_before_duration() {
 }
 
 /// On musl, --created-before is accepted by clap but rejected at startup because
-/// std::fs::Metadata::created() cannot read btime under musl's stat wrapper.
+/// `std::fs::Metadata::created()` cannot read btime under musl's stat wrapper.
 #[test]
 #[cfg(target_env = "musl")]
 fn rejects_created_before_on_musl() {

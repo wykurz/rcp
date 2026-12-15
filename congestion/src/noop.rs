@@ -9,6 +9,8 @@ use crate::controller::{Controller, Decision, Sample};
 pub struct NoopController;
 
 impl NoopController {
+    /// Create a new [`NoopController`].
+    #[must_use]
     pub fn new() -> Self {
         Self
     }

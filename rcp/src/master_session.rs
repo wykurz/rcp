@@ -329,14 +329,16 @@ impl ConnectionCeiling {
     /// Construct a connection ceiling from an optional `--max-connections` CLI argument.
     #[must_use]
     pub fn from_arg(value: Option<std::num::NonZeroUsize>) -> Self {
+        const DEFAULT: std::num::NonZeroUsize =
+            std::num::NonZeroUsize::new(remote::DEFAULT_MAX_CONNECTIONS)
+                .expect("the default connection ceiling is nonzero");
         match value {
             Some(value) => Self {
                 value,
                 origin: ConnectionCeilingOrigin::Explicit,
             },
             None => Self {
-                value: std::num::NonZeroUsize::new(remote::DEFAULT_MAX_CONNECTIONS)
-                    .expect("the default connection ceiling is nonzero"),
+                value: DEFAULT,
                 origin: ConnectionCeilingOrigin::Default,
             },
         }
@@ -367,7 +369,9 @@ impl ConnectionCeiling {
 /// Provenance of a master-authoritative `--max-files-in-flight` / `--max-open-files` setting.
 #[derive(Clone, Copy, Debug)]
 pub enum MasterAuthoritativeFilesInFlight {
+    /// User explicitly passed `--max-files-in-flight`.
     Explicit,
+    /// User passed the deprecated `--max-open-files` flag.
     Deprecated,
 }
 
@@ -390,9 +394,13 @@ impl MasterAuthoritativeFilesInFlight {
 /// Whether file/stream concurrency is resolved by the source daemon or fixed by the master.
 #[derive(Clone, Copy, Debug)]
 pub enum RemoteConcurrencyPolicy {
+    /// Source daemon resolves its own CPU-derived file ceiling, which the destination adopts.
     Automatic,
+    /// Master fixes both the file and stream concurrency limits upfront.
     MasterAuthoritative {
+        /// CLI provenance of the master-fixed file ceiling.
         files_in_flight: MasterAuthoritativeFilesInFlight,
+        /// Pre-resolved file, stream, and pending-write concurrency limits.
         concurrency: remote::ResolvedRemoteConcurrency,
     },
 }
@@ -418,11 +426,17 @@ impl RemoteConcurrencyPolicy {
 /// Validated remote copy parameters shared across source and destination daemon launches.
 #[derive(Debug)]
 pub struct MasterRemoteRequest {
+    /// TCP socket tuning, port range, and timeout configuration.
     pub tcp: remote::TcpConfig,
+    /// Base `rcpd` CLI configuration shared by both daemons.
     pub rcpd: remote::protocol::RcpdConfig,
+    /// Optional include/exclude filter rules forwarded in `MasterHello`.
     pub filter: Option<common::filter::FilterSettings>,
+    /// Upper bound on concurrent data streams and whether it was set explicitly.
     pub connection_ceiling: ConnectionCeiling,
+    /// Multiplier applied to effective data streams to compute pending write capacity.
     pub pending_writes_multiplier: std::num::NonZeroUsize,
+    /// Whether concurrency limits are source-resolved or fixed by the master.
     pub concurrency_policy: RemoteConcurrencyPolicy,
 }
 
@@ -511,6 +525,12 @@ pub fn build_source_remote_config(request: &MasterRemoteRequest) -> remote::prot
 }
 
 /// Validate source readiness concurrency limits and build the matching destination daemon config.
+///
+/// # Errors
+///
+/// Returns an error if the source daemon's reported file or stream limits cannot be resolved
+/// cleanly, disagree with the expected automatic or master-authoritative ceilings, or report an
+/// unlimited file ceiling under [`RemoteConcurrencyPolicy::Automatic`].
 pub fn build_destination_remote_config(
     request: &MasterRemoteRequest,
     source: &remote::RcpdReadiness,
@@ -679,9 +699,13 @@ pub trait TunnelHandle: Send {
 
 /// A spawned `rcpd` daemon after its stderr startup readiness record has been parsed.
 pub struct SpawnedDaemon {
+    /// Parsed startup readiness record emitted by `rcpd` on stderr.
     pub readiness: remote::RcpdReadiness,
+    /// Framed control-channel writer connected to the daemon's stdin.
     pub stdin: remote::streams::BoxedWrite,
+    /// Framed control and tracing stream reader connected to the daemon's stdout.
     pub stdout: remote::streams::BoxedRead,
+    /// Process or task handle that waits for daemon exit and owns cleanup on drop.
     pub handle: Box<dyn DaemonHandle>,
 }
 
@@ -696,21 +720,33 @@ impl std::fmt::Debug for SpawnedDaemon {
 /// Parameters for opening master-managed SSH port forwards (`-L` download or `-R` upload).
 #[derive(Debug, Clone)]
 pub struct TunnelRequest {
+    /// Port-forwarding direction (`Local` for `-L` downloads, `Remote` for `-R` uploads).
     pub direction: remote::ssh_tunnel::ForwardDirection,
+    /// Source daemon control listener address to forward to.
     pub target_control: std::net::SocketAddr,
+    /// Optional source daemon data listener address to forward to (`None` in dry-run mode).
     pub target_data: Option<std::net::SocketAddr>,
+    /// Desired number of parallel SSH tunnel processes to open.
     pub requested_tunnels: usize,
+    /// Address family requested for the forwarding listener sockets.
     pub listen_address_family: remote::ssh_tunnel::SshAddressFamily,
+    /// Optional peer identity used to verify extra tunnels land on the same remote host.
     pub expected_peer: Option<remote::protocol::PeerIdentity>,
+    /// Optional concrete remote SSH server endpoint used to pin extra tunnels.
     pub node_endpoint: Option<std::net::SocketAddr>,
+    /// Maximum time allowed to establish each SSH tunnel.
     pub timeout: std::time::Duration,
 }
 
 /// Active master-managed SSH tunnels returned by [`RemoteBackend::open_tunnels`].
 pub struct OpenedTunnels {
+    /// Forwarded loopback address for the control stream.
     pub control_addr: std::net::SocketAddr,
+    /// Forwarded loopback addresses for data streams (one per active tunnel).
     pub data_addrs: Vec<std::net::SocketAddr>,
+    /// Human-readable summary of the active tunnels for logging.
     pub summary: String,
+    /// Owned tunnel-set handle closed during session teardown.
     pub handle: Box<dyn TunnelHandle>,
 }
 
@@ -1303,22 +1339,39 @@ fn merge_summaries(
 /// Complete session inputs required to run [`run_master_session`].
 #[derive(Debug)]
 pub struct MasterSessionPlan {
+    /// Source SSH host identifier (for logging and diagnostics).
     pub src_host: String,
+    /// Resolved filesystem path on the source host.
     pub src_path: std::path::PathBuf,
+    /// Destination SSH host identifier (for logging and diagnostics).
     pub dst_host: String,
+    /// Resolved filesystem path on the destination host.
     pub dst_path: std::path::PathBuf,
+    /// Whether the source daemon runs on the master's local host.
     pub source_is_local: bool,
+    /// Initial host topology classification before any live peer-identity probe.
     pub initial_topology: InitialTopology,
+    /// Requested source↔destination transport mode (`tcp`, `ssh`, or `auto`).
     pub transport: RemoteTransport,
+    /// Whether TLS encryption and authentication are disabled on source↔destination TCP streams.
     pub no_encryption: bool,
+    /// Optional explicit IP address for the source daemon to bind its listeners to.
     pub bind_ip: Option<String>,
+    /// Whether the user configured explicit `--port-ranges` for source listeners.
     pub port_ranges_configured: bool,
+    /// Optional explicit `--ssh-tunnels` count override.
     pub ssh_tunnels: Option<std::num::NonZeroUsize>,
+    /// Timeout in seconds for the initial direct-TCP probe under `--remote-transport=auto`.
     pub remote_direct_probe_timeout_sec: u64,
+    /// Optional dry-run preview mode.
     pub dry_run: Option<common::config::DryRunMode>,
+    /// File metadata preservation settings forwarded to the destination.
     pub preserve: common::preserve::Settings,
+    /// Pre-resolved OpenSSH configuration for the source host, when remote.
     pub resolved_src_ssh: Option<remote::ssh_tunnel::ResolvedSshConfig>,
+    /// Pre-resolved OpenSSH configuration for the destination host, when remote.
     pub resolved_dst_ssh: Option<remote::ssh_tunnel::ResolvedSshConfig>,
+    /// Validated shared daemon configuration and concurrency policy.
     pub request: MasterRemoteRequest,
 }
 
@@ -1326,7 +1379,9 @@ pub struct MasterSessionPlan {
 /// process-global display state.
 #[derive(Debug)]
 pub struct MasterSessionOutcome {
+    /// Final merged copy [`common::copy::Summary`] or the session's root-cause error.
     pub result: anyhow::Result<common::copy::Summary>,
+    /// Optional process resource-usage statistics reported by the source and destination daemons.
     pub runtime_stats: Option<common::RemoteRuntimeStats>,
 }
 

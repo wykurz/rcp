@@ -1,4 +1,4 @@
-// version information for protocol compatibility checking
+//! Protocol version representation and wire-compatibility revision checking.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,12 +31,14 @@ pub struct ProtocolVersion {
     pub git_hash: Option<String>,
 }
 
-/// The remote protocol/process-contract revision, carried INSIDE [`ProtocolVersion::semantic`] as
-/// semver build metadata (`0.38.0+w1`) rather than as a separate field — deliberately, for symmetry:
-/// the compatibility check is a string equality on `semantic`, so a build predating this constant
-/// rejects a current one exactly as a current build rejects it ("0.38.0" != "0.38.0+w1"), no
-/// matter which side was upgraded first. A separate field would protect only the new side — an old
-/// parser ignores unknown JSON fields and could accept a changed serialized or spawn contract.
+/// Remote protocol and process-contract revision embedded in [`ProtocolVersion::semantic`].
+///
+/// Carried INSIDE [`ProtocolVersion::semantic`] as semver build metadata (`0.38.0+w1`) rather than
+/// as a separate field — deliberately, for symmetry: the compatibility check is a string equality
+/// on `semantic`, so a build predating this constant rejects a current one exactly as a current
+/// build rejects it ("0.38.0" != "0.38.0+w1"), no matter which side was upgraded first. A separate
+/// field would protect only the new side — an old parser ignores unknown JSON fields and could
+/// accept a changed serialized or spawn contract.
 ///
 /// Bump this on any wire-visible change to `remote/src/protocol` OR a version-sensitive rcpd spawn
 /// argument change whenever the crate version does not also change. The crate version alone cannot
@@ -86,6 +88,7 @@ impl ProtocolVersion {
     /// The crate version alone — `semantic` with the `+w<revision>` build metadata stripped.
     /// This is what user-facing remedies quote (`cargo install --version <this>`); the wire
     /// revision is not a cargo version.
+    #[must_use]
     pub fn crate_version(&self) -> &str {
         self.semantic.split('+').next().unwrap_or(&self.semantic)
     }
@@ -114,6 +117,7 @@ impl ProtocolVersion {
     ///
     /// assert!(v1.is_compatible_with(&v2));
     /// ```
+    #[must_use]
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         // exact version match for now
         // in the future, we might allow minor version skew (e.g., 0.22.x compatible with 0.22.y).
@@ -130,6 +134,7 @@ impl ProtocolVersion {
     /// One string for BOTH the discovery probe and the deploy target, so an incompatible
     /// same-release cached binary is never found (its filename carries the old revision) and a
     /// fresh deploy never overwrites a binary another compatibility revision still resolves to.
+    #[must_use]
     pub fn cache_tag(&self) -> String {
         self.semantic.replace('+', "-")
     }
@@ -152,6 +157,7 @@ impl ProtocolVersion {
     ///
     /// assert_eq!(v.display(), "0.22.0 (v0.21.1-7-g644da27)");
     /// ```
+    #[must_use]
     pub fn display(&self) -> String {
         if let Some(ref git_describe) = self.git_describe {
             format!("{} ({})", self.semantic, git_describe)

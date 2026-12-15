@@ -105,6 +105,10 @@ where
 }
 
 /// Spawns work tracked by the current task scope.
+///
+/// # Panics
+///
+/// Panics if called outside an active task scope established by [`scope_tasks`].
 pub fn spawn_tracked<T, F>(join_set: &mut runtime::task::JoinSet<T>, future: F)
 where
     T: Send + 'static,

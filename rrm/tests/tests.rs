@@ -1,3 +1,5 @@
+//! Integration tests for the `rrm` CLI binary.
+
 use assert_cmd::Command;
 use std::os::unix::fs::symlink;
 

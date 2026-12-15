@@ -35,8 +35,11 @@ const TLS_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::T
 /// A certified key pair (certificate + private key) with its fingerprint.
 #[derive(Clone)]
 pub struct CertifiedKey {
+    /// DER-encoded X.509 certificate bytes.
     pub cert_der: Vec<u8>,
+    /// DER-encoded PKCS#8 private key bytes.
     pub key_der: Vec<u8>,
+    /// SHA-256 fingerprint of [`Self::cert_der`].
     pub fingerprint: Fingerprint,
 }
 
@@ -54,6 +57,10 @@ impl std::fmt::Debug for CertifiedKey {
 ///
 /// The certificate is valid for 1 day (doesn't matter since ephemeral).
 /// Returns the certificate, private key, and fingerprint.
+///
+/// # Errors
+///
+/// Returns an error if Ed25519 key generation or self-signed certificate creation fails.
 pub fn generate_self_signed_cert() -> anyhow::Result<CertifiedKey> {
     use rcgen::{CertificateParams, KeyPair};
     // generate Ed25519 key pair
@@ -86,6 +93,7 @@ fn signature_verification_algorithms() -> rustls::crypto::WebPkiSupportedAlgorit
 }
 
 /// Computes SHA-256 fingerprint of a DER-encoded certificate.
+#[must_use]
 pub fn compute_fingerprint(cert_der: &[u8]) -> Fingerprint {
     let mut hasher = Sha256::new();
     hasher.update(cert_der);
@@ -93,11 +101,16 @@ pub fn compute_fingerprint(cert_der: &[u8]) -> Fingerprint {
 }
 
 /// Converts a fingerprint to lowercase hex string (64 characters).
+#[must_use]
 pub fn fingerprint_to_hex(fp: &Fingerprint) -> String {
     hex::encode(fp)
 }
 
 /// Parses a fingerprint from hex string.
+///
+/// # Errors
+///
+/// Returns an error if `s` is not valid hexadecimal or does not decode to exactly 32 bytes.
 pub fn fingerprint_from_hex(s: &str) -> anyhow::Result<Fingerprint> {
     let bytes = hex::decode(s)?;
     if bytes.len() != 32 {
@@ -129,6 +142,11 @@ fn create_server_config(cert_key: &CertifiedKey) -> anyhow::Result<Arc<ServerCon
 /// Creates a TLS server config with client certificate verification.
 ///
 /// Used for source's listeners for the destination (verifies destination's client cert).
+///
+/// # Errors
+///
+/// Returns an error if `cert_key` contains an invalid private key or `rustls` rejects the
+/// certificate and key pair.
 pub fn create_server_config_with_client_auth(
     cert_key: &CertifiedKey,
     expected_client_fingerprint: Fingerprint,
@@ -166,6 +184,11 @@ fn create_client_config(expected_server_fingerprint: Fingerprint) -> Arc<ClientC
 ///
 /// Used for destination→source connections (destination presents its certificate for source to
 /// verify).
+///
+/// # Errors
+///
+/// Returns an error if `client_cert_key` contains an invalid private key or `rustls` rejects the
+/// client certificate and key pair.
 pub fn create_client_config_with_cert(
     client_cert_key: &CertifiedKey,
     expected_server_fingerprint: Fingerprint,
@@ -352,7 +375,9 @@ const SSH_AUTH_CLIENT_DOMAIN: &[u8] = b"rcp-ssh-auth-v1:client";
 /// handshake cannot be replayed onto a data stream or vice versa.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
+    /// Bidirectional control stream between source and destination.
     Control,
+    /// Pooled bulk file-transfer stream from source to destination.
     Data,
 }
 
@@ -368,8 +393,11 @@ impl StreamKind {
 /// Concrete single-mode server stream acceptor (used for data connections after control resolves).
 #[derive(Clone)]
 pub enum StreamAcceptor {
+    /// Mutual TLS 1.3 with pinned peer certificate fingerprint.
     Tls(Arc<tokio_rustls::TlsAcceptor>),
+    /// Loopback-only 1-RTT mutual HMAC-SHA256 authentication using the session secret.
     SshAuth(crate::protocol::SshAuthSecret),
+    /// Unencrypted, unauthenticated TCP (`--no-encryption`).
     Plaintext,
 }
 
@@ -402,12 +430,18 @@ impl StreamAcceptor {
 /// resolved concrete [`StreamAcceptor`] for all subsequent data connections.
 #[derive(Clone)]
 pub enum ControlStreamAcceptor {
+    /// Mutual TLS 1.3 with pinned peer certificate fingerprint.
     Tls(Arc<tokio_rustls::TlsAcceptor>),
+    /// Loopback-only 1-RTT mutual HMAC-SHA256 authentication using the session secret.
     SshAuth(crate::protocol::SshAuthSecret),
+    /// Auto-detect mutual TLS 1.3 vs. loopback SSH HMAC-SHA256 from the first client byte.
     Auto {
+        /// Mutual TLS 1.3 acceptor used when the client initiates a TLS handshake.
         tls: Arc<tokio_rustls::TlsAcceptor>,
+        /// Shared secret used when a loopback client initiates the SSH HMAC-SHA256 handshake.
         ssh_auth: crate::protocol::SshAuthSecret,
     },
+    /// Unencrypted, unauthenticated TCP (`--no-encryption`).
     Plaintext,
 }
 
@@ -428,6 +462,11 @@ impl std::fmt::Debug for ControlStreamAcceptor {
 impl ControlStreamAcceptor {
     /// Construct the source control acceptor from the daemon's local TLS certificate and the
     /// master-supplied [`crate::protocol::PeerAuth`] policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cert_key` presence does not match `peer_auth` or if building the TLS
+    /// server configuration fails.
     pub fn from_peer_auth(
         cert_key: Option<&CertifiedKey>,
         peer_auth: &crate::protocol::PeerAuth,
@@ -478,8 +517,11 @@ impl ControlStreamAcceptor {
 /// Client stream connector used by destination for both control and data streams.
 #[derive(Clone)]
 pub enum StreamConnector {
+    /// Mutual TLS 1.3 with pinned peer certificate fingerprint.
     Tls(Arc<tokio_rustls::TlsConnector>),
+    /// Loopback-only 1-RTT mutual HMAC-SHA256 authentication using the session secret.
     SshAuth(crate::protocol::SshAuthSecret),
+    /// Unencrypted, unauthenticated TCP (`--no-encryption`).
     Plaintext,
 }
 
@@ -496,6 +538,11 @@ impl std::fmt::Debug for StreamConnector {
 impl StreamConnector {
     /// Construct the destination connector once transport selection knows whether the connection
     /// traverses an SSH tunnel (`via_ssh_tunnel`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cert_key` presence does not match `peer_auth` or if building the TLS
+    /// client configuration fails.
     pub fn from_peer_auth(
         cert_key: Option<&CertifiedKey>,
         peer_auth: &crate::protocol::PeerAuth,
@@ -835,6 +882,12 @@ async fn connect_ssh_auth_stream(
 /// into the concrete [`StreamAcceptor`] to enforce on all subsequent data connections.
 ///
 /// The entire handshake (including first-byte dispatch in `Auto` mode) is bounded by `timeout`.
+///
+/// # Errors
+///
+/// Returns an error if the handshake times out, the peer closes early or sends an unexpected
+/// handshake prefix byte in `Auto` mode, a non-loopback peer attempts SSH auth, or TLS/HMAC
+/// authentication fails.
 pub async fn accept_control_bounded(
     acceptor: &ControlStreamAcceptor,
     stream: impl Into<crate::transport::BoxedTransportStream>,
@@ -912,6 +965,11 @@ pub async fn accept_control_bounded(
 /// framed streams, bounding the handshake by `timeout`.
 ///
 /// `purpose` names the connection in error messages (e.g. "control", "data").
+///
+/// # Errors
+///
+/// Returns an error if the handshake times out, I/O fails, a non-loopback peer attempts SSH auth,
+/// or TLS/HMAC peer authentication fails.
 pub async fn accept_bounded(
     acceptor: &StreamAcceptor,
     stream: impl Into<crate::transport::BoxedTransportStream>,
@@ -947,6 +1005,11 @@ pub async fn accept_bounded(
 ///
 /// `server_name` is only an SNI placeholder for TLS — peers are verified by certificate
 /// fingerprint, not hostname (see [`create_client_config_with_cert`]).
+///
+/// # Errors
+///
+/// Returns an error if `server_name` is invalid for TLS, the handshake times out, I/O fails, or
+/// TLS/HMAC peer authentication fails.
 pub async fn connect_bounded(
     connector: &StreamConnector,
     server_name: &'static str,

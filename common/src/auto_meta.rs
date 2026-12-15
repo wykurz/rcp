@@ -492,7 +492,7 @@ mod tests {
         );
     }
 
-    /// End-to-end tests that wire the real ControlUnit + run_adapter and
+    /// End-to-end tests that wire the real `ControlUnit` + `run_adapter` and
     /// verify decisions propagate all the way to the global ops-in-flight
     /// semaphore. These touch the process-wide admission limits and installed `SampleSink`, so
     /// they use the shared admission fixture.

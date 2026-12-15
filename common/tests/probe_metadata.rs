@@ -370,9 +370,9 @@ async fn identical_overwrite_plans_without_a_payload_probe() {
 }
 
 /// End-to-end integration test for the auto-meta-throttle pipeline:
-/// Probe -> RoutingSink -> ControlUnit<RatioController> -> Decision watch.
+/// `Probe` -> `RoutingSink` -> `ControlUnit<RatioController>` -> `Decision` watch.
 ///
-/// Doesn't drive throttle::set_max_ops_in_flight (that's validated in the
+/// Doesn't drive `throttle::set_max_ops_in_flight` (that's validated in the
 /// congestion unit tests). Asserts that the full pipeline flows: running
 /// a real rm over a tree results in the controller actually consuming
 /// metadata samples (visible via the snapshot's `samples_seen` counter).

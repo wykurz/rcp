@@ -1,3 +1,5 @@
+//! Recursive directory and file comparison operations (metadata and optional content).
+
 use anyhow::{Context, Result};
 use async_recursion::async_recursion;
 use enum_map::{Enum, EnumMap};
@@ -8,42 +10,60 @@ use crate::copy::is_file_type_same;
 use crate::filecmp;
 use crate::progress;
 
+/// Outcome of comparing a single source/destination pair.
 #[derive(Copy, Clone, Debug, Enum)]
 pub enum CompareResult {
+    /// Source and destination match on all configured comparison attributes.
     Same,
+    /// Both entries exist but differ in type, metadata, or content.
     Different,
-    SrcMissing, // object missing in src but present in dst
-    DstMissing, // same as above but flipped
+    /// Entry is missing in source but present in destination.
+    SrcMissing,
+    /// Entry is present in source but missing in destination.
+    DstMissing,
 }
 
+/// Filesystem object category used to index comparison settings and mismatch summaries.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Enum)]
 pub enum ObjType {
+    /// Regular file.
     File,
+    /// Directory.
     Dir,
+    /// Symbolic link.
     Symlink,
-    Other, // sockets, block devices, character devices, FIFOs, etc.
+    /// Any other entry type (sockets, block devices, character devices, FIFOs, etc.).
+    Other,
 }
 
+/// Per-[`ObjType`] metadata and content comparison flags.
 pub type ObjSettings = EnumMap<ObjType, filecmp::MetadataCmpSettings>;
 
+/// Configuration for a [`cmp`] traversal.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat comparison CLI settings struct"
 )]
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
+    /// Per-object-type metadata and content comparison settings.
     pub compare: ObjSettings,
+    /// Stop traversing and return on the first I/O or traversal error.
     pub fail_early: bool,
+    /// Stop traversing as soon as any difference or missing entry is found.
     pub exit_early: bool,
+    /// Recurse into missing directories to report and count every missing descendant.
     pub expand_missing: bool,
     /// When true, perform a one-way subset check (`src` ⊆ `dst`): skip scanning `dst` for
     /// destination-only entries (`SrcMissing`).
     pub is_subset: bool,
+    /// Optional include/exclude glob filter selecting which entries to compare.
     pub filter: Option<crate::filter::FilterSettings>,
     /// Chunk size used to calculate IOPS tokens for content comparison reads (`0` disables).
     pub chunk_size: u64,
 }
 
+/// Counts of comparison outcomes keyed by [`ObjType`] and [`CompareResult`].
 pub type Mismatch = EnumMap<ObjType, EnumMap<CompareResult, u64>>;
 
 /// Count of skipped items per object type
@@ -92,13 +112,16 @@ fn path_to_json_string(path: &std::path::Path) -> String {
     out
 }
 
+/// Aggregate counts and compared byte totals returned by [`cmp`].
 #[expect(
     missing_copy_implementations,
     reason = "Summary contains nested EnumMaps and is too large for implicit bitwise copies"
 )]
 #[derive(Debug, Default)]
 pub struct Summary {
+    /// Counts of entries by [`ObjType`] and [`CompareResult`].
     pub mismatch: Mismatch,
+    /// Counts of entries skipped by filters, keyed by [`ObjType`].
     pub skipped: Skipped,
     /// Total size of regular files compared on the source side, in bytes.
     pub src_bytes: u64,
@@ -196,6 +219,7 @@ impl serde::Serialize for Summary {
     }
 }
 
+/// Buffered asynchronous writer for comparison difference records (text or JSON Lines).
 #[derive(Clone)]
 pub struct LogWriter {
     file: Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::io::BufWriter<tokio::fs::File>>>>>,
@@ -214,11 +238,16 @@ impl std::fmt::Debug for LogWriter {
 }
 
 impl LogWriter {
-    /// Creates a new LogWriter.
+    /// Creates a new [`LogWriter`].
     ///
     /// If `log_path_opt` is provided, output goes to that file.
     /// Otherwise, if `use_stdout` is true, output goes to stdout.
     /// If both are false/None, no output is produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `log_path_opt` is `Some` and creating the new log file fails (for
+    /// example, if the file already exists or the parent directory is unwritable).
     pub async fn new(
         log_path_opt: Option<&std::path::Path>,
         use_stdout: bool,
@@ -255,12 +284,23 @@ impl LogWriter {
             })
         }
     }
-    /// Creates a silent LogWriter that produces no output, using the default format.
+    /// Creates a silent [`LogWriter`] that produces no output, using the default format.
+    ///
     /// Convenience constructor primarily for tests.
+    ///
+    /// # Errors
+    ///
+    /// Infallible in practice; returns `Result` to mirror [`Self::new`].
     pub async fn silent() -> Result<Self> {
         Self::new(None, false, crate::OutputFormat::default()).await
     }
 
+    /// Formats and writes a single mismatch record to the configured log destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log file was already closed or if writing to the log file or
+    /// stdout fails.
     pub async fn log_mismatch(
         &self,
         cmp_result: CompareResult,
@@ -319,6 +359,11 @@ impl LogWriter {
     }
 
     /// Flush buffered output and explicitly check `close(2)` on any log file descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing the log file or stdout fails, if closing the log file
+    /// descriptor returns an OS error, or if the blocking close task panics.
     pub async fn finish(self) -> Result<()> {
         if let Some(log) = self.file {
             let writer = {
@@ -420,7 +465,14 @@ impl<L: Fn(&anyhow::Error)> ChildComparisons<L> {
 }
 
 /// Public entry point for compare operations.
-/// Internally delegates to cmp_internal with source_root/dest_root tracking for proper filter matching.
+///
+/// Internally delegates to `cmp_internal` with `source_root`/`dest_root` tracking for proper
+/// filter matching.
+///
+/// # Errors
+///
+/// Returns an error if reading metadata, traversing directories, comparing file contents, or
+/// logging mismatches fails.
 #[instrument(skip(prog_track))]
 pub async fn cmp(
     prog_track: &'static progress::Progress,
@@ -2635,8 +2687,9 @@ mod cmp_tests {
             Ok(())
         }
 
-        /// expand_missing under saturation: dst is empty, src is a deep tree.
-        /// verifies expand_missing_tree's recursion bounds tasks under the permit cap.
+        /// `expand_missing` under saturation: dst is empty, src is a deep tree.
+        ///
+        /// Verifies `expand_missing_tree`'s recursion bounds tasks under the permit cap.
         #[tokio::test]
         #[traced_test]
         async fn expand_missing_under_files_in_flight_saturation() -> Result<()> {

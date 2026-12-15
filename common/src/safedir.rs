@@ -487,6 +487,10 @@ impl Handle {
     /// cannot be redirected by a concurrent rename/symlink swap). It lets a walk
     /// that classifies an entry once hand an owned handle to a deferred (post-order)
     /// step without a second `openat`/`fstatat` on the entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if duplicating the underlying `O_PATH` file descriptor fails.
     pub fn try_clone(&self) -> std::io::Result<Self> {
         Ok(Self {
             fd: self.fd.try_clone()?,
@@ -502,6 +506,11 @@ impl Handle {
     /// snapshot. Both describe the same pinned inode, so they are a faithful pair (the symlink
     /// analogue of [`Dir::open_file_read`]'s `(File, FileMeta)`). Errors if the handle is not a
     /// symlink (the empty-path read requires a symlink fd).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if this handle does not refer to a symlink, duplicating the fd fails,
+    /// or `readlinkat` fails.
     pub async fn read_symlink(
         &self,
         side: congestion::Side,
@@ -661,7 +670,9 @@ impl AsRawFd for DirectoryDescriptor {
 /// The type hint comes from `d_type` and must be checked before acting on the entry.
 #[derive(Debug)]
 pub struct DirectoryEntry {
+    /// Entry filename relative to the listed directory.
     pub name: std::ffi::OsString,
+    /// Best-effort entry kind derived from `d_type`, or `None` for `DT_UNKNOWN`/unrecognized types.
     pub kind_hint: Option<EntryKind>,
 }
 
@@ -722,6 +733,11 @@ impl DirectoryCursor {
     /// The stream moves through the gated reads without opening or duplicating a descriptor.
     /// An error or cancellation ends this cursor; started work owns its stream and credit.
     /// Read ACLs before enumeration reaches EOF, which closes the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the cursor is exhausted, previously failed or was interrupted, or
+    /// reading the directory's ACL extended attributes fails.
     pub async fn read_acls(&mut self, side: congestion::Side) -> std::io::Result<Acls> {
         if matches!(self.state, CursorState::Exhausted) {
             return Err(std::io::Error::other("directory cursor is exhausted"));
@@ -739,6 +755,11 @@ impl DirectoryCursor {
     }
 
     /// Open a directory cursor by path, following symlinks for explicit dereferencing callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if strict operand resolution is enabled, or any I/O error from
+    /// opening `path` or creating the directory stream.
     pub async fn open_following_symlinks(
         path: &Path,
         side: congestion::Side,
@@ -778,6 +799,11 @@ impl DirectoryCursor {
     ///
     /// An error or cancellation after admission ends this cursor. The blocking job then owns and
     /// closes its iterator, so a later call cannot rewind or duplicate already yielded entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the cursor previously failed or was interrupted, seeking the stream
+    /// fails with an error other than `ESPIPE`, or `readdir` fails.
     pub async fn next_batch(
         &mut self,
         limit: NonZeroUsize,
@@ -1031,6 +1057,12 @@ impl Dir {
     /// operand resolution is armed (`--require-toctou-safe`), in which case the
     /// whole path is resolved `RESOLVE_NO_SYMLINKS` and a symlink in ANY
     /// component fails closed with `ELOOP`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if `dereference` is combined with strict operand resolution, `ELOOP`
+    /// if a disallowed symlink is encountered, `ENOTDIR` if `path` is not a directory, or any
+    /// other I/O error from `openat`/`openat2`.
     pub async fn open_root_dir(
         path: &Path,
         dereference: bool,
@@ -1101,6 +1133,11 @@ impl Dir {
     /// already be symlink-free: it is resolved `RESOLVE_NO_SYMLINKS`, and a
     /// symlink in any component fails closed with `ELOOP` instead of being
     /// followed. Pass fully-resolved operands (`realpath` output) in that mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ELOOP` under strict operand resolution if any path component is a symlink,
+    /// `ENOTDIR` if `path` is not a directory, or any other I/O error from `openat`/`openat2`.
     pub async fn open_parent_dir(
         path: &Path,
         side: congestion::Side,
@@ -1127,9 +1164,12 @@ impl Dir {
 
     /// Open a child directory entry by name, refusing to follow symlinks.
     ///
-    /// Fails with `ELOOP` if `name` refers to a symlink, or `ENOTDIR` if it
-    /// refers to a non-directory entry. The returned `Dir` carries the same
-    /// congestion side as `self`.
+    /// The returned `Dir` carries the same congestion side as `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, `ELOOP` if `name` refers to a
+    /// symlink, `ENOTDIR` if it refers to a non-directory entry, or any other `openat` I/O error.
     pub async fn open_dir(&self, name: &OsStr) -> std::io::Result<Self> {
         self.open_dir_with_credit(name, None, Ok).await
     }
@@ -1150,6 +1190,10 @@ impl Dir {
     ///
     /// The credit moves into blocking work before opening and remains owned by the returned
     /// directory, its independent cursors, and any fd-owning jobs that outlive cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same I/O errors as [`Self::open_dir`].
     pub async fn open_dir_admitted(
         &self,
         name: &OsStr,
@@ -1219,6 +1263,11 @@ impl Dir {
     /// This is the canonical regular-file payload+metadata read: the returned `FileMeta` (not the
     /// classify [`Handle`]'s metadata) is what callers must apply/send, so bytes and metadata come
     /// from the same fd (read-side fidelity, see docs/tocttou.md).
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component or is not a regular file, `ELOOP`
+    /// if `name` is a symlink, or any other I/O error from `openat`/`fstat`.
     pub async fn open_file_read(&self, name: &OsStr) -> std::io::Result<(std::fs::File, FileMeta)> {
         if !is_single_component(name) {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -1239,6 +1288,11 @@ impl Dir {
     /// contract of [`Self::open_file_read`], while avoiding an extra blocking-pool hop for
     /// immediate fd-local follow-up work (such as sparse-extent probing) without folding that work
     /// into `MetadataOp::Stat` latency statistics. If opening fails, `continuation` is not invoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns any open/stat error described in [`Self::open_file_read`], or any error returned by
+    /// `continuation`.
     pub async fn open_file_read_and_then<C, T>(
         &self,
         name: &OsStr,
@@ -1270,6 +1324,10 @@ impl Dir {
     /// held fd's directory inode. A separately opened classify [`Handle`] could instead refer to
     /// an inode swapped out before enumeration.
     /// Gated as `Stat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `fstat` on the held directory descriptor fails.
     pub async fn meta(&self) -> std::io::Result<FileMeta> {
         let dir = self.fd.clone();
         let side = self.side;
@@ -1287,6 +1345,11 @@ impl Dir {
     /// `read_entries` produced the contents being copied, including when a nonseekable listing
     /// reopens that fd's directory inode. Callers gate this on `d:acl` — see [`read_acls_fd`] for
     /// what the probe costs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if listing or reading extended attributes on the held directory
+    /// descriptor fails (other than `ENODATA` or `EOPNOTSUPP`, which yield `None`).
     pub async fn read_acls(&self) -> std::io::Result<Acls> {
         #[cfg(test)]
         let _visit = resource_tests::gate_directory_acl(self.fd.as_raw_fd())?;
@@ -1319,6 +1382,11 @@ impl Dir {
     /// Uses `O_PATH|O_NOFOLLOW`, which yields a valid fd even for symlinks. The
     /// stat is then obtained via `fstatat` with `AT_EMPTY_PATH` on the resulting
     /// fd so the classification is always consistent with the opened entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, or any I/O error from `openat`
+    /// or `fstatat`.
     pub async fn child(&self, name: &OsStr) -> std::io::Result<Handle> {
         self.classify_child_with(name, Handle::from_fd).await
     }
@@ -1375,6 +1443,11 @@ impl Dir {
     /// rename could substitute a different directory between classification and the open.
     /// Comparing the opened fd's identity to the pinned classification handle catches that swap.
     /// The handle keeps the classified inode number from being recycled during the comparison.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ESTALE` if this directory's `(dev, ino)` differs from `handle`, or an I/O error if
+    /// reading this directory's metadata fails.
     pub async fn verify_same_inode(&self, handle: &Handle) -> std::io::Result<()> {
         let identity = self.identity().await?;
         if identity == (handle.dev(), handle.ino()) {
@@ -1430,6 +1503,11 @@ impl Dir {
     ///
     /// `orig_uid`/`orig_gid` are the owner/group captured at classification. Fails (typically
     /// `EPERM`) when the copier neither owns the directory nor is privileged — caller fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `fchown`, `fchmod`, or final `fstat` verification fails, or if
+    /// ownership rollback fails to take effect.
     #[expect(clippy::similar_names, reason = "POSIX uid/gid pair")]
     pub async fn secure_as_copier(
         &self,
@@ -1629,6 +1707,12 @@ impl Dir {
     /// `d:acl` is the escape for a caller who wants the SOURCE's ACLs instead of none, and a caller
     /// who wants the destination tree's inheritance policy honored should not be using this flag on
     /// that tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, `EEXIST` if an entry at `name`
+    /// already exists, or any I/O error from `mkdirat`, re-opening the new directory, or stripping
+    /// inherited ACLs under strict operand resolution.
     pub async fn make_dir(&self, name: &OsStr, mode: u32) -> std::io::Result<Self> {
         self.make_dir_with_credit(name, mode, None, |_| Ok(()), || {})
             .await
@@ -1663,6 +1747,10 @@ impl Dir {
     }
 
     /// Create a child while retaining its descriptor lifetime guard through blocking work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same I/O errors as [`Self::make_dir`].
     pub async fn make_dir_admitted(
         &self,
         name: &OsStr,
@@ -1752,6 +1840,11 @@ impl Dir {
     /// independent from both this `Dir` and every other cursor. On `EACCES`, reopening through
     /// `/proc/self/fd` avoids requiring search permission while still checking read permission.
     /// Both paths remain anchored to this already held directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reopening the directory descriptor or creating the `DIR*` stream
+    /// fails.
     pub async fn entries(&self) -> std::io::Result<DirectoryCursor> {
         let dir = Arc::clone(&self.fd);
         let iterator = run_fd_admitted_blocking(move || {
@@ -1773,6 +1866,15 @@ impl Dir {
     /// `getdents` produces bimodal latency (cache hit vs. real kernel call) that
     /// would pollute the congestion controller's baseline — see
     /// `walk::next_entry_probed` for the full rationale.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if seeking/reopening the directory descriptor, opening the directory
+    /// stream, or reading entries via `readdir` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an unbounded listing reports exceeding `usize::MAX` entries (unreachable).
     pub async fn read_entries(
         &self,
     ) -> std::io::Result<Vec<(std::ffi::OsString, Option<EntryKind>)>> {
@@ -1787,6 +1889,11 @@ impl Dir {
     /// discard an over-cap listing do not pay for a full enumeration. Each call refreshes its
     /// position before reading, including after an earlier error or over-cap return.
     /// Calls on the same `Dir` or its clones must not overlap: seekable listings share an offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if seeking/duplicating/reopening the directory descriptor, creating
+    /// the directory stream, or reading entries via `readdir` fails.
     pub async fn read_entries_capped(
         &self,
         cap: usize,
@@ -1899,8 +2006,10 @@ impl Dir {
     ///
     /// For a symlink, this unlinks the link itself — never its target.
     ///
-    /// Fails with `EINVAL` if `name` is not a single path component, or `EISDIR`
-    /// if `name` refers to a directory.
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, `EISDIR` if `name` refers to a
+    /// directory, or any other I/O error from `unlinkat`.
     pub async fn unlink_at(&self, name: &OsStr) -> std::io::Result<()> {
         self.unlink_at_on(name, self.side).await
     }
@@ -1959,8 +2068,10 @@ impl Dir {
 
     /// Remove a child empty directory by name, gated on this directory's own congestion side.
     ///
-    /// Fails with `EINVAL` if `name` is not a single path component, `ENOTEMPTY`
-    /// if the directory is not empty, or `ENOTDIR` if `name` is not a directory.
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, `ENOTEMPTY` if the directory is
+    /// not empty, `ENOTDIR` if `name` is not a directory, or any other I/O error from `unlinkat`.
     pub async fn rmdir_at(&self, name: &OsStr) -> std::io::Result<()> {
         self.rmdir_at_on(name, self.side).await
     }
@@ -1991,8 +2102,11 @@ impl Dir {
     /// apply metadata to the link race-free. `target` is the link contents — it
     /// is an arbitrary path and is not restricted to a single component.
     ///
-    /// Fails with `EINVAL` if `name` is not a single path component, or `EEXIST`
-    /// if an entry at `name` already exists.
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, `EEXIST` if an entry at `name`
+    /// already exists, `ENOENT` if the entry changed type before reopening, or any other I/O error
+    /// from `symlinkat` or opening the created link.
     pub async fn symlink_at(&self, name: &OsStr, target: &Path) -> std::io::Result<Handle> {
         if !is_single_component(name) {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -2022,8 +2136,10 @@ impl Dir {
 
     /// Read the target of a child symlink.
     ///
-    /// Fails with `EINVAL` if `name` is not a single path component, or `EINVAL`
-    /// (from `readlinkat`) if `name` is not a symlink.
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component or is not a symlink, or any other
+    /// I/O error from `readlinkat`.
     pub async fn read_link_at(&self, name: &OsStr) -> std::io::Result<std::path::PathBuf> {
         if !is_single_component(name) {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -2045,8 +2161,10 @@ impl Dir {
     /// symlink, the link target is the symlink inode itself — the target file
     /// gains no new hard link.
     ///
-    /// Fails with `EINVAL` if either `name` or `dst_name` is not a single path
-    /// component.
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if either `name` or `dst_name` is not a single path component, or any I/O
+    /// error from `linkat`.
     pub async fn hard_link_at(
         &self,
         name: &OsStr,
@@ -2207,8 +2325,10 @@ impl Dir {
     /// whole point. A strip failure fails the create (after a best-effort unlink of the empty
     /// file), because the caller's later chmod would otherwise publish the inherited entries.
     ///
-    /// Fails with `EINVAL` if `name` is not a single path component, or `EEXIST`
-    /// if a file or symlink at `name` already exists.
+    /// # Errors
+    ///
+    /// Returns `EINVAL` if `name` is not a single path component, `EEXIST` if a file or symlink at
+    /// `name` already exists, or any other I/O error from `openat` or strict-mode ACL stripping.
     pub async fn create_file(&self, name: &OsStr) -> std::io::Result<std::fs::File> {
         let operation = self.file_create_operation(name, strict_operand_resolution())?;
         run_metadata_probed_blocking(self.side, congestion::MetadataOp::OpenCreate, operation).await
@@ -2221,6 +2341,11 @@ impl Dir {
     /// The outer error reports a blocking-worker failure. Cancelling before
     /// the continuation claim destroys its captures without running it; a claimed continuation
     /// retains the canonical blocking job's descriptor admission through completion and output drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error only if the blocking worker itself fails to join; file-creation errors
+    /// are delivered to `continuation`.
     pub async fn create_file_and_then<C, T>(
         &self,
         name: &OsStr,
@@ -2330,11 +2455,12 @@ impl TrustedDir {
 // touches only the final component fd-relative, while default-mode callers retain their existing
 // path-based probes.
 
-/// Split a lexically-normal absolute operand into `(parent, final_component)` for
-/// an fd-relative probe. Strict operands are already absolute + normal (the linter
-/// enforced it), so a plain `parent()`/`file_name()` split is correct. Returns
-/// `None` when the path has no distinct parent+name (e.g. `/`), where there is
-/// nothing to probe fd-relative.
+/// Split a lexically-normal operand into `(parent, final_component)` for an fd-relative probe.
+///
+/// Strict operands are already absolute + normal (the linter enforced it), so a plain
+/// `parent()`/`file_name()` split is correct. Returns `None` when the path has no distinct
+/// parent+name (e.g. `/`), where there is nothing to probe fd-relative.
+#[must_use]
 pub fn split_parent_and_name(path: &Path) -> Option<(&Path, &OsStr)> {
     let name = path.file_name()?;
     let parent = match path.parent() {
@@ -2350,6 +2476,11 @@ pub fn split_parent_and_name(path: &Path) -> Option<(&Path, &OsStr)> {
 /// `O_PATH` is load-bearing in default mode: a searchable-but-unreadable parent may contain an
 /// operand that is itself readable, and preview containment must not add a parent read-permission
 /// requirement. Strict mode applies the same flag through `openat2(RESOLVE_NO_SYMLINKS)`.
+///
+/// # Errors
+///
+/// Returns `ELOOP` under strict operand resolution if any path component is a symlink, `ENOTDIR`
+/// if `path` is not a directory, or any other I/O error from `openat`/`openat2`.
 pub async fn open_preview_operand_parent(
     path: &Path,
     side: congestion::Side,
@@ -2405,15 +2536,22 @@ pub struct PreviewDirectory {
     readable: bool,
 }
 
+/// Outcome of probing a child entry during a contained dry-run preview scan.
 #[derive(Clone, Debug)]
 pub enum PreviewEntry {
+    /// Entry is an existing directory, opened with its identity snapshot.
     Directory(Arc<PreviewDirectory>),
+    /// Entry does not exist (`ENOENT`).
     Missing,
+    /// Entry exists but is not a directory (`ENOTDIR` or symlink `ELOOP`).
     NonDirectory,
+    /// Non-readable preview open failed with `EACCES`, so directory identity is unavailable.
     Unavailable,
 }
 
 impl PreviewDirectory {
+    /// Returns the underlying readable [`Dir`] if this preview was opened with read authority.
+    #[must_use]
     pub fn readable(&self) -> Option<Arc<Dir>> {
         self.readable.then(|| Arc::clone(&self.dir))
     }
@@ -2438,7 +2576,13 @@ pub(crate) async fn preview_from_readable(dir: Arc<Dir>) -> std::io::Result<Prev
 }
 
 /// Resolve identity without read access; delete previews open readably through the same parent.
-/// Only opening can yield unavailable evidence. A failed fstat is always an error.
+///
+/// Only opening can yield unavailable evidence. A failed `fstat` is always an error.
+///
+/// # Errors
+///
+/// Returns `EINVAL` if `name` is not a single path component, or any I/O error from `openat`
+/// (other than `ENOENT`, `ENOTDIR`, `ELOOP`, and non-readable `EACCES`) or `fstat`.
 pub async fn open_preview_entry(
     parent: &Dir,
     name: &OsStr,
@@ -2479,16 +2623,21 @@ pub async fn open_preview_entry(
     .await
 }
 
-/// Probe an operand's existence and kind fd-relative under strict operand
-/// resolution: open its parent with `open_parent_dir` (`RESOLVE_NO_SYMLINKS`
-/// while armed) and classify the final component via `child` (`O_NOFOLLOW`).
+/// Probe an operand's existence and kind fd-relative under strict operand resolution.
+///
+/// Opens the operand's parent with `open_parent_dir` (`RESOLVE_NO_SYMLINKS`
+/// while armed) and classifies the final component via `child` (`O_NOFOLLOW`).
 ///
 /// - `Ok(Some(kind))` — the entry exists (a final-component symlink counts as
 ///   existing, classified `Symlink`, and is never followed, matching
 ///   `symlink_metadata`).
 /// - `Ok(None)` — the entry, or its parent, does not exist (`ENOENT`/`ENOTDIR`).
-/// - `Err(ELOOP)` — a directory component of the operand path is a symlink; the
-///   caller must fail closed.
+///
+/// # Errors
+///
+/// Returns `ELOOP` if a directory component of the operand path is a symlink (callers must fail
+/// closed), or any other I/O error from opening the parent or classifying the final component
+/// other than `ENOENT`/`ENOTDIR`.
 pub async fn strict_probe_dst_kind(
     path: &Path,
     side: congestion::Side,
@@ -2510,6 +2659,34 @@ pub async fn strict_probe_dst_kind(
         }
         Err(err) => Err(err),
     }
+}
+
+/// The armed/disarmed state of a [`ReusedDirLock`]'s default-ACL rollback, shared (behind one
+/// mutex) between the guard's `Drop` restore and every finalize write to the guarded attribute.
+///
+/// Two conflations this enum exists to prevent:
+///
+/// - **"Had no original ACL" is not "nothing to undo".** With `d:acl` on, finalize INSTALLS the
+///   source's default ACL before later steps that can still fail; a directory that originally had
+///   none must then get that installation REMOVED on rollback, or a failed copy leaves it carrying
+///   an ACL the destination never had. A bare `Option<Vec<u8>>` cannot express that arm because its
+///   `None` would have to mean both "no original ACL" and "disarmed".
+/// - **A detached write must not undo the restore.** A finalize ACL write still queued when its
+///   waiter is dropped is reclaimed before it starts, but one already taken by a blocking worker
+///   cannot be cancelled and may land AFTER the guard's `Drop` has put the original back.
+///   Serializing every guarded write and the restore through this one mutex, with a write that
+///   observes [`Self::Disarmed`] SKIPPING, closes the race in both directions: a write mid-syscall
+///   holds the mutex, so the restore waits and then lands over it (correct — the copy is
+///   aborting); a write not yet started finds the guard disarmed and never lands.
+#[derive(Debug)]
+enum DefaultAclGuard {
+    /// The lockdown is live. On abort, put the directory's default ACL back to `original`:
+    /// `Some` bytes are restored; `None` means the directory had no default ACL, so whatever a
+    /// partial finalize may have installed is REMOVED.
+    Armed { original: Option<Vec<u8>> },
+    /// Finalize resolved the default ACL deliberately (or the restore already ran). Nothing is
+    /// left to undo, and any still-queued guarded write must NOT land.
+    Disarmed,
 }
 
 /// What a strict-mode reused-directory lockdown changed and finalize must put back.
@@ -2571,34 +2748,6 @@ pub async fn strict_probe_dst_kind(
 /// Only the default ACL. An aborted lockdown still leaves the directory owned by the copier at
 /// `0o700` — that outcome is already documented in `docs/tocttou.md`, and unlike ACL loss it is
 /// narrow, visible, and repairable: an operator sees the mode and fixes it. Nothing is destroyed.
-/// The armed/disarmed state of a [`ReusedDirLock`]'s default-ACL rollback, shared (behind one
-/// mutex) between the guard's `Drop` restore and every finalize write to the guarded attribute.
-///
-/// Two conflations this enum exists to prevent:
-///
-/// - **"Had no original ACL" is not "nothing to undo".** With `d:acl` on, finalize INSTALLS the
-///   source's default ACL before later steps that can still fail; a directory that originally had
-///   none must then get that installation REMOVED on rollback, or a failed copy leaves it carrying
-///   an ACL the destination never had. A bare `Option<Vec<u8>>` cannot express that arm because its
-///   `None` would have to mean both "no original ACL" and "disarmed".
-/// - **A detached write must not undo the restore.** A finalize ACL write still queued when its
-///   waiter is dropped is reclaimed before it starts, but one already taken by a blocking worker
-///   cannot be cancelled and may land AFTER the guard's `Drop` has put the original back.
-///   Serializing every guarded write and the restore through this one mutex, with a write that
-///   observes [`Self::Disarmed`] SKIPPING, closes the race in both directions: a write mid-syscall
-///   holds the mutex, so the restore waits and then lands over it (correct — the copy is
-///   aborting); a write not yet started finds the guard disarmed and never lands.
-#[derive(Debug)]
-enum DefaultAclGuard {
-    /// The lockdown is live. On abort, put the directory's default ACL back to `original`:
-    /// `Some` bytes are restored; `None` means the directory had no default ACL, so whatever a
-    /// partial finalize may have installed is REMOVED.
-    Armed { original: Option<Vec<u8>> },
-    /// Finalize resolved the default ACL deliberately (or the restore already ran). Nothing is
-    /// left to undo, and any still-queued guarded write must NOT land.
-    Disarmed,
-}
-
 #[derive(Debug)]
 pub struct ReusedDirLock {
     /// The directory's original `(uid, gid)`, taken from the classify handle before the takeover.
@@ -2825,6 +2974,12 @@ fn rollback_default_acl(
 /// the snapshot is why it is read before the strip: removing an ACL we could not record would
 /// permanently destroy the destination directory's own. This is the single lockdown used by BOTH the
 /// local (`copy`/`link`) and remote (`rcpd`) reuse sites.
+///
+/// # Errors
+///
+/// Returns `ESTALE` if `dir` no longer matches `handle`'s inode, `EPERM` or another I/O error if
+/// ownership/mode takeover or verification fails, or an I/O error if snapshotting or stripping the
+/// default ACL fails.
 pub async fn lockdown_reused_dir(
     dir: &Dir,
     handle: &Handle,
@@ -2958,6 +3113,11 @@ pub struct Acls {
 ///
 /// A filesystem that cannot hold ACLs (`EOPNOTSUPP`) and an entry that simply has none (`ENODATA`)
 /// both yield `None`: neither has an ACL to preserve.
+///
+/// # Errors
+///
+/// Returns an I/O error if duplicating `fd`, listing xattrs (`flistxattr`), or reading an ACL
+/// blob (`fgetxattr`) fails with an error other than `ENODATA` or `EOPNOTSUPP`.
 pub async fn read_acls_fd(
     fd: BorrowedFd<'_>,
     side: congestion::Side,
@@ -3020,6 +3180,11 @@ pub(crate) async fn read_acls_owned<F: AsRawFd + Send + 'static>(
 /// nothing.
 ///
 /// Gated as `MetadataOp::Chmod`, the bucket for single-inode permission writes.
+///
+/// # Errors
+///
+/// Returns an I/O error if duplicating `fd` or setting/removing an ACL xattr fails (other than
+/// `ENODATA`/`EOPNOTSUPP` when removing an absent ACL).
 pub async fn apply_acls_fd(
     fd: BorrowedFd<'_>,
     side: congestion::Side,
@@ -3817,6 +3982,11 @@ pub(crate) async fn stat_meta_via_proc_fd(
 ///
 /// Raw `libc::readlinkat` is required: nix's wrapper rejects the empty pathname that selects the
 /// fd's own link (the same reason `symlink_utimes_fd` uses raw `utimensat`).
+///
+/// # Errors
+///
+/// Returns an I/O error if duplicating `handle`'s fd fails, `handle` does not refer to a symlink,
+/// or `readlinkat` fails.
 pub async fn read_link_handle(
     handle: &Handle,
     side: congestion::Side,
@@ -3928,7 +4098,9 @@ pub enum FileFinalizeError {
     /// primary because written data may not have been flushed to storage.
     #[error("failed closing file descriptor after metadata error ({metadata})")]
     MetadataAndClose {
+        /// The metadata syscall error that preceded closing the descriptor.
         metadata: std::io::Error,
+        /// The `close(2)` error returned while closing the descriptor.
         #[source]
         close: std::io::Error,
     },
@@ -3937,6 +4109,7 @@ pub enum FileFinalizeError {
 impl FileFinalizeError {
     /// Whether the file descriptor closed cleanly so written bytes were committed to the
     /// filesystem (true only when metadata failed after a clean `close(2)`).
+    #[must_use]
     pub fn bytes_committed(&self) -> bool {
         matches!(self, Self::Metadata(_))
     }
@@ -3961,6 +4134,7 @@ impl FileFinalizeError {
 
     /// Convert into an [`anyhow::Error`] with path-specific context while keeping the primary
     /// [`std::io::Error`] as the error chain's root cause.
+    #[must_use]
     pub fn into_context_error(self, dst_path: &Path) -> anyhow::Error {
         match self {
             Self::Metadata(err) => {
@@ -4034,6 +4208,13 @@ fn close_on_metadata_error(owned: OwnedFd, metadata: std::io::Error) -> FileFina
 /// and the source's mtime land in the same whole second. See `docs/tocttou.md`.
 ///
 /// [`metadata_equal`]: crate::filecmp::metadata_equal
+///
+/// # Errors
+///
+/// Returns [`FileFinalizeError::Metadata`] if applying owner, timestamps, ACL, or mode fails
+/// (including `InvalidInput` when `settings.file.acl` is enabled without `acls`) and `close(2)`
+/// succeeds; [`FileFinalizeError::Close`] if metadata succeeds but `close(2)` or the blocking
+/// worker fails; or [`FileFinalizeError::MetadataAndClose`] if both fail.
 pub async fn set_file_metadata_owned<Meta: crate::preserve::Metadata>(
     settings: &crate::preserve::Settings,
     meta: &Meta,
@@ -4160,6 +4341,11 @@ async fn finish_owned(
 /// directory whose ACL never landed, which is the wider outcome. But it means an operator whose
 /// destination directory comes back owner-only after a failed `d:acl` copy is looking at this step,
 /// not at a bug. Branch 2 has no such window — it only ever chmods once, to the final mode.
+///
+/// # Errors
+///
+/// Returns an I/O error if any `fchown`, `fchmod`, ACL xattr, or `futimens` step fails, or
+/// `InvalidInput` if `settings.dir.acl` is enabled without `acls`.
 pub async fn set_dir_metadata_fd<Meta: crate::preserve::Metadata>(
     settings: &crate::preserve::Settings,
     meta: &Meta,
@@ -4220,9 +4406,10 @@ async fn set_dir_metadata_fd_inner<Meta: crate::preserve::Metadata>(
     Ok(())
 }
 
-/// Apply directory metadata to a REUSED destination directory that may have been locked down under
-/// [`strict_operand_resolution`], restoring the original owner correctly and WITHOUT a transient
-/// window in which a hostile prior owner regains control.
+/// Apply directory metadata to a reused destination directory, unwinding any strict-mode lockdown.
+///
+/// Restores the original owner correctly and without a transient window in which a hostile prior
+/// owner regains control under [`strict_operand_resolution`].
 ///
 /// `lock` is what [`lockdown_reused_dir`] recorded, or `None` for a freshly created directory
 /// (nothing to restore). When present, this restores ONLY the owner components that are NOT being
@@ -4284,6 +4471,12 @@ async fn set_dir_metadata_fd_inner<Meta: crate::preserve::Metadata>(
 /// the source's mode — the snapshot's `USER_OBJ`/`MASK`/`OTHER` agree with the directory's
 /// original mode, not the source's — and the re-stat verify below would then reject the copy.
 /// Anything that reintroduces an access-ACL restore here inherits that constraint.
+///
+/// # Errors
+///
+/// Returns an I/O error if restoring/applying the default ACL, ownership, mode, access ACL, or
+/// timestamps fails, if `settings.dir.acl` is enabled without `acls`, or if the post-finalize
+/// `fstat` verification detects that ownership or mode did not take effect.
 #[expect(clippy::similar_names, reason = "POSIX uid/gid pairs")]
 pub async fn set_reused_dir_metadata_fd<Meta: crate::preserve::Metadata>(
     settings: &crate::preserve::Settings,
@@ -4399,6 +4592,10 @@ pub async fn set_reused_dir_metadata_fd<Meta: crate::preserve::Metadata>(
 ///
 /// Symlinks have no meaningful permission bits, so there is no chmod step;
 /// ordering is chown → utimens. Gates on `settings.symlink`.
+///
+/// # Errors
+///
+/// Returns an I/O error if `fchownat` or `utimensat` on the pinned symlink handle fails.
 pub async fn set_symlink_metadata_fd<Meta: crate::preserve::Metadata>(
     settings: &crate::preserve::Settings,
     meta: &Meta,
@@ -4430,6 +4627,11 @@ pub async fn set_symlink_metadata_fd<Meta: crate::preserve::Metadata>(
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 /// Internal entry point for work that inherits any live task-scoped admission.
+///
+/// # Errors
+///
+/// Propagates any I/O error returned by `f`, or returns an I/O error if the blocking worker fails
+/// to join.
 pub async fn run_fd_admitted_blocking<F, T>(f: F) -> std::io::Result<T>
 where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
@@ -4456,7 +4658,7 @@ where
     run_blocking_job_result(f, blocking_admission, map_join_err).await
 }
 
-/// Run fd-owning blocking work with an explicitly borrowed OpenFile admission guard.
+/// Run fd-owning blocking work with an explicitly borrowed `OpenFile` admission guard.
 ///
 /// The borrow ensures the guard is live when its blocking lease is acquired. No ambient admission
 /// scope is needed. Unlimited admission remains a no-op, matching the guard's configured policy.
@@ -4467,6 +4669,11 @@ where
 /// Until the worker takes the shared job, dropping the waiter synchronously destroys its user work
 /// before its lease. Once the worker takes it, the job is considered started and runs detached if
 /// the waiter is cancelled.
+///
+/// # Errors
+///
+/// Propagates any I/O error returned by `f`, or returns an I/O error if the blocking worker fails
+/// to join.
 pub async fn run_fd_admitted_blocking_with<F, T>(
     admission: &throttle::OpenFileGuard,
     f: F,
@@ -4637,6 +4844,16 @@ fn open_file_read_blocking(
 /// If the waiter is cancelled before `continuation` is claimed, `continuation` is dropped
 /// immediately on cancellation and any value produced by `operation` is dropped on the blocking
 /// thread while descriptor admission is still held.
+///
+/// # Errors
+///
+/// Propagates any I/O error returned by `operation` or `continuation`, or returns an I/O error if
+/// the blocking worker fails to join.
+///
+/// # Panics
+///
+/// Panics only if the internal waiter/worker continuation-claim invariant is violated
+/// (unreachable).
 pub async fn run_metadata_probed_blocking_and_then<F, T, C, U>(
     side: congestion::Side,
     op: congestion::MetadataOp,
@@ -4678,6 +4895,11 @@ where
 /// guard and probe move into the blocking closure because cancelling the async waiter cannot stop
 /// a syscall that has started; releasing either in the waiter would undercount the actual in-flight
 /// work and its latency.
+///
+/// # Errors
+///
+/// Propagates any I/O error returned by `f`, or returns an I/O error if the blocking worker fails
+/// to join.
 pub async fn run_metadata_probed_blocking<F, T>(
     side: congestion::Side,
     op: congestion::MetadataOp,
@@ -4828,6 +5050,11 @@ where
 
 /// Variant of [`run_metadata_probed_blocking`] for a caller that already consumed the static
 /// operations-rate token before spawning its task.
+///
+/// # Errors
+///
+/// Propagates any I/O error returned by `f`, or returns an I/O error if the blocking worker fails
+/// to join.
 pub async fn run_metadata_probed_blocking_no_rate<F, T>(
     side: congestion::Side,
     op: congestion::MetadataOp,

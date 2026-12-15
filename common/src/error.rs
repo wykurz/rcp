@@ -16,15 +16,19 @@
 //! The Display implementation also shows the full chain, but workspace linting enforces `{:#}`
 //! for consistency.
 
+/// Error returned by a tree-walking operation alongside its partial summary.
 #[derive(Debug, thiserror::Error)]
 #[error("{source:#}")]
 pub struct OperationError<S> {
+    /// Underlying error chain that caused the operation to fail.
     #[source]
     pub source: anyhow::Error,
+    /// Partial counts of work completed before the failure.
     pub summary: S,
 }
 
 impl<S> OperationError<S> {
+    /// Creates an [`OperationError`] pairing an underlying error with a partial summary.
     #[must_use]
     pub fn new(source: anyhow::Error, summary: S) -> Self {
         Self { source, summary }
@@ -41,11 +45,14 @@ impl<S> OperationError<S> {
 /// so `?` works in a function that returns one.
 #[derive(Debug)]
 pub struct RunError<S> {
+    /// Underlying error to report for the failed run.
     pub error: anyhow::Error,
+    /// Optional summary of completed work to print even when `--quiet` hides the error.
     pub summary: Option<S>,
 }
 
 impl<S> RunError<S> {
+    /// Creates a [`RunError`] with an error and an optional summary.
     #[must_use]
     pub fn new(error: anyhow::Error, summary: Option<S>) -> Self {
         Self { error, summary }

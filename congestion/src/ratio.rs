@@ -55,7 +55,7 @@
 //! Both statistics come from the same `VecDeque<(latency, observed_at)>`
 //! buffer. The "short" window is computed as a filter over that buffer —
 //! samples whose `observed_at` is within the last `short_window` of the
-//! current tick. This keeps the on_sample hot path trivial (one push,
+//! current tick. This keeps the `on_sample` hot path trivial (one push,
 //! one capped pop) and makes age-out a single retain pass per tick.
 
 use crate::controller::{Controller, ControllerSnapshot, Decision, Sample};
@@ -193,6 +193,10 @@ pub struct RatioController {
 }
 
 impl RatioController {
+    /// Create a new [`RatioController`] with the given configuration.
+    ///
+    /// `config.initial_cwnd` is clamped into `[config.min_cwnd.max(1), config.max_cwnd.max(1)]`.
+    #[must_use]
     pub fn new(config: RatioConfig) -> Self {
         let cwnd = config
             .initial_cwnd
@@ -208,6 +212,7 @@ impl RatioController {
         }
     }
     /// Current concurrency target. Useful for tests and metrics.
+    #[must_use]
     pub fn cwnd(&self) -> u32 {
         self.cwnd
     }

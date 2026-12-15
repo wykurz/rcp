@@ -80,8 +80,13 @@ impl ErrorCollector {
         }
     }
 
-    /// Records an error. The first error's full chain is preserved; subsequent errors
-    /// are deduplicated by their root cause string.
+    /// Records an error, preserving the first error's full chain and deduplicating later ones.
+    ///
+    /// Subsequent errors are deduplicated by their root cause string up to the configured cap.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn push(&self, error: anyhow::Error) {
         let root_cause = error.root_cause().to_string();
         let mut inner = self.inner.lock().unwrap();
@@ -104,6 +109,10 @@ impl ErrorCollector {
     }
 
     /// Returns `true` if any errors have been recorded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn has_errors(&self) -> bool {
         self.inner.lock().unwrap().total_count > 0
     }
@@ -118,6 +127,10 @@ impl ErrorCollector {
     /// Can be called on a shared reference (e.g., through `Arc`). Takes the first error
     /// out of the collector, so subsequent calls will return a synthesized error if any
     /// errors were recorded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn take_error(&self) -> Option<anyhow::Error> {
         let mut inner = self.inner.lock().unwrap();
         if inner.total_count == 0 {

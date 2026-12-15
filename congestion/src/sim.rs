@@ -53,6 +53,7 @@ pub struct BottleneckModel {
 
 impl BottleneckModel {
     /// Bandwidth-delay product, in units of in-flight ops.
+    #[must_use]
     pub fn bdp(&self) -> f64 {
         self.capacity_per_sec * self.min_latency.as_secs_f64()
     }
@@ -63,6 +64,7 @@ impl BottleneckModel {
     /// single expression rather than a piecewise form so fractional BDP
     /// values don't produce a discontinuity at the `in_flight == bdp`
     /// boundary.
+    #[must_use]
     pub fn service_time(&self, in_flight_at_submit: u32) -> std::time::Duration {
         let bottleneck = std::time::Duration::from_secs_f64(
             f64::from(in_flight_at_submit) / self.capacity_per_sec,
@@ -91,15 +93,20 @@ pub struct ScenarioConfig {
 /// Outcome of a simulation run.
 #[derive(Debug, Clone)]
 pub struct ScenarioResult {
+    /// Total number of operations completed during the simulation.
     pub total_ops: u64,
+    /// Cumulative bytes transferred across all completed operations.
     pub total_bytes: u64,
+    /// Chronological trace of completed operation samples.
     pub samples: Vec<Sample>,
+    /// Timestamped trace of controller decisions emitted on each tick.
     pub decisions: Vec<(std::time::Instant, Decision)>,
 }
 
 impl ScenarioResult {
     /// Arithmetic mean operation latency, or `None` if no samples were
     /// recorded.
+    #[must_use]
     pub fn mean_latency(&self) -> Option<std::time::Duration> {
         if self.samples.is_empty() {
             return None;
@@ -111,6 +118,7 @@ impl ScenarioResult {
         ))
     }
     /// Observed throughput over the given window, in ops/sec.
+    #[must_use]
     pub fn throughput_ops_per_sec(&self, window: std::time::Duration) -> f64 {
         let window_secs = window.as_secs_f64();
         if window_secs <= 0.0 {
@@ -124,6 +132,7 @@ impl ScenarioResult {
         ops / window_secs
     }
     /// Observed throughput over the given window, in bytes/sec.
+    #[must_use]
     pub fn throughput_bytes_per_sec(&self, window: std::time::Duration) -> f64 {
         let window_secs = window.as_secs_f64();
         if window_secs <= 0.0 {
@@ -140,6 +149,12 @@ impl ScenarioResult {
 
 /// Drive `controller` against `bottleneck` for `config.duration` and return a
 /// full trace of samples and decisions.
+///
+/// # Panics
+///
+/// Panics if `bottleneck.capacity_per_sec` yields a negative, infinite, or
+/// out-of-range duration when computing service time, or if the in-flight
+/// operation count overflows `u32` (prevented by `config.workload_max_in_flight`).
 pub fn run_scenario<C: Controller + ?Sized>(
     controller: &mut C,
     bottleneck: &BottleneckModel,

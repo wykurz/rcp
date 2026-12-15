@@ -91,7 +91,8 @@ fn wait_for_rcpd_exit(env: &DockerEnv, container: &str, timeout: Duration) -> Re
 }
 
 /// Wait for a child process to exit with a timeout.
-/// Returns Ok(exit_status) if the process exits within the timeout, Err if it times out.
+///
+/// Returns `Ok(exit_status)` if the process exits within the timeout, or `Err` if it times out.
 fn wait_with_timeout(
     mut child: std::process::Child,
     timeout: Duration,
@@ -119,7 +120,7 @@ fn wait_with_timeout(
 /// clean `Ok(None)` that a prior abort bug (fixed in an earlier commit) needed. So in practice this
 /// assertion mainly guards against *any* crash in this path rather than reproducing that specific
 /// bug; the deliberate `--no-encryption` repro for it lives in
-/// `test_remote_destination_rcpd_killed_reports_error_not_abort` (rcp/tests/remote_tests.rs).
+/// `test_remote_destination_rcpd_killed_reports_error_not_abort` (`rcp/tests/remote_tests.rs`).
 fn assert_clean_failure(
     status: std::process::ExitStatus,
     stdout_path: &std::path::Path,

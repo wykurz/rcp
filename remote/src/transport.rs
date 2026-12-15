@@ -13,6 +13,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Bidirectional byte stream carrying a remote protocol connection.
 pub trait TransportStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     /// Remote socket address reported by this connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the underlying transport cannot determine the peer socket address.
     fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr>;
     /// Split the stream into independent owned read and write halves.
     fn into_split(self: Box<Self>) -> (crate::streams::BoxedRead, crate::streams::BoxedWrite);
@@ -107,8 +111,17 @@ impl AsyncWrite for BoxedTransportStream {
 /// Bound listener accepting control or data connections on a [`Transport`].
 pub trait TransportListener: Send + Sync + 'static {
     /// Address advertised to the remote peer (resolving wildcard bindings).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listener's local address cannot be queried or a wildcard binding
+    /// cannot be resolved to a routable local IP address.
     fn advertised_addr(&self, bind_ip: Option<&str>) -> anyhow::Result<std::net::SocketAddr>;
     /// Target IP on this host that SSH port forwards (`-L`/`-R`) should reach.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listener's local socket address cannot be queried.
     fn tunnel_target_ip(&self) -> anyhow::Result<std::net::IpAddr>;
     /// Accept one control connection with its configured transport options.
     fn accept_control<'a>(

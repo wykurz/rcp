@@ -13,8 +13,11 @@ use hdrhistogram::Histogram;
 /// window).
 #[derive(Debug)]
 pub struct PanelUnit<'a> {
+    /// Display label identifying the `(side, op)` controller unit.
     pub label: &'a str,
+    /// Most recent HDR latency histogram snapshot for this unit.
     pub histogram: &'a Histogram<u64>,
+    /// Duration covered by `histogram`, shown in the unit's header line.
     pub interval: std::time::Duration,
 }
 

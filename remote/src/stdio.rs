@@ -578,7 +578,10 @@ pub enum SourceHelloOutcome {
 #[derive(Debug)]
 pub enum DestinationControlEvent {
     /// Destination failed its `auto` direct-TCP probe and requests master-managed SSH tunnels.
-    DirectConnectFailed { reason: String },
+    DirectConnectFailed {
+        /// Diagnostic reason explaining why direct TCP connection failed.
+        reason: String,
+    },
     /// Final destination daemon result.
     Result(Box<crate::protocol::RcpdResult>),
 }

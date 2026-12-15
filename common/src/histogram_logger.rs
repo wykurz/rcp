@@ -15,28 +15,36 @@ use congestion::format::{
 };
 use congestion::{HistogramAccumulator, MetadataOp, Side};
 
-/// Closure that, when called, returns the JSON-encoded current progress
-/// snapshot. The logger calls this once per tick (only when a log file
-/// is being written) and emits one Progress record. Boxed so the
-/// concrete snapshot type stays in the caller's crate — the logger
-/// doesn't depend on it.
+/// Closure returning the JSON-encoded current progress snapshot.
+///
+/// The logger calls this once per tick (only when a log file is being written)
+/// and emits one `Progress` record. Boxed so the concrete snapshot type stays in
+/// the caller's crate — the logger doesn't depend on it.
 pub type ProgressSource = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
 
-/// One slot the logger owns: the accumulator (shared with a ControlUnit)
+/// One slot the logger owns: the accumulator (shared with a `ControlUnit`)
 /// and the watch sender used to publish snapshots to the display.
 #[derive(Debug)]
 pub struct LoggerUnit {
+    /// Human-readable label shown in the live histogram panel.
     pub label: &'static str,
+    /// Endpoint side (`Source` or `Destination`) that produced the samples.
     pub side: Side,
+    /// Metadata operation category tracked by this unit.
     pub op: MetadataOp,
+    /// Shared latency accumulator drained on each logger tick.
     pub accumulator: std::sync::Arc<std::sync::Mutex<HistogramAccumulator>>,
+    /// Watch channel publishing the latest snapshot to the live progress display.
     pub snapshot_tx: tokio::sync::watch::Sender<hdrhistogram::Histogram<u64>>,
 }
 
 /// Configuration for the logger task.
 pub struct LoggerConfig {
+    /// Snapshot and log-record cadence.
     pub interval: std::time::Duration,
+    /// Optional path for the binary histogram log file (truncated on open).
     pub log_path: Option<std::path::PathBuf>,
+    /// File header written at the start of `log_path`.
     pub header: LogHeader,
     /// Optional progress source. When set and a log file is open, the
     /// logger calls it once per tick and writes one Progress record

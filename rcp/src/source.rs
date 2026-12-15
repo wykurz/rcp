@@ -1,3 +1,11 @@
+//! The source side of a remote copy: traverses the source tree and streams entries to the
+//! destination.
+//!
+//! [`run_source`] binds control and data TCP listeners, advertises them to the master via
+//! `SourceMasterHello`, waits for the destination daemon to connect, and then walks the source
+//! tree while streaming directory metadata over the control channel and file contents over a
+//! reusable pool of data connections.
+
 mod discovery;
 #[cfg(test)]
 mod tests;
@@ -785,10 +793,10 @@ async fn send_file_tcp(
 
 type PoolShutdownToken = tokio_util::sync::CancellationToken;
 
-/// Accepts data connections and provides SendStreams for file transfer.
+/// Accepts data connections and provides `SendStreams` for file transfer.
 ///
 /// The source accepts incoming TCP connections from the destination on its data port,
-/// wraps them as SendStreams, and provides them via a channel for file sending tasks.
+/// wraps them as `SendStreams`, and provides them via a channel for file sending tasks.
 /// Connections are reused for multiple files - the `size` and `payload_mode` fields in file
 /// headers delimit file boundaries within a connection.
 struct AcceptingSendStreamPool {
@@ -1000,7 +1008,7 @@ impl AcceptingSendStreamPool {
         Self { recv, return_tx }
     }
 
-    /// Borrow a SendStream from the pool (waits for a connection from destination).
+    /// Borrow a `SendStream` from the pool (waits for a connection from destination).
     async fn borrow(&self) -> anyhow::Result<PooledAcceptedSendStream> {
         let stream = self
             .recv
@@ -1501,7 +1509,7 @@ async fn dry_run_traverse(
 /// Nested entries and the strict-mode root are always `Opened` (fd-relative, the hardened
 /// shape). The default-path root is `Lazy`: classified by path stat, its parent opened only
 /// when traversal actually proceeds past the root filter — so an excluded root under an
-/// execute-only (0111, searchable-not-readable) parent skips cleanly (the O_RDONLY parent
+/// execute-only (0111, searchable-not-readable) parent skips cleanly (the `O_RDONLY` parent
 /// open would fail EACCES there), matching the local copy's root-filter behavior and the
 /// historical path-based dry run. An INCLUDED root still requires the parent open, exactly
 /// like the real remote copy this dry run previews.
@@ -2147,6 +2155,18 @@ async fn handle_dry_run_connection(
     }
 }
 
+/// Run the source side of a remote copy session over TCP.
+///
+/// Binds control and data listeners using the default TCP transport, sends `SourceMasterHello` to
+/// the master, waits up to `accept_timeout` for the destination daemon to connect, and streams the
+/// source tree until completion.
+///
+/// # Errors
+///
+/// Returns an error if `--delete` and `--dereference` are both enabled, peer-authentication
+/// settings are invalid, binding or advertising listeners fails, the destination does not connect
+/// within `accept_timeout`, or a transport, protocol, or filesystem copy error occurs (wrapping
+/// partial source skip counts in [`common::copy::Error`] once traversal has run).
 #[expect(
     clippy::too_many_arguments,
     reason = "public source entrypoint mirroring daemon session configuration fields"
@@ -2191,6 +2211,17 @@ pub async fn run_source(
     .await
 }
 
+/// Run the source side of a remote copy session using a caller-supplied transport.
+///
+/// Executes the same state machine as [`run_source`], parameterized by `transport` so tests and
+/// simulations can substitute a custom [`remote::transport::Transport`].
+///
+/// # Errors
+///
+/// Returns an error if `--delete` and `--dereference` are both enabled, peer-authentication
+/// settings are invalid, binding or advertising listeners fails, the destination does not connect
+/// within `accept_timeout`, or a transport, protocol, or filesystem copy error occurs (wrapping
+/// partial source skip counts in [`common::copy::Error`] once traversal has run).
 #[instrument(name = "run_source", skip(master_control, cert_key, transport))]
 #[expect(
     clippy::too_many_arguments,

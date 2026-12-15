@@ -25,15 +25,25 @@ struct CollectingInner {
 }
 
 impl CollectingSink {
+    /// Create an empty [`CollectingSink`].
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
     /// Total number of metadata samples recorded across both sides.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn metadata_count(&self) -> usize {
         let inner = self.inner.lock().expect("collecting sink mutex poisoned");
         inner.metadata_src.len() + inner.metadata_dst.len()
     }
     /// Number of metadata samples recorded for the given [`Side`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn metadata_count_for(&self, side: Side) -> usize {
         let inner = self.inner.lock().expect("collecting sink mutex poisoned");
         match side {
@@ -42,6 +52,10 @@ impl CollectingSink {
         }
     }
     /// Number of read samples recorded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn read_count(&self) -> usize {
         self.inner
             .lock()
@@ -50,6 +64,10 @@ impl CollectingSink {
             .len()
     }
     /// Number of write samples recorded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn write_count(&self) -> usize {
         self.inner
             .lock()
@@ -58,6 +76,10 @@ impl CollectingSink {
             .len()
     }
     /// Snapshot of all metadata samples recorded so far, both sides combined.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn metadata_samples(&self) -> Vec<Sample> {
         let inner = self.inner.lock().expect("collecting sink mutex poisoned");
         let mut out = inner.metadata_src.clone();
@@ -65,6 +87,10 @@ impl CollectingSink {
         out
     }
     /// Snapshot of all metadata samples recorded so far for the given [`Side`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn metadata_samples_for(&self, side: Side) -> Vec<Sample> {
         let inner = self.inner.lock().expect("collecting sink mutex poisoned");
         match side {
@@ -73,6 +99,10 @@ impl CollectingSink {
         }
     }
     /// Snapshot of all read samples recorded so far.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn read_samples(&self) -> Vec<Sample> {
         self.inner
             .lock()
@@ -81,6 +111,10 @@ impl CollectingSink {
             .clone()
     }
     /// Snapshot of all write samples recorded so far.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn write_samples(&self) -> Vec<Sample> {
         self.inner
             .lock()
@@ -89,6 +123,10 @@ impl CollectingSink {
             .clone()
     }
     /// Forget everything recorded so far. Useful between test phases.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn reset(&self) {
         let mut inner = self.inner.lock().expect("collecting sink mutex poisoned");
         inner.metadata_src.clear();

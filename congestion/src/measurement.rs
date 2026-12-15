@@ -82,13 +82,14 @@ pub const N_META_OPS: usize = 9;
 /// Number of [`Side`] variants.
 pub const N_SIDES: usize = 2;
 
-/// Number of distinct (Side, MetadataOp) controllers.
+/// Number of distinct `(Side, MetadataOp)` controllers.
 pub const N_META_RESOURCES: usize = N_META_OPS * N_SIDES;
 
 impl MetadataOp {
     /// Short identifier suitable for the progress-bar label and tracing
     /// `unit` field. Kept as kebab-case so it composes cleanly with side
     /// prefixes (`src-stat`, `dst-mkdir`, etc.).
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Stat => "stat",
@@ -147,18 +148,29 @@ pub enum ResourceKind {
 /// behavior (windowing, sharding, routing to multiple controllers) belongs
 /// in the control-loop layer that hosts the sink.
 pub trait SampleSink: Send + Sync {
+    /// Record a completed operation sample for `kind`.
     fn record(&self, kind: ResourceKind, sample: &Sample);
 }
 
 static SINK: std::sync::RwLock<Option<std::sync::Arc<dyn SampleSink>>> =
     std::sync::RwLock::new(None);
 
-/// Install the process-wide [`SampleSink`]. Replaces any prior sink.
+/// Install the process-wide [`SampleSink`], replacing any prior sink.
+///
+/// # Panics
+///
+/// Panics if the global sample-sink lock is poisoned.
 pub fn install_sample_sink(sink: std::sync::Arc<dyn SampleSink>) {
     *SINK.write().expect("sample sink lock poisoned") = Some(sink);
 }
 
-/// Remove the current sink, if any. After this call, probes are no-ops again.
+/// Remove the current sink, if any.
+///
+/// After this call, probes are no-ops again.
+///
+/// # Panics
+///
+/// Panics if the global sample-sink lock is poisoned.
 pub fn clear_sample_sink() {
     *SINK.write().expect("sample sink lock poisoned") = None;
 }

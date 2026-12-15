@@ -33,6 +33,7 @@ pub struct Sample {
 
 impl Sample {
     /// Wall-clock duration of the measured operation.
+    #[must_use]
     pub fn latency(&self) -> std::time::Duration {
         self.completed_at.duration_since(self.started_at)
     }
@@ -59,6 +60,7 @@ impl Decision {
         rate_per_sec: None,
     };
     /// Decision bounded only by concurrency.
+    #[must_use]
     pub fn with_concurrency(max_in_flight: u32) -> Self {
         Self {
             max_in_flight: Some(max_in_flight),
@@ -66,6 +68,7 @@ impl Decision {
         }
     }
     /// Decision bounded only by rate.
+    #[must_use]
     pub fn with_rate(rate_per_sec: f64) -> Self {
         Self {
             max_in_flight: None,
@@ -73,6 +76,7 @@ impl Decision {
         }
     }
     /// Decision bounded by both concurrency and rate.
+    #[must_use]
     pub fn with_concurrency_and_rate(max_in_flight: u32, rate_per_sec: f64) -> Self {
         Self {
             max_in_flight: Some(max_in_flight),
