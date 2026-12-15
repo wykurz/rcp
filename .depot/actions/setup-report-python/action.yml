@@ -15,7 +15,7 @@ runs:
   - name: Install report dependencies
     shell: bash
     run: |
-      sudo apt-get update
+      sudo apt-get update || echo "::warning::apt-get update failed (a source this job does not use may be down); the install decides whether that matters"
       sudo apt-get install -y --no-install-recommends python3-venv
       python3 -m venv --system-site-packages "$RUNNER_TEMP/report-site-venv"
       # reinstall even matching system packages so the wheel hashes are always checked
