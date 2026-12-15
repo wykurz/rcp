@@ -324,6 +324,167 @@ impl ProcessFileError {
     }
 }
 
+async fn retry_create_after_conflict(
+    settings: &common::copy::Settings,
+    file_recv_stream: &mut remote::streams::BoxedRecvStream,
+    file_header: &remote::protocol::File,
+    dst_parent: &Arc<Dir>,
+    dst_name: &OsStr,
+) -> Result<Option<std::fs::File>, ProcessFileError> {
+    let err_needs_drain = |e: anyhow::Error| ProcessFileError {
+        source: e,
+        stream_state: StreamState::NeedsDrain,
+    };
+    let err_corrupted = |e: anyhow::Error| ProcessFileError {
+        source: e,
+        stream_state: StreamState::Corrupted,
+    };
+    tracing::debug!("exclusive destination create found a conflict, re-planning");
+    let plan = common::timing_scope!(trace, "destination.file.plan")
+        .measure(plan_dst_file(settings, file_header, dst_parent, dst_name))
+        .await
+        .map_err(err_needs_drain)?;
+    if matches!(plan, DstFilePlan::Skip) {
+        drain_file_data(file_recv_stream, file_header.size, file_header.payload_mode)
+            .await
+            .map_err(err_corrupted)?;
+        return Ok(None);
+    }
+    if let DstFilePlan::Replace(dst_snapshot) = &plan {
+        remove_existing_dst(
+            dst_parent,
+            dst_name,
+            &file_header.dst,
+            *dst_snapshot,
+            settings,
+        )
+        .await
+        .map_err(err_needs_drain)?;
+    }
+    // retry exactly once. the slot was cleared just above, so a second EEXIST means yet
+    // another writer refilled it — report that rather than looping, which against a live
+    // competing writer would never terminate.
+    let std_file = common::timing_scope!(trace, "destination.file.create")
+        .measure(dst_parent.create_file(dst_name))
+        .await
+        .with_context(|| format!("failed creating {:?}", file_header.dst))
+        .map_err(err_needs_drain)?;
+    Ok(Some(std_file))
+}
+
+async fn receive_file_payload(
+    file_recv_stream: &mut remote::streams::BoxedRecvStream,
+    std_file: std::fs::File,
+    file_header: &remote::protocol::File,
+    buffer_size: usize,
+    admission: &throttle::OpenFileGuard,
+) -> Result<std::fs::File, ProcessFileError> {
+    // the payload goes from the connection's scratch straight into this descriptor, one blocking
+    // write per chunk; the same descriptor then takes the metadata (no path re-open). The source
+    // and the destination share the chunk bound.
+    common::timing_scope!(trace, "destination.file.receive")
+        .measure(
+            async {
+                match file_header.payload_mode {
+                    remote::protocol::FilePayloadMode::Raw => {
+                        file_recv_stream
+                            .copy_exact_to_blocking_writer(
+                                std_file,
+                                file_header.size,
+                                buffer_size,
+                                admission,
+                            )
+                            .await
+                    }
+                    remote::protocol::FilePayloadMode::SparseExtents => {
+                        file_recv_stream
+                            .copy_sparse_extents_to_blocking_file(
+                                std_file,
+                                file_header.size,
+                                buffer_size,
+                                admission,
+                            )
+                            .await
+                    }
+                }
+            }
+            .instrument(tracing::trace_span!(
+                "recv_data",
+                size = file_header.size,
+                buffer_size,
+                payload_mode = ?file_header.payload_mode,
+            )),
+        )
+        .await
+        .map_err(ProcessFileError::payload)
+}
+
+enum DestinationCreateOutcome {
+    PayloadWritten(std::fs::File),
+    Created(std::fs::File),
+    Skipped,
+}
+
+/// Create the destination file through the pinned parent fd, using the buffered single-shot fast
+/// path when eligible and falling back to overwrite/ignore-existing conflict resolution on
+/// `AlreadyExists`.
+async fn create_destination_file(
+    settings: &common::copy::Settings,
+    file_recv_stream: &mut remote::streams::BoxedRecvStream,
+    file_header: &remote::protocol::File,
+    slot: &FileDestination<'_>,
+    buffer_size: usize,
+    admission: &throttle::OpenFileGuard,
+) -> Result<DestinationCreateOutcome, ProcessFileError> {
+    let dst_parent = &slot.parent;
+    let dst_name = slot.name;
+    let created = if slot.parent_was_created
+        && file_header.payload_mode == remote::protocol::FilePayloadMode::Raw
+        && let Some(payload) = file_recv_stream.buffered_file(file_header.size, buffer_size)
+    {
+        match common::timing_scope!(trace, "destination.file.create_and_write_buffered")
+            .measure(payload.create_at(dst_parent, dst_name, admission))
+            .await
+            .map_err(ProcessFileError::payload)?
+        {
+            Ok(file) => return Ok(DestinationCreateOutcome::PayloadWritten(file)),
+            Err(error) => Err(error),
+        }
+    } else {
+        common::timing_scope!(trace, "destination.file.create")
+            .measure(dst_parent.create_file(dst_name))
+            .await
+    };
+    match created {
+        Ok(std_file) => Ok(DestinationCreateOutcome::Created(std_file)),
+        // a name can be occupied even in a directory we created, or filled after classification
+        // during an IOPS wait. Exclusive creation detects the collision. Honor --overwrite /
+        // --ignore-existing rather than failing the file on EEXIST regardless of either, exactly as
+        // the local copy does (common/src/copy.rs). Planning and executing are back-to-back on this
+        // route, unlike the one above: the reservation is already held, so nothing is left to wait
+        // for between the removal and the retry.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match Box::pin(retry_create_after_conflict(
+                settings,
+                file_recv_stream,
+                file_header,
+                dst_parent,
+                dst_name,
+            ))
+            .await?
+            {
+                Some(std_file) => Ok(DestinationCreateOutcome::Created(std_file)),
+                None => Ok(DestinationCreateOutcome::Skipped),
+            }
+        }
+        Err(error) => Err(ProcessFileError {
+            source: anyhow::Error::new(error)
+                .context(format!("failed creating {:?}", file_header.dst)),
+            stream_state: StreamState::NeedsDrain,
+        }),
+    }
+}
+
 /// Process a single file from the stream.
 ///
 /// On success, the file's entire payload has been consumed.
@@ -407,111 +568,29 @@ async fn process_single_file(
     // below, after the last byte, mirroring copy.rs.
     let buffer_size =
         remote::streams::file_buffer_size(file_header.size, settings.remote_copy_buffer_size);
-    let created = if slot.parent_was_created
-        && file_header.payload_mode == remote::protocol::FilePayloadMode::Raw
-        && let Some(payload) = file_recv_stream.buffered_file(file_header.size, buffer_size)
+    let file = match create_destination_file(
+        settings,
+        file_recv_stream,
+        file_header,
+        &slot,
+        buffer_size,
+        admission,
+    )
+    .await?
     {
-        match common::timing_scope!(trace, "destination.file.create_and_write_buffered")
-            .measure(payload.create_at(dst_parent, dst_name, admission))
-            .await
-            .map_err(ProcessFileError::payload)?
-        {
-            Ok(file) => {
-                return finalize_received_file(file, file_header, preserve)
-                    .await
-                    .map_err(err_data_consumed);
-            }
-            Err(error) => Err(error),
-        }
-    } else {
-        common::timing_scope!(trace, "destination.file.create")
-            .measure(dst_parent.create_file(dst_name))
-            .await
-    };
-    let std_file = match created {
-        Ok(std_file) => std_file,
-        // a name can be occupied even in a directory we created, or filled after classification
-        // during an IOPS wait. Exclusive creation detects the collision. Honor --overwrite /
-        // --ignore-existing rather than failing the file on EEXIST regardless of either, exactly as
-        // the local copy does (common/src/copy.rs). Planning and executing are back-to-back on this
-        // route, unlike the one above: the reservation is already held, so nothing is left to wait
-        // for between the removal and the retry.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            tracing::debug!("exclusive destination create found a conflict, re-planning");
-            let plan = common::timing_scope!(trace, "destination.file.plan")
-                .measure(plan_dst_file(settings, file_header, dst_parent, dst_name))
-                .await
-                .map_err(err_needs_drain)?;
-            if matches!(plan, DstFilePlan::Skip) {
-                drain_file_data(file_recv_stream, file_header.size, file_header.payload_mode)
-                    .await
-                    .map_err(err_corrupted)?;
-                return Ok(());
-            }
-            if let DstFilePlan::Replace(dst_snapshot) = &plan {
-                remove_existing_dst(
-                    dst_parent,
-                    dst_name,
-                    &file_header.dst,
-                    *dst_snapshot,
-                    settings,
-                )
-                .await
-                .map_err(err_needs_drain)?;
-            }
-            // retry exactly once. the slot was cleared just above, so a second EEXIST means yet
-            // another writer refilled it — report that rather than looping, which against a live
-            // competing writer would never terminate.
-            common::timing_scope!(trace, "destination.file.create")
-                .measure(dst_parent.create_file(dst_name))
-                .await
-                .with_context(|| format!("failed creating {:?}", file_header.dst))
-                .map_err(err_needs_drain)?
-        }
-        Err(error) => {
-            return Err(err_needs_drain(
-                anyhow::Error::new(error).context(format!("failed creating {:?}", file_header.dst)),
-            ));
-        }
-    };
-    // the payload goes from the connection's scratch straight into this descriptor, one blocking
-    // write per chunk; the same descriptor then takes the metadata (no path re-open). The source
-    // and the destination share the chunk bound.
-    let file = common::timing_scope!(trace, "destination.file.receive")
-        .measure(
-            async {
-                match file_header.payload_mode {
-                    remote::protocol::FilePayloadMode::Raw => {
-                        file_recv_stream
-                            .copy_exact_to_blocking_writer(
-                                std_file,
-                                file_header.size,
-                                buffer_size,
-                                admission,
-                            )
-                            .await
-                    }
-                    remote::protocol::FilePayloadMode::SparseExtents => {
-                        file_recv_stream
-                            .copy_sparse_extents_to_blocking_file(
-                                std_file,
-                                file_header.size,
-                                buffer_size,
-                                admission,
-                            )
-                            .await
-                    }
-                }
-            }
-            .instrument(tracing::trace_span!(
-                "recv_data",
-                size = file_header.size,
+        DestinationCreateOutcome::PayloadWritten(file) => file,
+        DestinationCreateOutcome::Skipped => return Ok(()),
+        DestinationCreateOutcome::Created(std_file) => {
+            receive_file_payload(
+                file_recv_stream,
+                std_file,
+                file_header,
                 buffer_size,
-                payload_mode = ?file_header.payload_mode,
-            )),
-        )
-        .await
-        .map_err(ProcessFileError::payload)?;
+                admission,
+            )
+            .await?
+        }
+    };
     finalize_received_file(file, file_header, preserve)
         .await
         .map_err(err_data_consumed)
@@ -672,14 +751,15 @@ async fn remove_existing_dst(
     dst_snapshot: RemovalSnapshot,
     settings: &common::copy::Settings,
 ) -> anyhow::Result<()> {
-    common::copy::remove_existing(
+    // box recursive overwrite removal so the cold replacement path does not bloat `handle_file_stream`
+    Box::pin(common::copy::remove_existing(
         progress(),
         dst_parent,
         dst_name,
         dst_path,
         dst_snapshot,
         settings,
-    )
+    ))
     .await
     .map(|_summary| ())
     .map_err(|err| err.source)
@@ -732,6 +812,114 @@ fn is_peer_closure(error: &anyhow::Error) -> bool {
 #[error("data stream closed before the transfer completed (truncated header or dropped link)")]
 struct TruncatedDataStream;
 
+/// Receive the next `File` header from a data stream, classifying EOF/peer closure against
+/// transfer completion state so mid-transfer truncation stays fatal.
+async fn recv_next_file_header(
+    file_recv_stream: &mut remote::streams::BoxedRecvStream,
+    directory_tracker: &directory_tracker::SharedDirectoryTracker,
+    peer_connected: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<Option<remote::protocol::File>> {
+    match file_recv_stream
+        .recv_object::<remote::protocol::File>()
+        .await
+    {
+        Ok(Some(h)) => {
+            peer_connected.store(true, std::sync::atomic::Ordering::Release);
+            Ok(Some(h))
+        }
+        Ok(None) => {
+            // A CLEAN framed EOF at a header boundary. This is NOT self-evidently benign: the
+            // source closes a data stream gracefully while it keeps running (a send failure
+            // discards the stream with `close()`, and the pool drain closes returning streams),
+            // and on plain TCP a graceful FIN is the ordinary shape anyway. So it goes through
+            // the SAME completion gate as a transport-level closure — see `peer_close_is_benign`.
+            if !peer_close_is_benign(directory_tracker) {
+                tracing::error!("Data stream closed cleanly before the transfer completed");
+                return Err(TruncatedDataStream.into());
+            }
+            tracing::debug!("Stream closed, no more files");
+            Ok(None)
+        }
+        Err(e) => {
+            // Distinguish a benign end-of-transfer close from a mid-transfer TRUNCATION, and both
+            // from a framing/decode fault.
+            //
+            // A peer closure reaches us as a TRANSPORT error whenever the socket died without a
+            // clean `close_notify`/FIN — `UnexpectedEof` (TLS: rustls's missing `close_notify`)
+            // or `ConnectionReset`, or any other "the peer closed" kind depending on timing. The
+            // clean-EOF shape arrives as `Ok(None)` above; both mean the same thing and share one
+            // gate.
+            if is_peer_closure(&e) {
+                // The kind alone is ambiguous — a truncated header ending in a reset looks
+                // identical to a benign close — so COMPLETION STATE decides, via the same gate
+                // the clean-EOF arm uses. A PRE-completion closure is FATAL: it propagates, the
+                // worker aborts, the join loop signals teardown, and the copy fails with this
+                // cause.
+                if peer_close_is_benign(directory_tracker) {
+                    tracing::debug!("Data stream ended at header boundary (peer closed): {e:#}");
+                    return Ok(None);
+                }
+                tracing::error!(
+                    "Data stream closed before the transfer completed (truncation): {e:#}"
+                );
+                return Err(TruncatedDataStream.into());
+            }
+            // A framing/decode fault — an oversized length prefix (`InvalidData`), a TLS protocol
+            // fault, or a frame that does not decode to a `File` — is always fatal.
+            Err(e).context("transport or decode fault reading file header")
+        }
+    }
+}
+
+/// Handle a single file's processing error on a data stream: abort immediately under
+/// `--fail-early`, otherwise drain any unread wire payload if recoverable, record the error, and
+/// return whether the stream is now corrupted.
+async fn handle_file_stream_error(
+    e: ProcessFileError,
+    settings: &common::copy::Settings,
+    file_recv_stream: &mut remote::streams::BoxedRecvStream,
+    file_header: &remote::protocol::File,
+    directory_tracker: &directory_tracker::SharedDirectoryTracker,
+    error_collector: &common::error_collector::ErrorCollector,
+) -> anyhow::Result<bool> {
+    tracing::error!(
+        "Failed to handle file {}: {:#}",
+        file_header.dst.display(),
+        e.source
+    );
+    if settings.fail_early {
+        // fatal teardown cannot reuse this stream: do not wait for its payload or
+        // advance terminal bookkeeping before returning the original file failure
+        directory_tracker.begin_close();
+        return Err(e.source);
+    }
+    let mut stream_corrupted = false;
+    match e.stream_state {
+        StreamState::NeedsDrain => {
+            // no data was read yet, drain the file's data to stay in sync
+            if let Err(drain_err) =
+                drain_file_data(file_recv_stream, file_header.size, file_header.payload_mode).await
+            {
+                tracing::error!("Failed to drain file data: {:#}", drain_err);
+                // drain failed, stream is now corrupted
+                stream_corrupted = true;
+            }
+        }
+        StreamState::DataConsumed => {
+            // all data consumed successfully (e.g., metadata error after full read)
+            // stream is at a clean boundary, can continue with next file
+            tracing::debug!("Error after data consumed, stream still usable");
+        }
+        StreamState::Corrupted => {
+            // mid-read error, stream position unknown, must close
+            tracing::debug!("Stream corrupted, will close after tracking update");
+            stream_corrupted = true;
+        }
+    }
+    error_collector.push(e.source);
+    Ok(stream_corrupted)
+}
+
 /// Handle a stream that may contain multiple files.
 ///
 /// Loops until the stream is closed (EOF on header read).
@@ -749,57 +937,11 @@ async fn handle_file_stream(
     // loop until stream closes (EOF on header read)
     loop {
         // try to receive next file header
-        let file_header = match file_recv_stream
-            .recv_object::<remote::protocol::File>()
-            .await
-        {
-            Ok(Some(h)) => {
-                peer_connected.store(true, std::sync::atomic::Ordering::Release);
-                h
-            }
-            Ok(None) => {
-                // A CLEAN framed EOF at a header boundary. This is NOT self-evidently benign: the
-                // source closes a data stream gracefully while it keeps running (a send failure
-                // discards the stream with `close()`, and the pool drain closes returning streams),
-                // and on plain TCP a graceful FIN is the ordinary shape anyway. So it goes through
-                // the SAME completion gate as a transport-level closure — see `peer_close_is_benign`.
-                if !peer_close_is_benign(&directory_tracker) {
-                    tracing::error!("Data stream closed cleanly before the transfer completed");
-                    return Err(TruncatedDataStream.into());
-                }
-                tracing::debug!("Stream closed, no more files");
-                break;
-            }
-            Err(e) => {
-                // Distinguish a benign end-of-transfer close from a mid-transfer TRUNCATION, and both
-                // from a framing/decode fault.
-                //
-                // A peer closure reaches us as a TRANSPORT error whenever the socket died without a
-                // clean `close_notify`/FIN — `UnexpectedEof` (TLS: rustls's missing `close_notify`)
-                // or `ConnectionReset`, or any other "the peer closed" kind depending on timing. The
-                // clean-EOF shape arrives as `Ok(None)` above; both mean the same thing and share one
-                // gate.
-                if is_peer_closure(&e) {
-                    // The kind alone is ambiguous — a truncated header ending in a reset looks
-                    // identical to a benign close — so COMPLETION STATE decides, via the same gate
-                    // the clean-EOF arm uses. A PRE-completion closure is FATAL: it propagates, the
-                    // worker aborts, the join loop signals teardown, and the copy fails with this
-                    // cause.
-                    if peer_close_is_benign(&directory_tracker) {
-                        tracing::debug!(
-                            "Data stream ended at header boundary (peer closed): {e:#}"
-                        );
-                        break;
-                    }
-                    tracing::error!(
-                        "Data stream closed before the transfer completed (truncation): {e:#}"
-                    );
-                    return Err(TruncatedDataStream.into());
-                }
-                // A framing/decode fault — an oversized length prefix (`InvalidData`), a TLS protocol
-                // fault, or a frame that does not decode to a `File` — is always fatal.
-                return Err(e).context("transport or decode fault reading file header");
-            }
+        let Some(file_header) =
+            recv_next_file_header(&mut file_recv_stream, &directory_tracker, peer_connected)
+                .await?
+        else {
+            break;
         };
         if file_header.is_root {
             directory_tracker.with_state(directory_tracker::DirectoryTracker::observe_root)?;
@@ -848,47 +990,20 @@ async fn handle_file_stream(
         .await;
         // track whether this file succeeded and whether we need to close the stream early
         let file_ok = file_result.is_ok();
-        let mut stream_corrupted = false;
-        if let Err(e) = file_result {
-            tracing::error!(
-                "Failed to handle file {}: {:#}",
-                file_header.dst.display(),
-                e.source
-            );
-            if settings.fail_early {
-                // fatal teardown cannot reuse this stream: do not wait for its payload or
-                // advance terminal bookkeeping before returning the original file failure
-                directory_tracker.begin_close();
-                return Err(e.source);
+        let stream_corrupted = match file_result {
+            Ok(()) => false,
+            Err(error) => {
+                Box::pin(handle_file_stream_error(
+                    error,
+                    &settings,
+                    &mut file_recv_stream,
+                    &file_header,
+                    &directory_tracker,
+                    &error_collector,
+                ))
+                .await?
             }
-            match e.stream_state {
-                StreamState::NeedsDrain => {
-                    // no data was read yet, drain the file's data to stay in sync
-                    if let Err(drain_err) = drain_file_data(
-                        &mut file_recv_stream,
-                        file_header.size,
-                        file_header.payload_mode,
-                    )
-                    .await
-                    {
-                        tracing::error!("Failed to drain file data: {:#}", drain_err);
-                        // drain failed, stream is now corrupted
-                        stream_corrupted = true;
-                    }
-                }
-                StreamState::DataConsumed => {
-                    // all data consumed successfully (e.g., metadata error after full read)
-                    // stream is at a clean boundary, can continue with next file
-                    tracing::debug!("Error after data consumed, stream still usable");
-                }
-                StreamState::Corrupted => {
-                    // mid-read error, stream position unknown, must close
-                    tracing::debug!("Stream corrupted, will close after tracking update");
-                    stream_corrupted = true;
-                }
-            }
-            error_collector.push(e.source);
-        }
+        };
         // settle collected file errors so sibling work can still complete
         common::timing_scope!(trace, "destination.file.complete")
             .measure(async {
@@ -1478,6 +1593,76 @@ async fn wait_for_directory_parent(
         .await
 }
 
+struct DirectoryAnnouncement<'a> {
+    src: &'a std::path::Path,
+    dst: &'a std::path::Path,
+    was_created: bool,
+    build_slot: Arc<tokio::sync::Semaphore>,
+    manifest_cap: usize,
+    lookup_concurrency: std::num::NonZeroUsize,
+}
+
+async fn announce_registered_directory(
+    settings: &common::copy::Settings,
+    tracker: &directory_tracker::SharedDirectoryTracker,
+    send: &remote::streams::BoxedSharedSendStream,
+    pool: &DataConnectionPool,
+    dir: &Arc<Dir>,
+    info: DirectoryAnnouncement<'_>,
+) -> anyhow::Result<()> {
+    if !info.was_created && (settings.overwrite || settings.ignore_existing) {
+        {
+            // one manifest is built and flushed at a time so manifest chunks for different
+            // directories never interleave before their DirectoryReady; release the slot
+            // before mark_announced so recursive --delete pruning does not block other
+            // manifests
+            let _slot = common::timing_scope!("destination.manifest.wait_build")
+                .measure(info.build_slot.acquire_owned())
+                .await
+                .context("manifest build admission closed")?;
+            let (existing, manifest_complete) =
+                build_existing_manifest(dir, info.manifest_cap, info.lookup_concurrency).await;
+            send_directory_ready(send, pool, info.src, info.dst, existing, manifest_complete)
+                .await?;
+        }
+        tracker
+            .mark_announced(info.dst)
+            .await
+            .context("Failed to complete announced directory")?;
+    } else {
+        // a freshly created directory has an authoritatively empty manifest; a reused
+        // directory without overwrite/ignore-existing skips manifest building altogether.
+        announce_directory_ready(
+            tracker,
+            send,
+            pool,
+            info.src,
+            info.dst,
+            Vec::new(),
+            info.was_created,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reject_and_skip_directory(
+    tracker: &directory_tracker::SharedDirectoryTracker,
+    pool: &DataConnectionPool,
+    admission: &mut Option<directory_tracker::DirectoryAdmission>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> anyhow::Result<()> {
+    tracker
+        .reject_directory(admission.take().expect("owned directory admission"), permit)
+        .await?;
+    tracker
+        .send_directory_skipped(src, dst)
+        .await
+        .map_err(|error| classify_control_reply_error(error, pool))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "coordinates directory creation, manifest inventory, control replies, and admission permits"
@@ -1508,14 +1693,7 @@ async fn prepare_and_announce_directory(
         wait_for_directory_parent(tracker, pool, dst).await?
     };
     if !is_root && parent.is_none() {
-        tracker
-            .reject_directory(admission.take().expect("owned directory admission"), None)
-            .await?;
-        tracker
-            .send_directory_skipped(src, dst)
-            .await
-            .map_err(|error| classify_control_reply_error(error, pool))?;
-        return Ok(());
+        return reject_and_skip_directory(tracker, pool, admission, None, src, dst).await;
     }
     let permit = common::timing_scope!("destination.directory.wait_prepare")
         .measure(slots.acquire_owned())
@@ -1575,41 +1753,24 @@ async fn prepare_and_announce_directory(
                 }
             })?;
         drop(permit);
-        if !was_created && (settings.overwrite || settings.ignore_existing) {
-            {
-                // one manifest is built and flushed at a time so manifest chunks for different
-                // directories never interleave before their DirectoryReady; release the slot
-                // before mark_announced so recursive --delete pruning does not block other
-                // manifests
-                let _slot = common::timing_scope!("destination.manifest.wait_build")
-                    .measure(build_slot.acquire_owned())
-                    .await
-                    .context("manifest build admission closed")?;
-                let (existing, manifest_complete) =
-                    build_existing_manifest(&dir, manifest_cap, lookup_concurrency).await;
-                send_directory_ready(send, pool, src, dst, existing, manifest_complete).await?;
-            }
-            tracker
-                .mark_announced(dst)
-                .await
-                .context("Failed to complete announced directory")?;
-        } else {
-            // a freshly created directory has an authoritatively empty manifest; a reused
-            // directory without overwrite/ignore-existing skips manifest building altogether.
-            announce_directory_ready(tracker, send, pool, src, dst, Vec::new(), was_created)
-                .await?;
-        }
+        announce_registered_directory(
+            settings,
+            tracker,
+            send,
+            pool,
+            &dir,
+            DirectoryAnnouncement {
+                src,
+                dst,
+                was_created,
+                build_slot,
+                manifest_cap,
+                lookup_concurrency,
+            },
+        )
+        .await?;
     } else {
-        tracker
-            .reject_directory(
-                admission.take().expect("owned directory admission"),
-                Some(permit),
-            )
-            .await?;
-        tracker
-            .send_directory_skipped(src, dst)
-            .await
-            .map_err(|error| classify_control_reply_error(error, pool))?;
+        reject_and_skip_directory(tracker, pool, admission, Some(permit), src, dst).await?;
     }
     Ok(())
 }
@@ -1637,25 +1798,25 @@ const DIRECTORY_RELEASE_BATCH_SIZE: usize = 64;
 
 async fn flush_directory_releases(
     lifetimes: &mut resources::DirectoryLifetimes,
-    released: resources::Released,
+    first_release: resources::Released,
     send: &remote::streams::BoxedSharedSendStream,
     pool: &DataConnectionPool,
 ) -> anyhow::Result<()> {
     // bound writer ownership while draining only notifications that are already available
-    let mut releases = Vec::with_capacity(DIRECTORY_RELEASE_BATCH_SIZE);
-    releases.push(released);
-    while releases.len() < DIRECTORY_RELEASE_BATCH_SIZE {
-        let Some(released) = lifetimes.try_next_release() else {
+    let mut batch = Vec::with_capacity(DIRECTORY_RELEASE_BATCH_SIZE);
+    batch.push(first_release);
+    while batch.len() < DIRECTORY_RELEASE_BATCH_SIZE {
+        let Some(next) = lifetimes.try_next_release() else {
             break;
         };
-        releases.push(released);
+        batch.push(next);
     }
-    let messages: Vec<_> = releases
+    let messages: Vec<_> = batch
         .iter()
         .map(
-            |released| remote::protocol::DestinationMessage::DirectoryReleased {
-                src: released.pair.src.clone(),
-                dst: released.pair.dst.clone(),
+            |entry| remote::protocol::DestinationMessage::DirectoryReleased {
+                src: entry.pair.src.clone(),
+                dst: entry.pair.dst.clone(),
             },
         )
         .collect();
@@ -1673,9 +1834,9 @@ async fn flush_directory_releases(
             }
         })?;
     // no lifetime retires until the entire batch has been flushed successfully
-    for released in &releases {
+    for entry in &batch {
         lifetimes
-            .acknowledged(released)
+            .acknowledged(entry)
             .context(ControlMessageFailure)?;
     }
     Ok(())
@@ -1698,6 +1859,82 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+async fn close_admitted_file(file: std::fs::File) {
+    let _ = common::safedir::run_fd_admitted_blocking(move || {
+        drop(file);
+        Ok(())
+    })
+    .await;
+}
+
+async fn hash_admitted_file(
+    dst_file: std::fs::File,
+    chunk_size: u64,
+    size: u64,
+    pool: &DataConnectionPool,
+    hash_cancel: &Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<remote::protocol::ContentHashOutcome> {
+    let iops_ok = tokio::select! {
+        biased;
+        () = pool.shutdown.cancelled() => false,
+        () = common::timing_scope!(trace, "destination.file.wait_iops")
+            .measure(
+                throttle::get_file_iops_tokens(chunk_size, size)
+                    .instrument(tracing::trace_span!("iops_throttle", size)),
+            ) => true,
+    };
+    if !iops_ok {
+        close_admitted_file(dst_file).await;
+        return Err(anyhow::Error::from(ControlReplyDuringTeardown));
+    }
+    let cancel_flag = hash_cancel.clone();
+    let mut hash_fut = std::pin::pin!(common::safedir::run_fd_admitted_blocking(move || {
+        let mut dst_file = dst_file;
+        let res = common::filecmp::blake3_file_sync(&mut dst_file, size, Some(&cancel_flag));
+        drop(dst_file);
+        res
+    }));
+    let res = tokio::select! {
+        biased;
+        () = pool.shutdown.cancelled() => {
+            hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = hash_fut.as_mut().await;
+            return Err(anyhow::Error::from(ControlReplyDuringTeardown));
+        }
+        res = &mut hash_fut => res,
+    };
+    match res {
+        Ok(Some(digest)) => Ok(remote::protocol::ContentHashOutcome::Digest(digest)),
+        Ok(None) | Err(_) => Ok(remote::protocol::ContentHashOutcome::Mismatch),
+    }
+}
+
+async fn send_content_hash_response(
+    send: &remote::streams::BoxedSharedSendStream,
+    pool: &DataConnectionPool,
+    id: u64,
+    outcome: remote::protocol::ContentHashOutcome,
+) -> anyhow::Result<()> {
+    let reply = remote::protocol::DestinationMessage::ContentHashResponse { id, outcome };
+    let mut locked = tokio::select! {
+        biased;
+        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        guard = send.lock() => guard,
+    };
+    if pool.shutdown.is_cancelled() {
+        return Err(ControlReplyDuringTeardown.into());
+    }
+    tokio::select! {
+        biased;
+        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
+        res = locked.send_control_message(&reply) => {
+            res.map_err(|error| classify_control_reply_error(error, pool))
+                .context("Failed to send ContentHashResponse")?;
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate one `ContentHashRequest` against the destination's pinned parent directory and reply
@@ -1769,69 +2006,16 @@ async fn handle_content_hash_request(
                         }),
                     ) {
                         common::copy::OverwriteSkipDecision::Skip => {
-                            let _ = common::safedir::run_fd_admitted_blocking(move || {
-                                drop(dst_file);
-                                Ok(())
-                            })
-                            .await;
+                            close_admitted_file(dst_file).await;
                             Ok(remote::protocol::ContentHashOutcome::Skip)
                         }
                         common::copy::OverwriteSkipDecision::Transfer => {
-                            let _ = common::safedir::run_fd_admitted_blocking(move || {
-                                drop(dst_file);
-                                Ok(())
-                            })
-                            .await;
+                            close_admitted_file(dst_file).await;
                             Ok(remote::protocol::ContentHashOutcome::Mismatch)
                         }
                         common::copy::OverwriteSkipDecision::CheckContent => {
-                            let iops_ok = tokio::select! {
-                                biased;
-                                () = pool.shutdown.cancelled() => false,
-                                () = common::timing_scope!(trace, "destination.file.wait_iops")
-                                    .measure(
-                                        throttle::get_file_iops_tokens(settings.chunk_size, size)
-                                            .instrument(tracing::trace_span!("iops_throttle", size)),
-                                    ) => true,
-                            };
-                            if !iops_ok {
-                                let _ = common::safedir::run_fd_admitted_blocking(move || {
-                                    drop(dst_file);
-                                    Ok(())
-                                })
-                                .await;
-                                return Err(anyhow::Error::from(ControlReplyDuringTeardown));
-                            }
-                            let cancel_flag = hash_cancel.clone();
-                            let mut hash_fut = std::pin::pin!(
-                                common::safedir::run_fd_admitted_blocking(move || {
-                                    let mut dst_file = dst_file;
-                                    let res = common::filecmp::blake3_file_sync(
-                                        &mut dst_file,
-                                        size,
-                                        Some(&cancel_flag),
-                                    );
-                                    drop(dst_file);
-                                    res
-                                })
-                            );
-                            let res = tokio::select! {
-                                biased;
-                                () = pool.shutdown.cancelled() => {
-                                    hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    let _ = hash_fut.as_mut().await;
-                                    return Err(anyhow::Error::from(ControlReplyDuringTeardown));
-                                }
-                                res = &mut hash_fut => res,
-                            };
-                            match res {
-                                Ok(Some(digest)) => {
-                                    Ok(remote::protocol::ContentHashOutcome::Digest(digest))
-                                }
-                                Ok(None) | Err(_) => {
-                                    Ok(remote::protocol::ContentHashOutcome::Mismatch)
-                                }
-                            }
+                            hash_admitted_file(dst_file, settings.chunk_size, size, pool, &hash_cancel)
+                                .await
                         }
                     }
                 }
@@ -1860,24 +2044,7 @@ async fn handle_content_hash_request(
         })
         .await?;
     drop(open_file_guard);
-    let reply = remote::protocol::DestinationMessage::ContentHashResponse { id, outcome };
-    let mut locked = tokio::select! {
-        biased;
-        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
-        guard = send.lock() => guard,
-    };
-    if pool.shutdown.is_cancelled() {
-        return Err(ControlReplyDuringTeardown.into());
-    }
-    tokio::select! {
-        biased;
-        () = pool.shutdown.cancelled() => return Err(ControlReplyDuringTeardown.into()),
-        res = locked.send_control_message(&reply) => {
-            res.map_err(|error| classify_control_reply_error(error, pool))
-                .context("Failed to send ContentHashResponse")?;
-        }
-    }
-    Ok(())
+    send_content_hash_response(send, pool, id, outcome).await
 }
 
 struct DryRunDeleteFrame {
@@ -2109,6 +2276,581 @@ impl DryRunDeleteState {
 /// started: after `DestinationDone` it lets them finish, in every other case it cancels the shared
 /// shutdown and aborts them first. A panic in the receiver is caught and reported as a control
 /// failure, so the joining happens then as well.
+struct ControlLoopState<'a> {
+    directory_limits: Option<remote::protocol::DirectoryLimits>,
+    settings: &'a common::copy::Settings,
+    overwrite_manifest_max_entries: usize,
+    manifest_lookup_concurrency: std::num::NonZeroUsize,
+    max_directory_jobs: std::num::NonZeroUsize,
+    preserve: &'a common::preserve::Settings,
+    directory_tracker: directory_tracker::SharedDirectoryTracker,
+    control_send_stream: remote::streams::BoxedSharedSendStream,
+    data_pool: std::sync::Arc<DataConnectionPool>,
+    error_collector: std::sync::Arc<common::error_collector::ErrorCollector>,
+    directory_jobs: tokio::task::JoinSet<()>,
+    hash_jobs: tokio::task::JoinSet<()>,
+    hash_cancel: Arc<std::sync::atomic::AtomicBool>,
+    directory_lifetimes: Option<resources::DirectoryLifetimes>,
+    dry_run_delete: Option<DryRunDeleteState>,
+    preparation_slots: Arc<tokio::sync::Semaphore>,
+    manifest_build_slot: Arc<tokio::sync::Semaphore>,
+}
+
+impl ControlLoopState<'_> {
+    async fn handle_directory_begin(
+        &mut self,
+        directory_class: remote::protocol::DirectoryClass,
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        metadata: &remote::protocol::Metadata,
+        is_root: bool,
+        keep_if_empty: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.settings.dry_run.is_none(),
+            "unexpected DirectoryBegin during --dry-run"
+        );
+        while self.directory_jobs.len() >= self.max_directory_jobs.get() {
+            let joined = tokio::select! {
+                biased;
+                () = self.data_pool.shutdown.cancelled() => return Ok(()),
+                joined = common::timing_scope!("destination.directory.wait_job")
+                    .measure(self.directory_jobs.join_next()) => joined,
+            };
+            if let Some(joined) = joined {
+                reap_control_job(
+                    "directory announcer",
+                    joined,
+                    &self.directory_tracker,
+                    &self.error_collector,
+                )
+                .await;
+            }
+        }
+        let directory_credit = self
+            .directory_lifetimes
+            .as_mut()
+            .map(|lifetimes| lifetimes.admit(src, dst, directory_class))
+            .transpose()?;
+        let admission = self
+            .directory_tracker
+            .with_state(|state| state.admit_directory(dst, is_root))?;
+        let tracker = self.directory_tracker.clone();
+        let send = self.control_send_stream.clone();
+        let pool = self.data_pool.clone();
+        let errors = self.error_collector.clone();
+        let settings = self.settings.clone();
+        let slots = self.preparation_slots.clone();
+        let build_slot = self.manifest_build_slot.clone();
+        let manifest_cap = self.overwrite_manifest_max_entries;
+        let lookup_concurrency = self.manifest_lookup_concurrency;
+        let (src, dst, metadata) = (src.to_path_buf(), dst.to_path_buf(), metadata.clone());
+        common::task_scope::spawn_tracked(&mut self.directory_jobs, async move {
+            // retain the creation claim outside the fallible/unwind future so the
+            // primary cause is recorded before an abandoned publication wakes children
+            let mut admission = Some(admission);
+            let announcement = async {
+                tokio::select! {
+                    biased;
+                    () = pool.shutdown.cancelled() => Err(ControlReplyDuringTeardown.into()),
+                    result = prepare_and_announce_directory(
+                        &settings,
+                        &tracker,
+                        &send,
+                        &pool,
+                        &errors,
+                        &mut admission,
+                        &src,
+                        &dst,
+                        metadata,
+                        is_root,
+                        keep_if_empty,
+                        slots,
+                        build_slot,
+                        manifest_cap,
+                        lookup_concurrency,
+                        directory_credit,
+                    ) => result,
+                }
+            };
+            publish_control_job_failure("directory announcer", &tracker, &errors, announcement)
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn handle_symlink(
+        &self,
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        target: &std::path::Path,
+        metadata: &remote::protocol::Metadata,
+        is_root: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.settings.dry_run.is_none(),
+            "unexpected Symlink during --dry-run"
+        );
+        self.directory_tracker.with_state(|state| {
+            state.ensure_discovering()?;
+            if is_root {
+                state.observe_root()?;
+            }
+            anyhow::Ok(())
+        })?;
+        let prog = progress();
+        let _ops_guard = prog.ops.guard();
+        let parent = if is_root {
+            None
+        } else {
+            wait_for_directory_parent(&self.directory_tracker, &self.data_pool, dst).await?
+        };
+        let has_failed_ancestor = !is_root && parent.is_none();
+        if has_failed_ancestor {
+            tracing::warn!("Skipping symlink {:?} - ancestor failed to create", dst);
+            // still count as a processed child entry for the parent
+            if !is_root {
+                let (parent, name) = destination_parent_and_name(dst)?;
+                self.directory_tracker
+                    .process_child_outcome(parent, Some(name), false)
+                    .await
+                    .context("Failed to update parent tracker for skipped symlink")?;
+            }
+            return Ok(());
+        }
+        // resolve the destination parent's held fd (for the root, open the trusted
+        // parent via open_parent_dir), then create the symlink fd-relative on it.
+        let resolved = match parent {
+            Some(parent) => destination_child_name(dst).map(|name| (parent, name)),
+            None => resolve_root_destination(&self.directory_tracker, dst).await,
+        };
+        let result = match resolved {
+            Ok((dst_parent, dst_name)) => {
+                create_symlink(
+                    self.settings,
+                    self.preserve,
+                    &dst_parent,
+                    dst_name,
+                    dst,
+                    target,
+                    metadata,
+                )
+                .await
+            }
+            Err(e) => Err(e.context("failed resolving destination parent directory")),
+        };
+        let symlink_ok = result.is_ok();
+        if let Err(e) = result {
+            tracing::error!("Failed to create symlink {:?} -> {:?}: {:#}", src, dst, e);
+            if self.settings.fail_early {
+                return Err(e);
+            }
+            self.error_collector.push(e);
+        }
+        // mark root symlink complete
+        if is_root {
+            self.directory_tracker
+                .with_state(directory_tracker::DirectoryTracker::set_root_complete);
+        }
+        // count this symlink as a processed child entry for its parent
+        if !is_root {
+            let (parent, name) = destination_parent_and_name(dst)?;
+            self.directory_tracker
+                .process_child_outcome(parent, Some(name), symlink_ok)
+                .await
+                .context("Failed to update parent tracker for symlink")?;
+        }
+        Ok(())
+    }
+
+    fn handle_content_hash(
+        &mut self,
+        id: u64,
+        dst: std::path::PathBuf,
+        size: u64,
+        metadata: remote::protocol::Metadata,
+        is_root: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.settings.dry_run.is_none(),
+            "unexpected ContentHashRequest during --dry-run"
+        );
+        anyhow::ensure!(
+            self.settings.overwrite
+                && !self.settings.ignore_existing
+                && self.settings.overwrite_compare.content,
+            "unexpected ContentHashRequest when content comparison is disabled"
+        );
+        let parent_dir = if is_root {
+            anyhow::ensure!(
+                !self
+                    .directory_tracker
+                    .with_state(|state| state.is_root_observed_or_complete()),
+                "ContentHashRequest for root {dst:?} after root item was already observed"
+            );
+            None
+        } else {
+            let (parent_path, _) = destination_parent_and_name(&dst)?;
+            let dir = self
+                .directory_tracker
+                .with_state(|state| state.get_dir(parent_path))
+                .with_context(|| {
+                    format!(
+                        "ContentHashRequest for {dst:?} has unknown or unready parent {parent_path:?}"
+                    )
+                })?;
+            Some(dir)
+        };
+        let settings = self.settings.clone();
+        let tracker = self.directory_tracker.clone();
+        let send = self.control_send_stream.clone();
+        let pool = self.data_pool.clone();
+        let errors = self.error_collector.clone();
+        let cancel = self.hash_cancel.clone();
+        common::task_scope::spawn_tracked(&mut self.hash_jobs, async move {
+            let work = handle_content_hash_request(
+                &settings, &tracker, &send, &pool, cancel, id, dst, size, metadata, parent_dir,
+            );
+            publish_control_job_failure("content hash worker", &tracker, &errors, work).await;
+        });
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "protocol dispatch table mapping every SourceMessage variant to its handler"
+    )]
+    async fn dispatch_source_message(
+        &mut self,
+        source_message: remote::protocol::SourceMessage,
+    ) -> anyhow::Result<()> {
+        let prog = progress();
+        match source_message {
+            remote::protocol::SourceMessage::DirectoryBegin {
+                admission: directory_class,
+                ref src,
+                ref dst,
+                ref metadata,
+                is_root,
+                keep_if_empty,
+            } => {
+                self.handle_directory_begin(
+                    directory_class,
+                    src,
+                    dst,
+                    metadata,
+                    is_root,
+                    keep_if_empty,
+                )
+                .await?;
+            }
+            remote::protocol::SourceMessage::DirectoryEnd {
+                src,
+                dst,
+                entry_count,
+                delete_authorized,
+            } => {
+                anyhow::ensure!(
+                    self.settings.dry_run.is_none(),
+                    "unexpected DirectoryEnd during --dry-run"
+                );
+                self.directory_tracker
+                    .seal_directory_with_delete(&dst, entry_count, delete_authorized)
+                    .await?;
+                if let Some(lifetimes) = self.directory_lifetimes.as_mut() {
+                    lifetimes.ended(&src, &dst)?;
+                }
+            }
+            remote::protocol::SourceMessage::DirectoryExtraKeepNames { ref dst, ref names } => {
+                anyhow::ensure!(
+                    self.settings.dry_run.is_none(),
+                    "unexpected DirectoryExtraKeepNames during --dry-run"
+                );
+                self.directory_tracker
+                    .with_state(|state| state.record_extra_keep_names(dst, names))?;
+            }
+            remote::protocol::SourceMessage::Symlink {
+                ref src,
+                ref dst,
+                ref target,
+                ref metadata,
+                is_root,
+            } => {
+                self.handle_symlink(src, dst, target, metadata, is_root)
+                    .await?;
+            }
+            remote::protocol::SourceMessage::DiscoveryComplete { has_root_item } => {
+                tracing::info!(
+                    "Received DiscoveryComplete (has_root_item={})",
+                    has_root_item
+                );
+                if let Some(state) = self.dry_run_delete.as_ref() {
+                    state.finish_discovery()?;
+                }
+                self.directory_tracker
+                    .with_state(|state| state.finish_discovery(has_root_item))?;
+            }
+            remote::protocol::SourceMessage::FileSkipped { ref src, ref dst } => {
+                anyhow::ensure!(
+                    self.settings.dry_run.is_none(),
+                    "unexpected FileSkipped during --dry-run"
+                );
+                tracing::info!("File was skipped by source: {:?} -> {:?}", src, dst);
+                let (parent_dir, file_name) = destination_parent_and_name(dst)?;
+                self.directory_tracker
+                    .process_child_outcome(parent_dir, Some(file_name), false)
+                    .await
+                    .context("Failed to update tracker for skipped file")?;
+            }
+            remote::protocol::SourceMessage::FileUnchanged {
+                ref src,
+                ref dst,
+                is_root,
+            } => {
+                anyhow::ensure!(
+                    self.settings.dry_run.is_none(),
+                    "unexpected FileUnchanged during --dry-run"
+                );
+                tracing::info!(
+                    "File unchanged, source skipped transfer: {:?} -> {:?}",
+                    src,
+                    dst
+                );
+                // destination is authoritative for files_unchanged (matches the drain path
+                // in process_single_file).
+                if is_root {
+                    self.directory_tracker.with_state(|state| {
+                        state.observe_root()?;
+                        state.set_root_complete();
+                        anyhow::Ok(())
+                    })?;
+                    prog.files_unchanged.inc();
+                } else {
+                    prog.files_unchanged.inc();
+                    let (parent_dir, file_name) = destination_parent_and_name(dst)?;
+                    self.directory_tracker
+                        .process_child_outcome(parent_dir, Some(file_name), true)
+                        .await
+                        .context("Failed to update tracker for unchanged file")?;
+                }
+            }
+            remote::protocol::SourceMessage::ContentHashRequest {
+                id,
+                dst,
+                size,
+                metadata,
+                is_root,
+            } => {
+                self.handle_content_hash(id, dst, size, metadata, is_root)?;
+            }
+            remote::protocol::SourceMessage::DryRunReady => {
+                if self.directory_limits.is_some() {
+                    anyhow::bail!("unexpected DryRunReady message on a non-dry-run transfer");
+                }
+                tracing::debug!("Received DryRunReady from source");
+            }
+            remote::protocol::SourceMessage::DryRunDeleteDirBegin { ref dst, is_root } => {
+                self.directory_tracker
+                    .with_state(|state| state.ensure_discovering())?;
+                let Some(state) = self.dry_run_delete.as_mut() else {
+                    anyhow::bail!("unexpected DryRunDeleteDirBegin outside --dry-run --delete");
+                };
+                state
+                    .begin_dir(
+                        dst,
+                        is_root,
+                        self.settings.fail_early,
+                        &self.error_collector,
+                    )
+                    .await?;
+            }
+            remote::protocol::SourceMessage::DryRunDeleteKeepNames { ref dst, ref names } => {
+                self.directory_tracker
+                    .with_state(|state| state.ensure_discovering())?;
+                let Some(state) = self.dry_run_delete.as_mut() else {
+                    anyhow::bail!("unexpected DryRunDeleteKeepNames outside --dry-run --delete");
+                };
+                state.record_keep_names(dst, names)?;
+            }
+            remote::protocol::SourceMessage::DryRunDeleteDirEnd {
+                ref dst,
+                delete_authorized,
+            } => {
+                self.directory_tracker
+                    .with_state(|state| state.ensure_discovering())?;
+                let (Some(state), Some(delete_settings), Some(dry_run_mode)) = (
+                    self.dry_run_delete.as_mut(),
+                    self.settings.delete,
+                    self.settings.dry_run,
+                ) else {
+                    anyhow::bail!("unexpected DryRunDeleteDirEnd outside --dry-run --delete");
+                };
+                Box::pin(state.end_dir(
+                    dst,
+                    delete_authorized,
+                    delete_settings,
+                    dry_run_mode,
+                    self.settings,
+                    &self.directory_tracker,
+                    &self.error_collector,
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reap_finished_jobs(&mut self) {
+        // reap announce/hash tasks that already finished: without this the sets grow by one
+        // JoinHandle per entry for the whole copy, and join failures would surface late
+        while let Some(joined) = self.directory_jobs.try_join_next() {
+            reap_control_job(
+                "directory announcer",
+                joined,
+                &self.directory_tracker,
+                &self.error_collector,
+            )
+            .await;
+        }
+        while let Some(joined) = self.hash_jobs.try_join_next() {
+            reap_control_job(
+                "content hash worker",
+                joined,
+                &self.directory_tracker,
+                &self.error_collector,
+            )
+            .await;
+        }
+    }
+
+    async fn maybe_send_destination_done(&self) -> anyhow::Result<bool> {
+        if destination_done_eligible(
+            &self.directory_tracker,
+            self.directory_lifetimes.as_ref(),
+            self.hash_jobs.is_empty(),
+        ) {
+            self.directory_tracker
+                .send_destination_done()
+                .await
+                .context(ControlMessageFailure)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn receive_loop(
+        &mut self,
+        control_recv_stream: &mut remote::streams::BoxedRecvStream,
+    ) -> anyhow::Result<()> {
+        loop {
+            // release notifications can unblock discovery without another source frame. Keep the
+            // same receive future across them: abandoning a partial frame would corrupt decoding.
+            let source_message = {
+                let receive = control_recv_stream.recv_object::<remote::protocol::SourceMessage>();
+                tokio::pin!(receive);
+                loop {
+                    let releases_drained = self
+                        .directory_lifetimes
+                        .as_ref()
+                        .is_none_or(resources::DirectoryLifetimes::is_empty);
+                    let watch_completion = (releases_drained && self.hash_jobs.is_empty())
+                        || !self.directory_tracker.with_state(|state| state.is_done());
+                    tokio::select! {
+                        biased;
+                        message = &mut receive => break message,
+                        () = self.data_pool.shutdown.cancelled() => {
+                            self.hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        joined = self.hash_jobs.join_next(), if !self.hash_jobs.is_empty() => {
+                            if let Some(joined) = joined {
+                                reap_control_job(
+                                    "content hash worker",
+                                    joined,
+                                    &self.directory_tracker,
+                                    &self.error_collector,
+                                )
+                                .await;
+                            }
+                            if self.maybe_send_destination_done().await? {
+                                return Ok(());
+                            }
+                        }
+                        released = async { self.directory_lifetimes.as_mut().expect("enabled directory lifetimes").next_release().await },
+                            if self.directory_lifetimes.is_some() => {
+                            flush_directory_releases(
+                                self.directory_lifetimes.as_mut().unwrap(),
+                                released,
+                                &self.control_send_stream,
+                                &self.data_pool,
+                            ).await?;
+                            if self.maybe_send_destination_done().await? {
+                                return Ok(());
+                            }
+                        },
+                        () = self.directory_tracker.wait_for_completion(), if watch_completion => {
+                            if self.maybe_send_destination_done().await? {
+                                return Ok(());
+                            }
+                        },
+                    }
+                }
+            };
+            let source_message = source_message
+                .map_err(|error| {
+                    if is_peer_closure(&error) {
+                        error
+                    } else {
+                        error.context(ControlMessageFailure)
+                    }
+                })
+                .context("Failed to receive source message")?;
+            let Some(source_message) = source_message else {
+                break;
+            };
+            self.data_pool.mark_peer_connected();
+            // preserve a ready framing error above, but never admit buffered work after teardown
+            if self.data_pool.shutdown.is_cancelled() {
+                break;
+            }
+            self.reap_finished_jobs().await;
+            // protocol bookkeeping must not queue behind filesystem rate admission; filesystem
+            // operations performed by the handlers consume their own tokens
+            tracing::debug!("Received source message: {:?}", source_message);
+            self.dispatch_source_message(source_message)
+                .await
+                .map_err(|error| {
+                    if error.is::<ControlReplyDuringTeardown>() {
+                        error
+                    } else {
+                        error.context(ControlMessageFailure)
+                    }
+                })?;
+            // ready control traffic must not starve already queued lifetime releases. Flush a
+            // bounded batch after a valid message, then let the receive-first select check
+            // buffered framing/protocol errors before those releases can make Done eligible.
+            if !self.data_pool.shutdown.is_cancelled()
+                && let Some(lifetimes) = self.directory_lifetimes.as_mut()
+                && let Some(released) = lifetimes.try_next_release()
+            {
+                flush_directory_releases(
+                    lifetimes,
+                    released,
+                    &self.control_send_stream,
+                    &self.data_pool,
+                )
+                .await?;
+                continue;
+            }
+            // check if we're done after each message
+            if self.maybe_send_destination_done().await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[instrument(skip(
     error_collector,
     control_recv_stream,
@@ -2136,514 +2878,35 @@ async fn process_control_stream(
     let control = async {
         // membership covers parent waits, preparation, replies, and eligible finalization, including
         // finished tasks until reaped. Source credits alone do not bound post-Ready finalization.
-        let mut directory_jobs = tokio::task::JoinSet::new();
-        // bounded on-demand BLAKE3 hashing tasks for `--overwrite-compare=...content...`
-        let mut hash_jobs = tokio::task::JoinSet::new();
         let hash_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_hash_on_drop = CancelOnDrop(hash_cancel.clone());
-        let mut directory_lifetimes = directory_limits.map(resources::DirectoryLifetimes::new);
-        let mut dry_run_delete =
-            (directory_limits.is_none() && settings.dry_run.is_some() && settings.delete.is_some())
-                .then(DryRunDeleteState::default);
-        let preparation_slots = Arc::new(tokio::sync::Semaphore::new(
-            manifest_lookup_concurrency.get(),
-        ));
-        let manifest_build_slot = Arc::new(tokio::sync::Semaphore::new(1));
-        let receiving = async {
-            loop {
-                // release notifications can unblock discovery without another source frame. Keep the
-                // same receive future across them: abandoning a partial frame would corrupt decoding.
-                let source_message = {
-                    let receive =
-                        control_recv_stream.recv_object::<remote::protocol::SourceMessage>();
-                    tokio::pin!(receive);
-                    loop {
-                        let releases_drained = directory_lifetimes
-                            .as_ref()
-                            .is_none_or(resources::DirectoryLifetimes::is_empty);
-                        let watch_completion = (releases_drained && hash_jobs.is_empty())
-                            || !directory_tracker.with_state(|state| state.is_done());
-                        tokio::select! {
-                            biased;
-                            message = &mut receive => break message,
-                            () = data_pool.shutdown.cancelled() => {
-                                hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return Ok(());
-                            }
-                            joined = hash_jobs.join_next(), if !hash_jobs.is_empty() => {
-                                if let Some(joined) = joined {
-                                    reap_control_job(
-                                        "content hash worker",
-                                        joined,
-                                        &directory_tracker,
-                                        &error_collector,
-                                    )
-                                    .await;
-                                }
-                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
-                                    directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
-                                    return Ok(());
-                                }
-                            }
-                            released = async { directory_lifetimes.as_mut().expect("enabled directory lifetimes").next_release().await },
-                                if directory_lifetimes.is_some() => {
-                                flush_directory_releases(
-                                    directory_lifetimes.as_mut().unwrap(),
-                                    released,
-                                    &control_send_stream,
-                                    &data_pool,
-                                ).await?;
-                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
-                                    directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
-                                    return Ok(());
-                                }
-                            },
-                            () = directory_tracker.wait_for_completion(), if watch_completion => {
-                                if destination_done_eligible(&directory_tracker, directory_lifetimes.as_ref(), hash_jobs.is_empty()) {
-                                    directory_tracker.send_destination_done().await.context(ControlMessageFailure)?;
-                                    return Ok(());
-                                }
-                            },
-                        }
-                    }
-                };
-                let source_message = source_message
-                    .map_err(|error| {
-                        if is_peer_closure(&error) {
-                            error
-                        } else {
-                            error.context(ControlMessageFailure)
-                        }
-                    })
-                    .context("Failed to receive source message")?;
-                let Some(source_message) = source_message else {
-                    break;
-                };
-                data_pool.mark_peer_connected();
-                // preserve a ready framing error above, but never admit buffered work after teardown
-                if data_pool.shutdown.is_cancelled() {
-                    break;
-                }
-                // reap announce/hash tasks that already finished: without this the sets grow by one
-                // JoinHandle per entry for the whole copy, and join failures would surface late
-                while let Some(joined) = directory_jobs.try_join_next() {
-                    reap_control_job(
-                        "directory announcer",
-                        joined,
-                        &directory_tracker,
-                        &error_collector,
-                    )
-                    .await;
-                }
-                while let Some(joined) = hash_jobs.try_join_next() {
-                    reap_control_job(
-                        "content hash worker",
-                        joined,
-                        &directory_tracker,
-                        &error_collector,
-                    )
-                    .await;
-                }
-                // protocol bookkeeping must not queue behind filesystem rate admission; filesystem
-                // operations performed by the handlers consume their own tokens
-                tracing::debug!("Received source message: {:?}", source_message);
-                let prog = progress();
-                let handling = async {
-                    match source_message {
-                        remote::protocol::SourceMessage::DirectoryBegin {
-                            admission: directory_class,
-                            ref src,
-                            ref dst,
-                            ref metadata,
-                            is_root,
-                            keep_if_empty,
-                        } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected DirectoryBegin during --dry-run"
-                            );
-                            while directory_jobs.len() >= max_directory_jobs.get() {
-                                let joined = tokio::select! {
-                                    biased;
-                                    () = data_pool.shutdown.cancelled() => return Ok(()),
-                                    joined = common::timing_scope!("destination.directory.wait_job")
-                                        .measure(directory_jobs.join_next()) => joined,
-                                };
-                                if let Some(joined) = joined {
-                                    reap_control_job(
-                                        "directory announcer",
-                                        joined,
-                                        &directory_tracker,
-                                        &error_collector,
-                                    )
-                                    .await;
-                                }
-                            }
-                            let directory_credit = directory_lifetimes
-                                .as_mut()
-                                .map(|lifetimes| lifetimes.admit(src, dst, directory_class))
-                                .transpose()?;
-                            let admission = directory_tracker
-                                .with_state(|state| state.admit_directory(dst, is_root))?;
-                            let tracker = directory_tracker.clone();
-                            let send = control_send_stream.clone();
-                            let pool = data_pool.clone();
-                            let errors = error_collector.clone();
-                            let settings = settings.clone();
-                            let slots = preparation_slots.clone();
-                            let build_slot = manifest_build_slot.clone();
-                            let (src, dst, metadata) = (src.clone(), dst.clone(), metadata.clone());
-                            common::task_scope::spawn_tracked(&mut directory_jobs, async move {
-                                // retain the creation claim outside the fallible/unwind future so the
-                                // primary cause is recorded before an abandoned publication wakes children
-                                let mut admission = Some(admission);
-                                let announcement = async {
-                                    tokio::select! {
-                                        biased;
-                                        () = pool.shutdown.cancelled() => Err(ControlReplyDuringTeardown.into()),
-                                        result = prepare_and_announce_directory(&settings, &tracker, &send, &pool, &errors,
-                                            &mut admission, &src, &dst, metadata, is_root, keep_if_empty, slots, build_slot,
-                                            overwrite_manifest_max_entries, manifest_lookup_concurrency, directory_credit) => result,
-                                    }
-                                };
-                                publish_control_job_failure(
-                                    "directory announcer",
-                                    &tracker,
-                                    &errors,
-                                    announcement,
-                                )
-                                .await;
-                            });
-                        }
-
-                        remote::protocol::SourceMessage::DirectoryEnd {
-                            src,
-                            dst,
-                            entry_count,
-                            delete_authorized,
-                        } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected DirectoryEnd during --dry-run"
-                            );
-                            directory_tracker
-                                .seal_directory_with_delete(&dst, entry_count, delete_authorized)
-                                .await?;
-                            if let Some(lifetimes) = directory_lifetimes.as_mut() {
-                                lifetimes.ended(&src, &dst)?;
-                            }
-                        }
-                        remote::protocol::SourceMessage::DirectoryExtraKeepNames {
-                            ref dst,
-                            ref names,
-                        } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected DirectoryExtraKeepNames during --dry-run"
-                            );
-                            directory_tracker
-                                .with_state(|state| state.record_extra_keep_names(dst, names))?;
-                        }
-                        remote::protocol::SourceMessage::Symlink {
-                            ref src,
-                            ref dst,
-                            ref target,
-                            ref metadata,
-                            is_root,
-                        } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected Symlink during --dry-run"
-                            );
-                            directory_tracker.with_state(|state| {
-                                state.ensure_discovering()?;
-                                if is_root {
-                                    state.observe_root()?;
-                                }
-                                anyhow::Ok(())
-                            })?;
-                            let _ops_guard = prog.ops.guard();
-                            let parent = if is_root {
-                                None
-                            } else {
-                                wait_for_directory_parent(&directory_tracker, &data_pool, dst)
-                                    .await?
-                            };
-                            let has_failed_ancestor = !is_root && parent.is_none();
-                            if has_failed_ancestor {
-                                tracing::warn!(
-                                    "Skipping symlink {:?} - ancestor failed to create",
-                                    dst
-                                );
-                                // still count as a processed child entry for the parent
-                                if !is_root {
-                                    let (parent, name) = destination_parent_and_name(dst)?;
-                                    directory_tracker
-                                        .process_child_outcome(parent, Some(name), false)
-                                        .await
-                                        .context(
-                                            "Failed to update parent tracker for skipped symlink",
-                                        )?;
-                                }
-                                return Ok(());
-                            }
-                            // resolve the destination parent's held fd (for the root, open the trusted
-                            // parent via open_parent_dir), then create the symlink fd-relative on it.
-                            let resolved = match parent {
-                                Some(parent) => {
-                                    destination_child_name(dst).map(|name| (parent, name))
-                                }
-                                None => resolve_root_destination(&directory_tracker, dst).await,
-                            };
-                            let result = match resolved {
-                                Ok((dst_parent, dst_name)) => {
-                                    create_symlink(
-                                        settings,
-                                        preserve,
-                                        &dst_parent,
-                                        dst_name,
-                                        dst,
-                                        target,
-                                        metadata,
-                                    )
-                                    .await
-                                }
-                                Err(e) => {
-                                    Err(e.context("failed resolving destination parent directory"))
-                                }
-                            };
-                            let symlink_ok = result.is_ok();
-                            if let Err(e) = result {
-                                tracing::error!(
-                                    "Failed to create symlink {:?} -> {:?}: {:#}",
-                                    src,
-                                    dst,
-                                    e
-                                );
-                                if settings.fail_early {
-                                    return Err(e);
-                                }
-                                error_collector.push(e);
-                            }
-                            // mark root symlink complete
-                            if is_root {
-                                directory_tracker.with_state(
-                                    directory_tracker::DirectoryTracker::set_root_complete,
-                                );
-                            }
-                            // count this symlink as a processed child entry for its parent
-                            if !is_root {
-                                let (parent, name) = destination_parent_and_name(dst)?;
-                                directory_tracker
-                                    .process_child_outcome(parent, Some(name), symlink_ok)
-                                    .await
-                                    .context("Failed to update parent tracker for symlink")?;
-                            }
-                        }
-                        remote::protocol::SourceMessage::DiscoveryComplete { has_root_item } => {
-                            tracing::info!(
-                                "Received DiscoveryComplete (has_root_item={})",
-                                has_root_item
-                            );
-                            if let Some(state) = dry_run_delete.as_ref() {
-                                state.finish_discovery()?;
-                            }
-                            directory_tracker
-                                .with_state(|state| state.finish_discovery(has_root_item))?;
-                        }
-                        remote::protocol::SourceMessage::FileSkipped { ref src, ref dst } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected FileSkipped during --dry-run"
-                            );
-                            tracing::info!("File was skipped by source: {:?} -> {:?}", src, dst);
-                            let (parent_dir, file_name) = destination_parent_and_name(dst)?;
-                            directory_tracker
-                                .process_child_outcome(parent_dir, Some(file_name), false)
-                                .await
-                                .context("Failed to update tracker for skipped file")?;
-                        }
-                        remote::protocol::SourceMessage::FileUnchanged {
-                            ref src,
-                            ref dst,
-                            is_root,
-                        } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected FileUnchanged during --dry-run"
-                            );
-                            tracing::info!(
-                                "File unchanged, source skipped transfer: {:?} -> {:?}",
-                                src,
-                                dst
-                            );
-                            // destination is authoritative for files_unchanged (matches the drain path
-                            // in process_single_file).
-                            if is_root {
-                                directory_tracker.with_state(|state| {
-                                    state.observe_root()?;
-                                    state.set_root_complete();
-                                    anyhow::Ok(())
-                                })?;
-                                prog.files_unchanged.inc();
-                            } else {
-                                prog.files_unchanged.inc();
-                                let (parent_dir, file_name) = destination_parent_and_name(dst)?;
-                                directory_tracker
-                                    .process_child_outcome(parent_dir, Some(file_name), true)
-                                    .await
-                                    .context("Failed to update tracker for unchanged file")?;
-                            }
-                        }
-                        remote::protocol::SourceMessage::ContentHashRequest {
-                            id,
-                            dst,
-                            size,
-                            metadata,
-                            is_root,
-                        } => {
-                            anyhow::ensure!(
-                                settings.dry_run.is_none(),
-                                "unexpected ContentHashRequest during --dry-run"
-                            );
-                            anyhow::ensure!(
-                                settings.overwrite
-                                    && !settings.ignore_existing
-                                    && settings.overwrite_compare.content,
-                                "unexpected ContentHashRequest when content comparison is disabled"
-                            );
-                            let parent_dir = if is_root {
-                                anyhow::ensure!(
-                                    !directory_tracker
-                                        .with_state(|state| state.is_root_observed_or_complete()),
-                                    "ContentHashRequest for root {dst:?} after root item was already observed"
-                                );
-                                None
-                            } else {
-                                let (parent_path, _) = destination_parent_and_name(&dst)?;
-                                let dir = directory_tracker
-                                    .with_state(|state| state.get_dir(parent_path))
-                                    .with_context(|| {
-                                        format!(
-                                            "ContentHashRequest for {dst:?} has unknown or unready parent {parent_path:?}"
-                                        )
-                                    })?;
-                                Some(dir)
-                            };
-                            let settings = settings.clone();
-                            let tracker = directory_tracker.clone();
-                            let send = control_send_stream.clone();
-                            let pool = data_pool.clone();
-                            let errors = error_collector.clone();
-                            let cancel = hash_cancel.clone();
-                            common::task_scope::spawn_tracked(&mut hash_jobs, async move {
-                                let work = handle_content_hash_request(
-                                    &settings, &tracker, &send, &pool, cancel, id, dst, size,
-                                    metadata, parent_dir,
-                                );
-                                publish_control_job_failure(
-                                    "content hash worker",
-                                    &tracker,
-                                    &errors,
-                                    work,
-                                )
-                                .await;
-                            });
-                        }
-                        remote::protocol::SourceMessage::DryRunReady => {
-                            if directory_limits.is_some() {
-                                anyhow::bail!(
-                                    "unexpected DryRunReady message on a non-dry-run transfer"
-                                );
-                            }
-                            tracing::debug!("Received DryRunReady from source");
-                        }
-                        remote::protocol::SourceMessage::DryRunDeleteDirBegin {
-                            ref dst,
-                            is_root,
-                        } => {
-                            directory_tracker.with_state(|state| state.ensure_discovering())?;
-                            let Some(state) = dry_run_delete.as_mut() else {
-                                anyhow::bail!(
-                                    "unexpected DryRunDeleteDirBegin outside --dry-run --delete"
-                                );
-                            };
-                            state
-                                .begin_dir(dst, is_root, settings.fail_early, &error_collector)
-                                .await?;
-                        }
-                        remote::protocol::SourceMessage::DryRunDeleteKeepNames {
-                            ref dst,
-                            ref names,
-                        } => {
-                            directory_tracker.with_state(|state| state.ensure_discovering())?;
-                            let Some(state) = dry_run_delete.as_mut() else {
-                                anyhow::bail!(
-                                    "unexpected DryRunDeleteKeepNames outside --dry-run --delete"
-                                );
-                            };
-                            state.record_keep_names(dst, names)?;
-                        }
-                        remote::protocol::SourceMessage::DryRunDeleteDirEnd {
-                            ref dst,
-                            delete_authorized,
-                        } => {
-                            directory_tracker.with_state(|state| state.ensure_discovering())?;
-                            let (Some(state), Some(delete_settings), Some(dry_run_mode)) =
-                                (dry_run_delete.as_mut(), settings.delete, settings.dry_run)
-                            else {
-                                anyhow::bail!(
-                                    "unexpected DryRunDeleteDirEnd outside --dry-run --delete"
-                                );
-                            };
-                            Box::pin(state.end_dir(
-                                dst,
-                                delete_authorized,
-                                delete_settings,
-                                dry_run_mode,
-                                settings,
-                                &directory_tracker,
-                                &error_collector,
-                            ))
-                            .await?;
-                        }
-                    }
-                    anyhow::Ok(())
-                };
-                handling.await.map_err(|error| {
-                    if error.is::<ControlReplyDuringTeardown>() {
-                        error
-                    } else {
-                        error.context(ControlMessageFailure)
-                    }
-                })?;
-                // ready control traffic must not starve already queued lifetime releases. Flush a
-                // bounded batch after a valid message, then let the receive-first select check
-                // buffered framing/protocol errors before those releases can make Done eligible.
-                if !data_pool.shutdown.is_cancelled()
-                    && let Some(lifetimes) = directory_lifetimes.as_mut()
-                    && let Some(released) = lifetimes.try_next_release()
-                {
-                    flush_directory_releases(lifetimes, released, &control_send_stream, &data_pool)
-                        .await?;
-                    continue;
-                }
-                // check if we're done after each message
-                if destination_done_eligible(
-                    &directory_tracker,
-                    directory_lifetimes.as_ref(),
-                    hash_jobs.is_empty(),
-                ) {
-                    directory_tracker
-                        .send_destination_done()
-                        .await
-                        .context(ControlMessageFailure)?;
-                    break;
-                }
-            }
-            anyhow::Ok(())
+        let mut state = ControlLoopState {
+            directory_limits,
+            settings,
+            overwrite_manifest_max_entries,
+            manifest_lookup_concurrency,
+            max_directory_jobs,
+            preserve,
+            directory_tracker,
+            control_send_stream,
+            data_pool,
+            error_collector,
+            directory_jobs: tokio::task::JoinSet::new(),
+            hash_jobs: tokio::task::JoinSet::new(),
+            hash_cancel,
+            directory_lifetimes: directory_limits.map(resources::DirectoryLifetimes::new),
+            dry_run_delete: (directory_limits.is_none()
+                && settings.dry_run.is_some()
+                && settings.delete.is_some())
+            .then(DryRunDeleteState::default),
+            preparation_slots: Arc::new(tokio::sync::Semaphore::new(
+                manifest_lookup_concurrency.get(),
+            )),
+            manifest_build_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         };
-        let result = std::panic::AssertUnwindSafe(receiving).catch_unwind().await;
+        let result = std::panic::AssertUnwindSafe(state.receive_loop(&mut control_recv_stream))
+            .catch_unwind()
+            .await;
         let result = match result {
             Ok(result) => result,
             Err(payload) => {
@@ -2658,37 +2921,44 @@ async fn process_control_stream(
         };
         // retain the initiating control failure before cancelling work and collecting teardown effects
         // local joining is unconditional, including when an enclosing rcpd task scope is already active
-        if result.is_ok() && directory_tracker.with_state(|state| state.transfer_complete()) {
-            while let Some(joined) = directory_jobs.join_next().await {
+        if result.is_ok()
+            && state
+                .directory_tracker
+                .with_state(|tracker| tracker.transfer_complete())
+        {
+            while let Some(joined) = state.directory_jobs.join_next().await {
                 reap_control_job(
                     "directory announcer",
                     joined,
-                    &directory_tracker,
-                    &error_collector,
+                    &state.directory_tracker,
+                    &state.error_collector,
                 )
                 .await;
             }
-            while let Some(joined) = hash_jobs.join_next().await {
+            while let Some(joined) = state.hash_jobs.join_next().await {
                 reap_control_job(
                     "content hash worker",
                     joined,
-                    &directory_tracker,
-                    &error_collector,
+                    &state.directory_tracker,
+                    &state.error_collector,
                 )
                 .await;
             }
         } else {
-            hash_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            directory_tracker.begin_close();
-            hash_jobs.shutdown().await;
-            directory_jobs.shutdown().await;
+            state
+                .hash_cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state.directory_tracker.begin_close();
+            state.hash_jobs.shutdown().await;
+            state.directory_jobs.shutdown().await;
         }
         // close recv stream
         control_recv_stream.close();
         tracing::info!("Control stream processing completed");
         result
     };
-    common::task_scope::scope_tasks(control).await
+    // box the control loop once per transfer so callers and test harnesses stay well under 16 KiB
+    common::task_scope::scope_tasks(Box::pin(control)).await
 }
 
 #[cfg(test)]
@@ -2761,6 +3031,116 @@ struct ConnectedDestinationTransport {
     via_ssh_tunnel: bool,
 }
 
+async fn connect_auto_master_ssh(
+    src_control_addr: &std::net::SocketAddr,
+    src_data_addrs: &[std::net::SocketAddr],
+    probe_timeout_sec: u64,
+    tcp_config: &remote::TcpConfig,
+    master_control: &remote::stdio::DaemonControlSender,
+    fallback_rx: Option<tokio::sync::oneshot::Receiver<SshFallbackEndpoints>>,
+    transport_layer: &dyn remote::transport::Transport,
+) -> anyhow::Result<ConnectedDestinationTransport> {
+    let probe_timeout = std::time::Duration::from_secs(probe_timeout_sec.max(1));
+    tracing::info!(
+        "Probing direct TCP connection to source control={} (timeout={}s)",
+        src_control_addr,
+        probe_timeout.as_secs()
+    );
+    match transport_layer
+        .connect_control_with_timeout(*src_control_addr, tcp_config, probe_timeout)
+        .await
+    {
+        Ok(control_stream) => Ok(ConnectedDestinationTransport {
+            control_stream,
+            data_addrs: src_data_addrs.to_vec(),
+            ssh_tunnels: None,
+            via_ssh_tunnel: false,
+        }),
+        Err(probe_err) => {
+            let reason = format!("{probe_err:#}");
+            tracing::info!(
+                "Direct TCP probe to {src_control_addr} failed ({probe_err:#}); requesting SSH fallback from master"
+            );
+            master_control
+                .send_direct_connect_failed(reason.clone())
+                .await
+                .context("failed to notify master of direct TCP failure")?;
+            let endpoints = fallback_rx
+                .context("destination missing SSH fallback receiver for AutoMasterSsh")?
+                .await
+                .with_context(|| {
+                    format!(
+                        "master closed fallback channel before supplying SSH tunnel endpoints \
+                         (direct TCP probe failed: {reason})"
+                    )
+                })?;
+            tracing::info!(
+                "Connecting to source via master SSH fallback: control={}, data={:?}",
+                endpoints.control_addr,
+                endpoints.data_addrs
+            );
+            let control_stream = transport_layer
+                .connect_control(endpoints.control_addr, tcp_config)
+                .await?;
+            Ok(ConnectedDestinationTransport {
+                control_stream,
+                data_addrs: endpoints.data_addrs,
+                ssh_tunnels: None,
+                via_ssh_tunnel: true,
+            })
+        }
+    }
+}
+
+struct DirectSshParams<'a> {
+    source_ssh: &'a remote::protocol::SshTarget,
+    tunnel_target_ip: std::net::IpAddr,
+    control_port: u16,
+    src_data_addrs: &'a [std::net::SocketAddr],
+    dry_run: bool,
+    ssh_tunnels: usize,
+    admitted_ssh_tunnels: Option<usize>,
+    source_peer: &'a remote::protocol::PeerIdentity,
+    source_node_endpoint: Option<std::net::SocketAddr>,
+    dest_root: &'a std::path::Path,
+}
+
+async fn connect_auto_direct_ssh(
+    src_control_addr: &std::net::SocketAddr,
+    probe_timeout_sec: u64,
+    params: DirectSshParams<'_>,
+    tcp_config: &remote::TcpConfig,
+    cleanup: &remote::RemoteCleanup,
+    transport_layer: &dyn remote::transport::Transport,
+) -> anyhow::Result<ConnectedDestinationTransport> {
+    let probe_timeout = std::time::Duration::from_secs(probe_timeout_sec.max(1));
+    tracing::info!(
+        "Probing direct TCP connection to source control={} (timeout={}s)",
+        src_control_addr,
+        probe_timeout.as_secs()
+    );
+    match transport_layer
+        .connect_control_with_timeout(*src_control_addr, tcp_config, probe_timeout)
+        .await
+    {
+        Ok(control_stream) => Ok(ConnectedDestinationTransport {
+            control_stream,
+            data_addrs: params.src_data_addrs.to_vec(),
+            ssh_tunnels: None,
+            via_ssh_tunnel: false,
+        }),
+        Err(probe_err) => {
+            let reason = format!("{probe_err:#}");
+            tracing::info!(
+                "Direct TCP probe to {src_control_addr} failed ({probe_err:#}); opening direct SSH tunnels to source '{}'",
+                params.source_ssh.host
+            );
+            connect_direct_ssh_tunnels(params, tcp_config, cleanup, transport_layer, Some(&reason))
+                .await
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "connects direct, tunneled, or fallback destination transport from session endpoints and control channels"
@@ -2778,9 +3158,19 @@ async fn connect_destination_transport(
     transport_layer: &dyn remote::transport::Transport,
 ) -> anyhow::Result<ConnectedDestinationTransport> {
     match transport {
-        remote::protocol::DestinationTransport::Direct => {
+        remote::protocol::DestinationTransport::Direct
+        | remote::protocol::DestinationTransport::MasterSshTunnel => {
+            let via_ssh_tunnel = matches!(
+                transport,
+                remote::protocol::DestinationTransport::MasterSshTunnel
+            );
+            let target = if via_ssh_tunnel {
+                "to source via master-managed SSH tunnel"
+            } else {
+                "directly to source"
+            };
             tracing::info!(
-                "Connecting directly to source: control={}, data={:?}",
+                "Connecting {target}: control={}, data={:?}",
                 src_control_addr,
                 src_data_addrs
             );
@@ -2791,76 +3181,20 @@ async fn connect_destination_transport(
                 control_stream,
                 data_addrs: src_data_addrs.to_vec(),
                 ssh_tunnels: None,
-                via_ssh_tunnel: false,
-            })
-        }
-        remote::protocol::DestinationTransport::MasterSshTunnel => {
-            tracing::info!(
-                "Connecting to source via master-managed SSH tunnel: control={}, data={:?}",
-                src_control_addr,
-                src_data_addrs
-            );
-            let control_stream = transport_layer
-                .connect_control(*src_control_addr, tcp_config)
-                .await?;
-            Ok(ConnectedDestinationTransport {
-                control_stream,
-                data_addrs: src_data_addrs.to_vec(),
-                ssh_tunnels: None,
-                via_ssh_tunnel: true,
+                via_ssh_tunnel,
             })
         }
         remote::protocol::DestinationTransport::AutoMasterSsh { probe_timeout_sec } => {
-            let probe_timeout = std::time::Duration::from_secs((*probe_timeout_sec).max(1));
-            tracing::info!(
-                "Probing direct TCP connection to source control={} (timeout={}s)",
+            connect_auto_master_ssh(
                 src_control_addr,
-                probe_timeout.as_secs()
-            );
-            match transport_layer
-                .connect_control_with_timeout(*src_control_addr, tcp_config, probe_timeout)
-                .await
-            {
-                Ok(control_stream) => Ok(ConnectedDestinationTransport {
-                    control_stream,
-                    data_addrs: src_data_addrs.to_vec(),
-                    ssh_tunnels: None,
-                    via_ssh_tunnel: false,
-                }),
-                Err(probe_err) => {
-                    let reason = format!("{probe_err:#}");
-                    tracing::info!(
-                        "Direct TCP probe to {src_control_addr} failed ({probe_err:#}); requesting SSH fallback from master"
-                    );
-                    master_control
-                        .send_direct_connect_failed(reason.clone())
-                        .await
-                        .context("failed to notify master of direct TCP failure")?;
-                    let endpoints = fallback_rx
-                        .context("destination missing SSH fallback receiver for AutoMasterSsh")?
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "master closed fallback channel before supplying SSH tunnel endpoints \
-                                 (direct TCP probe failed: {reason})"
-                            )
-                        })?;
-                    tracing::info!(
-                        "Connecting to source via master SSH fallback: control={}, data={:?}",
-                        endpoints.control_addr,
-                        endpoints.data_addrs
-                    );
-                    let control_stream = transport_layer
-                        .connect_control(endpoints.control_addr, tcp_config)
-                        .await?;
-                    Ok(ConnectedDestinationTransport {
-                        control_stream,
-                        data_addrs: endpoints.data_addrs,
-                        ssh_tunnels: None,
-                        via_ssh_tunnel: true,
-                    })
-                }
-            }
+                src_data_addrs,
+                *probe_timeout_sec,
+                tcp_config,
+                master_control,
+                fallback_rx,
+                transport_layer,
+            )
+            .await
         }
         remote::protocol::DestinationTransport::DirectSsh {
             source_ssh,
@@ -2871,16 +3205,18 @@ async fn connect_destination_transport(
             source_node_endpoint,
         } => {
             connect_direct_ssh_tunnels(
-                source_ssh,
-                *tunnel_target_ip,
-                src_control_addr.port(),
-                src_data_addrs,
-                dry_run,
-                *ssh_tunnels,
-                admitted_ssh_tunnels,
-                source_peer,
-                *source_node_endpoint,
-                dest_root,
+                DirectSshParams {
+                    source_ssh,
+                    tunnel_target_ip: *tunnel_target_ip,
+                    control_port: src_control_addr.port(),
+                    src_data_addrs,
+                    dry_run,
+                    ssh_tunnels: *ssh_tunnels,
+                    admitted_ssh_tunnels,
+                    source_peer,
+                    source_node_endpoint: *source_node_endpoint,
+                    dest_root,
+                },
                 tcp_config,
                 cleanup,
                 transport_layer,
@@ -2897,95 +3233,65 @@ async fn connect_destination_transport(
             source_peer,
             source_node_endpoint,
         } => {
-            let probe_timeout = std::time::Duration::from_secs((*probe_timeout_sec).max(1));
-            tracing::info!(
-                "Probing direct TCP connection to source control={} (timeout={}s)",
+            connect_auto_direct_ssh(
                 src_control_addr,
-                probe_timeout.as_secs()
-            );
-            match transport_layer
-                .connect_control_with_timeout(*src_control_addr, tcp_config, probe_timeout)
-                .await
-            {
-                Ok(control_stream) => Ok(ConnectedDestinationTransport {
-                    control_stream,
-                    data_addrs: src_data_addrs.to_vec(),
-                    ssh_tunnels: None,
-                    via_ssh_tunnel: false,
-                }),
-                Err(probe_err) => {
-                    let reason = format!("{probe_err:#}");
-                    tracing::info!(
-                        "Direct TCP probe to {src_control_addr} failed ({probe_err:#}); opening direct SSH tunnels to source '{}'",
-                        source_ssh.host
-                    );
-                    connect_direct_ssh_tunnels(
-                        source_ssh,
-                        *tunnel_target_ip,
-                        src_control_addr.port(),
-                        src_data_addrs,
-                        dry_run,
-                        *ssh_tunnels,
-                        admitted_ssh_tunnels,
-                        source_peer,
-                        *source_node_endpoint,
-                        dest_root,
-                        tcp_config,
-                        cleanup,
-                        transport_layer,
-                        Some(&reason),
-                    )
-                    .await
-                }
-            }
+                *probe_timeout_sec,
+                DirectSshParams {
+                    source_ssh,
+                    tunnel_target_ip: *tunnel_target_ip,
+                    control_port: src_control_addr.port(),
+                    src_data_addrs,
+                    dry_run,
+                    ssh_tunnels: *ssh_tunnels,
+                    admitted_ssh_tunnels,
+                    source_peer,
+                    source_node_endpoint: *source_node_endpoint,
+                    dest_root,
+                },
+                tcp_config,
+                cleanup,
+                transport_layer,
+            )
+            .await
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "opens direct destination-to-source SSH tunnels from peer target, identity, TCP, and cleanup config"
-)]
 async fn connect_direct_ssh_tunnels(
-    source_ssh: &remote::protocol::SshTarget,
-    tunnel_target_ip: std::net::IpAddr,
-    control_port: u16,
-    src_data_addrs: &[std::net::SocketAddr],
-    dry_run: bool,
-    ssh_tunnels: usize,
-    admitted_ssh_tunnels: Option<usize>,
-    source_peer: &remote::protocol::PeerIdentity,
-    source_node_endpoint: Option<std::net::SocketAddr>,
-    dest_root: &std::path::Path,
+    params: DirectSshParams<'_>,
     tcp_config: &remote::TcpConfig,
     cleanup: &remote::RemoteCleanup,
     transport_layer: &dyn remote::transport::Transport,
     fallback_reason: Option<&str>,
 ) -> anyhow::Result<ConnectedDestinationTransport> {
-    let target_control = std::net::SocketAddr::new(tunnel_target_ip, control_port);
-    let target_data = if dry_run {
+    let target_control = std::net::SocketAddr::new(params.tunnel_target_ip, params.control_port);
+    let target_data = if params.dry_run {
         None
     } else {
-        let data_port = src_data_addrs
+        let data_port = params
+            .src_data_addrs
             .first()
             .context("missing source data port for direct SSH transport")?
             .port();
-        Some(std::net::SocketAddr::new(tunnel_target_ip, data_port))
+        Some(std::net::SocketAddr::new(
+            params.tunnel_target_ip,
+            data_port,
+        ))
     };
-    let excluded_roots = [dest_root.to_path_buf()];
-    let open_result = remote::ssh_tunnel::SshTunnelSet::open_direct_local_tunnels(
-        source_ssh,
+    let excluded_roots = [params.dest_root.to_path_buf()];
+    let open_result = Box::pin(remote::ssh_tunnel::SshTunnelSet::open_direct_local_tunnels(
+        params.source_ssh,
         target_control,
         target_data,
-        ssh_tunnels,
-        admitted_ssh_tunnels,
-        Some(source_peer),
-        source_node_endpoint,
+        params.ssh_tunnels,
+        params.admitted_ssh_tunnels,
+        Some(params.source_peer),
+        params.source_node_endpoint,
         tcp_config.keepalive_sec,
         std::time::Duration::from_secs(tcp_config.conn_timeout_sec),
         cleanup,
         &excluded_roots,
-    )
+    ))
     .await;
     let tunnels = match (open_result, fallback_reason) {
         (Ok(tunnels), _) => tunnels,
@@ -3075,6 +3381,116 @@ pub async fn run_destination(
     .await
 }
 
+fn progress_count_to_usize(count: u64) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+fn build_destination_summary(
+    dry_run: bool,
+    directory_tracker: &directory_tracker::SharedDirectoryTracker,
+) -> common::copy::Summary {
+    let prog = progress();
+    common::copy::Summary {
+        bytes_copied: prog.bytes_copied.get(),
+        files_copied: progress_count_to_usize(prog.files_copied.get()),
+        symlinks_created: progress_count_to_usize(prog.symlinks_created.get()),
+        directories_created: progress_count_to_usize(prog.directories_created.get()),
+        files_unchanged: progress_count_to_usize(prog.files_unchanged.get()),
+        symlinks_unchanged: progress_count_to_usize(prog.symlinks_unchanged.get()),
+        directories_unchanged: progress_count_to_usize(prog.directories_unchanged.get()),
+        // filtering is applied on the source side, so destination skipped counts are always 0
+        files_skipped: 0,
+        symlinks_skipped: 0,
+        directories_skipped: 0,
+        specials_skipped: 0,
+        rm_summary: if dry_run {
+            directory_tracker.with_state(|state| state.dry_run_rm_summary())
+        } else {
+            common::rm::Summary {
+                bytes_removed: prog.bytes_removed.get(),
+                files_removed: progress_count_to_usize(prog.files_removed.get()),
+                symlinks_removed: progress_count_to_usize(prog.symlinks_removed.get()),
+                directories_removed: progress_count_to_usize(prog.directories_removed.get()),
+                // destination-side filter skips come from exclude-protected --delete pruning
+                files_skipped: progress_count_to_usize(prog.files_skipped.get()),
+                symlinks_skipped: progress_count_to_usize(prog.symlinks_skipped.get()),
+                directories_skipped: progress_count_to_usize(prog.directories_skipped.get()),
+            }
+        },
+    }
+}
+
+fn attach_ssh_tunnel_early_close_hint(
+    result: anyhow::Result<(String, common::copy::Summary)>,
+    attach_hint: bool,
+) -> anyhow::Result<(String, common::copy::Summary)> {
+    match result {
+        Err(err) if attach_hint => {
+            let err = match err.downcast::<common::copy::Error>() {
+                Ok(mut copy_err) => {
+                    copy_err.source = copy_err.source.context(
+                        "transfer over SSH tunnel closed before receiving data (if the remote SSH \
+                         server disables TCP port forwarding, verify `AllowTcpForwarding` in sshd_config)",
+                    );
+                    copy_err.into()
+                }
+                Err(other) => other.context(
+                    "transfer over SSH tunnel closed before receiving data (if the remote SSH \
+                     server disables TCP port forwarding, verify `AllowTcpForwarding` in sshd_config)",
+                ),
+            };
+            Err(err)
+        }
+        other => other,
+    }
+}
+
+async fn drive_destination_streams(
+    dry_run: bool,
+    settings: &common::copy::Settings,
+    preserve: &common::preserve::Settings,
+    data_pool: &std::sync::Arc<DataConnectionPool>,
+    directory_tracker: &directory_tracker::SharedDirectoryTracker,
+    error_collector: &std::sync::Arc<common::error_collector::ErrorCollector>,
+    mut control_future: std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>,
+    >,
+) -> (anyhow::Result<()>, anyhow::Result<()>) {
+    // ordinary copies drive both receiver futures to completion before choosing an error; dropping
+    // the loser could discard a file mid-record and replace its cause with a teardown symptom
+    // cleanup runs beside that future because it may own the control send lock across I/O
+    if dry_run {
+        // the master explicitly disables data work; a slow preview has no data handshake deadline
+        let control_result = control_future.await;
+        directory_tracker.close_stream().await;
+        return (Ok(()), control_result);
+    }
+    let file_handler_future = process_incoming_file_streams_tcp(
+        settings.clone(),
+        *preserve,
+        data_pool.clone(),
+        directory_tracker.clone(),
+        error_collector.clone(),
+    );
+    tokio::pin!(file_handler_future);
+    tokio::select! {
+        file_result = &mut file_handler_future => {
+            let ((), control_result) = tokio::join!(
+                directory_tracker.close_stream(),
+                &mut control_future,
+            );
+            (file_result, control_result)
+        }
+        control_result = &mut control_future => {
+            let ((), file_result) = tokio::join!(
+                directory_tracker.close_stream(),
+                &mut file_handler_future,
+            );
+            (file_result, control_result)
+        }
+    }
+}
+
 #[instrument(
     name = "run_destination",
     skip(cert_key, master_control, fallback_rx, cleanup, transport_layer)
@@ -3082,6 +3498,10 @@ pub async fn run_destination(
 #[expect(
     clippy::too_many_arguments,
     reason = "transport-parameterized destination entrypoint mirroring daemon session configuration fields"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear destination session setup, handshake, stream orchestration, and tunnel cleanup"
 )]
 pub async fn run_destination_with_transport(
     src_control_addr: &std::net::SocketAddr,
@@ -3221,7 +3641,7 @@ pub async fn run_destination_with_transport(
         );
         // one operation-level indirection bounds the nested receiver layout in rcpd's watchdog
         // future; the same owner still drives control work through completion and teardown
-        let mut control_future = Box::pin(process_control_stream(
+        let control_future = Box::pin(process_control_stream(
             directory_limits,
             settings,
             overwrite_manifest_max_entries,
@@ -3234,71 +3654,19 @@ pub async fn run_destination_with_transport(
             data_pool.clone(),
             error_collector.clone(),
         ));
-        // ordinary copies drive both receiver futures to completion before choosing an error; dropping
-        // the loser could discard a file mid-record and replace its cause with a teardown symptom
-        // cleanup runs beside that future because it may own the control send lock across I/O
-        let (file_result, control_result) = if dry_run {
-            // the master explicitly disables data work; a slow preview has no data handshake deadline
-            let control_result = control_future.await;
-            directory_tracker.close_stream().await;
-            (Ok(()), control_result)
-        } else {
-            let file_handler_future = process_incoming_file_streams_tcp(
-                settings.clone(),
-                *preserve,
-                data_pool.clone(),
-                directory_tracker.clone(),
-                error_collector.clone(),
-            );
-            tokio::pin!(file_handler_future);
-            tokio::select! {
-                file_result = &mut file_handler_future => {
-                    let ((), control_result) = tokio::join!(
-                        directory_tracker.close_stream(),
-                        &mut control_future,
-                    );
-                    (file_result, control_result)
-                }
-                control_result = &mut control_future => {
-                    let ((), file_result) = tokio::join!(
-                        directory_tracker.close_stream(),
-                        &mut file_handler_future,
-                    );
-                    (file_result, control_result)
-                }
-            }
-        };
+        let (file_result, control_result) = drive_destination_streams(
+            dry_run,
+            settings,
+            preserve,
+            &data_pool,
+            &directory_tracker,
+            &error_collector,
+            control_future,
+        )
+        .await;
         // build summary from progress counters (used by every exit path below; the counters are
-        // final now that the select! above has driven both futures to completion).
-        let prog = progress();
-        let summary = common::copy::Summary {
-            bytes_copied: prog.bytes_copied.get(),
-            files_copied: prog.files_copied.get() as usize,
-            symlinks_created: prog.symlinks_created.get() as usize,
-            directories_created: prog.directories_created.get() as usize,
-            files_unchanged: prog.files_unchanged.get() as usize,
-            symlinks_unchanged: prog.symlinks_unchanged.get() as usize,
-            directories_unchanged: prog.directories_unchanged.get() as usize,
-            // filtering is applied on the source side, so destination skipped counts are always 0
-            files_skipped: 0,
-            symlinks_skipped: 0,
-            directories_skipped: 0,
-            specials_skipped: 0,
-            rm_summary: if dry_run {
-                directory_tracker.with_state(|state| state.dry_run_rm_summary())
-            } else {
-                common::rm::Summary {
-                    bytes_removed: prog.bytes_removed.get(),
-                    files_removed: prog.files_removed.get() as usize,
-                    symlinks_removed: prog.symlinks_removed.get() as usize,
-                    directories_removed: prog.directories_removed.get() as usize,
-                    // destination-side filter skips come from exclude-protected --delete pruning
-                    files_skipped: prog.files_skipped.get() as usize,
-                    symlinks_skipped: prog.symlinks_skipped.get() as usize,
-                    directories_skipped: prog.directories_skipped.get() as usize,
-                }
-            },
-        };
+        // final now that both futures have been driven to completion).
+        let summary = build_destination_summary(dry_run, &directory_tracker);
         // Choose the final result. Both futures have completed and the control stream + data pool were
         // already closed by shared cancellation and stream cleanup. Read completion ONCE — the tracker is quiescent
         // (both futures done). Logical completion and a successfully sent Done must both hold.
@@ -3311,6 +3679,18 @@ pub async fn run_destination_with_transport(
             .is_some_and(|error| !error.is::<TruncatedDataStream>());
         let connect_cause = data_pool.shutdown.take_first_connect_error();
         let had_connect_cause = connect_cause.is_some();
+        let attach_hint = via_ssh_tunnel
+            && ((!authenticates_peer
+                && !peer_connected.load(std::sync::atomic::Ordering::Acquire))
+                || had_connect_cause)
+            && !completed
+            && !had_own_error
+            && summary.files_copied == 0
+            && summary.directories_created == 0
+            && summary.symlinks_created == 0
+            && summary.files_unchanged == 0
+            && summary.directories_unchanged == 0
+            && summary.symlinks_unchanged == 0;
         let result = choose_final_result(
             recorded,
             file_result,
@@ -3319,38 +3699,7 @@ pub async fn run_destination_with_transport(
             connect_cause,
             summary,
         );
-        match result {
-            Err(err)
-                if via_ssh_tunnel
-                    && ((!authenticates_peer
-                        && !peer_connected.load(std::sync::atomic::Ordering::Acquire))
-                        || had_connect_cause)
-                    && !completed
-                    && !had_own_error
-                    && summary.files_copied == 0
-                    && summary.directories_created == 0
-                    && summary.symlinks_created == 0
-                    && summary.files_unchanged == 0
-                    && summary.directories_unchanged == 0
-                    && summary.symlinks_unchanged == 0 =>
-            {
-                let err = match err.downcast::<common::copy::Error>() {
-                    Ok(mut copy_err) => {
-                        copy_err.source = copy_err.source.context(
-                            "transfer over SSH tunnel closed before receiving data (if the remote SSH \
-                             server disables TCP port forwarding, verify `AllowTcpForwarding` in sshd_config)",
-                        );
-                        copy_err.into()
-                    }
-                    Err(other) => other.context(
-                        "transfer over SSH tunnel closed before receiving data (if the remote SSH \
-                         server disables TCP port forwarding, verify `AllowTcpForwarding` in sshd_config)",
-                    ),
-                };
-                Err(err)
-            }
-            other => other,
-        }
+        attach_ssh_tunnel_early_close_hint(result, attach_hint)
     }
     .await;
     if let Some(tunnels) = ssh_tunnels {
@@ -4632,6 +4981,10 @@ mod teardown_tests {
             }
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test covering Write/Flush/Close DestinationDone failure modes"
+    )]
     #[tokio::test]
     async fn directory_completion_done_failure_preserves_one_original_cause() {
         for failure in [DoneFailure::Write, DoneFailure::Flush, DoneFailure::Close] {
@@ -4713,12 +5066,12 @@ mod teardown_tests {
                     true,
                 ),
             );
-            let (control_result, ()) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    tokio::join!(control, announce)
-                })
-                .await
-                .unwrap();
+            let (control_result, ()) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                Box::pin(async { tokio::join!(control, announce) }),
+            )
+            .await
+            .unwrap();
             let calls_after_failure = io_calls.load(std::sync::atomic::Ordering::SeqCst);
             tracker.close_stream().await;
             assert_eq!(
@@ -5933,6 +6286,10 @@ mod teardown_tests {
         .unwrap_err();
         assert!(format!("{error:#}").contains("duplicate root item"));
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test verifying duplicate root rejection across symlink and file roots"
+    )]
     #[tokio::test]
     async fn duplicate_root_file_is_recorded_even_after_root_completion() {
         for first_is_symlink in [false, true] {
@@ -6320,6 +6677,10 @@ mod teardown_tests {
     }
 
     #[cfg(panic = "unwind")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end unwind test with custom AsyncWrite fixture"
+    )]
     #[tokio::test]
     async fn announcer_panic_cancels_pool_while_source_waits_for_ready() {
         struct PanicOnce {
@@ -6597,6 +6958,10 @@ mod teardown_tests {
         assert_eq!(std::fs::read(copied).unwrap(), b"copied bytes");
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test verifying sparse payload drain before subsequent file copy"
+    )]
     #[tokio::test]
     async fn collected_file_error_drains_sparse_payload_before_copying_next_file() {
         use std::os::unix::fs::MetadataExt as _;
@@ -6670,14 +7035,14 @@ mod teardown_tests {
             std::sync::Arc::new(common::progress::Progress::new()),
             tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                handle_file_stream(
+                Box::pin(handle_file_stream(
                     testutils::copy_settings(),
                     common::preserve::preserve_none(),
                     remote::streams::BoxedRecvStream::new(Box::new(destination)),
                     tracker.clone(),
                     errors.clone(),
                     &peer_connected,
-                ),
+                )),
             ),
         )
         .await
@@ -7119,75 +7484,44 @@ mod ssh_transport_tests {
         cleanup.finish();
     }
 
-    #[tokio::test]
-    async fn plaintext_peer_connected_requires_end_to_end_protocol_frame() {
-        let concurrency = remote::resolve_remote_concurrency(
-            common::ConcurrencyLimit::Limited(std::num::NonZeroUsize::new(1).unwrap()),
-            std::num::NonZeroUsize::new(1).unwrap(),
-            std::num::NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap();
-        let tcp = remote::TcpConfig {
-            keepalive_sec: 0,
-            conn_timeout_sec: 5,
-            ..Default::default()
-        };
-        let cleanup = remote::RemoteCleanup::new().unwrap();
-        let spawn_dummy_master = || {
-            let (control_tx, control_rx) = remote::stdio::daemon_control_channel();
-            let (_tracing_tx, tracing_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (daemon_write, _master_read) = tokio::io::duplex(4096);
-            let writer_shutdown = tokio_util::sync::CancellationToken::new();
-            let writer = tokio::spawn(remote::stdio::run_daemon_stdout_writer(
-                control_rx,
-                tracing_rx,
-                remote::streams::SendStream::new(daemon_write),
-                writer_shutdown.clone(),
-            ));
-            (control_tx, writer_shutdown, writer)
-        };
-        // 1) immediate EOF on control + data after local TCP accept (simulating a local `-L`
-        //    listener whose remote `sshd` denied port forwarding) must keep peer_connected=false.
-        {
-            let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let control_addr = control_listener.local_addr().unwrap();
-            let data_addr = data_listener.local_addr().unwrap();
-            let tcp_for_source = tcp.clone();
-            let fake_denied_forward = tokio::spawn(async move {
-                let accept_ctrl = async {
-                    if let Ok((stream, _)) =
-                        remote::accept_tcp_control(&control_listener, &tcp_for_source).await
-                    {
-                        drop(stream);
-                    }
-                };
-                let accept_data = async {
-                    if let Ok((stream, _)) = remote::accept_tcp_data(
-                        &data_listener,
-                        tcp_for_source.network_profile,
-                        tcp_for_source.keepalive_sec,
-                    )
-                    .await
-                    {
-                        drop(stream);
-                    }
-                };
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    tokio::join!(accept_ctrl, accept_data)
-                })
-                .await;
-            });
-            let (control_tx, writer_shutdown, writer) = spawn_dummy_master();
-            let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let result = run_destination(
-                &control_addr,
-                &[data_addr],
+    fn spawn_dummy_master_stdout() -> (
+        remote::stdio::DaemonControlSender,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (control_tx, control_rx) = remote::stdio::daemon_control_channel();
+        let (_tracing_tx, tracing_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (daemon_write, _master_read) = tokio::io::duplex(4096);
+        let writer_shutdown = tokio_util::sync::CancellationToken::new();
+        let writer = tokio::spawn(remote::stdio::run_daemon_stdout_writer(
+            control_rx,
+            tracing_rx,
+            remote::streams::SendStream::new(daemon_write),
+            writer_shutdown.clone(),
+        ));
+        (control_tx, writer_shutdown, writer)
+    }
+
+    async fn run_plaintext_tunnel_destination(
+        control_addr: &std::net::SocketAddr,
+        data_addrs: &[std::net::SocketAddr],
+        settings: &common::copy::Settings,
+        tcp: &remote::TcpConfig,
+        concurrency: remote::ResolvedRemoteConcurrency,
+        cleanup: &remote::RemoteCleanup,
+    ) -> (anyhow::Result<(String, common::copy::Summary)>, bool) {
+        let (control_tx, writer_shutdown, writer) = spawn_dummy_master_stdout();
+        let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_destination(
+                control_addr,
+                data_addrs,
                 "test-source",
-                &testutils::copy_settings(),
+                settings,
                 0,
                 &common::preserve::preserve_none(),
-                &tcp,
+                tcp,
                 concurrency,
                 common::EndpointAdmission::Disabled,
                 None,
@@ -7195,173 +7529,200 @@ mod ssh_transport_tests {
                 &remote::protocol::DestinationTransport::MasterSshTunnel,
                 &control_tx,
                 None,
-                &cleanup,
+                cleanup,
                 &peer_connected,
-            )
-            .await;
-            assert!(result.is_err(), "denied forward must fail run_destination");
-            assert!(
-                !peer_connected.load(std::sync::atomic::Ordering::Acquire),
-                "plaintext TCP accept + immediate EOF without protocol frame must leave peer_connected=false"
-            );
-            let _ = fake_denied_forward.await;
-            drop(control_tx);
-            writer_shutdown.cancel();
-            let _ = writer.await;
-        }
-        // 2) receiving a framed SourceMessage on control marks peer_connected=true.
-        {
-            let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let control_addr = control_listener.local_addr().unwrap();
-            let data_addr = data_listener.local_addr().unwrap();
-            let tcp_for_source = tcp.clone();
-            let fake_source = tokio::spawn(async move {
-                let (stream, _) = remote::accept_tcp_control(&control_listener, &tcp_for_source)
-                    .await
-                    .unwrap();
-                let (read, write) = stream.into_split();
-                let mut recv = remote::streams::RecvStream::new(read);
-                let mut send = remote::streams::SendStream::new(write);
-                let _limits = recv
-                    .recv_object::<remote::protocol::DirectoryLimits>()
-                    .await
-                    .unwrap();
-                send.send_control_message(&remote::protocol::SourceMessage::DiscoveryComplete {
-                    has_root_item: false,
-                })
-                .await
-                .unwrap();
-                let _done = recv
-                    .recv_object::<remote::protocol::DestinationMessage>()
-                    .await;
-                // close any accepted/queued data connections just like real source teardown
-                drop(data_listener);
-                let _ = send.close().await;
-            });
-            let (control_tx, writer_shutdown, writer) = spawn_dummy_master();
-            let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                run_destination(
-                    &control_addr,
-                    &[data_addr],
-                    "test-source",
-                    &testutils::copy_settings(),
-                    0,
-                    &common::preserve::preserve_none(),
-                    &tcp,
-                    concurrency,
-                    common::EndpointAdmission::Disabled,
-                    None,
-                    &remote::protocol::PeerAuth::None,
-                    &remote::protocol::DestinationTransport::MasterSshTunnel,
-                    &control_tx,
-                    None,
-                    &cleanup,
-                    &peer_connected,
-                ),
-            )
-            .await
-            .expect("empty plaintext discovery exchange timed out");
-            assert!(
-                result.is_ok(),
-                "empty discovery exchange must succeed: {result:?}"
-            );
-            assert!(
-                peer_connected.load(std::sync::atomic::Ordering::Acquire),
-                "receiving a framed SourceMessage must mark peer_connected=true"
-            );
-            fake_source.await.unwrap();
-            drop(control_tx);
-            writer_shutdown.cancel();
-            let _ = writer.await;
-        }
-        // 3) receiving a framed File header on a plaintext data stream before any control message
-        //    marks peer_connected=true (covers single-file copies failing before DiscoveryComplete).
-        {
-            let temp = tempfile::tempdir().unwrap();
-            let existing = temp.path().join("existing");
-            std::fs::write(&existing, b"original").unwrap();
-            let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let control_addr = control_listener.local_addr().unwrap();
-            let data_addr = data_listener.local_addr().unwrap();
-            let existing_for_source = existing.clone();
-            let tcp_for_source = tcp.clone();
-            let fake_source = tokio::spawn(async move {
-                let (ctrl_stream, _) =
-                    remote::accept_tcp_control(&control_listener, &tcp_for_source)
-                        .await
-                        .unwrap();
-                let (data_stream, _) = remote::accept_tcp_data(
+            ),
+        )
+        .await
+        .expect("plaintext destination test timed out");
+        drop(control_tx);
+        writer_shutdown.cancel();
+        let _ = writer.await;
+        (
+            result,
+            peer_connected.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    async fn verify_plaintext_denied_forward_leaves_peer_disconnected(
+        tcp: &remote::TcpConfig,
+        concurrency: remote::ResolvedRemoteConcurrency,
+        cleanup: &remote::RemoteCleanup,
+    ) {
+        let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_addr = control_listener.local_addr().unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        let tcp_for_source = tcp.clone();
+        let fake_denied_forward = tokio::spawn(async move {
+            let accept_ctrl = async {
+                if let Ok((stream, _)) =
+                    remote::accept_tcp_control(&control_listener, &tcp_for_source).await
+                {
+                    drop(stream);
+                }
+            };
+            let accept_data = async {
+                if let Ok((stream, _)) = remote::accept_tcp_data(
                     &data_listener,
                     tcp_for_source.network_profile,
                     tcp_for_source.keepalive_sec,
                 )
                 .await
-                .unwrap();
-                let (ctrl_read, _ctrl_write) = ctrl_stream.into_split();
-                let mut ctrl_recv = remote::streams::RecvStream::new(ctrl_read);
-                let _limits = ctrl_recv
-                    .recv_object::<remote::protocol::DirectoryLimits>()
-                    .await
-                    .unwrap();
-                let mut data_send = remote::streams::SendStream::new(data_stream);
-                let header = remote::protocol::File {
-                    src: "/source".into(),
-                    dst: existing_for_source.clone(),
-                    size: 4,
-                    metadata: remote::protocol::Metadata::from(
-                        &std::fs::metadata(&existing_for_source).unwrap(),
-                    ),
-                    is_root: true,
-                    payload_mode: remote::protocol::FilePayloadMode::Raw,
-                };
-                data_send.send_control_message(&header).await.unwrap();
-                // hold control open until destination aborts on fail_early collision
-                let _ = ctrl_recv
-                    .recv_object::<remote::protocol::DestinationMessage>()
-                    .await;
-            });
-            let (control_tx, writer_shutdown, writer) = spawn_dummy_master();
-            let mut settings = testutils::copy_settings();
-            settings.fail_early = true;
-            let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let result = run_destination(
-                &control_addr,
-                &[data_addr],
-                "test-source",
-                &settings,
-                0,
-                &common::preserve::preserve_none(),
-                &tcp,
-                concurrency,
-                common::EndpointAdmission::Disabled,
-                None,
-                &remote::protocol::PeerAuth::None,
-                &remote::protocol::DestinationTransport::MasterSshTunnel,
-                &control_tx,
-                None,
-                &cleanup,
-                &peer_connected,
-            )
+                {
+                    drop(stream);
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(accept_ctrl, accept_data)
+            })
             .await;
-            assert!(
-                result.is_err(),
-                "fail_early file collision must fail run_destination"
-            );
-            assert!(
-                peer_connected.load(std::sync::atomic::Ordering::Acquire),
-                "receiving a framed File header on data must mark peer_connected=true"
-            );
-            fake_source.await.unwrap();
-            drop(control_tx);
-            writer_shutdown.cancel();
-            let _ = writer.await;
-        }
-        // 4) plaintext dry-run: receiving DryRunReady before a mid-preview tunnel drop marks
-        //    peer_connected=true, whereas an immediate EOF before DryRunReady leaves it false.
+        });
+        let (result, connected) = run_plaintext_tunnel_destination(
+            &control_addr,
+            &[data_addr],
+            &testutils::copy_settings(),
+            tcp,
+            concurrency,
+            cleanup,
+        )
+        .await;
+        assert!(result.is_err(), "denied forward must fail run_destination");
+        assert!(
+            !connected,
+            "plaintext TCP accept + immediate EOF without protocol frame must leave peer_connected=false"
+        );
+        let _ = fake_denied_forward.await;
+    }
+
+    async fn verify_plaintext_control_frame_marks_peer_connected(
+        tcp: &remote::TcpConfig,
+        concurrency: remote::ResolvedRemoteConcurrency,
+        cleanup: &remote::RemoteCleanup,
+    ) {
+        let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_addr = control_listener.local_addr().unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        let tcp_for_source = tcp.clone();
+        let fake_source = tokio::spawn(async move {
+            let (stream, _) = remote::accept_tcp_control(&control_listener, &tcp_for_source)
+                .await
+                .unwrap();
+            let (read, write) = stream.into_split();
+            let mut recv = remote::streams::RecvStream::new(read);
+            let mut send = remote::streams::SendStream::new(write);
+            let _limits = recv
+                .recv_object::<remote::protocol::DirectoryLimits>()
+                .await
+                .unwrap();
+            send.send_control_message(&remote::protocol::SourceMessage::DiscoveryComplete {
+                has_root_item: false,
+            })
+            .await
+            .unwrap();
+            let _done = recv
+                .recv_object::<remote::protocol::DestinationMessage>()
+                .await;
+            // close any accepted/queued data connections just like real source teardown
+            drop(data_listener);
+            let _ = send.close().await;
+        });
+        let (result, connected) = run_plaintext_tunnel_destination(
+            &control_addr,
+            &[data_addr],
+            &testutils::copy_settings(),
+            tcp,
+            concurrency,
+            cleanup,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "empty discovery exchange must succeed: {result:?}"
+        );
+        assert!(
+            connected,
+            "receiving a framed SourceMessage must mark peer_connected=true"
+        );
+        fake_source.await.unwrap();
+    }
+
+    async fn verify_plaintext_data_header_marks_peer_connected(
+        tcp: &remote::TcpConfig,
+        concurrency: remote::ResolvedRemoteConcurrency,
+        cleanup: &remote::RemoteCleanup,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("existing");
+        std::fs::write(&existing, b"original").unwrap();
+        let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_addr = control_listener.local_addr().unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        let existing_for_source = existing.clone();
+        let tcp_for_source = tcp.clone();
+        let fake_source = tokio::spawn(async move {
+            let (ctrl_stream, _) = remote::accept_tcp_control(&control_listener, &tcp_for_source)
+                .await
+                .unwrap();
+            let (data_stream, _) = remote::accept_tcp_data(
+                &data_listener,
+                tcp_for_source.network_profile,
+                tcp_for_source.keepalive_sec,
+            )
+            .await
+            .unwrap();
+            let (ctrl_read, _ctrl_write) = ctrl_stream.into_split();
+            let mut ctrl_recv = remote::streams::RecvStream::new(ctrl_read);
+            let _limits = ctrl_recv
+                .recv_object::<remote::protocol::DirectoryLimits>()
+                .await
+                .unwrap();
+            let mut data_send = remote::streams::SendStream::new(data_stream);
+            let header = remote::protocol::File {
+                src: "/source".into(),
+                dst: existing_for_source.clone(),
+                size: 4,
+                metadata: remote::protocol::Metadata::from(
+                    &std::fs::metadata(&existing_for_source).unwrap(),
+                ),
+                is_root: true,
+                payload_mode: remote::protocol::FilePayloadMode::Raw,
+            };
+            data_send.send_control_message(&header).await.unwrap();
+            // hold control open until destination aborts on fail_early collision
+            let _ = ctrl_recv
+                .recv_object::<remote::protocol::DestinationMessage>()
+                .await;
+        });
+        let mut settings = testutils::copy_settings();
+        settings.fail_early = true;
+        let (result, connected) = run_plaintext_tunnel_destination(
+            &control_addr,
+            &[data_addr],
+            &settings,
+            tcp,
+            concurrency,
+            cleanup,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "fail_early file collision must fail run_destination"
+        );
+        assert!(
+            connected,
+            "receiving a framed File header on data must mark peer_connected=true"
+        );
+        fake_source.await.unwrap();
+    }
+
+    async fn verify_plaintext_dry_run_ready_marks_peer_connected(
+        tcp: &remote::TcpConfig,
+        concurrency: remote::ResolvedRemoteConcurrency,
+        cleanup: &remote::RemoteCleanup,
+    ) {
         for send_dry_run_ready in [false, true] {
             let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let control_addr = control_listener.local_addr().unwrap();
@@ -7381,47 +7742,54 @@ mod ssh_transport_tests {
                     drop(ctrl_stream);
                 }
             });
-            let (control_tx, writer_shutdown, writer) = spawn_dummy_master();
-            let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut dry_settings = testutils::copy_settings();
             dry_settings.dry_run = Some(common::config::DryRunMode::Brief);
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                run_destination(
-                    &control_addr,
-                    &[],
-                    "test-source",
-                    &dry_settings,
-                    0,
-                    &common::preserve::preserve_none(),
-                    &tcp,
-                    concurrency,
-                    common::EndpointAdmission::Disabled,
-                    None,
-                    &remote::protocol::PeerAuth::None,
-                    &remote::protocol::DestinationTransport::MasterSshTunnel,
-                    &control_tx,
-                    None,
-                    &cleanup,
-                    &peer_connected,
-                ),
+            let (result, connected) = run_plaintext_tunnel_destination(
+                &control_addr,
+                &[],
+                &dry_settings,
+                tcp,
+                concurrency,
+                cleanup,
             )
-            .await
-            .expect("plaintext dry-run disconnect test timed out");
+            .await;
             assert!(
                 result.is_err(),
                 "incomplete dry-run control drop must fail run_destination"
             );
             assert_eq!(
-                peer_connected.load(std::sync::atomic::Ordering::Acquire),
-                send_dry_run_ready,
+                connected, send_dry_run_ready,
                 "plaintext dry-run peer_connected must match whether DryRunReady arrived"
             );
             fake_source.await.unwrap();
-            drop(control_tx);
-            writer_shutdown.cancel();
-            let _ = writer.await;
         }
+    }
+
+    #[tokio::test]
+    async fn plaintext_peer_connected_requires_end_to_end_protocol_frame() {
+        let concurrency = remote::resolve_remote_concurrency(
+            common::ConcurrencyLimit::Limited(std::num::NonZeroUsize::new(1).unwrap()),
+            std::num::NonZeroUsize::new(1).unwrap(),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let tcp = remote::TcpConfig {
+            keepalive_sec: 0,
+            conn_timeout_sec: 5,
+            ..Default::default()
+        };
+        let cleanup = remote::RemoteCleanup::new().unwrap();
+        // 1) immediate EOF on control + data after local TCP accept (simulating a local `-L`
+        //    listener whose remote `sshd` denied port forwarding) must keep peer_connected=false.
+        verify_plaintext_denied_forward_leaves_peer_disconnected(&tcp, concurrency, &cleanup).await;
+        // 2) receiving a framed SourceMessage on control marks peer_connected=true.
+        verify_plaintext_control_frame_marks_peer_connected(&tcp, concurrency, &cleanup).await;
+        // 3) receiving a framed File header on a plaintext data stream before any control message
+        //    marks peer_connected=true (covers single-file copies failing before DiscoveryComplete).
+        verify_plaintext_data_header_marks_peer_connected(&tcp, concurrency, &cleanup).await;
+        // 4) plaintext dry-run: receiving DryRunReady before a mid-preview tunnel drop marks
+        //    peer_connected=true, whereas an immediate EOF before DryRunReady leaves it false.
+        verify_plaintext_dry_run_ready_marks_peer_connected(&tcp, concurrency, &cleanup).await;
         cleanup.finish();
     }
 
@@ -7574,6 +7942,10 @@ mod ssh_transport_tests {
         assert!(!report.contains("AllowTcpForwarding"), "{report}");
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-style protocol state machine rejection test for dry-run delete frames"
+    )]
     #[tokio::test]
     async fn dry_run_delete_state_rejects_malformed_stack_names_and_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7707,61 +8079,66 @@ mod ssh_transport_tests {
         );
     }
 
+    async fn feed_control_messages(
+        settings: &common::copy::Settings,
+        directory_limits: Option<remote::protocol::DirectoryLimits>,
+        messages: Vec<remote::protocol::SourceMessage>,
+    ) -> anyhow::Result<()> {
+        let (mut src_write, dst_read) = tokio::io::duplex(4096);
+        let (dst_write, _src_read) = tokio::io::duplex(4096);
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(dst_write)),
+        ));
+        let recv = remote::streams::BoxedRecvStream::new(Box::new(dst_read));
+        let errors = Arc::new(common::error_collector::ErrorCollector::default());
+        let tracker = directory_tracker::SharedDirectoryTracker::new(
+            send.clone(),
+            common::preserve::preserve_none(),
+            false,
+            errors.clone(),
+        );
+        let pool = Arc::new(DataConnectionPool::new(
+            vec![],
+            1,
+            &remote::TcpConfig::default(),
+            remote::tls::StreamConnector::Plaintext,
+            tracker.shutdown().clone(),
+        ));
+        let writer = tokio::spawn(async move {
+            let mut s = remote::streams::SendStream::new(&mut src_write);
+            for msg in messages {
+                let _ = s.send_control_message(&msg).await;
+            }
+            let _ = s.close().await;
+        });
+        let res = common::task_scope::scope_progress(
+            Arc::new(common::progress::Progress::new()),
+            process_control_stream(
+                directory_limits,
+                settings,
+                0,
+                std::num::NonZeroUsize::new(1).unwrap(),
+                std::num::NonZeroUsize::new(1).unwrap(),
+                &common::preserve::preserve_none(),
+                recv,
+                tracker,
+                send,
+                pool,
+                errors,
+            ),
+        )
+        .await;
+        let _ = writer.await;
+        res
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive rejection matrix for dry-run and content-hash control frames"
+    )]
     #[tokio::test]
     async fn control_stream_rejects_dry_run_delete_outside_mode_and_mutations_during_dry_run() {
         use remote::protocol::{DirectoryClass, Metadata, SourceMessage, WireAcls};
-        async fn feed_control(
-            settings: &common::copy::Settings,
-            directory_limits: Option<remote::protocol::DirectoryLimits>,
-            messages: Vec<SourceMessage>,
-        ) -> anyhow::Result<()> {
-            let (mut src_write, dst_read) = tokio::io::duplex(4096);
-            let (dst_write, _src_read) = tokio::io::duplex(4096);
-            let send = Arc::new(tokio::sync::Mutex::new(
-                remote::streams::BoxedSendStream::new(Box::new(dst_write)),
-            ));
-            let recv = remote::streams::BoxedRecvStream::new(Box::new(dst_read));
-            let errors = Arc::new(common::error_collector::ErrorCollector::default());
-            let tracker = directory_tracker::SharedDirectoryTracker::new(
-                send.clone(),
-                common::preserve::preserve_none(),
-                false,
-                errors.clone(),
-            );
-            let pool = Arc::new(DataConnectionPool::new(
-                vec![],
-                1,
-                &remote::TcpConfig::default(),
-                remote::tls::StreamConnector::Plaintext,
-                tracker.shutdown().clone(),
-            ));
-            let writer = tokio::spawn(async move {
-                let mut s = remote::streams::SendStream::new(&mut src_write);
-                for msg in messages {
-                    let _ = s.send_control_message(&msg).await;
-                }
-                let _ = s.close().await;
-            });
-            let res = common::task_scope::scope_progress(
-                Arc::new(common::progress::Progress::new()),
-                process_control_stream(
-                    directory_limits,
-                    settings,
-                    0,
-                    std::num::NonZeroUsize::new(1).unwrap(),
-                    std::num::NonZeroUsize::new(1).unwrap(),
-                    &common::preserve::preserve_none(),
-                    recv,
-                    tracker,
-                    send,
-                    pool,
-                    errors,
-                ),
-            )
-            .await;
-            let _ = writer.await;
-            res
-        }
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("dst");
         let dummy_meta = Metadata {
@@ -7803,7 +8180,9 @@ mod ssh_transport_tests {
             ] {
                 let desc = format!("{msg:?}");
                 assert!(
-                    feed_control(settings, dir_limits, vec![msg]).await.is_err(),
+                    feed_control_messages(settings, dir_limits, vec![msg])
+                        .await
+                        .is_err(),
                     "{label} must reject {desc}"
                 );
             }
@@ -7815,7 +8194,7 @@ mod ssh_transport_tests {
             delete_excluded: false,
         });
         assert!(
-            feed_control(
+            feed_control_messages(
                 &dry_delete,
                 None,
                 vec![
@@ -7880,7 +8259,9 @@ mod ssh_transport_tests {
         ] {
             let desc = format!("{msg:?}");
             assert!(
-                feed_control(&dry_delete, None, vec![msg]).await.is_err(),
+                feed_control_messages(&dry_delete, None, vec![msg])
+                    .await
+                    .is_err(),
                 "--dry-run must reject real-mode message {desc}"
             );
         }
@@ -7896,7 +8277,7 @@ mod ssh_transport_tests {
         let mut overwrite_no_content = testutils::copy_settings();
         overwrite_no_content.overwrite = true;
         assert!(
-            feed_control(&overwrite_no_content, limits, vec![make_hash_req()])
+            feed_control_messages(&overwrite_no_content, limits, vec![make_hash_req()])
                 .await
                 .is_err(),
             "ContentHashRequest must be rejected when overwrite_compare.content is false"
@@ -7904,7 +8285,7 @@ mod ssh_transport_tests {
         let mut content_no_overwrite = testutils::copy_settings();
         content_no_overwrite.overwrite_compare.content = true;
         assert!(
-            feed_control(&content_no_overwrite, limits, vec![make_hash_req()])
+            feed_control_messages(&content_no_overwrite, limits, vec![make_hash_req()])
                 .await
                 .is_err(),
             "ContentHashRequest must be rejected when overwrite is false"
@@ -7914,7 +8295,7 @@ mod ssh_transport_tests {
         content_with_ignore_existing.ignore_existing = true;
         content_with_ignore_existing.overwrite_compare.content = true;
         assert!(
-            feed_control(&content_with_ignore_existing, limits, vec![make_hash_req()])
+            feed_control_messages(&content_with_ignore_existing, limits, vec![make_hash_req()])
                 .await
                 .is_err(),
             "ContentHashRequest must be rejected when ignore_existing is true"
@@ -7923,7 +8304,7 @@ mod ssh_transport_tests {
         content_enabled.overwrite = true;
         content_enabled.overwrite_compare.content = true;
         assert!(
-            feed_control(&content_enabled, limits, vec![make_hash_req()])
+            feed_control_messages(&content_enabled, limits, vec![make_hash_req()])
                 .await
                 .is_err(),
             "ContentHashRequest must be rejected for an unknown parent directory"

@@ -3139,6 +3139,10 @@ mod tests {
 
         /// Exact worker outcomes, not spawn or completion order, define processed children.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "multi-barrier concurrency test forcing deterministic out-of-order completion"
+        )]
         async fn processed_children_uses_exact_decisions_in_enumeration_order() -> anyhow::Result<()>
         {
             let root = crate::testutils::create_temp_dir().await?;

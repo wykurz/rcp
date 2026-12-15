@@ -1116,7 +1116,8 @@ where
     use tokio::io::AsyncReadExt;
 
     let mut output = CapturedOutput::default();
-    let mut chunk = [0_u8; 8192];
+    // heap-allocate the read buffer so concurrent stdout/stderr drains don't bloat async state machines
+    let mut chunk = vec![0_u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
@@ -4082,33 +4083,12 @@ impl PreparedRcpd {
         self.agent_forward = AgentForwardMode::Off;
     }
 
-    pub async fn spawn(
+    async fn spawn_rcpd_child(
         &self,
-        rcpd_config: &protocol::RcpdConfig,
-        bind_ip: Option<&str>,
-        role: protocol::RcpdRole,
-    ) -> anyhow::Result<RcpdProcess> {
-        tracing::info!("Starting prepared rcpd server on: {}", self.remote.host);
-        let session = &self.remote;
-        let agent_forward = self.agent_forward;
-        // build the exact remote argv once so execution and the stable diagnostic cannot drift
-        let mut rcpd_args = vec!["--role".to_string(), role.to_string()];
-        rcpd_args.extend(rcpd_config.to_args());
-        if let Some(ip) = bind_ip {
-            rcpd_args.push("--bind-ip".to_string());
-            rcpd_args.push(ip.to_string());
-        }
-        tracing::info!(
-            "Will run remote rcpd: path={:?} role={} agent_forward={:?} args={:?}",
-            self.rcpd_path,
-            role,
-            agent_forward,
-            rcpd_args
-        );
-        let startup_deadline = BootstrapDeadline::new(std::time::Duration::from_secs(
-            rcpd_config.remote_copy_conn_timeout_sec,
-        ));
-        let mut child = match agent_forward {
+        rcpd_args: Vec<String>,
+        startup_deadline: BootstrapDeadline,
+    ) -> anyhow::Result<RcpdChild> {
+        match self.agent_forward {
             AgentForwardMode::Off => {
                 let mut cmd = openssh::Session::to_command(self.session.clone(), &self.rcpd_path);
                 cmd.args(rcpd_args);
@@ -4126,16 +4106,16 @@ impl PreparedRcpd {
                 });
                 PreparationContext::uncancelled(self.session.cleanup())
                     .run_abortable_with_deadline(spawn, "spawning rcpd command", startup_deadline)
-                    .await?
+                    .await
             }
             AgentForwardMode::InheritConfig | AgentForwardMode::ForceOn => {
                 let control_path = self.session.control_path();
                 let exec_log = self.session.alloc_exec_log_path();
                 let ssh_args = ssh_mux_exec_args(
-                    session,
+                    &self.remote,
                     &control_path,
                     &exec_log,
-                    agent_forward,
+                    self.agent_forward,
                     &self.rcpd_path,
                     &rcpd_args,
                 );
@@ -4159,9 +4139,37 @@ impl PreparedRcpd {
                 });
                 PreparationContext::uncancelled(self.session.cleanup())
                     .run_abortable_with_deadline(spawn, "spawning rcpd command", startup_deadline)
-                    .await?
+                    .await
             }
-        };
+        }
+    }
+
+    pub async fn spawn(
+        &self,
+        rcpd_config: &protocol::RcpdConfig,
+        bind_ip: Option<&str>,
+        role: protocol::RcpdRole,
+    ) -> anyhow::Result<RcpdProcess> {
+        tracing::info!("Starting prepared rcpd server on: {}", self.remote.host);
+        let session = &self.remote;
+        // build the exact remote argv once so execution and the stable diagnostic cannot drift
+        let mut rcpd_args = vec!["--role".to_string(), role.to_string()];
+        rcpd_args.extend(rcpd_config.to_args());
+        if let Some(ip) = bind_ip {
+            rcpd_args.push("--bind-ip".to_string());
+            rcpd_args.push(ip.to_string());
+        }
+        tracing::info!(
+            "Will run remote rcpd: path={:?} role={} agent_forward={:?} args={:?}",
+            self.rcpd_path,
+            role,
+            self.agent_forward,
+            rcpd_args
+        );
+        let startup_deadline = BootstrapDeadline::new(std::time::Duration::from_secs(
+            rcpd_config.remote_copy_conn_timeout_sec,
+        ));
+        let mut child = self.spawn_rcpd_child(rcpd_args, startup_deadline).await?;
         // read readiness metadata from rcpd's stderr
         // format: "RCP_READY <hex_fp|-> <F> <E>"
         let Some(stderr) = child.take_stderr() else {
@@ -4847,7 +4855,8 @@ fn unmark_receive_buffer(socket: &socket2::SockRef<'_>) {
     const SO_BUF_LOCK: libc::c_int = 72;
     const RECEIVE_BUFFER_MARK: libc::c_int = 2;
     let mut marks: libc::c_int = 0;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let mut length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int size fits in socklen_t");
     // SAFETY: `socket` is a live descriptor and `marks`/`length` are valid writable pointers of
     // size `size_of::<libc::c_int>()`.
     let get_failed = unsafe {
@@ -4898,6 +4907,8 @@ fn unmark_receive_buffer(socket: &socket2::SockRef<'_>) {
 fn clear_window_limit(socket: &socket2::SockRef<'_>) {
     use std::os::fd::AsRawFd;
     let none: libc::c_int = 0;
+    let length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int size fits in socklen_t");
     // safety: the call passes a pointer to a live integer of the stated size
     let failed = unsafe {
         libc::setsockopt(
@@ -4905,7 +4916,7 @@ fn clear_window_limit(socket: &socket2::SockRef<'_>) {
             libc::IPPROTO_TCP,
             libc::TCP_WINDOW_CLAMP,
             (&raw const none).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            length,
         ) != 0
     };
     if failed {
@@ -5823,32 +5834,111 @@ mod tests {
         }
 
         #[cfg(target_os = "linux")]
+        async fn assert_listener_closed_within(
+            addr: std::net::SocketAddr,
+            tcp_config: &TcpConfig,
+            probe_timeout: std::time::Duration,
+            grace: std::time::Duration,
+            message: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + grace;
+            loop {
+                if connect_tcp_control_with_timeout(addr, tcp_config, probe_timeout)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{message}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn assert_forwarded_payload(
+            addr: std::net::SocketAddr,
+            listener: &tokio::net::TcpListener,
+            tcp_config: &TcpConfig,
+            payload: &'static [u8],
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let tcp_config_owned = tcp_config.clone();
+            let send_task = tokio::spawn(async move {
+                let mut stream = connect_tcp_control(addr, &tcp_config_owned).await.unwrap();
+                stream.write_all(payload).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let (mut accepted, _) = accept_tcp_control(listener, tcp_config).await.unwrap();
+            let mut received = Vec::new();
+            accepted.read_to_end(&mut received).await.unwrap();
+            send_task.await.unwrap();
+            assert_eq!(received, payload);
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn assert_tunnel_listeners_closed(
+            direction: ssh_tunnel::ForwardDirection,
+            control_addr: std::net::SocketAddr,
+            data_addrs: &[std::net::SocketAddr],
+            tcp_config: &TcpConfig,
+        ) {
+            // verify primary control and data forwards actually close while the retained SSH
+            // multiplex master is still running (especially dynamic `-R` using port 0): local
+            // `-L` listeners close synchronously before MUX_S_OK, while remote `-R`
+            // cancel-tcpip-forward is sent with want_reply=0 so sshd closes its listener
+            // asynchronously shortly after MUX_S_OK
+            let probe_timeout = std::time::Duration::from_secs(1);
+            let async_close_grace = std::time::Duration::from_secs(3);
+            for (label, addr) in [
+                ("control forward", control_addr),
+                ("primary data forward", data_addrs[0]),
+            ] {
+                match direction {
+                    ssh_tunnel::ForwardDirection::Local => {
+                        assert!(
+                            connect_tcp_control_with_timeout(addr, tcp_config, probe_timeout)
+                                .await
+                                .is_err(),
+                            "{direction:?} {label} {addr} must close immediately while primary master stays alive"
+                        );
+                    }
+                    ssh_tunnel::ForwardDirection::Remote => {
+                        assert_listener_closed_within(
+                            addr,
+                            tcp_config,
+                            probe_timeout,
+                            async_close_grace,
+                            &format!(
+                                "{direction:?} {label} {addr} must close while primary master stays alive"
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
+            // extra owned tunnel sessions are terminated asynchronously by SIGKILL in Drop;
+            // confirm their listeners close promptly too
+            for &data_addr in &data_addrs[1..] {
+                assert_listener_closed_within(
+                    data_addr,
+                    tcp_config,
+                    probe_timeout,
+                    async_close_grace,
+                    &format!(
+                        "{direction:?} extra data forward {data_addr} remained open after close"
+                    ),
+                )
+                .await;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
         #[cfg_attr(
             rcp_nix_sandbox,
             ignore = "Nix sandbox lacks the SSH client and authenticated localhost service"
         )]
         #[tokio::test]
         async fn test_remote_ssh_tunnel_set_forwards_traffic_local_and_remote_modes() {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            async fn assert_listener_closed_within(
-                addr: std::net::SocketAddr,
-                tcp_config: &TcpConfig,
-                probe_timeout: std::time::Duration,
-                grace: std::time::Duration,
-                message: &str,
-            ) {
-                let deadline = tokio::time::Instant::now() + grace;
-                loop {
-                    if connect_tcp_control_with_timeout(addr, tcp_config, probe_timeout)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    assert!(tokio::time::Instant::now() < deadline, "{message}");
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            }
             let cleanup = RemoteCleanup::new().unwrap();
             let tcp_config = TcpConfig::default();
             let control_listener = create_tcp_control_listener(&tcp_config, Some("127.0.0.1"))
@@ -5898,92 +5988,21 @@ mod tests {
                 assert_eq!(tunnels.data_addrs().len(), 2);
                 let control_addr = tunnels.control_addr();
                 let data_addrs = tunnels.data_addrs().to_vec();
-                // verify bytes traverse the control forward end-to-end
-                let accept_task = tokio::spawn({
-                    let tcp_config = tcp_config.clone();
-                    async move {
-                        let mut stream = connect_tcp_control(control_addr, &tcp_config)
-                            .await
-                            .unwrap();
-                        stream.write_all(b"ping-ssh-tunnel").await.unwrap();
-                        stream.shutdown().await.unwrap();
-                    }
-                });
-                let (mut accepted, _) = accept_tcp_control(&control_listener, &tcp_config)
-                    .await
-                    .unwrap();
-                let mut received = Vec::new();
-                accepted.read_to_end(&mut received).await.unwrap();
-                accept_task.await.unwrap();
-                assert_eq!(received, b"ping-ssh-tunnel");
-                // verify both parallel data forwards carry traffic
+                // verify bytes traverse the control forward and both parallel data forwards
+                assert_forwarded_payload(
+                    control_addr,
+                    &control_listener,
+                    &tcp_config,
+                    b"ping-ssh-tunnel",
+                )
+                .await;
                 for &data_addr in &data_addrs {
-                    let connect_task = tokio::spawn({
-                        let tcp_config = tcp_config.clone();
-                        async move {
-                            let mut stream =
-                                connect_tcp_control(data_addr, &tcp_config).await.unwrap();
-                            stream.write_all(b"data-lane").await.unwrap();
-                            stream.shutdown().await.unwrap();
-                        }
-                    });
-                    let (mut accepted, _) = accept_tcp_control(&data_listener, &tcp_config)
-                        .await
-                        .unwrap();
-                    let mut received = Vec::new();
-                    accepted.read_to_end(&mut received).await.unwrap();
-                    connect_task.await.unwrap();
-                    assert_eq!(received, b"data-lane");
+                    assert_forwarded_payload(data_addr, &data_listener, &tcp_config, b"data-lane")
+                        .await;
                 }
                 tunnels.close().await;
-                // verify primary control and data forwards actually close while the retained SSH
-                // multiplex master is still running (especially dynamic `-R` using port 0): local
-                // `-L` listeners close synchronously before MUX_S_OK, while remote `-R`
-                // cancel-tcpip-forward is sent with want_reply=0 so sshd closes its listener
-                // asynchronously shortly after MUX_S_OK
-                let probe_timeout = std::time::Duration::from_secs(1);
-                let async_close_grace = std::time::Duration::from_secs(3);
-                for (label, addr) in [
-                    ("control forward", control_addr),
-                    ("primary data forward", data_addrs[0]),
-                ] {
-                    match direction {
-                        ssh_tunnel::ForwardDirection::Local => {
-                            assert!(
-                                connect_tcp_control_with_timeout(addr, &tcp_config, probe_timeout)
-                                    .await
-                                    .is_err(),
-                                "{direction:?} {label} {addr} must close immediately while primary master stays alive"
-                            );
-                        }
-                        ssh_tunnel::ForwardDirection::Remote => {
-                            assert_listener_closed_within(
-                                addr,
-                                &tcp_config,
-                                probe_timeout,
-                                async_close_grace,
-                                &format!(
-                                    "{direction:?} {label} {addr} must close while primary master stays alive"
-                                ),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                // extra owned tunnel sessions are terminated asynchronously by SIGKILL in Drop;
-                // confirm their listeners close promptly too
-                for &data_addr in &data_addrs[1..] {
-                    assert_listener_closed_within(
-                        data_addr,
-                        &tcp_config,
-                        probe_timeout,
-                        async_close_grace,
-                        &format!(
-                            "{direction:?} extra data forward {data_addr} remained open after close"
-                        ),
-                    )
+                assert_tunnel_listeners_closed(direction, control_addr, &data_addrs, &tcp_config)
                     .await;
-                }
             }
             drop(primary);
             cleanup.finish();
@@ -6025,6 +6044,31 @@ mod tests {
             addr: std::net::SocketAddr,
             client_key: std::path::PathBuf,
             host_pub_key: String,
+        }
+
+        #[cfg(target_os = "linux")]
+        fn write_fake_hostname_force_command(dir: &std::path::Path, name: &str) -> String {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dir.join("fake-bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let uname = bin_dir.join("uname");
+            std::fs::write(
+                &uname,
+                format!("#!/bin/sh\nprintf '%s\\n' {}\n", shell_escape(name)),
+            )
+            .unwrap();
+            std::fs::set_permissions(&uname, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let wrapper = dir.join("force-cmd.sh");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexport PATH={}:\"$PATH\"\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+                    shell_escape(bin_dir.to_str().unwrap()),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            format!("ForceCommand {}\n", wrapper.display())
         }
 
         #[cfg(target_os = "linux")]
@@ -6071,28 +6115,7 @@ mod tests {
                 let force_command_line = if let Some(cmd) = force_command {
                     format!("ForceCommand {cmd}\n")
                 } else if let Some(name) = fake_hostname {
-                    let bin_dir = dir.path().join("fake-bin");
-                    std::fs::create_dir_all(&bin_dir).unwrap();
-                    let uname = bin_dir.join("uname");
-                    std::fs::write(
-                        &uname,
-                        format!("#!/bin/sh\nprintf '%s\\n' {}\n", shell_escape(name)),
-                    )
-                    .unwrap();
-                    std::fs::set_permissions(&uname, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
-                    let wrapper = dir.path().join("force-cmd.sh");
-                    std::fs::write(
-                        &wrapper,
-                        format!(
-                            "#!/bin/sh\nexport PATH={}:\"$PATH\"\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
-                            shell_escape(bin_dir.to_str().unwrap()),
-                        ),
-                    )
-                    .unwrap();
-                    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
-                    format!("ForceCommand {}\n", wrapper.display())
+                    write_fake_hostname_force_command(dir.path(), name)
                 } else {
                     String::new()
                 };
@@ -6177,22 +6200,27 @@ mod tests {
         }
 
         #[cfg(target_os = "linux")]
-        async fn check_cancelled_primary_forwards(
-            direction: ssh_tunnel::ForwardDirection,
-            acknowledge_rollback: bool,
-        ) {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            async fn rebind(addr: std::net::SocketAddr) -> std::net::TcpListener {
-                loop {
-                    match std::net::TcpListener::bind(addr) {
-                        Ok(listener) => return listener,
-                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                        }
-                        Err(error) => panic!("cannot rebind {addr}: {error:#}"),
+        async fn rebind_tcp_listener(addr: std::net::SocketAddr) -> std::net::TcpListener {
+            loop {
+                match std::net::TcpListener::bind(addr) {
+                    Ok(listener) => return listener,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
+                    Err(error) => panic!("cannot rebind {addr}: {error:#}"),
                 }
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn start_private_sshd_primary(
+            timeout: std::time::Duration,
+        ) -> (
+            tempfile::TempDir,
+            PrivateSshd,
+            RemoteCleanup,
+            ManagedSshSession,
+        ) {
             let directory = tempfile::tempdir().unwrap();
             let sshd = PrivateSshd::start(std::net::Ipv4Addr::LOCALHOST.into());
             let known_hosts = directory.path().join("known_hosts");
@@ -6211,10 +6239,8 @@ mod tests {
                 ),
             );
             let cleanup = RemoteCleanup::new().unwrap();
-            let session = SshSession::local();
-            let timeout = std::time::Duration::from_secs(5);
             let primary = setup_ssh_session_with_program(
-                &session,
+                &SshSession::local(),
                 &PreparationContext::uncancelled(cleanup.clone()),
                 &directory.path().join("bin/ssh"),
                 BootstrapDeadline::new(timeout),
@@ -6222,6 +6248,18 @@ mod tests {
             )
             .await
             .unwrap();
+            (directory, sshd, cleanup, primary)
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn check_cancelled_primary_forwards(
+            direction: ssh_tunnel::ForwardDirection,
+            acknowledge_rollback: bool,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let timeout = std::time::Duration::from_secs(5);
+            let (_directory, _sshd, cleanup, primary) = start_private_sshd_primary(timeout).await;
+            let session = SshSession::local();
             let control_path = primary.control_path();
             let real_path = control_path.with_extension("real");
             std::fs::rename(&control_path, &real_path).unwrap();
@@ -6269,7 +6307,9 @@ mod tests {
             let mut retry = Box::pin(open());
             let _rebound = tokio::select! {
                 result = &mut retry => panic!("retry returned before rollback settled: {result:?}"),
-                ports = async { tokio::join!(rebind(listeners[0]), rebind(listeners[1])) } => ports,
+                ports = async {
+                    tokio::join!(rebind_tcp_listener(listeners[0]), rebind_tcp_listener(listeners[1]))
+                } => ports,
                 () = tokio::time::sleep(timeout) => panic!("cancelled {direction:?} fallback kept its listeners"),
             };
             if !acknowledge_rollback {
@@ -6308,7 +6348,7 @@ mod tests {
             let (control, data) = (published.control_addr(), published.data_addrs()[0]);
             drop(published);
             tokio::time::timeout(timeout, async {
-                tokio::join!(rebind(control), rebind(data))
+                tokio::join!(rebind_tcp_listener(control), rebind_tcp_listener(data))
             })
             .await
             .expect("dropping a published set must release both listeners");
@@ -6650,6 +6690,10 @@ mod tests {
             ignore = "Nix sandbox lacks the SSH client and authenticated localhost service"
         )]
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "isolated-child integration test exercising 5 sequential SSH host-key policy scenarios against one private sshd"
+        )]
         async fn test_remote_host_key_verification_tofu_and_ssh_config_policies() {
             const MARKER: &str = "RCP_TEST_HOST_KEY_TOFU_CHILD";
             if std::env::var_os(MARKER).is_none() {
@@ -6937,6 +6981,10 @@ mod tests {
             ignore = "Nix sandbox lacks the SSH client and authenticated localhost service"
         )]
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "isolated-child integration test covering ready, startup-fail, and post-ready-fail exec-log retention"
+        )]
         async fn test_remote_missing_forward_agent_socket_kept_out_of_readiness_stream() {
             use std::os::unix::fs::PermissionsExt;
             const MARKER: &str = "RCP_TEST_MISSING_AGENT_SOCK_CHILD";
@@ -7122,6 +7170,10 @@ mod tests {
             ignore = "Nix sandbox lacks the SSH client and authenticated localhost service"
         )]
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "isolated-child integration test exercising 7 sequential load-balanced SSH tunnel verification scenarios"
+        )]
         async fn test_remote_load_balanced_alias_pins_node_rejects_mismatched_extra_and_reports_limitation()
          {
             use std::os::unix::fs::PermissionsExt;
@@ -7469,6 +7521,10 @@ mod tests {
             ignore = "Nix sandbox lacks the SSH client and authenticated localhost service"
         )]
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "isolated-child SIGKILL lifecycle test keeping child setup and parent verification inline"
+        )]
         async fn test_remote_abrupt_sigkill_terminates_owned_ssh_tunnels_and_listeners() {
             const MARKER: &str = "RCP_TEST_TUNNEL_SIGKILL_CHILD";
             if std::env::var_os(MARKER).is_some() {
@@ -7789,11 +7845,15 @@ mod tests {
             host_key_policy: HostKeyPolicy::AcceptNew,
             hostname_override: None,
         };
-        let disabled: Vec<String> =
-            ssh_master_args(&session, log, socket, opts(0, AgentForwardMode::Off))
+        let render = |connect_opts| -> Vec<String> {
+            ssh_master_args(&session, log, socket, connect_opts)
                 .into_iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
+                .collect()
+        };
+        let has_opt = |args: &[String], opt: &str| args.windows(2).any(|pair| pair == ["-o", opt]);
+        let has_prefix = |args: &[String], prefix: &str| args.iter().any(|a| a.starts_with(prefix));
+        let disabled = render(opts(0, AgentForwardMode::Off));
         for expected in [
             "StrictHostKeyChecking=accept-new",
             "ClearAllForwardings=yes",
@@ -7801,22 +7861,16 @@ mod tests {
             "GatewayPorts=no",
             "Tunnel=no",
             "PermitLocalCommand=no",
+            "ForwardAgent=no",
+            "ServerAliveInterval=0",
         ] {
             assert!(
-                disabled.windows(2).any(|pair| pair == ["-o", expected]),
+                has_opt(&disabled, expected),
                 "ssh_master_args must set -o {expected}: {disabled:?}"
             );
         }
-        assert!(
-            !disabled.iter().any(|arg| arg == "StrictHostKeyChecking=no"),
-            "ssh_master_args must never pass StrictHostKeyChecking=no: {disabled:?}"
-        );
-        assert!(
-            disabled
-                .windows(2)
-                .any(|pair| pair == ["-o", "ForwardAgent=no"]),
-            "AgentForwardMode::Off must explicitly disable ForwardAgent: {disabled:?}"
-        );
+        assert!(!disabled.iter().any(|arg| arg == "StrictHostKeyChecking=no"));
+        assert!(!has_prefix(&disabled, "ServerAliveCountMax="));
         assert_eq!(
             disabled
                 .iter()
@@ -7827,154 +7881,36 @@ mod tests {
             vec!["localhost", "--"],
             "ssh_master_args must delimit hostname with `--`: {disabled:?}"
         );
-        let inherit: Vec<String> = ssh_master_args(
-            &session,
-            log,
-            socket,
-            opts(0, AgentForwardMode::InheritConfig),
-        )
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-        assert!(
-            !inherit.iter().any(|arg| arg.starts_with("ForwardAgent=")),
-            "AgentForwardMode::InheritConfig must omit ForwardAgent so ~/.ssh/config applies: {inherit:?}"
-        );
-        assert!(
-            !inherit
-                .iter()
-                .any(|arg| arg.starts_with("StrictHostKeyChecking=")),
-            "AgentForwardMode::InheritConfig must preserve user's StrictHostKeyChecking policy: {inherit:?}"
-        );
-        let with_agent: Vec<String> =
-            ssh_master_args(&session, log, socket, opts(0, AgentForwardMode::ForceOn))
-                .into_iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-        assert!(
-            with_agent
-                .windows(2)
-                .any(|pair| pair == ["-o", "ForwardAgent=yes"]),
-            "AgentForwardMode::ForceOn must explicitly enable ForwardAgent=yes: {with_agent:?}"
-        );
-        assert!(
-            !with_agent
-                .iter()
-                .any(|arg| arg.starts_with("StrictHostKeyChecking=")),
-            "AgentForwardMode::ForceOn must preserve user's StrictHostKeyChecking policy: {with_agent:?}"
-        );
-        let honor_no_agent: Vec<String> = ssh_master_args(
-            &session,
-            log,
-            socket,
-            SshConnectOptions {
-                keepalive_sec: 0,
-                agent_forward: AgentForwardMode::Off,
-                host_key_policy: HostKeyPolicy::HonorConfig,
-                hostname_override: None,
-            },
-        )
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-        assert!(
-            honor_no_agent
-                .windows(2)
-                .any(|pair| pair == ["-o", "ForwardAgent=no"]),
-            "HostKeyPolicy::HonorConfig with AgentForwardMode::Off must still disable agent forwarding: {honor_no_agent:?}"
-        );
-        assert!(
-            !honor_no_agent
-                .iter()
-                .any(|arg| arg.starts_with("StrictHostKeyChecking=")),
-            "HostKeyPolicy::HonorConfig must omit StrictHostKeyChecking even when agent is off: {honor_no_agent:?}"
-        );
-        let unresolved: Vec<String> = ssh_master_args(
-            &session,
-            log,
-            socket,
-            SshConnectOptions {
-                keepalive_sec: 0,
-                agent_forward: AgentForwardMode::Off,
-                host_key_policy: HostKeyPolicy::AcceptNewOnAsk,
-                hostname_override: None,
-            },
-        )
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-        assert!(
-            !unresolved
-                .iter()
-                .any(|arg| arg.starts_with("StrictHostKeyChecking=")),
-            "unresolved HostKeyPolicy::AcceptNewOnAsk must fail safe and omit StrictHostKeyChecking: {unresolved:?}"
-        );
-        let pinned: Vec<String> = ssh_master_args(
-            &session,
-            log,
-            socket,
-            SshConnectOptions {
-                keepalive_sec: 0,
-                agent_forward: AgentForwardMode::Off,
-                host_key_policy: HostKeyPolicy::AcceptNew,
-                hostname_override: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                    10, 20, 30, 40,
-                ))),
-            },
-        )
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-        assert!(
-            pinned
-                .windows(2)
-                .any(|pair| pair == ["-o", "HostName=10.20.30.40"]),
-            "hostname_override must emit -o HostName=<ip>: {pinned:?}"
-        );
-        assert!(
-            disabled
-                .windows(2)
-                .any(|pair| pair == ["-o", "ServerAliveInterval=0"]),
-            "keepalive_sec=0 must explicitly disable ServerAliveInterval: {disabled:?}"
-        );
-        assert!(
-            !disabled
-                .iter()
-                .any(|arg| arg.starts_with("ServerAliveCountMax=")),
-            "keepalive_sec=0 must not pass ServerAliveCountMax: {disabled:?}"
-        );
-        let fast: Vec<String> =
-            ssh_master_args(&session, log, socket, opts(5, AgentForwardMode::Off))
-                .into_iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-        assert!(
-            fast.windows(2)
-                .any(|pair| pair == ["-o", "ServerAliveInterval=1"]),
-            "keepalive_sec=5 should use ServerAliveInterval=1: {fast:?}"
-        );
-        assert!(
-            fast.windows(2)
-                .any(|pair| pair == ["-o", "ServerAliveCountMax=4"]),
-            "keepalive_sec=5 should use ServerAliveCountMax=4 (1 * (4 + 1) = 5s): {fast:?}"
-        );
-        let default_args: Vec<String> =
-            ssh_master_args(&session, log, socket, opts(120, AgentForwardMode::Off))
-                .into_iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-        assert!(
-            default_args
-                .windows(2)
-                .any(|pair| pair == ["-o", "ServerAliveInterval=20"]),
-            "keepalive_sec=120 should use ServerAliveInterval=20: {default_args:?}"
-        );
-        assert!(
-            default_args
-                .windows(2)
-                .any(|pair| pair == ["-o", "ServerAliveCountMax=5"]),
-            "keepalive_sec=120 should use ServerAliveCountMax=5 (20 * (5 + 1) = 120s): {default_args:?}"
-        );
+        let inherit = render(opts(0, AgentForwardMode::InheritConfig));
+        assert!(!has_prefix(&inherit, "ForwardAgent="));
+        assert!(!has_prefix(&inherit, "StrictHostKeyChecking="));
+        let with_agent = render(opts(0, AgentForwardMode::ForceOn));
+        assert!(has_opt(&with_agent, "ForwardAgent=yes"));
+        assert!(!has_prefix(&with_agent, "StrictHostKeyChecking="));
+        let honor_no_agent = render(SshConnectOptions {
+            host_key_policy: HostKeyPolicy::HonorConfig,
+            ..opts(0, AgentForwardMode::Off)
+        });
+        assert!(has_opt(&honor_no_agent, "ForwardAgent=no"));
+        assert!(!has_prefix(&honor_no_agent, "StrictHostKeyChecking="));
+        let unresolved = render(SshConnectOptions {
+            host_key_policy: HostKeyPolicy::AcceptNewOnAsk,
+            ..opts(0, AgentForwardMode::Off)
+        });
+        assert!(!has_prefix(&unresolved, "StrictHostKeyChecking="));
+        let pinned = render(SshConnectOptions {
+            hostname_override: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                10, 20, 30, 40,
+            ))),
+            ..opts(0, AgentForwardMode::Off)
+        });
+        assert!(has_opt(&pinned, "HostName=10.20.30.40"));
+        let fast = render(opts(5, AgentForwardMode::Off));
+        assert!(has_opt(&fast, "ServerAliveInterval=1"));
+        assert!(has_opt(&fast, "ServerAliveCountMax=4"));
+        let default_args = render(opts(120, AgentForwardMode::Off));
+        assert!(has_opt(&default_args, "ServerAliveInterval=20"));
+        assert!(has_opt(&default_args, "ServerAliveCountMax=5"));
     }
 
     #[tokio::test]
@@ -8767,9 +8703,9 @@ mod tests {
 
     #[test]
     fn daemon_output_forwarding_preserves_utf8_split_across_reads() {
-        let mut forwarded = Vec::new();
+        let mut chunks = Vec::new();
         {
-            let mut forwarder = Utf8ChunkForwarder::new(|text| forwarded.push(text.to_string()));
+            let mut forwarder = Utf8ChunkForwarder::new(|text| chunks.push(text.to_string()));
             let output = "prefix € suffix".as_bytes();
             forwarder.push(&output[..8]);
             forwarder.push(&output[8..9]);
@@ -8777,7 +8713,7 @@ mod tests {
             forwarder.finish();
         }
 
-        assert_eq!(forwarded.concat(), "prefix € suffix");
+        assert_eq!(chunks.concat(), "prefix € suffix");
     }
 
     #[test]
@@ -10427,7 +10363,7 @@ mod tests {
     fn receive_window_scale(socket: &impl std::os::fd::AsRawFd) -> u8 {
         // the start of `struct tcp_info`: byte 6 holds both scales, the receive one in its high half
         let mut info = [0u8; 8];
-        let mut length = info.len() as libc::socklen_t;
+        let mut length = libc::socklen_t::try_from(info.len()).unwrap();
         // safety: `info` and `length` are valid for writes of the sizes passed
         let result = unsafe {
             libc::getsockopt(
@@ -10468,7 +10404,7 @@ mod tests {
         name: libc::c_int,
     ) -> std::io::Result<u32> {
         let mut value: u32 = 0;
-        let mut length = std::mem::size_of::<u32>() as libc::socklen_t;
+        let mut length = libc::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap();
         // safety: `value` and `length` are valid for writes of the sizes passed
         let result = unsafe {
             libc::getsockopt(
@@ -10501,6 +10437,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let size = libc::c_int::try_from(size).unwrap();
+        let length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap();
         // safety: `size` is a live integer of the length passed
         let result = unsafe {
             libc::setsockopt(
@@ -10508,7 +10445,7 @@ mod tests {
                 libc::SOL_SOCKET,
                 option,
                 (&raw const size).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                length,
             )
         };
         assert_eq!(result, 0, "{:#}", std::io::Error::last_os_error());

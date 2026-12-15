@@ -191,6 +191,10 @@ async fn grouped_unchanged_cancellation_cannot_claim_completion() {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixture wiring custom flush-counting writer, classification hooks, and peer receiver"
+)]
 async fn directory_skip_fixture(
     files: usize,
     wait_for_all: bool,
@@ -267,7 +271,10 @@ async fn directory_skip_fixture(
                 if event == "drain" {
                     drop(ready.acquire().await?);
                     if wait_for_all {
-                        classified.acquire_many(count as u32).await?.forget();
+                        classified
+                            .acquire_many(u32::try_from(count).unwrap())
+                            .await?
+                            .forget();
                     }
                 }
                 Ok(())
@@ -412,6 +419,10 @@ async fn grouped_unchanged_serialization_failure_preserves_original_cause() {
     assert!(!error.contains("lost admitted"), "{error}");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mixed-entry coalescing test with deterministic hook ordering and peer state machine"
+)]
 #[tokio::test]
 async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery()
 -> anyhow::Result<()> {
@@ -483,7 +494,10 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
                     anyhow::bail!("recoverable classification failure: bad");
                 }
                 if event == "drain" && is_root {
-                    classified.acquire_many(count as u32).await?.forget();
+                    classified
+                        .acquire_many(u32::try_from(count).unwrap())
+                        .await?
+                        .forget();
                 }
                 Ok(())
             })
@@ -632,16 +646,16 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
         );
         anyhow::Ok(())
     };
-    let (source, peer, worker) = tokio::time::timeout(
+    let (source, peer, worker) = Box::pin(tokio::time::timeout(
         std::time::Duration::from_secs(10),
         common::task_scope::scope_tasks(async {
             tokio::join!(
-                directory(context.clone(), parent, observation, true, scan),
-                peer,
-                worker
+                Box::pin(directory(context.clone(), parent, observation, true, scan)),
+                Box::pin(peer),
+                Box::pin(worker)
             )
         }),
-    )
+    ))
     .await?;
     source?;
     peer?;

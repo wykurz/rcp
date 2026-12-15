@@ -27,7 +27,7 @@ const MAX_RESERVATION_DURATION: Duration = Duration::from_secs(u32::MAX as u64);
 fn duration_for_bytes(bytes: u64, bytes_per_sec: NonZeroU64) -> Duration {
     let rate = NonZeroU128::from(bytes_per_sec);
     let nanos = (u128::from(bytes) * 1_000_000_000).div_ceil(rate.get());
-    let secs = (nanos / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
+    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
     let subsec_nanos = (nanos % 1_000_000_000) as u32;
     Duration::new(secs, subsec_nanos)
 }
@@ -36,10 +36,11 @@ fn duration_for_bytes(bytes: u64, bytes_per_sec: NonZeroU64) -> Duration {
 fn compute_pacing_chunk(bytes_per_sec: NonZeroU64) -> usize {
     let rate = bytes_per_sec.get();
     if rate < MIN_PACING_CHUNK as u64 {
-        rate as usize
+        usize::try_from(rate).unwrap_or(MIN_PACING_CHUNK)
     } else {
         let target = rate / PACING_SLICES_PER_SEC;
-        target.clamp(MIN_PACING_CHUNK as u64, MAX_PACING_CHUNK as u64) as usize
+        usize::try_from(target.clamp(MIN_PACING_CHUNK as u64, MAX_PACING_CHUNK as u64))
+            .unwrap_or(MAX_PACING_CHUNK)
     }
 }
 

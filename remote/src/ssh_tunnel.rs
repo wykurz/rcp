@@ -1238,6 +1238,62 @@ async fn resolve_pinned_session_and_options(
     Some((pinned_session, pinned_opts))
 }
 
+async fn try_connect_pinned_three_host_primary(
+    pinned_session: &crate::SshSession,
+    pinned_opts: crate::SshConnectOptions,
+    expected_peer: Option<&crate::protocol::PeerIdentity>,
+    fallback_host: &str,
+    preparation: &crate::PreparationContext,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<crate::ManagedSshSession> {
+    let remaining = remaining_budget(deadline);
+    // cap speculative node pinning so an unreachable internal NAT/VPC address never stalls
+    // longer than 3s and always leaves at least half the budget for the configured target
+    let pinned_budget = (remaining / 2).min(std::time::Duration::from_secs(3));
+    let pinned_deadline = checked_deadline(pinned_budget);
+    let session = match crate::setup_ssh_session_with_options(
+        pinned_session,
+        preparation,
+        crate::BootstrapDeadline::new(pinned_budget),
+        pinned_opts,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::debug!(
+                node = ?pinned_opts.hostname_override,
+                port = ?pinned_session.port,
+                "pinned 3-host SSH connection to source node failed ({error:#}); falling back to '{fallback_host}'"
+            );
+            return None;
+        }
+    };
+    let Some(expected) = expected_peer else {
+        return Some(session);
+    };
+    match crate::probe_peer_identity_and_endpoint(&session, remaining_budget(pinned_deadline)).await
+    {
+        Ok((actual, _)) if actual.matches(expected) => Some(session),
+        Ok((actual, _)) => {
+            tracing::debug!(
+                expected = %expected.display_summary(),
+                actual = %actual.display_summary(),
+                "pinned 3-host SSH tunnel reached a different peer; trying configured source target"
+            );
+            drop(session);
+            None
+        }
+        Err(error) => {
+            tracing::debug!(
+                "peer identity probe failed on pinned 3-host SSH tunnel ({error:#}); falling back to '{fallback_host}'"
+            );
+            drop(session);
+            None
+        }
+    }
+}
+
 async fn connect_verified_three_host_primary(
     base_session: &crate::SshSession,
     unpinned_opts: crate::SshConnectOptions,
@@ -1252,60 +1308,18 @@ async fn connect_verified_three_host_primary(
     crate::SshConnectOptions,
     Option<(crate::SshSession, crate::SshConnectOptions)>,
 )> {
-    if let Some((pinned_session, pinned_opts)) = pinned_candidate {
-        let remaining = remaining_budget(deadline);
-        // cap speculative node pinning so an unreachable internal NAT/VPC address never stalls
-        // longer than 3s and always leaves at least half the budget for the configured target
-        let pinned_budget = (remaining / 2).min(std::time::Duration::from_secs(3));
-        let pinned_deadline = checked_deadline(pinned_budget);
-        match crate::setup_ssh_session_with_options(
+    if let Some((pinned_session, pinned_opts)) = pinned_candidate
+        && let Some(session) = try_connect_pinned_three_host_primary(
             pinned_session,
-            preparation,
-            crate::BootstrapDeadline::new(pinned_budget),
             *pinned_opts,
+            expected_peer,
+            &base_session.host,
+            preparation,
+            deadline,
         )
         .await
-        {
-            Ok(session) => {
-                if let Some(expected) = expected_peer {
-                    match crate::probe_peer_identity_and_endpoint(
-                        &session,
-                        remaining_budget(pinned_deadline),
-                    )
-                    .await
-                    {
-                        Ok((actual, _)) if actual.matches(expected) => {
-                            return Ok((session, pinned_session.clone(), *pinned_opts, None));
-                        }
-                        Ok((actual, _)) => {
-                            tracing::debug!(
-                                expected = %expected.display_summary(),
-                                actual = %actual.display_summary(),
-                                "pinned 3-host SSH tunnel reached a different peer; trying configured source target"
-                            );
-                            drop(session);
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                "peer identity probe failed on pinned 3-host SSH tunnel ({error:#}); falling back to '{}'",
-                                base_session.host
-                            );
-                            drop(session);
-                        }
-                    }
-                } else {
-                    return Ok((session, pinned_session.clone(), *pinned_opts, None));
-                }
-            }
-            Err(error) => {
-                tracing::debug!(
-                    node = ?pinned_opts.hostname_override,
-                    port = ?pinned_session.port,
-                    "pinned 3-host SSH connection to source node failed ({error:#}); falling back to '{}'",
-                    base_session.host
-                );
-            }
-        }
+    {
+        return Ok((session, pinned_session.clone(), *pinned_opts, None));
     }
     let session = crate::setup_ssh_session_with_options(
         base_session,

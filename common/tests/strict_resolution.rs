@@ -248,6 +248,7 @@ fn effective_owner() -> (u32, u32) {
 /// leaves it at the SOURCE mode with the owner unchanged — the write-into-readonly
 /// regression guard, and proof the interim `0o700` state is not left behind.
 #[tokio::test]
+#[expect(clippy::similar_names, reason = "POSIX euid/egid pair")]
 async fn strict_reuse_owned_readonly_dir_becomes_writable_final_mode_source() -> anyhow::Result<()>
 {
     if !common::safedir::openat2_available() {
@@ -301,6 +302,7 @@ async fn strict_reuse_owned_readonly_dir_becomes_writable_final_mode_source() ->
 /// UNCHANGED — the v1-blocker guard (a naive "chown gated on preserve" would leave
 /// the copier as the permanent owner under the default `preserve_none`).
 #[tokio::test]
+#[expect(clippy::similar_names, reason = "POSIX euid/egid pair")]
 async fn strict_reuse_preserve_none_owner_unchanged() -> anyhow::Result<()> {
     if !common::safedir::openat2_available() {
         eprintln!("skipping: this kernel lacks openat2(2)");
@@ -348,6 +350,7 @@ async fn strict_reuse_preserve_none_owner_unchanged() -> anyhow::Result<()> {
 /// hard-link pass and restored to the source mode with the owner unchanged. rlink has
 /// its OWN finalize (`link_dir_contents`), a distinct restore site from copy's.
 #[tokio::test]
+#[expect(clippy::similar_names, reason = "POSIX euid/egid pair")]
 async fn strict_reuse_rlink_owned_readonly_dir_becomes_writable() -> anyhow::Result<()> {
     if !common::safedir::openat2_available() {
         eprintln!("skipping: this kernel lacks openat2(2)");
@@ -482,7 +485,7 @@ fn get_acl(path: &std::path::Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
         )
     };
     if n >= 0 {
-        return Some(buf[..n as usize].to_vec());
+        return Some(buf[..n.cast_unsigned()].to_vec());
     }
     let err = std::io::Error::last_os_error();
     assert_eq!(

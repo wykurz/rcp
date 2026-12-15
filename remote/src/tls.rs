@@ -1474,7 +1474,7 @@ mod integration_tests {
         // RFC 4231 test case 4: 25-byte key
         let mut key4 = [0u8; 32];
         for (idx, slot) in key4[..25].iter_mut().enumerate() {
-            *slot = (idx + 1) as u8;
+            *slot = u8::try_from(idx + 1).unwrap();
         }
         let data4 = [0xcd_u8; 50];
         assert_eq!(
@@ -1482,7 +1482,7 @@ mod integration_tests {
             "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
         );
         // Full 32-byte non-zero key so every key byte is exercised
-        let key_full: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        let key_full: [u8; 32] = std::array::from_fn(|i| u8::try_from(i + 1).unwrap());
         assert_eq!(
             hex::encode(hmac_sha256(&key_full, &[b"rcp-32-byte-key-test"])),
             "406badabb4f9ff36cdb969aa2cd5e7d2c6f7bb333e2eabf82d3131863e22377f"
@@ -1593,40 +1593,55 @@ mod integration_tests {
         server_task.await.unwrap();
     }
 
+    async fn assert_ssh_auth_rejected(
+        server_secret: crate::protocol::SshAuthSecret,
+        client_secret: crate::protocol::SshAuthSecret,
+        server_kind: StreamKind,
+        client_kind: StreamKind,
+        timeout: std::time::Duration,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_acceptor = StreamAcceptor::SshAuth(server_secret);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(
+                accept_bounded(&server_acceptor, stream, timeout, server_kind, "server")
+                    .await
+                    .is_err()
+            );
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let client_connector = StreamConnector::SshAuth(client_secret);
+        assert!(
+            connect_bounded(
+                &client_connector,
+                SERVER_NAME_SOURCE,
+                stream,
+                timeout,
+                client_kind,
+                "client",
+            )
+            .await
+            .is_err()
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn ssh_auth_rejects_wrong_secret_reflection_cross_kind_and_stall() {
         let secret_a = crate::protocol::SshAuthSecret::from_bytes([0x11; 32]);
         let secret_b = crate::protocol::SshAuthSecret::from_bytes([0x22; 32]);
         let timeout = std::time::Duration::from_secs(2);
         // 1. Wrong secret rejected by client (and server sees disconnect)
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server_acceptor = StreamAcceptor::SshAuth(secret_a.clone());
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                assert!(
-                    accept_bounded(&server_acceptor, stream, timeout, StreamKind::Data, "data")
-                        .await
-                        .is_err()
-                );
-            });
-            let stream = TcpStream::connect(addr).await.unwrap();
-            let client_connector = StreamConnector::SshAuth(secret_b);
-            assert!(
-                connect_bounded(
-                    &client_connector,
-                    SERVER_NAME_SOURCE,
-                    stream,
-                    timeout,
-                    StreamKind::Data,
-                    "data",
-                )
-                .await
-                .is_err()
-            );
-            server.await.unwrap();
-        }
+        assert_ssh_auth_rejected(
+            secret_a.clone(),
+            secret_b,
+            StreamKind::Data,
+            StreamKind::Data,
+            timeout,
+        )
+        .await;
         // 2. Reflection attack (echoing server_tag back as client_tag) rejected by server
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1661,34 +1676,14 @@ mod integration_tests {
             server.await.unwrap();
         }
         // 3. Cross-kind mismatch (client Control vs server Data) rejected
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server_acceptor = StreamAcceptor::SshAuth(secret_a.clone());
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                assert!(
-                    accept_bounded(&server_acceptor, stream, timeout, StreamKind::Data, "data")
-                        .await
-                        .is_err()
-                );
-            });
-            let stream = TcpStream::connect(addr).await.unwrap();
-            let client_connector = StreamConnector::SshAuth(secret_a.clone());
-            assert!(
-                connect_bounded(
-                    &client_connector,
-                    SERVER_NAME_SOURCE,
-                    stream,
-                    timeout,
-                    StreamKind::Control,
-                    "control",
-                )
-                .await
-                .is_err()
-            );
-            server.await.unwrap();
-        }
+        assert_ssh_auth_rejected(
+            secret_a.clone(),
+            secret_a.clone(),
+            StreamKind::Data,
+            StreamKind::Control,
+            timeout,
+        )
+        .await;
         // 4. Stalled peer times out cleanly
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1716,6 +1711,61 @@ mod integration_tests {
         }
     }
 
+    async fn assert_auto_control_locks_data_mode(
+        auto_acceptor: ControlStreamAcceptor,
+        ctrl_connector: &StreamConnector,
+        bad_data_connector: &StreamConnector,
+        expect_tls: bool,
+        timeout: std::time::Duration,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_send, _recv, data_acceptor) =
+                accept_control_bounded(&auto_acceptor, stream, timeout, "control")
+                    .await
+                    .unwrap();
+            if expect_tls {
+                assert!(matches!(data_acceptor, StreamAcceptor::Tls(_)));
+            } else {
+                assert!(matches!(data_acceptor, StreamAcceptor::SshAuth(_)));
+            }
+            let (bad_data, _) = listener.accept().await.unwrap();
+            assert!(
+                accept_bounded(&data_acceptor, bad_data, timeout, StreamKind::Data, "data")
+                    .await
+                    .is_err(),
+                "locked data acceptor must reject mismatched data connection"
+            );
+        });
+        let ctrl = TcpStream::connect(addr).await.unwrap();
+        let _ = connect_bounded(
+            ctrl_connector,
+            SERVER_NAME_SOURCE,
+            ctrl,
+            timeout,
+            StreamKind::Control,
+            "control",
+        )
+        .await
+        .unwrap();
+        let bad_data = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            connect_bounded(
+                bad_data_connector,
+                SERVER_NAME_SOURCE,
+                bad_data,
+                timeout,
+                StreamKind::Data,
+                "data",
+            )
+            .await
+            .is_err()
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn auto_control_acceptor_dispatches_and_locks_resolved_data_mode() {
         install_crypto_provider();
@@ -1739,98 +1789,24 @@ mod integration_tests {
         let timeout = std::time::Duration::from_secs(5);
         // Path 1: direct TCP connects with TLS -> control resolves to StreamAcceptor::Tls, which
         // accepts TLS data and rejects SshAuth data
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let acceptor = auto_acceptor.clone();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (_send, _recv, data_acceptor) =
-                    accept_control_bounded(&acceptor, stream, timeout, "control")
-                        .await
-                        .unwrap();
-                assert!(matches!(data_acceptor, StreamAcceptor::Tls(_)));
-                let (bad_data, _) = listener.accept().await.unwrap();
-                assert!(
-                    accept_bounded(&data_acceptor, bad_data, timeout, StreamKind::Data, "data")
-                        .await
-                        .is_err(),
-                    "locked TLS data acceptor must reject SshAuth data connection"
-                );
-            });
-            let ctrl = TcpStream::connect(addr).await.unwrap();
-            let _ = connect_bounded(
-                &tls_connector,
-                SERVER_NAME_SOURCE,
-                ctrl,
-                timeout,
-                StreamKind::Control,
-                "control",
-            )
-            .await
-            .unwrap();
-            let bad_data = TcpStream::connect(addr).await.unwrap();
-            assert!(
-                connect_bounded(
-                    &ssh_connector,
-                    SERVER_NAME_SOURCE,
-                    bad_data,
-                    timeout,
-                    StreamKind::Data,
-                    "data",
-                )
-                .await
-                .is_err()
-            );
-            server.await.unwrap();
-        }
+        assert_auto_control_locks_data_mode(
+            auto_acceptor.clone(),
+            &tls_connector,
+            &ssh_connector,
+            true,
+            timeout,
+        )
+        .await;
         // Path 2: SSH fallback connects with SshAuth on loopback -> control resolves to
         // StreamAcceptor::SshAuth, which accepts SshAuth data and rejects TLS data
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let acceptor = auto_acceptor.clone();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (_send, _recv, data_acceptor) =
-                    accept_control_bounded(&acceptor, stream, timeout, "control")
-                        .await
-                        .unwrap();
-                assert!(matches!(data_acceptor, StreamAcceptor::SshAuth(_)));
-                let (bad_data, _) = listener.accept().await.unwrap();
-                assert!(
-                    accept_bounded(&data_acceptor, bad_data, timeout, StreamKind::Data, "data")
-                        .await
-                        .is_err(),
-                    "locked SshAuth data acceptor must reject TLS data connection"
-                );
-            });
-            let ctrl = TcpStream::connect(addr).await.unwrap();
-            let _ = connect_bounded(
-                &ssh_connector,
-                SERVER_NAME_SOURCE,
-                ctrl,
-                timeout,
-                StreamKind::Control,
-                "control",
-            )
-            .await
-            .unwrap();
-            let bad_data = TcpStream::connect(addr).await.unwrap();
-            assert!(
-                connect_bounded(
-                    &tls_connector,
-                    SERVER_NAME_SOURCE,
-                    bad_data,
-                    timeout,
-                    StreamKind::Data,
-                    "data",
-                )
-                .await
-                .is_err()
-            );
-            server.await.unwrap();
-        }
+        assert_auto_control_locks_data_mode(
+            auto_acceptor.clone(),
+            &ssh_connector,
+            &tls_connector,
+            false,
+            timeout,
+        )
+        .await;
         // Path 3: Auto peek handles silent timeout, immediate EOF, and unexpected prefix byte
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

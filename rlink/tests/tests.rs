@@ -943,7 +943,7 @@ fn update_compare_content_links_identical_bytes_and_copies_differing_without_los
     std::fs::create_dir(&update).unwrap();
     let old = 1_600_000_000;
     let new = 1_700_000_000;
-    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0u32..(150 * 1024)).map(|i| (i % 251) as u8).collect();
     let mut modified = payload.clone();
     modified[90 * 1024] ^= 0xff;
     // 1. identical bytes + different mtime -> hard-linked from src

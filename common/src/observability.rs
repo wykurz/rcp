@@ -176,8 +176,7 @@ fn format_unit_line(label: &str, label_width: usize, snap: ControllerSnapshot) -
         // faster-than-baseline reading.
         String::from("—")
     } else {
-        let ratio =
-            snap.current_latency.as_nanos() as f64 / snap.baseline_latency.as_nanos() as f64;
+        let ratio = snap.current_latency.as_secs_f64() / snap.baseline_latency.as_secs_f64();
         format!("{ratio:.1}×")
     };
     format!(
@@ -196,6 +195,10 @@ fn format_unit_line(label: &str, label_width: usize, snap: ControllerSnapshot) -
 /// Compact latency formatter. Picks the unit so the number stays in
 /// 1–4 chars (`58`, `1.7`, `33.5`, `999.9`); the outer format string
 /// pads the result to [`FIELD_WIDTH`] so consecutive rows line up.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "compact 1-decimal display formatting tolerates f64 mantissa rounding"
+)]
 fn format_duration(d: std::time::Duration) -> String {
     if d.is_zero() {
         return String::from("—");
@@ -214,6 +217,10 @@ fn format_duration(d: std::time::Duration) -> String {
 
 /// Compact thousands formatting — `1234` → `"1.2k"`, `1_500_000` →
 /// `"1.5M"`. Saturates at 'G' (10^9) which is plenty for sample counts.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "compact 1-decimal display formatting tolerates f64 mantissa rounding"
+)]
 fn format_count(n: u64) -> String {
     if n < 1_000 {
         n.to_string()

@@ -96,24 +96,27 @@ tokio::task_local! {
 /// directory recursion still releases capacity even while this scope remains on the stack.
 /// Tokio task locals are not inherited by `tokio::spawn`; every spawned entry worker must install
 /// its own scope after it receives admission.
-pub async fn with_fd_admission<F>(admission: throttle::FdAdmission, future: F) -> F::Output
+pub fn with_fd_admission<F>(
+    admission: throttle::FdAdmission,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    FD_ADMISSION.scope(admission, future).await
+    FD_ADMISSION.scope(admission, future)
 }
 
 /// Run `future` under `admission` when this traversal uses an fd-admission pool.
-pub(crate) async fn with_optional_fd_admission<F>(
+pub(crate) fn with_optional_fd_admission<F>(
     admission: Option<throttle::FdAdmission>,
     future: F,
-) -> F::Output
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
     match admission {
-        Some(admission) => with_fd_admission(admission, future).await,
-        None => future.await,
+        Some(admission) => futures::future::Either::Left(FD_ADMISSION.scope(admission, future)),
+        None => futures::future::Either::Right(future),
     }
 }
 
@@ -217,7 +220,7 @@ impl FileMeta {
             ctime: st.st_ctime,
             ctime_nsec: st.st_ctime_nsec,
             mode: st.st_mode,
-            size: st.st_size as u64,
+            size: u64::try_from(st.st_size).unwrap_or(0),
             blocks: u64::try_from(st.st_blocks).unwrap_or(0),
             dev: st.st_dev,
             ino: st.st_ino,
@@ -252,7 +255,7 @@ impl FileMeta {
             ));
         }
         // the fractional second is positive even when the whole-second field is negative
-        let fractional = UNIX_EPOCH + Duration::from_nanos(self.mtime_nsec as u64);
+        let fractional = UNIX_EPOCH + Duration::from_nanos(self.mtime_nsec.cast_unsigned());
         let seconds = Duration::from_secs(self.mtime.unsigned_abs());
         if self.mtime < 0 {
             fractional.checked_sub(seconds)
@@ -1427,6 +1430,7 @@ impl Dir {
     ///
     /// `orig_uid`/`orig_gid` are the owner/group captured at classification. Fails (typically
     /// `EPERM`) when the copier neither owns the directory nor is privileged — caller fails closed.
+    #[expect(clippy::similar_names, reason = "POSIX uid/gid pair")]
     pub async fn secure_as_copier(
         &self,
         mode: u32,
@@ -1437,6 +1441,7 @@ impl Dir {
             .await
     }
 
+    #[expect(clippy::similar_names, reason = "POSIX uid/gid pair")]
     async fn secure_as_copier_with(
         &self,
         mode: u32,
@@ -1838,7 +1843,7 @@ impl Dir {
             let snapshot = RemovalSnapshot {
                 kind: kind_from_stat(&st),
                 identity: (st.st_dev, st.st_ino),
-                size: st.st_size as u64,
+                size: u64::try_from(st.st_size).unwrap_or(0),
             };
             Ok((snapshot, parent, child))
         })
@@ -3105,7 +3110,7 @@ fn listxattr_retry(
     let mut buf = [0u8; 256];
     let n = call(buf.as_mut_ptr().cast(), buf.len());
     if n >= 0 {
-        return Ok(buf[..n as usize].to_vec());
+        return Ok(buf[..n.cast_unsigned()].to_vec());
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
@@ -3115,7 +3120,7 @@ fn listxattr_retry(
             if size < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let mut heap = vec![0u8; size as usize];
+            let mut heap = vec![0u8; size.cast_unsigned()];
             if heap.is_empty() {
                 return Ok(heap);
             }
@@ -3125,7 +3130,7 @@ fn listxattr_retry(
                 // looping against a live competing writer.
                 return Err(std::io::Error::last_os_error());
             }
-            heap.truncate(n as usize);
+            heap.truncate(n.cast_unsigned());
             Ok(heap)
         }
         _ => Err(err),
@@ -3156,7 +3161,7 @@ fn fgetxattr_blob(fd: RawFd, name: &CStr) -> std::io::Result<Option<Vec<u8>>> {
     // NUL-terminated C string, and the kernel writes at most `buf.len()` bytes into `buf`.
     let n = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
     if n >= 0 {
-        return Ok(Some(buf[..n as usize].to_vec()));
+        return Ok(Some(buf[..n.cast_unsigned()].to_vec()));
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
@@ -3168,7 +3173,7 @@ fn fgetxattr_blob(fd: RawFd, name: &CStr) -> std::io::Result<Option<Vec<u8>>> {
             if size < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let mut heap = vec![0u8; size as usize];
+            let mut heap = vec![0u8; size.cast_unsigned()];
             if heap.is_empty() {
                 return Ok(Some(heap));
             }
@@ -3180,7 +3185,7 @@ fn fgetxattr_blob(fd: RawFd, name: &CStr) -> std::io::Result<Option<Vec<u8>>> {
                 // than looping against a live competing writer.
                 return Err(std::io::Error::last_os_error());
             }
-            heap.truncate(n as usize);
+            heap.truncate(n.cast_unsigned());
             Ok(Some(heap))
         }
         _ => Err(err),
@@ -3834,7 +3839,7 @@ pub async fn read_link_handle(
         if n < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        buf.truncate(n as usize);
+        buf.truncate(n.cast_unsigned());
         Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(buf)))
     })
     .await
@@ -4279,6 +4284,7 @@ async fn set_dir_metadata_fd_inner<Meta: crate::preserve::Metadata>(
 /// the source's mode — the snapshot's `USER_OBJ`/`MASK`/`OTHER` agree with the directory's
 /// original mode, not the source's — and the re-stat verify below would then reject the copy.
 /// Anything that reintroduces an access-ACL restore here inherits that constraint.
+#[expect(clippy::similar_names, reason = "POSIX uid/gid pairs")]
 pub async fn set_reused_dir_metadata_fd<Meta: crate::preserve::Metadata>(
     settings: &crate::preserve::Settings,
     meta: &Meta,
@@ -5833,6 +5839,10 @@ mod tests {
             })
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "multi-barrier cancellation test keeping gate timing and drop ordering visible"
+        )]
         async fn cancelled_unclaimed_file_continuation_case(
             stage: &str,
             strict: bool,
@@ -8285,6 +8295,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-barrier cancellation test keeping fd-close and admission-release ordering visible"
+    )]
     fn cancelled_pending_timestamp_closes_its_file_before_releasing_admission() -> anyhow::Result<()>
     {
         use std::os::unix::fs::PermissionsExt as _;

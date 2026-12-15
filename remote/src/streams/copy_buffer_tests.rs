@@ -82,7 +82,7 @@ impl AsyncWrite for Writer {
 
 pub(super) fn append_frame(wire: &mut Vec<u8>, value: u64) -> anyhow::Result<()> {
     let bytes = bitcode::serialize(&value)?;
-    wire.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
     wire.extend_from_slice(&bytes);
     Ok(())
 }
@@ -117,7 +117,7 @@ async fn alternating_headers_and_payloads_preserve_boundaries() -> anyhow::Resul
         .enumerate()
         .map(|(index, size)| {
             (0..size)
-                .map(|offset| ((offset + index * 17) % 251) as u8)
+                .map(|offset| u8::try_from((offset + index * 17) % 251).unwrap())
                 .collect()
         })
         .collect();

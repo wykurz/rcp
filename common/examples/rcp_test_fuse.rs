@@ -437,6 +437,10 @@ const _: () = {
 };
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test FUSE server CLI feature flags"
+)]
 struct Config {
     backing: PathBuf,
     mount: PathBuf,
@@ -1026,15 +1030,17 @@ fn fstat_empty_path(fd: RawFd) -> Result<libc::stat, i32> {
 fn stat_to_fuse_attr(st: &libc::stat, compressed_blocks: bool) -> FuseAttr {
     #[expect(
         clippy::allow_attributes,
-        reason = "target-dependent cast only triggers on architectures where nlink_t is u32"
+        reason = "target-dependent cast triggers different lints on x86_64 (u64) vs aarch64 (u32)"
     )]
     #[allow(
         trivial_numeric_casts,
         clippy::unnecessary_cast,
-        reason = "nlink_t is u64 on x86_64 and u32 on aarch64"
+        clippy::cast_possible_truncation,
+        reason = "nlink_t is u64 on x86_64 and u32 on aarch64; FUSE wire attr.nlink is u32"
     )]
     let nlink = st.st_nlink as u32;
-    let mut blocks = st.st_blocks as u64;
+    let size = u64::try_from(st.st_size).unwrap_or(0);
+    let mut blocks = u64::try_from(st.st_blocks).unwrap_or(0);
     if compressed_blocks
         && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
         && st.st_size >= 1024
@@ -1042,27 +1048,76 @@ fn stat_to_fuse_attr(st: &libc::stat, compressed_blocks: bool) -> FuseAttr {
     {
         // simulate a transparently compressed filesystem (e.g. ZFS / F2FS) whose st_blocks * 512
         // reports compressed on-disk blocks (< logical size) even for dense regular files
-        let logical_blocks = (st.st_size as u64) / 512;
+        let logical_blocks = size / 512;
         blocks = (blocks / 4).min(logical_blocks.saturating_sub(1)).max(1);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "FUSE wire protocol attr.rdev is u32"
+    )]
+    let rdev = st.st_rdev as u32;
     FuseAttr {
         ino: st.st_ino,
-        size: st.st_size as u64,
+        size,
         blocks,
-        atime: st.st_atime as u64,
-        mtime: st.st_mtime as u64,
-        ctime: st.st_ctime as u64,
-        atimensec: st.st_atime_nsec as u32,
-        mtimensec: st.st_mtime_nsec as u32,
-        ctimensec: st.st_ctime_nsec as u32,
+        atime: st.st_atime.cast_unsigned(),
+        mtime: st.st_mtime.cast_unsigned(),
+        ctime: st.st_ctime.cast_unsigned(),
+        atimensec: u32::try_from(st.st_atime_nsec).unwrap_or(0),
+        mtimensec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ctimensec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
         mode: st.st_mode,
         nlink,
         uid: st.st_uid,
         gid: st.st_gid,
-        rdev: st.st_rdev as u32,
-        blksize: st.st_blksize as u32,
+        rdev,
+        blksize: u32::try_from(st.st_blksize).unwrap_or(u32::MAX),
         flags: 0,
     }
+}
+
+fn apply_setattr_times(inode_fd: RawFd, req: &FuseSetattrIn) -> Result<(), i32> {
+    let atime = if (req.valid & FATTR_ATIME_NOW) != 0 {
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        }
+    } else if (req.valid & FATTR_ATIME) != 0 {
+        libc::timespec {
+            tv_sec: req.atime.cast_signed(),
+            tv_nsec: libc::c_long::from(req.atimensec),
+        }
+    } else {
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        }
+    };
+    let mtime = if (req.valid & FATTR_MTIME_NOW) != 0 {
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        }
+    } else if (req.valid & FATTR_MTIME) != 0 {
+        libc::timespec {
+            tv_sec: req.mtime.cast_signed(),
+            tv_nsec: libc::c_long::from(req.mtimensec),
+        }
+    } else {
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        }
+    };
+    let times = [atime, mtime];
+    // SAFETY: `times` has 2 elements; Linux supports `utimensat(AT_EMPTY_PATH)` on O_PATH fds
+    // (including symlinks).
+    let rc =
+        unsafe { libc::utimensat(inode_fd, c"".as_ptr(), times.as_ptr(), libc::AT_EMPTY_PATH) };
+    if rc != 0 {
+        return Err(errno_from_last());
+    }
+    Ok(())
 }
 
 fn open_o_path(dir_fd: RawFd, name: &CStr) -> Result<OwnedFd, i32> {
@@ -1247,7 +1302,8 @@ impl Server {
     }
     fn send_reply(&self, unique: u64, error: i32, payload: &[u8]) {
         let header = FuseOutHeader {
-            len: (std::mem::size_of::<FuseOutHeader>() + payload.len()) as u32,
+            len: u32::try_from(std::mem::size_of::<FuseOutHeader>() + payload.len())
+                .expect("FUSE reply length fits in u32"),
             error,
             unique,
         };
@@ -1376,7 +1432,8 @@ impl Server {
             .ok()
             .filter(|&n| n > 0)
             .unwrap_or(4096);
-        let max_pages = (FUSE_MAX_WRITE as usize / page_size).max(1) as u16;
+        let max_pages =
+            u16::try_from((FUSE_MAX_WRITE as usize / page_size).max(1)).unwrap_or(u16::MAX);
         let out = FuseInitOut {
             major: FUSE_KERNEL_VERSION,
             minor,
@@ -1466,13 +1523,13 @@ impl Server {
         if (req.valid & FATTR_SIZE) != 0 {
             if let Some(fd) = &fh_fd {
                 // SAFETY: `fd` is a valid open file descriptor.
-                if unsafe { libc::ftruncate(fd.as_raw_fd(), req.size as libc::off_t) } != 0 {
+                if unsafe { libc::ftruncate(fd.as_raw_fd(), req.size.cast_signed()) } != 0 {
                     return Err(errno_from_last());
                 }
             } else {
                 let path = proc_fd_path(inode_fd.as_raw_fd());
                 // SAFETY: `path` is NUL-terminated.
-                if unsafe { libc::truncate(path.as_ptr(), req.size as libc::off_t) } != 0 {
+                if unsafe { libc::truncate(path.as_ptr(), req.size.cast_signed()) } != 0 {
                     return Err(errno_from_last());
                 }
             }
@@ -1504,52 +1561,7 @@ impl Server {
             }
         }
         if (req.valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0 {
-            let atime = if (req.valid & FATTR_ATIME_NOW) != 0 {
-                libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: libc::UTIME_NOW,
-                }
-            } else if (req.valid & FATTR_ATIME) != 0 {
-                libc::timespec {
-                    tv_sec: req.atime as i64,
-                    tv_nsec: libc::c_long::from(req.atimensec),
-                }
-            } else {
-                libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: libc::UTIME_OMIT,
-                }
-            };
-            let mtime = if (req.valid & FATTR_MTIME_NOW) != 0 {
-                libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: libc::UTIME_NOW,
-                }
-            } else if (req.valid & FATTR_MTIME) != 0 {
-                libc::timespec {
-                    tv_sec: req.mtime as i64,
-                    tv_nsec: libc::c_long::from(req.mtimensec),
-                }
-            } else {
-                libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: libc::UTIME_OMIT,
-                }
-            };
-            let times = [atime, mtime];
-            // SAFETY: `times` has 2 elements; Linux supports `utimensat(AT_EMPTY_PATH)` on O_PATH fds
-            // (including symlinks).
-            let rc = unsafe {
-                libc::utimensat(
-                    inode_fd.as_raw_fd(),
-                    c"".as_ptr(),
-                    times.as_ptr(),
-                    libc::AT_EMPTY_PATH,
-                )
-            };
-            if rc != 0 {
-                return Err(errno_from_last());
-            }
+            apply_setattr_times(inode_fd.as_raw_fd(), &req)?;
         }
         let st = fstat_empty_path(inode_fd.as_raw_fd())?;
         Ok(FuseAttrOut {
@@ -1575,7 +1587,7 @@ impl Server {
         if n < 0 {
             return Err(errno_from_last());
         }
-        buf.truncate(n as usize);
+        buf.truncate(n.cast_unsigned());
         Ok(buf)
     }
     fn op_symlink(&self, parent: u64, body: &[u8]) -> Result<FuseEntryOut, i32> {
@@ -1730,7 +1742,7 @@ impl Server {
     fn op_open(&self, nodeid: u64, body: &[u8]) -> Result<FuseOpenOut, i32> {
         let req = read_struct::<FuseOpenIn>(body)?;
         let (inode_fd, rel_path) = self.inode_fd_and_path(nodeid)?;
-        let writable = ((req.flags as i32) & libc::O_ACCMODE) != libc::O_RDONLY;
+        let writable = (req.flags.cast_signed() & libc::O_ACCMODE) != libc::O_RDONLY;
         if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
             op: "open",
             path: &rel_path,
@@ -1744,7 +1756,7 @@ impl Server {
         // FUSE VFS already enforced O_NOFOLLOW during lookup and resolves append offsets into
         // `fuse_write_in.offset`; keeping O_NOFOLLOW on `/proc/self/fd/<n>` yields ELOOP, and
         // O_DIRECT would reject unaligned packet buffers in op_read/op_write
-        let flags = (req.flags as i32)
+        let flags = req.flags.cast_signed()
             & !(libc::O_CREAT
                 | libc::O_EXCL
                 | libc::O_NOCTTY
@@ -1779,7 +1791,7 @@ impl Server {
         let (name, _) = split_cstr(&body[std::mem::size_of::<FuseCreateIn>()..])?;
         let (parent_fd, parent_path) = self.inode_fd_and_path(parent)?;
         let rel_path = join_rel_path(&parent_path, name);
-        let writable = ((req.flags as i32) & libc::O_ACCMODE) != libc::O_RDONLY;
+        let writable = (req.flags.cast_signed() & libc::O_ACCMODE) != libc::O_RDONLY;
         if let Some(FaultAction::Errno { errno }) = self.check_fault(&FaultContext {
             op: "create",
             path: &rel_path,
@@ -1790,7 +1802,7 @@ impl Server {
         }) {
             return Err(errno);
         }
-        let flags = ((req.flags as i32) & !(libc::O_NOCTTY | libc::O_APPEND | libc::O_DIRECT))
+        let flags = (req.flags.cast_signed() & !(libc::O_NOCTTY | libc::O_APPEND | libc::O_DIRECT))
             | libc::O_CREAT
             | libc::O_NOFOLLOW;
         let mode = req.mode & !req.umask;
@@ -1860,13 +1872,13 @@ impl Server {
                 handle.fd.as_raw_fd(),
                 buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
-                req.offset as libc::off_t,
+                req.offset.cast_signed(),
             )
         };
         if n < 0 {
             return Err(errno_from_last());
         }
-        buf.truncate(n as usize);
+        buf.truncate(n.cast_unsigned());
         Ok(buf)
     }
     fn op_write(&self, body: &[u8]) -> Result<FuseWriteOut, i32> {
@@ -1903,14 +1915,14 @@ impl Server {
                 handle.fd.as_raw_fd(),
                 to_write.as_ptr().cast::<libc::c_void>(),
                 to_write.len(),
-                req.offset as libc::off_t,
+                req.offset.cast_signed(),
             )
         };
         if n < 0 {
             return Err(errno_from_last());
         }
         Ok(FuseWriteOut {
-            size: n as u32,
+            size: u32::try_from(n).map_err(|_overflow| libc::EOVERFLOW)?,
             padding: 0,
         })
     }
@@ -2018,7 +2030,7 @@ impl Server {
         let entries = guard.entries.as_ref().expect("entries populated above");
         let cap = req.size as usize;
         let mut out = Vec::with_capacity(cap.min(64 * 1024));
-        let start = req.offset as usize;
+        let start = usize::try_from(req.offset).unwrap_or(usize::MAX);
         for (idx, rec) in entries.iter().enumerate().skip(start) {
             let unaligned = std::mem::size_of::<FuseDirent>() + rec.name.len();
             let aligned = (unaligned + 7) & !7;
@@ -2028,7 +2040,7 @@ impl Server {
             let dirent = FuseDirent {
                 ino: rec.ino,
                 off: (idx + 1) as u64,
-                namelen: rec.name.len() as u32,
+                namelen: u32::try_from(rec.name.len()).map_err(|_overflow| libc::ENAMETOOLONG)?,
                 r#type: rec.d_type,
             };
             out.extend_from_slice(as_bytes(&dirent));
@@ -2059,9 +2071,9 @@ impl Server {
             bavail: st.f_bavail,
             files: st.f_files,
             ffree: st.f_ffree,
-            bsize: st.f_bsize as u32,
-            namelen: st.f_namemax as u32,
-            frsize: st.f_frsize as u32,
+            bsize: u32::try_from(st.f_bsize).unwrap_or(u32::MAX),
+            namelen: u32::try_from(st.f_namemax).unwrap_or(u32::MAX),
+            frsize: u32::try_from(st.f_frsize).unwrap_or(u32::MAX),
             padding: 0,
             spare: [0; 6],
         })
@@ -2086,14 +2098,16 @@ impl Server {
         let off = unsafe {
             libc::lseek(
                 handle.fd.as_raw_fd(),
-                req.offset as libc::off_t,
-                req.whence as i32,
+                req.offset.cast_signed(),
+                req.whence.cast_signed(),
             )
         };
         if off < 0 {
             return Err(errno_from_last());
         }
-        Ok(FuseLseekOut { offset: off as u64 })
+        Ok(FuseLseekOut {
+            offset: off.cast_unsigned(),
+        })
     }
     fn xattr_proc_path(&self, op: &str, nodeid: u64) -> Result<(Arc<OwnedFd>, CString), i32> {
         if self.config.no_xattr {
@@ -2121,7 +2135,7 @@ impl Server {
                 return Err(errno_from_last());
             }
             let out = FuseGetxattrOut {
-                size: n as u32,
+                size: u32::try_from(n).map_err(|_overflow| libc::EOVERFLOW)?,
                 padding: 0,
             };
             return Ok(as_bytes(&out).to_vec());
@@ -2139,7 +2153,7 @@ impl Server {
         if n < 0 {
             return Err(errno_from_last());
         }
-        buf.truncate(n as usize);
+        buf.truncate(n.cast_unsigned());
         Ok(buf)
     }
     fn op_listxattr(&self, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
@@ -2152,7 +2166,7 @@ impl Server {
                 return Err(errno_from_last());
             }
             let out = FuseGetxattrOut {
-                size: n as u32,
+                size: u32::try_from(n).map_err(|_overflow| libc::EOVERFLOW)?,
                 padding: 0,
             };
             return Ok(as_bytes(&out).to_vec());
@@ -2169,7 +2183,7 @@ impl Server {
         if n < 0 {
             return Err(errno_from_last());
         }
-        buf.truncate(n as usize);
+        buf.truncate(n.cast_unsigned());
         Ok(buf)
     }
     fn op_setxattr(&self, nodeid: u64, body: &[u8]) -> Result<(), i32> {
@@ -2184,7 +2198,7 @@ impl Server {
                 name.as_ptr(),
                 val.as_ptr().cast::<libc::c_void>(),
                 val.len(),
-                req.flags as i32,
+                req.flags.cast_signed(),
             )
         };
         if rc != 0 {
@@ -2223,7 +2237,7 @@ impl Server {
             if n == 0 {
                 break;
             }
-            let packet = &buf[..n as usize];
+            let packet = &buf[..n.cast_unsigned()];
             let Ok(hdr) = read_struct::<FuseInHeader>(packet) else {
                 continue;
             };
@@ -2297,12 +2311,6 @@ fn mount_fuse_privileged(mount: &Path, uid: u32, gid: u32) -> Result<OwnedFd, St
 }
 
 fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
-    // aligned control message buffer for SCM_RIGHTS carrying one RawFd
-    #[repr(C)]
-    struct CmsgSpace {
-        _align: [libc::cmsghdr; 0],
-        buf: [u8; 64],
-    }
     let mut sv = [0i32; 2];
     // SAFETY: `sv` is a valid 2-int array.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
@@ -2348,13 +2356,27 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
     } else {
         "fusermount"
     };
-    let mut child = std::process::Command::new(helper)
+    let child = std::process::Command::new(helper)
         .args(["-o", "fsname=rcp-test-fuse,default_permissions", "--"])
         .arg(mount)
         .env("_FUSE_COMMFD", child_sock.as_raw_fd().to_string())
         .spawn()
         .map_err(|e| format!("spawning {helper} failed: {e}"))?;
     drop(child_sock);
+    recv_fuse_fd(&parent_sock, child, helper)
+}
+
+fn recv_fuse_fd(
+    parent_sock: &OwnedFd,
+    mut child: std::process::Child,
+    helper: &str,
+) -> Result<OwnedFd, String> {
+    // aligned control message buffer for SCM_RIGHTS carrying one RawFd
+    #[repr(C)]
+    struct CmsgSpace {
+        _align: [libc::cmsghdr; 0],
+        buf: [u8; 64],
+    }
     let mut data = [0u8; 1];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr().cast::<libc::c_void>(),
@@ -2371,12 +2393,13 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
     msg.msg_control = cmsg_space.buf.as_mut_ptr().cast::<libc::c_void>();
     #[expect(
         clippy::allow_attributes,
-        reason = "target-dependent cast only triggers on glibc where msg_controllen is usize"
+        reason = "target-dependent cast triggers different lints on glibc (usize) vs musl (u32)"
     )]
     #[allow(
         trivial_numeric_casts,
         clippy::unnecessary_cast,
-        reason = "msg_controllen is usize on glibc and u32 on musl"
+        clippy::cast_possible_truncation,
+        reason = "msg_controllen is usize on glibc and u32 on musl; CmsgSpace is 64 bytes"
     )]
     {
         msg.msg_controllen = std::mem::size_of::<CmsgSpace>() as _;
@@ -2402,8 +2425,9 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
         return Err(format!("{helper} control message was truncated"));
     }
+    let fd_len = u32::try_from(std::mem::size_of::<RawFd>()).expect("RawFd size fits in u32");
     // SAFETY: `CMSG_LEN` computes the required length for one `RawFd` payload.
-    let min_cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize };
+    let min_cmsg_len = unsafe { libc::CMSG_LEN(fd_len) } as usize;
     // SAFETY: `msg` was populated by a successful `recvmsg` with valid control buffer `cmsg_space`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
     let mut received_fd = None;

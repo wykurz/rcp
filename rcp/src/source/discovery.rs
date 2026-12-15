@@ -912,6 +912,61 @@ impl DiscoveryContext {
     }
 }
 
+enum FileJobDecision {
+    Unchanged,
+    Rejected,
+    CheckContent(Option<ExistingEntry>),
+    Transfer,
+}
+
+async fn resolve_file_job_decision(
+    context: &DiscoveryContext,
+    job: &FileJob,
+) -> anyhow::Result<FileJobDecision> {
+    let observation = &job.observation;
+    if let Some(readiness) = &job.readiness {
+        #[cfg(test)]
+        let state = {
+            let mut wait = std::pin::pin!(readiness.wait());
+            match futures::poll!(wait.as_mut()) {
+                std::task::Poll::Ready(state) => state,
+                std::task::Poll::Pending => {
+                    context.observe(&observation.pair.dst, SourceEvent::WaitReady);
+                    context
+                        .checkpoint("wait_ready", &observation.pair.src, 0)
+                        .await?;
+                    wait.await
+                }
+            }
+        };
+        #[cfg(not(test))]
+        let state = readiness.wait().await;
+        match state {
+            ReadyState::Rejected => Ok(FileJobDecision::Rejected),
+            ReadyState::Pending => unreachable!(),
+            ReadyState::Ready(manifest) => {
+                match context.classify_manifest_entry(observation, &manifest) {
+                    common::copy::OverwriteSkipDecision::Skip => Ok(FileJobDecision::Unchanged),
+                    common::copy::OverwriteSkipDecision::CheckContent => {
+                        Ok(FileJobDecision::CheckContent(
+                            manifest.entries.get(Path::new(&observation.name)).cloned(),
+                        ))
+                    }
+                    common::copy::OverwriteSkipDecision::Transfer => Ok(FileJobDecision::Transfer),
+                }
+            }
+        }
+    } else if job.is_root
+        && context.settings.overwrite
+        && !context.settings.ignore_existing
+        && context.settings.overwrite_compare.content
+    {
+        Ok(FileJobDecision::CheckContent(None))
+    } else {
+        Ok(FileJobDecision::Transfer)
+    }
+}
+
 /// Send one queued file: wait for its directory's answer, report the file unchanged if the manifest
 /// says so, and otherwise send it over a data stream. A file of a rejected directory ends without
 /// a message.
@@ -927,48 +982,15 @@ async fn file_job(
     // the queued job retains its admitted parent through readiness and payload completion.
     let result = obligated(obligation, async {
         let observation = &job.observation;
-        let content_check: Option<Option<ExistingEntry>> = if let Some(readiness) = &job.readiness {
-            #[cfg(test)]
-            let state = {
-                let mut wait = std::pin::pin!(readiness.wait());
-                match futures::poll!(wait.as_mut()) {
-                    std::task::Poll::Ready(state) => state,
-                    std::task::Poll::Pending => {
-                        context.observe(&observation.pair.dst, SourceEvent::WaitReady);
-                        context
-                            .checkpoint("wait_ready", &observation.pair.src, 0)
-                            .await?;
-                        wait.await
-                    }
-                }
-            };
-            #[cfg(not(test))]
-            let state = readiness.wait().await;
-            match state {
-                ReadyState::Rejected => return Ok(()),
-                ReadyState::Pending => unreachable!(),
-                ReadyState::Ready(manifest) => {
-                    match context.classify_manifest_entry(observation, &manifest) {
-                        common::copy::OverwriteSkipDecision::Skip => {
-                            return context
-                                .send_unchanged(observation, job.is_root, "manifest")
-                                .await;
-                        }
-                        common::copy::OverwriteSkipDecision::CheckContent => {
-                            Some(manifest.entries.get(Path::new(&observation.name)).cloned())
-                        }
-                        common::copy::OverwriteSkipDecision::Transfer => None,
-                    }
-                }
+        let content_check = match resolve_file_job_decision(&context, &job).await? {
+            FileJobDecision::Rejected => return Ok(()),
+            FileJobDecision::Unchanged => {
+                return context
+                    .send_unchanged(observation, job.is_root, "manifest")
+                    .await;
             }
-        } else if job.is_root
-            && context.settings.overwrite
-            && !context.settings.ignore_existing
-            && context.settings.overwrite_compare.content
-        {
-            Some(None)
-        } else {
-            None
+            FileJobDecision::CheckContent(entry) => Some(entry),
+            FileJobDecision::Transfer => None,
         };
         let read = match &job.parent {
             Parent::Hardened(dir) => {
@@ -1063,10 +1085,371 @@ async fn directory(
     .await
 }
 
+enum OpenedDirectoryScan {
+    Ready {
+        opened: Parent,
+        metadata: Metadata,
+        cursor: common::safedir::DirectoryCursor,
+    },
+    Settled,
+}
+
+async fn open_directory_for_scan(
+    context: &DiscoveryContext,
+    parent: Parent,
+    pair: &SrcDst,
+    name: &std::ffi::OsStr,
+    fallback_metadata: Metadata,
+    is_root: bool,
+    admission: &resources::DirectoryAdmission,
+) -> anyhow::Result<OpenedDirectoryScan> {
+    // opening is separate from metadata capture: only the former permits the legacy unreadable
+    // root/-L tombstone with classification metadata and unknown ACLs
+    let opened = match parent {
+        Parent::Hardened(parent) => parent
+            .open_dir_admitted(name, admission.descriptor_credit())
+            .await
+            .map(|dir| Parent::Hardened(Arc::new(dir))),
+        Parent::Path => Ok(Parent::Path),
+    }
+    .with_context(|| format!("failed opening source directory {:?}", pair.src));
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) if is_root => {
+            context
+                .recover_after(error, async {
+                    context
+                        .tombstone(pair, fallback_metadata, is_root, admission)
+                        .await
+                })
+                .await?;
+            return Ok(OpenedDirectoryScan::Settled);
+        }
+        Err(error) => {
+            context.failed_child(pair, error).await?;
+            return Ok(OpenedDirectoryScan::Settled);
+        }
+    };
+    let description = async {
+        #[cfg(test)]
+        context.checkpoint("metadata", &pair.src, 0).await?;
+        let (metadata, cursor) = match &opened {
+            Parent::Hardened(dir) => {
+                let metadata = Metadata::from(&dir.meta().await?);
+                let metadata = if context.capture.dir_acl {
+                    metadata.with_acls(&dir.read_acls().await?)
+                } else {
+                    metadata
+                };
+                (
+                    metadata,
+                    dir.entries().await.with_context(|| {
+                        format!("failed opening source directory cursor {:?}", pair.src)
+                    }),
+                )
+            }
+            Parent::Path => {
+                #[rustfmt::skip]
+                let cursor = common::safedir::DirectoryCursor::open_following_symlinks( // rcp-toctou-allow: -L path (dereference, documented not hardened)
+                    &pair.src,
+                    common::Side::Source,
+                    admission.descriptor_credit(),
+                )
+                .await
+                .with_context(|| format!("failed opening source directory cursor {:?}", pair.src));
+                let mut cursor = match cursor {
+                    Ok(cursor) => cursor,
+                    Err(error) => return anyhow::Ok((fallback_metadata.clone(), Err(error))),
+                };
+                let metadata = if context.capture.dir_acl {
+                    fallback_metadata
+                        .clone()
+                        .with_acls(&cursor.read_acls(common::Side::Source).await?)
+                } else {
+                    fallback_metadata.clone()
+                };
+                (metadata, Ok(cursor))
+            }
+        };
+        anyhow::Ok((metadata, cursor))
+    }
+    .await
+    .with_context(|| format!("failed reading source directory metadata {:?}", pair.src));
+    let (metadata, cursor) = match description {
+        Ok(description) => description,
+        Err(error) if !is_root => {
+            context.failed_child(pair, error).await?;
+            return Ok(OpenedDirectoryScan::Settled);
+        }
+        Err(error) => return Err(error),
+    };
+    let cursor = match cursor {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            context
+                .recover_after(error, async {
+                    context.tombstone(pair, metadata, is_root, admission).await
+                })
+                .await?;
+            return Ok(OpenedDirectoryScan::Settled);
+        }
+    };
+    Ok(OpenedDirectoryScan::Ready {
+        opened,
+        metadata,
+        cursor,
+    })
+}
+
+fn spawn_batch_classifications(
+    context: &Arc<DiscoveryContext>,
+    pair: &SrcDst,
+    opened: &Parent,
+    readiness: &Arc<Readiness>,
+    names: Vec<std::ffi::OsString>,
+    classifications: &mut tokio::task::JoinSet<anyhow::Result<Option<Observation>>>,
+) {
+    for name in names {
+        let child = SrcDst {
+            src: pair.src.join(&name),
+            dst: pair.dst.join(&name),
+        };
+        let parent = opened.clone();
+        let context = context.clone();
+        let readiness = readiness.clone();
+        common::task_scope::spawn_tracked(classifications, async move {
+            // once admitted, classify cooperatively through syscall/Handle completion even
+            // if this directory is rejected; a local rejection must not release P early
+            let permit = context.classifiers.clone().acquire_owned().await?;
+            if readiness.rejected() {
+                return anyhow::Ok(None);
+            }
+            #[cfg(test)]
+            let observed_path = child.src.clone();
+            let result = std::panic::AssertUnwindSafe(async {
+                #[cfg(test)]
+                context.checkpoint("classifying", &child.src, 0).await?;
+                classify(&context, &parent, child, name, false).await
+            })
+            .catch_unwind()
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic");
+                    context
+                        .fatal
+                        .publish(anyhow::anyhow!("source classifier panicked: {message}"));
+                    Err(anyhow::anyhow!("source classifier failed"))
+                }
+            };
+            // fail-early must wake a directory suspended in inline descent instead of
+            // waiting for that ancestor to poll this completed classification result
+            let result = match result {
+                Err(error) if context.settings.fail_early && !readiness.rejected() => {
+                    context.fatal.publish(error);
+                    Err(anyhow::anyhow!("source classification failed"))
+                }
+                result => result,
+            };
+            drop(permit);
+            #[cfg(test)]
+            context.checkpoint("classified", &observed_path, 0).await?;
+            result.map(Some)
+        });
+    }
+}
+
+async fn dispatch_admitted_child(
+    context: &Arc<DiscoveryContext>,
+    opened: &Parent,
+    readiness: &Arc<Readiness>,
+    admission: &mut resources::DirectoryAdmission,
+    children: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+    observation: Observation,
+    obligation: Obligation,
+) -> anyhow::Result<()> {
+    match observation.kind {
+        EntryKind::File => {
+            context
+                .submit_file(
+                    observation,
+                    opened.clone(),
+                    Some(readiness.clone()),
+                    obligation,
+                    false,
+                )
+                .await?;
+        }
+        EntryKind::Symlink => {
+            obligated(
+                obligation,
+                context.send(SourceMessage::Symlink {
+                    src: observation.pair.src,
+                    dst: observation.pair.dst,
+                    metadata: observation.metadata,
+                    target: observation
+                        .target
+                        .expect("symlink classification includes target"),
+                    is_root: false,
+                }),
+            )
+            .await?;
+        }
+        EntryKind::Dir => {
+            let parent = opened.clone();
+            let context = context.clone();
+            let fork = admission.try_fork(&context.branches)?;
+            if let Some(scan) = fork {
+                common::task_scope::spawn_tracked(children, async move {
+                    obligated(
+                        obligation,
+                        directory(context, parent, observation, false, scan),
+                    )
+                    .await
+                });
+            } else {
+                // move normal scan credit into the continuation. The suspended
+                // ancestor owns none once its child finishes scanning. Reserved
+                // descendants instead inherit their guaranteed sequential lane.
+                let scan = admission.descend();
+                let resumed = context.clone();
+                let mut continuation = tokio::task::JoinSet::new();
+                common::task_scope::spawn_tracked(&mut continuation, async move {
+                    obligated(
+                        obligation,
+                        directory(context, parent, observation, false, scan),
+                    )
+                    .await
+                });
+                continuation
+                    .join_next()
+                    .await
+                    .context("inline directory continuation disappeared")???;
+                admission.resume(&resumed.branches).await?;
+            }
+        }
+        EntryKind::Special => unreachable!(),
+    }
+    Ok(())
+}
+
+struct DirectoryScanAccounting<'a> {
+    count: &'a mut usize,
+    delete_authorized: &'a mut bool,
+    extra_keep_names: &'a mut Vec<std::path::PathBuf>,
+    unchanged: &'a mut UnchangedGroup,
+    children: &'a mut tokio::task::JoinSet<anyhow::Result<()>>,
+    classifications: &'a mut tokio::task::JoinSet<anyhow::Result<Option<Observation>>>,
+}
+
+async fn drain_batch_classifications(
+    context: &Arc<DiscoveryContext>,
+    opened: &Parent,
+    readiness: &Arc<Readiness>,
+    admission: &mut resources::DirectoryAdmission,
+    accounting: &mut DirectoryScanAccounting<'_>,
+) -> anyhow::Result<()> {
+    loop {
+        let result = if let Some(result) = accounting.classifications.try_join_next() {
+            result
+        } else {
+            // never wait to fill a group: release ready outcomes before any blocking join
+            accounting.unchanged.flush(&context.control).await?;
+            let Some(result) = accounting.classifications.join_next().await else {
+                break;
+            };
+            result
+        };
+        let result = result?;
+        if readiness.rejected() {
+            continue;
+        }
+        let observation = match result {
+            Ok(Some(observation)) => observation,
+            Ok(None) => continue,
+            Err(error) => {
+                *accounting.delete_authorized = false;
+                context.recover(error)?;
+                continue;
+            }
+        };
+        if readiness.rejected() {
+            continue;
+        }
+        if !observation.included {
+            observation.kind.inc_skipped(&super::progress());
+            continue;
+        }
+        if observation.kind == EntryKind::Special {
+            if context.settings.skip_specials {
+                super::progress().specials_skipped.inc();
+                if context.settings.delete.is_some() {
+                    accounting
+                        .extra_keep_names
+                        .push(std::path::PathBuf::from(&observation.name));
+                }
+            } else {
+                *accounting.delete_authorized = false;
+                context.recover(anyhow::anyhow!(
+                    "copy: {:?} -> {:?} failed, unsupported src file type",
+                    observation.pair.src,
+                    observation.pair.dst
+                ))?;
+            }
+            continue;
+        }
+        let immediate_unchanged = observation.kind == EntryKind::File
+            && match &*readiness.0.borrow() {
+                ReadyState::Ready(manifest) => matches!(
+                    context.classify_manifest_entry(&observation, manifest),
+                    common::copy::OverwriteSkipDecision::Skip
+                ),
+                _ => false,
+            };
+        if !immediate_unchanged {
+            // file admission, structural sends and inline descent can all wait on peer work
+            accounting.unchanged.flush(&context.control).await?;
+        }
+        *accounting.count = accounting
+            .count
+            .checked_add(1)
+            .context("source directory child count overflow")?;
+        let obligation = Obligation::new(context.fatal.clone(), observation.pair.src.clone());
+        if immediate_unchanged {
+            accounting.unchanged.push(&observation, obligation);
+            DiscoveryContext::log_unchanged(&observation, "manifest");
+            if accounting.unchanged.outcomes.len() == UNCHANGED_GROUP_LIMIT {
+                accounting.unchanged.flush(&context.control).await?;
+            }
+            continue;
+        }
+        dispatch_admitted_child(
+            context,
+            opened,
+            readiness,
+            admission,
+            accounting.children,
+            observation,
+            obligation,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// The scan of one directory, step by step as the module comment describes it.
 #[expect(
     clippy::too_many_arguments,
     reason = "threads shared discovery context, parent handle, scan credit, and caller-owned task sets"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "coordinates directory admission, batched scan loop, End framing, and child joins in strict order"
 )]
 async fn directory_body(
     context: Arc<DiscoveryContext>,
@@ -1112,92 +1495,23 @@ async fn directory_body(
             usize::from(admission.sequential()),
         )
         .await?;
-    // opening is separate from metadata capture: only the former permits the legacy unreadable
-    // root/-L tombstone with classification metadata and unknown ACLs
-    let opened = match parent {
-        Parent::Hardened(parent) => parent
-            .open_dir_admitted(&observation.name, admission.descriptor_credit())
-            .await
-            .map(|dir| Parent::Hardened(Arc::new(dir))),
-        Parent::Path => Ok(Parent::Path),
-    }
-    .with_context(|| format!("failed opening source directory {:?}", pair.src));
-    let opened = match opened {
-        Ok(opened) => opened,
-        Err(error) if is_root => {
-            context
-                .recover_after(error, async {
-                    context
-                        .tombstone(&pair, observation.metadata, is_root, &admission)
-                        .await
-                })
-                .await?;
-            scan.finish();
-            return Ok(());
-        }
-        Err(error) => return context.failed_child(&pair, error).await,
-    };
-    let description = async {
-        #[cfg(test)]
-        context.checkpoint("metadata", &pair.src, 0).await?;
-        let (metadata, cursor) = match &opened {
-            Parent::Hardened(dir) => {
-                let metadata = Metadata::from(&dir.meta().await?);
-                let metadata = if context.capture.dir_acl {
-                    metadata.with_acls(&dir.read_acls().await?)
-                } else {
-                    metadata
-                };
-                (
-                    metadata,
-                    dir.entries().await.with_context(|| {
-                        format!("failed opening source directory cursor {:?}", pair.src)
-                    }),
-                )
-            }
-            Parent::Path => {
-                #[rustfmt::skip]
-                let cursor = common::safedir::DirectoryCursor::open_following_symlinks( // rcp-toctou-allow: -L path (dereference, documented not hardened)
-                    &pair.src,
-                    common::Side::Source,
-                    admission.descriptor_credit(),
-                )
-                .await
-                .with_context(|| format!("failed opening source directory cursor {:?}", pair.src));
-                let mut cursor = match cursor {
-                    Ok(cursor) => cursor,
-                    Err(error) => return anyhow::Ok((observation.metadata.clone(), Err(error))),
-                };
-                let metadata = if context.capture.dir_acl {
-                    observation
-                        .metadata
-                        .clone()
-                        .with_acls(&cursor.read_acls(common::Side::Source).await?)
-                } else {
-                    observation.metadata.clone()
-                };
-                (metadata, Ok(cursor))
-            }
-        };
-        anyhow::Ok((metadata, cursor))
-    }
-    .await
-    .with_context(|| format!("failed reading source directory metadata {:?}", pair.src));
-    let (metadata, cursor) = match description {
-        Ok(description) => description,
-        Err(error) if !is_root => return context.failed_child(&pair, error).await,
-        Err(error) => return Err(error),
-    };
-    let mut cursor = match cursor {
-        Ok(cursor) => cursor,
-        Err(error) => {
-            context
-                .recover_after(error, async {
-                    context
-                        .tombstone(&pair, metadata, is_root, &admission)
-                        .await
-                })
-                .await?;
+    let (opened, metadata, mut cursor) = match open_directory_for_scan(
+        &context,
+        parent,
+        &pair,
+        &observation.name,
+        observation.metadata,
+        is_root,
+        &admission,
+    )
+    .await?
+    {
+        OpenedDirectoryScan::Ready {
+            opened,
+            metadata,
+            cursor,
+        } => (opened, metadata, cursor),
+        OpenedDirectoryScan::Settled => {
             scan.finish();
             return Ok(());
         }
@@ -1256,197 +1570,27 @@ async fn directory_body(
         if names.is_empty() {
             break;
         }
-        for name in names {
-            let child = SrcDst {
-                src: pair.src.join(&name),
-                dst: pair.dst.join(&name),
-            };
-            let parent = opened.clone();
-            let context = context.clone();
-            let readiness = readiness.clone();
-            common::task_scope::spawn_tracked(classifications, async move {
-                // once admitted, classify cooperatively through syscall/Handle completion even
-                // if this directory is rejected; a local rejection must not release P early
-                let permit = context.classifiers.clone().acquire_owned().await?;
-                if readiness.rejected() {
-                    return anyhow::Ok(None);
-                }
-                #[cfg(test)]
-                let observed_path = child.src.clone();
-                let result = std::panic::AssertUnwindSafe(async {
-                    #[cfg(test)]
-                    context.checkpoint("classifying", &child.src, 0).await?;
-                    classify(&context, &parent, child, name, false).await
-                })
-                .catch_unwind()
-                .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(panic) => {
-                        let message = panic
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("unknown panic");
-                        context
-                            .fatal
-                            .publish(anyhow::anyhow!("source classifier panicked: {message}"));
-                        Err(anyhow::anyhow!("source classifier failed"))
-                    }
-                };
-                // fail-early must wake a directory suspended in inline descent instead of
-                // waiting for that ancestor to poll this completed classification result
-                let result = match result {
-                    Err(error) if context.settings.fail_early && !readiness.rejected() => {
-                        context.fatal.publish(error);
-                        Err(anyhow::anyhow!("source classification failed"))
-                    }
-                    result => result,
-                };
-                drop(permit);
-                #[cfg(test)]
-                context.checkpoint("classified", &observed_path, 0).await?;
-                result.map(Some)
-            });
-        }
+        spawn_batch_classifications(&context, &pair, &opened, &readiness, names, classifications);
         #[cfg(test)]
         context
             .checkpoint("drain", &pair.src, classifications.len())
             .await?;
-        loop {
-            let result = if let Some(result) = classifications.try_join_next() {
-                result
-            } else {
-                // never wait to fill a group: release ready outcomes before any blocking join
-                unchanged.flush(&context.control).await?;
-                let Some(result) = classifications.join_next().await else {
-                    break;
-                };
-                result
-            };
-            let result = result?;
-            if readiness.rejected() {
-                continue;
-            }
-            let observation = match result {
-                Ok(Some(observation)) => observation,
-                Ok(None) => continue,
-                Err(error) => {
-                    delete_authorized = false;
-                    context.recover(error)?;
-                    continue;
-                }
-            };
-            if readiness.rejected() {
-                continue;
-            }
-            if !observation.included {
-                observation.kind.inc_skipped(&super::progress());
-                continue;
-            }
-            if observation.kind == EntryKind::Special {
-                if context.settings.skip_specials {
-                    super::progress().specials_skipped.inc();
-                    if context.settings.delete.is_some() {
-                        extra_keep_names.push(std::path::PathBuf::from(&observation.name));
-                    }
-                } else {
-                    delete_authorized = false;
-                    context.recover(anyhow::anyhow!(
-                        "copy: {:?} -> {:?} failed, unsupported src file type",
-                        observation.pair.src,
-                        observation.pair.dst
-                    ))?;
-                }
-                continue;
-            }
-            let immediate_unchanged = observation.kind == EntryKind::File
-                && match &*readiness.0.borrow() {
-                    ReadyState::Ready(manifest) => matches!(
-                        context.classify_manifest_entry(&observation, manifest),
-                        common::copy::OverwriteSkipDecision::Skip
-                    ),
-                    _ => false,
-                };
-            if !immediate_unchanged {
-                // file admission, structural sends and inline descent can all wait on peer work
-                unchanged.flush(&context.control).await?;
-            }
-            count = count
-                .checked_add(1)
-                .context("source directory child count overflow")?;
-            let obligation = Obligation::new(context.fatal.clone(), observation.pair.src.clone());
-            if immediate_unchanged {
-                unchanged.push(&observation, obligation);
-                DiscoveryContext::log_unchanged(&observation, "manifest");
-                if unchanged.outcomes.len() == UNCHANGED_GROUP_LIMIT {
-                    unchanged.flush(&context.control).await?;
-                }
-                continue;
-            }
-            match observation.kind {
-                EntryKind::File => {
-                    context
-                        .submit_file(
-                            observation,
-                            opened.clone(),
-                            Some(readiness.clone()),
-                            obligation,
-                            false,
-                        )
-                        .await?;
-                }
-                EntryKind::Symlink => {
-                    obligated(
-                        obligation,
-                        context.send(SourceMessage::Symlink {
-                            src: observation.pair.src,
-                            dst: observation.pair.dst,
-                            metadata: observation.metadata,
-                            target: observation
-                                .target
-                                .expect("symlink classification includes target"),
-                            is_root: false,
-                        }),
-                    )
-                    .await?;
-                }
-                EntryKind::Dir => {
-                    let parent = opened.clone();
-                    let context = context.clone();
-                    let fork = admission.try_fork(&context.branches)?;
-                    if let Some(scan) = fork {
-                        common::task_scope::spawn_tracked(children, async move {
-                            obligated(
-                                obligation,
-                                directory(context, parent, observation, false, scan),
-                            )
-                            .await
-                        });
-                    } else {
-                        // move normal scan credit into the continuation. The suspended
-                        // ancestor owns none once its child finishes scanning. Reserved
-                        // descendants instead inherit their guaranteed sequential lane.
-                        let scan = admission.descend();
-                        let resumed = context.clone();
-                        let mut continuation = tokio::task::JoinSet::new();
-                        common::task_scope::spawn_tracked(&mut continuation, async move {
-                            obligated(
-                                obligation,
-                                directory(context, parent, observation, false, scan),
-                            )
-                            .await
-                        });
-                        continuation
-                            .join_next()
-                            .await
-                            .context("inline directory continuation disappeared")???;
-                        admission.resume(&resumed.branches).await?;
-                    }
-                }
-                EntryKind::Special => unreachable!(),
-            }
-        }
+        let mut accounting = DirectoryScanAccounting {
+            count: &mut count,
+            delete_authorized: &mut delete_authorized,
+            extra_keep_names: &mut extra_keep_names,
+            unchanged,
+            children,
+            classifications,
+        };
+        drain_batch_classifications(
+            &context,
+            &opened,
+            &readiness,
+            &mut admission,
+            &mut accounting,
+        )
+        .await?;
     }
     drop(cursor);
     drop(opened);
@@ -1566,6 +1710,76 @@ impl Drop for Shutdown {
     }
 }
 
+fn register_fatal_gates(fatal: &Fatal, context: &DiscoveryContext) {
+    // serialize registration with publication: an acceptor can fail before discovery starts
+    let primary = fatal.error.lock().unwrap();
+    let mut gates = fatal.gates.lock().unwrap();
+    for gate in [
+        context.registry.credit.clone(),
+        context.branches.clone(),
+        context.directories.normal.clone(),
+        context.directories.reserve.clone(),
+        context.directories.lane.clone(),
+        context.classifiers.clone(),
+        context.files.clone(),
+    ] {
+        if primary.is_some() {
+            gate.close();
+        }
+        gates.push(gate);
+    }
+}
+
+fn apply_destination_message(
+    context: &DiscoveryContext,
+    message: DestinationMessage,
+    destination_done: &mut bool,
+) -> anyhow::Result<()> {
+    match message {
+        DestinationMessage::DirectoryManifestChunk { dst, entries } => {
+            context.registry.manifest(&dst, entries)?;
+        }
+        DestinationMessage::DirectoryReady {
+            src,
+            dst,
+            manifest_complete,
+        } => {
+            context
+                .registry
+                .resolve(&src, &dst, false, manifest_complete)?;
+            #[cfg(test)]
+            context.observe(&dst, SourceEvent::RecvReady);
+        }
+        DestinationMessage::DirectorySkipped { src, dst } => {
+            context.registry.resolve(&src, &dst, true, false)?;
+        }
+        DestinationMessage::DirectoryReleased { src, dst } => {
+            context.registry.release(&src, &dst)?;
+        }
+        DestinationMessage::ContentHashResponse { id, outcome } => {
+            context.hash_requests.resolve(id, outcome)?;
+        }
+        DestinationMessage::DestinationDone => {
+            anyhow::ensure!(
+                context
+                    .discovery_sealed
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "DestinationDone before source discovery completed"
+            );
+            anyhow::ensure!(
+                context.registry.is_empty(),
+                "DestinationDone with unacknowledged directory Begins"
+            );
+            anyhow::ensure!(
+                context.hash_requests.is_empty(),
+                "DestinationDone with pending ContentHashRequests"
+            );
+            *destination_done = true;
+        }
+    }
+    Ok(())
+}
+
 /// Run the source side of a transfer: discovery, the file tasks it admits, and the reader of the
 /// destination's control messages.
 ///
@@ -1577,6 +1791,10 @@ impl Drop for Shutdown {
 #[expect(
     clippy::too_many_arguments,
     reason = "wires discovery settings, control streams, data pool, admission budgets, and error collector"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat select loop coordinates discovery, file jobs, control replies, and ordered teardown"
 )]
 pub(super) async fn run(
     settings: common::copy::Settings,
@@ -1656,32 +1874,14 @@ pub(super) async fn run(
             },
         );
     }
-    {
-        // serialize registration with publication: an acceptor can fail before discovery starts
-        let primary = fatal.error.lock().unwrap();
-        let mut gates = fatal.gates.lock().unwrap();
-        for gate in [
-            context.registry.credit.clone(),
-            context.branches.clone(),
-            context.directories.normal.clone(),
-            context.directories.reserve.clone(),
-            context.directories.lane.clone(),
-            context.classifiers.clone(),
-            context.files.clone(),
-        ] {
-            if primary.is_some() {
-                gate.close();
-            }
-            gates.push(gate);
-        }
-    }
+    register_fatal_gates(&fatal, &context);
     let mut discovery = tokio::task::JoinSet::new();
     let discovered = context.clone();
     common::task_scope::spawn_tracked(&mut discovery, async move {
         supervise(&discovered.fatal, discover(discovered.clone(), root)).await
     });
     // framed reads are not cancellation safe; the dedicated owner only forwards complete frames
-    let (messages, mut received) = tokio::sync::mpsc::channel(16);
+    let (messages, mut incoming_messages) = tokio::sync::mpsc::channel(16);
     let mut readers = tokio::task::JoinSet::new();
     let reader_fatal = fatal.clone();
     common::task_scope::spawn_tracked(&mut readers, async move {
@@ -1707,7 +1907,10 @@ pub(super) async fn run(
     let outcome: anyhow::Result<()> = async {
         loop {
             if destination_done && discovery_done && files.is_empty() && file_rx.is_empty() {
-                anyhow::ensure!(context.registry.is_empty(), "DestinationDone with unacknowledged directory Begins");
+                anyhow::ensure!(
+                    context.registry.is_empty(),
+                    "DestinationDone with unacknowledged directory Begins"
+                );
                 break;
             }
             tokio::select! {
@@ -1718,36 +1921,30 @@ pub(super) async fn run(
                     discovery_done = true;
                     drain = Some(common::timing_scope!("source.files.drain"));
                 }
-                result = files.join_next(), if !files.is_empty() => { result.context("file task disappeared")???; }
+                result = files.join_next(), if !files.is_empty() => {
+                    result.context("file task disappeared")???;
+                }
                 job = file_rx.recv(), if !discovery_done || !file_rx.is_empty() => {
                     let job = job.context("file submission channel closed")?;
                     common::task_scope::spawn_tracked(&mut files, file_job(context.clone(), pool.clone(), job));
                 }
-                message = received.recv(), if !destination_done => {
-                    match message.context("control reader exited without a terminal message")??.context("destination closed control before DestinationDone")? {
-                        DestinationMessage::DirectoryManifestChunk { dst, entries } => context.registry.manifest(&dst, entries)?,
-                        DestinationMessage::DirectoryReady { src, dst, manifest_complete } => {
-                            context.registry.resolve(&src, &dst, false, manifest_complete)?;
-                            #[cfg(test)]
-                            context.observe(&dst, SourceEvent::RecvReady);
-                        }
-                        DestinationMessage::DirectorySkipped { src, dst } => context.registry.resolve(&src, &dst, true, false)?,
-                        DestinationMessage::DirectoryReleased { src, dst } => context.registry.release(&src, &dst)?,
-                        DestinationMessage::ContentHashResponse { id, outcome } => context.hash_requests.resolve(id, outcome)?,
-                        DestinationMessage::DestinationDone => {
-                            anyhow::ensure!(context.discovery_sealed.load(std::sync::atomic::Ordering::Acquire), "DestinationDone before source discovery completed");
-                            anyhow::ensure!(context.registry.is_empty(), "DestinationDone with unacknowledged directory Begins");
-                            anyhow::ensure!(context.hash_requests.is_empty(), "DestinationDone with pending ContentHashRequests");
-                            destination_done = true;
-                            #[cfg(test)]
-                            context.checkpoint("destination_done", &context.root, 0).await?;
-                        }
+                message = incoming_messages.recv(), if !destination_done => {
+                    let message = message
+                        .context("control reader exited without a terminal message")??
+                        .context("destination closed control before DestinationDone")?;
+                    apply_destination_message(&context, message, &mut destination_done)?;
+                    #[cfg(test)]
+                    if destination_done {
+                        context
+                            .checkpoint("destination_done", &context.root, 0)
+                            .await?;
                     }
                 }
             }
         }
         Ok(())
-    }.await;
+    }
+    .await;
     if let Err(error) = outcome {
         fatal.publish(error);
     }
@@ -1884,7 +2081,7 @@ mod tests {
             fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
             fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
                 if matches!(field.name(), "size.bytes" | "original_size.bytes") {
-                    self.0 = self.0.max(value as usize);
+                    self.0 = self.0.max(usize::try_from(value).unwrap_or(usize::MAX));
                 }
             }
         }
@@ -1931,14 +2128,14 @@ mod tests {
         let file_job_size = std::mem::size_of_val(&future);
         let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let subscriber = Capture(sizes.clone());
-        common::task_scope::scope_tasks(async {
+        Box::pin(common::task_scope::scope_tasks(async {
             let mut tasks = tokio::task::JoinSet::new();
             tracing::subscriber::with_default(subscriber, || {
                 common::task_scope::spawn_tracked(&mut tasks, future);
             });
             tasks.join_next().await.unwrap()??;
             anyhow::Ok(())
-        })
+        }))
         .await?;
         let sizes = sizes.lock().unwrap();
         assert_eq!(
@@ -2209,8 +2406,9 @@ mod tests {
                                     // wait until prefix scans relinquish their credits. An active
                                     // prefix can otherwise force the first leaf inline before the
                                     // remaining siblings can reach the test's leaf barrier.
-                                    let available =
-                                        branches.acquire_many_owned((scans - 1) as u32).await?;
+                                    let available = branches
+                                        .acquire_many_owned(u32::try_from(scans - 1).unwrap())
+                                        .await?;
                                     drop(available);
                                 }
                                 if at_leaf {
@@ -2224,7 +2422,10 @@ mod tests {
                     let (source, send, recv, _) =
                         connection(temp.path(), dereference, scans, scans, Vec::new());
                     let frontier_progress = async {
-                        entered.acquire_many_owned(scans as u32).await?.forget();
+                        entered
+                            .acquire_many_owned(u32::try_from(scans).unwrap())
+                            .await?
+                            .forget();
                         release.add_permits(scans);
                         anyhow::Ok(())
                     };
@@ -3272,6 +3473,10 @@ mod tests {
             std::task::Poll::Pending
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end reserved-sibling pipelining and disconnect test with custom peer driver"
+    )]
     #[tokio::test]
     async fn reserved_siblings_scan_before_prior_payloads_and_releases_finish() -> anyhow::Result<()>
     {
@@ -3399,6 +3604,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test wiring timing subscriber and peer driver for reserve wait cancellation"
+    )]
     #[tokio::test]
     async fn control_disconnect_cancels_exhausted_reserve_sibling_wait() -> anyhow::Result<()> {
         struct WaitSignal(tokio::sync::mpsc::UnboundedSender<()>);
@@ -3865,6 +4074,10 @@ mod tests {
         );
         Ok(())
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end rejection-drain synchronization test verifying capacity-one classifier completion"
+    )]
     #[tokio::test]
     async fn rejection_drains_admitted_classifier_before_releasing_capacity_one()
     -> anyhow::Result<()> {
@@ -4350,6 +4563,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end pipelining test verifying concurrent discovery under delayed Ready responses"
+    )]
     #[tokio::test]
     async fn delayed_ready_does_not_serialize_directory_heavy_discovery_with_fd_headroom()
     -> anyhow::Result<()> {

@@ -115,60 +115,114 @@ pub(crate) enum DataWireEvent {
 }
 
 impl DataStreamDecoder {
+    fn drain_body_bytes(buf: &mut Vec<u8>, remaining: &mut u64) -> Option<bool> {
+        let take = usize::try_from(*remaining).map_or(buf.len(), |rem| rem.min(buf.len()));
+        if take == 0 {
+            return None;
+        }
+        buf.drain(..take);
+        *remaining -= u64::try_from(take).expect("usize fits in u64");
+        Some(*remaining == 0)
+    }
+
+    fn decode_header(&mut self, events: &mut Vec<DataWireEvent>) -> bool {
+        if self.buf.len() < 4 {
+            return false;
+        }
+        let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let total = 4usize
+            .checked_add(len)
+            .expect("length-delimited File header overflow");
+        if self.buf.len() < total {
+            return false;
+        }
+        let frame: Vec<u8> = self.buf.drain(..total).collect();
+        let mut stream = RecvStream::new(std::io::Cursor::new(frame));
+        let file = stream
+            .recv_object::<File>()
+            .now_or_never()
+            .expect("in-memory File header decode is synchronous")
+            .unwrap_or_else(|err| panic!("wire tap File header decode failed: {err:#}"))
+            .expect("complete length-delimited File header must yield Some");
+        events.push(DataWireEvent::FileHeader {
+            dst: file.dst.clone(),
+            is_root: file.is_root,
+            payload_mode: file.payload_mode,
+        });
+        match file.payload_mode {
+            FilePayloadMode::Raw => {
+                if file.size == 0 {
+                    events.push(DataWireEvent::FileComplete {
+                        dst: file.dst,
+                        is_root: file.is_root,
+                    });
+                } else {
+                    self.state = DataDecoderState::RawBody {
+                        dst: file.dst,
+                        is_root: file.is_root,
+                        remaining: file.size,
+                    };
+                }
+            }
+            FilePayloadMode::SparseExtents => {
+                self.state = DataDecoderState::SparseExtentHeader {
+                    dst: file.dst,
+                    is_root: file.is_root,
+                    logical_size: file.size,
+                    prev_end: 0,
+                };
+            }
+        }
+        true
+    }
+
+    fn decode_sparse_extent_header(
+        buf: &mut Vec<u8>,
+        dst: PathBuf,
+        is_root: bool,
+        logical_size: u64,
+        prev_end: u64,
+        events: &mut Vec<DataWireEvent>,
+    ) -> DataDecoderState {
+        let header: Vec<u8> = buf.drain(..SPARSE_EXTENT_HEADER_LEN).collect();
+        let offset = u64::from_le_bytes(header[..8].try_into().expect("8-byte offset"));
+        let len = u64::from_le_bytes(header[8..].try_into().expect("8-byte length"));
+        if offset == 0 && len == 0 {
+            events.push(DataWireEvent::FileComplete { dst, is_root });
+            return DataDecoderState::Header;
+        }
+        assert!(
+            len > 0,
+            "wire tap saw zero-length sparse extent at non-zero offset {offset}"
+        );
+        assert!(
+            offset >= prev_end,
+            "wire tap saw overlapping sparse extent offset {offset} < prev_end {prev_end}"
+        );
+        let end = offset
+            .checked_add(len)
+            .expect("wire tap sparse extent offset + len overflow");
+        assert!(
+            end <= logical_size,
+            "wire tap saw sparse extent [{offset}, {end}) exceeding declared size {logical_size}"
+        );
+        DataDecoderState::SparseExtentBody {
+            dst,
+            is_root,
+            logical_size,
+            prev_end: end,
+            remaining: len,
+        }
+    }
+
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<DataWireEvent> {
         self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
         loop {
             match &mut self.state {
                 DataDecoderState::Header => {
-                    if self.buf.len() < 4 {
+                    if !self.decode_header(&mut events) {
                         break;
-                    }
-                    let len =
-                        u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
-                            as usize;
-                    let total = 4usize
-                        .checked_add(len)
-                        .expect("length-delimited File header overflow");
-                    if self.buf.len() < total {
-                        break;
-                    }
-                    let frame: Vec<u8> = self.buf.drain(..total).collect();
-                    let mut stream = RecvStream::new(std::io::Cursor::new(frame));
-                    let file = stream
-                        .recv_object::<File>()
-                        .now_or_never()
-                        .expect("in-memory File header decode is synchronous")
-                        .unwrap_or_else(|err| panic!("wire tap File header decode failed: {err:#}"))
-                        .expect("complete length-delimited File header must yield Some");
-                    events.push(DataWireEvent::FileHeader {
-                        dst: file.dst.clone(),
-                        is_root: file.is_root,
-                        payload_mode: file.payload_mode,
-                    });
-                    match file.payload_mode {
-                        FilePayloadMode::Raw => {
-                            if file.size == 0 {
-                                events.push(DataWireEvent::FileComplete {
-                                    dst: file.dst,
-                                    is_root: file.is_root,
-                                });
-                            } else {
-                                self.state = DataDecoderState::RawBody {
-                                    dst: file.dst,
-                                    is_root: file.is_root,
-                                    remaining: file.size,
-                                };
-                            }
-                        }
-                        FilePayloadMode::SparseExtents => {
-                            self.state = DataDecoderState::SparseExtentHeader {
-                                dst: file.dst,
-                                is_root: file.is_root,
-                                logical_size: file.size,
-                                prev_end: 0,
-                            };
-                        }
                     }
                 }
                 DataDecoderState::RawBody {
@@ -176,13 +230,10 @@ impl DataStreamDecoder {
                     is_root,
                     remaining,
                 } => {
-                    let take = (*remaining).min(self.buf.len() as u64);
-                    if take == 0 {
+                    let Some(done) = Self::drain_body_bytes(&mut self.buf, remaining) else {
                         break;
-                    }
-                    self.buf.drain(..take as usize);
-                    *remaining -= take;
-                    if *remaining == 0 {
+                    };
+                    if done {
                         let dst = std::mem::take(dst);
                         let is_root = *is_root;
                         self.state = DataDecoderState::Header;
@@ -198,40 +249,18 @@ impl DataStreamDecoder {
                     if self.buf.len() < SPARSE_EXTENT_HEADER_LEN {
                         break;
                     }
-                    let header: Vec<u8> = self.buf.drain(..SPARSE_EXTENT_HEADER_LEN).collect();
-                    let offset = u64::from_le_bytes(header[..8].try_into().expect("8-byte offset"));
-                    let len = u64::from_le_bytes(header[8..].try_into().expect("8-byte length"));
                     let dst = std::mem::take(dst);
                     let is_root = *is_root;
                     let logical_size = *logical_size;
                     let prev_end = *prev_end;
-                    if offset == 0 && len == 0 {
-                        self.state = DataDecoderState::Header;
-                        events.push(DataWireEvent::FileComplete { dst, is_root });
-                    } else {
-                        assert!(
-                            len > 0,
-                            "wire tap saw zero-length sparse extent at non-zero offset {offset}"
-                        );
-                        assert!(
-                            offset >= prev_end,
-                            "wire tap saw overlapping sparse extent offset {offset} < prev_end {prev_end}"
-                        );
-                        let end = offset
-                            .checked_add(len)
-                            .expect("wire tap sparse extent offset + len overflow");
-                        assert!(
-                            end <= logical_size,
-                            "wire tap saw sparse extent [{offset}, {end}) exceeding declared size {logical_size}"
-                        );
-                        self.state = DataDecoderState::SparseExtentBody {
-                            dst,
-                            is_root,
-                            logical_size,
-                            prev_end: end,
-                            remaining: len,
-                        };
-                    }
+                    self.state = Self::decode_sparse_extent_header(
+                        &mut self.buf,
+                        dst,
+                        is_root,
+                        logical_size,
+                        prev_end,
+                        &mut events,
+                    );
                 }
                 DataDecoderState::SparseExtentBody {
                     dst,
@@ -240,13 +269,10 @@ impl DataStreamDecoder {
                     prev_end,
                     remaining,
                 } => {
-                    let take = (*remaining).min(self.buf.len() as u64);
-                    if take == 0 {
+                    let Some(done) = Self::drain_body_bytes(&mut self.buf, remaining) else {
                         break;
-                    }
-                    self.buf.drain(..take as usize);
-                    *remaining -= take;
-                    if *remaining == 0 {
+                    };
+                    if done {
                         let dst = std::mem::take(dst);
                         let is_root = *is_root;
                         let logical_size = *logical_size;
@@ -506,6 +532,10 @@ pub(crate) struct TransferTraceRecorder {
     inner: Arc<Mutex<TransferTraceState>>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "internal trace recorder state tracking independent protocol flags"
+)]
 struct TransferTraceState {
     dst_root: PathBuf,
     dry_run: bool,
@@ -738,6 +768,10 @@ impl TransferTraceRecorder {
         s.events.push(json!({ "op": "DestSendLimits" }));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive match mapping every SourceMessage variant to a TLA+ trace event"
+    )]
     pub(crate) fn record_source_message(&self, msg: &SourceMessage) {
         let mut s = self.inner.lock().unwrap();
         if s.dst_fatal {

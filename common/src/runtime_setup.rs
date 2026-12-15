@@ -428,72 +428,56 @@ fn open_timing_output(
     Ok((file, filename))
 }
 
-/// Install the global [`tracing_subscriber`] registry from a [`TracingConfig`].
-/// Caller must hold the returned [`TracingGuards`] until the run finishes so
-/// that chrome/flame traces are flushed before the file handles close.
-///
-/// Quiet mode installs only explicitly requested timing summaries and `dial9`
-/// tracing span bridging; ordinary logs stay disabled.
-pub(crate) fn install_tracing_subscriber(
-    quiet: bool,
+fn install_quiet_tracing_subscriber(
     verbose: u8,
     tracing_config: TracingConfig,
+    dial9_tracing_enabled: bool,
 ) -> anyhow::Result<TracingGuards> {
-    let dial9_tracing_enabled = tracing_config
-        .dial9
-        .as_ref()
-        .is_some_and(|dial9| dial9.scopes.tracing);
-    if quiet {
-        assert!(
-            verbose == 0,
-            "Quiet mode and verbose mode are mutually exclusive"
-        );
-        let dial9_layer = if dial9_tracing_enabled {
-            let filter_str = build_profile_filter_str(tracing_config.profile_level.as_deref())?;
-            Some(
-                dial9_utils::tracing_layer::Dial9TracingLayer::new()
-                    .with_filter(tracing_subscriber::EnvFilter::new(filter_str)),
-            )
-        } else {
-            None
-        };
-        let mut timing_guard = None;
-        let timing_layer = if let Some(prefix) = &tracing_config.timings_prefix {
-            let (file, _) =
-                open_timing_output(prefix, &tracing_config.trace_identifier, "timings.json")?;
-            let (layer, guard) =
-                crate::timing::TimingLayer::new(tracing_config.trace_identifier, Some(file), None);
-            timing_guard = Some(guard);
-            Some(layer.with_filter(crate::timing::timing_filter(tracing_config.timings_detail)))
-        } else {
-            None
-        };
-        if timing_layer.is_some() || dial9_layer.is_some() {
-            tracing_subscriber::registry()
-                .with(timing_layer)
-                .with(dial9_layer)
-                .init();
-        }
-        return Ok(TracingGuards {
-            chrome: None,
-            flame: None,
-            timing: timing_guard,
-        });
+    assert!(
+        verbose == 0,
+        "Quiet mode and verbose mode are mutually exclusive"
+    );
+    let dial9_layer = if dial9_tracing_enabled {
+        let filter_str = build_profile_filter_str(tracing_config.profile_level.as_deref())?;
+        Some(
+            dial9_utils::tracing_layer::Dial9TracingLayer::new()
+                .with_filter(tracing_subscriber::EnvFilter::new(filter_str)),
+        )
+    } else {
+        None
+    };
+    let mut timing_guard = None;
+    let timing_layer = if let Some(prefix) = &tracing_config.timings_prefix {
+        let (file, _) =
+            open_timing_output(prefix, &tracing_config.trace_identifier, "timings.json")?;
+        let (layer, guard) =
+            crate::timing::TimingLayer::new(tracing_config.trace_identifier, Some(file), None);
+        timing_guard = Some(guard);
+        Some(layer.with_filter(crate::timing::timing_filter(tracing_config.timings_detail)))
+    } else {
+        None
+    };
+    if timing_layer.is_some() || dial9_layer.is_some() {
+        tracing_subscriber::registry()
+            .with(timing_layer)
+            .with(dial9_layer)
+            .init();
     }
-    let TracingConfig {
-        remote_layer: remote_tracing_layer,
-        debug_log_file,
-        chrome_trace_prefix,
-        timings_prefix,
-        timings_detail,
-        flamegraph_prefix,
-        trace_identifier,
-        profile_level,
-        tokio_console,
-        tokio_console_port,
-        ..
-    } = tracing_config;
-    let file_layer = debug_log_file
+    Ok(TracingGuards {
+        chrome: None,
+        flame: None,
+        timing: timing_guard,
+    })
+}
+
+fn build_debug_log_layer<S>(
+    debug_log_file: Option<String>,
+    verbose: u8,
+) -> anyhow::Result<Option<impl tracing_subscriber::Layer<S>>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    debug_log_file
         .map(|log_file_path| {
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -511,61 +495,82 @@ pub(crate) fn install_tracing_subscriber(
                     .with_filter(build_verbose_env_filter(verbose)),
             )
         })
+        .transpose()
+}
+
+fn build_console_fmt_layer<S>(
+    has_remote_layer: bool,
+    verbose: u8,
+) -> Option<impl tracing_subscriber::Layer<S>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    (!has_remote_layer).then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_line_number(true)
+            .with_span_events(if verbose > 2 {
+                FmtSpan::NEW | FmtSpan::CLOSE
+            } else {
+                FmtSpan::NONE
+            })
+            .with_timer(LocalTimeFormatter)
+            .pretty()
+            .with_writer(ProgWriter::new)
+            .with_filter(build_verbose_env_filter(verbose))
+    })
+}
+
+fn build_timing_layer<S>(
+    timings_prefix: Option<&str>,
+    chrome_trace_prefix: Option<&str>,
+    timings_detail: bool,
+    trace_identifier: &str,
+    startup_notices: &mut Vec<String>,
+) -> anyhow::Result<(
+    Option<impl tracing_subscriber::Layer<S>>,
+    Option<crate::timing::TimingGuard>,
+)>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    if timings_prefix.is_none() && chrome_trace_prefix.is_none() {
+        return Ok((None, None));
+    }
+    let summary = timings_prefix
+        .map(|prefix| {
+            let (file, filename) = open_timing_output(prefix, trace_identifier, "timings.json")?;
+            startup_notices.push(format!("Timing summary will be written to: {filename}"));
+            anyhow::Ok(file)
+        })
         .transpose()?;
-    // fmt_layer for local console output (when not using remote tracing)
-    let fmt_layer = if remote_tracing_layer.is_some() {
-        None
-    } else {
-        Some(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_line_number(true)
-                .with_span_events(if verbose > 2 {
-                    FmtSpan::NEW | FmtSpan::CLOSE
-                } else {
-                    FmtSpan::NONE
-                })
-                .with_timer(LocalTimeFormatter)
-                .pretty()
-                .with_writer(ProgWriter::new)
-                .with_filter(build_verbose_env_filter(verbose)),
-        )
-    };
-    // apply env_filter to remote_tracing_layer so it respects verbose level
-    let remote_tracing_layer =
-        remote_tracing_layer.map(|layer| layer.with_filter(build_verbose_env_filter(verbose)));
-    let mut startup_notices = Vec::new();
-    let mut startup_errors = Vec::new();
-    let mut timing_guard = None;
-    let timing_layer = if timings_prefix.is_some() || chrome_trace_prefix.is_some() {
-        let summary = timings_prefix
-            .as_deref()
-            .map(|prefix| {
-                let (file, filename) =
-                    open_timing_output(prefix, &trace_identifier, "timings.json")?;
-                startup_notices.push(format!("Timing summary will be written to: {filename}"));
-                anyhow::Ok(file)
-            })
-            .transpose()?;
-        let timeline = chrome_trace_prefix
-            .as_deref()
-            .map(|prefix| {
-                let (file, filename) = open_timing_output(prefix, &trace_identifier, "scopes.json")
-                    .context("failed to create Chrome trace file for elapsed scopes")?;
-                startup_notices.push(format!(
-                    "Elapsed scope timeline will be written to: {filename}"
-                ));
-                anyhow::Ok(file)
-            })
-            .transpose()?;
-        let (layer, guard) =
-            crate::timing::TimingLayer::new(trace_identifier.clone(), summary, timeline);
-        timing_guard = Some(guard);
-        Some(layer.with_filter(crate::timing::timing_filter(timings_detail)))
-    } else {
-        None
-    };
-    let console_layer = tokio_console.then(|| {
+    let timeline = chrome_trace_prefix
+        .map(|prefix| {
+            let (file, filename) = open_timing_output(prefix, trace_identifier, "scopes.json")
+                .context("failed to create Chrome trace file for elapsed scopes")?;
+            startup_notices.push(format!(
+                "Elapsed scope timeline will be written to: {filename}"
+            ));
+            anyhow::Ok(file)
+        })
+        .transpose()?;
+    let (layer, guard) =
+        crate::timing::TimingLayer::new(trace_identifier.to_string(), summary, timeline);
+    Ok((
+        Some(layer.with_filter(crate::timing::timing_filter(timings_detail))),
+        Some(guard),
+    ))
+}
+
+fn build_tokio_console_layer<S>(
+    tokio_console: bool,
+    tokio_console_port: Option<u16>,
+    startup_notices: &mut Vec<String>,
+) -> Option<impl tracing_subscriber::Layer<S>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    tokio_console.then(|| {
         let console_port = tokio_console_port.unwrap_or(6669);
         let retention_seconds: u64 =
             read_env_or_default("RCP_TOKIO_TRACING_CONSOLE_RETENTION_SECONDS", 60);
@@ -576,7 +581,57 @@ pub(crate) fn install_tracing_subscriber(
             .retention(std::time::Duration::from_secs(retention_seconds))
             .server_addr(([127, 0, 0, 1], console_port))
             .spawn()
-    });
+    })
+}
+
+/// Install the global [`tracing_subscriber`] registry from a [`TracingConfig`].
+/// Caller must hold the returned [`TracingGuards`] until the run finishes so
+/// that chrome/flame traces are flushed before the file handles close.
+///
+/// Quiet mode installs only explicitly requested timing summaries and `dial9`
+/// tracing span bridging; ordinary logs stay disabled.
+pub(crate) fn install_tracing_subscriber(
+    quiet: bool,
+    verbose: u8,
+    tracing_config: TracingConfig,
+) -> anyhow::Result<TracingGuards> {
+    let dial9_tracing_enabled = tracing_config
+        .dial9
+        .as_ref()
+        .is_some_and(|dial9| dial9.scopes.tracing);
+    if quiet {
+        return install_quiet_tracing_subscriber(verbose, tracing_config, dial9_tracing_enabled);
+    }
+    let TracingConfig {
+        remote_layer: remote_tracing_layer,
+        debug_log_file,
+        chrome_trace_prefix,
+        timings_prefix,
+        timings_detail,
+        flamegraph_prefix,
+        trace_identifier,
+        profile_level,
+        tokio_console,
+        tokio_console_port,
+        ..
+    } = tracing_config;
+    let file_layer = build_debug_log_layer(debug_log_file, verbose)?;
+    // fmt_layer for local console output (when not using remote tracing)
+    let fmt_layer = build_console_fmt_layer(remote_tracing_layer.is_some(), verbose);
+    // apply env_filter to remote_tracing_layer so it respects verbose level
+    let remote_tracing_layer =
+        remote_tracing_layer.map(|layer| layer.with_filter(build_verbose_env_filter(verbose)));
+    let mut startup_notices = Vec::new();
+    let mut startup_errors = Vec::new();
+    let (timing_layer, timing_guard) = build_timing_layer(
+        timings_prefix.as_deref(),
+        chrome_trace_prefix.as_deref(),
+        timings_detail,
+        &trace_identifier,
+        &mut startup_notices,
+    )?;
+    let console_layer =
+        build_tokio_console_layer(tokio_console, tokio_console_port, &mut startup_notices);
     // chrome/flame/dial9 tracing layers share a profile filter; build the string
     // once and re-parse per layer (EnvFilter isn't Clone).
     let profile_filter_str =
@@ -886,20 +941,16 @@ fn configure_leaf_admission_limit(capacity: ConcurrencyLimit) -> anyhow::Result<
         .context("failed to configure runtime file admission")
 }
 
-fn configure_file_admission(
+fn resolve_soft_limit(
     throttle: &ThrottleConfig,
     get_soft_limit: impl FnOnce() -> Result<u64, std::io::Error>,
-    configure_limit: impl FnOnce(ConcurrencyLimit) -> anyhow::Result<()>,
-) -> anyhow::Result<EndpointAdmission> {
-    if !throttle.apply_files_in_flight {
-        return Ok(EndpointAdmission::Disabled);
-    }
-    let soft_limit = match get_soft_limit() {
+) -> anyhow::Result<Option<std::num::NonZeroU64>> {
+    match get_soft_limit() {
         Ok(soft_limit) => {
             let soft_limit = std::num::NonZeroU64::new(soft_limit).context(
                 "soft RLIMIT_NOFILE is zero; descriptor-safe file admission is impossible",
             )?;
-            Some(soft_limit)
+            Ok(Some(soft_limit))
         }
         Err(error) => match (
             throttle.files_in_flight.source(),
@@ -919,15 +970,84 @@ fn configure_file_admission(
                     target: NOTICE_TARGET,
                     "Failed to query RLIMIT_NOFILE; using {option}={limit} as the endpoint file-admission ceiling without an independent descriptor-safety ceiling: {error:#}"
                 );
-                None
+                Ok(None)
             }
-            _ => {
-                return Err(error).context(
-                    "failed to query rlimit; automatic or unlimited file admission requires descriptor safety",
-                );
-            }
+            _ => Err(error).context(
+                "failed to query rlimit; automatic or unlimited file admission requires descriptor safety",
+            ),
         },
+    }
+}
+
+fn resolve_remote_admission(
+    throttle: &ThrottleConfig,
+    soft_limit: Option<std::num::NonZeroU64>,
+    streams: std::num::NonZeroUsize,
+    pending: std::num::NonZeroUsize,
+    ssh_tunnels: usize,
+) -> anyhow::Result<(
+    EndpointAdmission,
+    ConcurrencyLimit,
+    Option<DescriptorClampDiagnostic>,
+)> {
+    let leaf_ceiling = match throttle.files_in_flight.limit() {
+        ConcurrencyLimit::Limited(ceiling) => ceiling,
+        ConcurrencyLimit::Unlimited => streams,
     };
+    let resources =
+        RemoteResources::for_limits(soft_limit, leaf_ceiling, streams, pending, ssh_tunnels)?;
+    let leaf_capacity = ConcurrencyLimit::Limited(resources.leaf_capacity);
+    tracing::info!(
+        "Resolved remote admission: file_ceiling={:?}, source={:?}, streams={}, pending={}, ssh_tunnels={}/{}, soft_limit={:?}, open_file={}, pending_meta={}, normal_directories={}, reserved_directories={}",
+        throttle.files_in_flight.limit(),
+        throttle.files_in_flight.source(),
+        streams,
+        pending,
+        resources.ssh_tunnels,
+        ssh_tunnels,
+        soft_limit,
+        resources.leaf_capacity,
+        resources.leaf_capacity,
+        resources.normal_directories,
+        resources.reserved_directories,
+    );
+    if soft_limit.is_none() {
+        tracing::warn!(
+            target: NOTICE_TARGET,
+            "Remote descriptor headroom is unavailable; using bounded logical admission with {} leaf operations, {} normal directories, and {} reserved levels, without a descriptor-safety guarantee",
+            resources.leaf_capacity,
+            resources.normal_directories,
+            resources.reserved_directories
+        );
+    } else if ssh_tunnels > 0 && resources.ssh_tunnels < ssh_tunnels.min(streams.get()) {
+        tracing::warn!(
+            target: NOTICE_TARGET,
+            "Requested {} parallel SSH tunnels on destination, but descriptor safety reduced local SSH tunnel capacity to {}",
+            ssh_tunnels,
+            resources.ssh_tunnels
+        );
+    }
+    // the resolved stream count already reflects the logical file and connection ceilings. Their
+    // intersection is not a descriptor-safety clamp and must not produce another notice.
+    let diagnostic = (soft_limit.is_some() && resources.leaf_capacity < streams)
+        .then(|| descriptor_clamp_diagnostic(throttle.files_in_flight, leaf_capacity))
+        .flatten();
+    Ok((
+        EndpointAdmission::Remote(resources),
+        leaf_capacity,
+        diagnostic,
+    ))
+}
+
+fn configure_file_admission(
+    throttle: &ThrottleConfig,
+    get_soft_limit: impl FnOnce() -> Result<u64, std::io::Error>,
+    configure_limit: impl FnOnce(ConcurrencyLimit) -> anyhow::Result<()>,
+) -> anyhow::Result<EndpointAdmission> {
+    if !throttle.apply_files_in_flight {
+        return Ok(EndpointAdmission::Disabled);
+    }
+    let soft_limit = resolve_soft_limit(throttle, get_soft_limit)?;
     let (admission, leaf_capacity, diagnostic) = match throttle.admission_policy {
         AdmissionPolicy::Local => {
             let descriptor_limit =
@@ -960,56 +1080,7 @@ fn configure_file_admission(
             streams,
             pending,
             ssh_tunnels,
-        } => {
-            let leaf_ceiling = match throttle.files_in_flight.limit() {
-                ConcurrencyLimit::Limited(ceiling) => ceiling,
-                ConcurrencyLimit::Unlimited => streams,
-            };
-            let resources = RemoteResources::for_limits(
-                soft_limit,
-                leaf_ceiling,
-                streams,
-                pending,
-                ssh_tunnels,
-            )?;
-            let leaf_capacity = ConcurrencyLimit::Limited(resources.leaf_capacity);
-            tracing::info!(
-                "Resolved remote admission: file_ceiling={:?}, source={:?}, streams={}, pending={}, ssh_tunnels={}/{}, soft_limit={:?}, open_file={}, pending_meta={}, normal_directories={}, reserved_directories={}",
-                throttle.files_in_flight.limit(),
-                throttle.files_in_flight.source(),
-                streams,
-                pending,
-                resources.ssh_tunnels,
-                ssh_tunnels,
-                soft_limit,
-                resources.leaf_capacity,
-                resources.leaf_capacity,
-                resources.normal_directories,
-                resources.reserved_directories,
-            );
-            if soft_limit.is_none() {
-                tracing::warn!(target: NOTICE_TARGET,
-                    "Remote descriptor headroom is unavailable; using bounded logical admission with {} leaf operations, {} normal directories, and {} reserved levels, without a descriptor-safety guarantee",
-                    resources.leaf_capacity, resources.normal_directories, resources.reserved_directories);
-            } else if ssh_tunnels > 0 && resources.ssh_tunnels < ssh_tunnels.min(streams.get()) {
-                tracing::warn!(
-                    target: NOTICE_TARGET,
-                    "Requested {} parallel SSH tunnels on destination, but descriptor safety reduced local SSH tunnel capacity to {}",
-                    ssh_tunnels,
-                    resources.ssh_tunnels
-                );
-            }
-            // the resolved stream count already reflects the logical file and connection ceilings. Their
-            // intersection is not a descriptor-safety clamp and must not produce another notice.
-            let diagnostic = (soft_limit.is_some() && resources.leaf_capacity < streams)
-                .then(|| descriptor_clamp_diagnostic(throttle.files_in_flight, leaf_capacity))
-                .flatten();
-            (
-                EndpointAdmission::Remote(resources),
-                leaf_capacity,
-                diagnostic,
-            )
-        }
+        } => resolve_remote_admission(throttle, soft_limit, streams, pending, ssh_tunnels)?,
     };
     if let Some(diagnostic) = diagnostic {
         match diagnostic.visibility {
@@ -1660,6 +1731,10 @@ mod default_leaf_operation_limit_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "isolated subprocess rlimit test exercising three admission policies end-to-end"
+    )]
     fn runtime_raises_soft_limit_and_budgets_without_raising_file_concurrency() {
         const TARGET_SOFT_LIMIT: libc::rlim_t = 256;
         const TARGET_HARD_LIMIT: libc::rlim_t = 512;
@@ -1836,7 +1911,7 @@ pub(crate) fn spawn_throttle_replenishers(
         // the user didn't pass `--ops-throttle`, immediately disable —
         // the adapter re-enables only when a rate decision arrives.
         let interval = std::time::Duration::from_millis(100);
-        let initial_replenish = (throttle.ops_throttle as f64 * 0.1) as usize;
+        let initial_replenish = throttle.ops_throttle / 10;
         throttle::init_ops_tokens(initial_replenish.max(1));
         if throttle.ops_throttle == 0 {
             throttle::disable_ops_throttle();
@@ -2080,6 +2155,88 @@ fn build_histogram_header(
 ///    publishing decisions, so they don't leak as unbounded background
 ///    loops.
 ///
+fn build_ratio_controller(auto: AutoMetaThrottleConfig) -> congestion::RatioController {
+    congestion::RatioController::new(congestion::RatioConfig {
+        initial_cwnd: auto.initial_cwnd,
+        min_cwnd: auto.min_cwnd,
+        max_cwnd: auto.max_cwnd,
+        alpha: auto.alpha,
+        beta: auto.beta,
+        increase_step: auto.increase_step,
+        decrease_step: auto.decrease_step,
+        baseline_percentile: auto.baseline_percentile,
+        current_percentile: auto.current_percentile,
+        long_window: auto.long_window,
+        short_window: auto.short_window,
+    })
+}
+
+fn spawn_histogram_logger(
+    runtime: &tokio::runtime::Runtime,
+    auto: &AutoMetaThrottleConfig,
+    resolved_log_path: Option<std::path::PathBuf>,
+    histogram_interval: std::time::Duration,
+    trace_identifier: &str,
+    logger_units: Vec<histogram_logger::LoggerUnit>,
+) {
+    let header = build_histogram_header(auto, trace_identifier, histogram_interval);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    store_logger_cancel(cancel_tx);
+    // Snapshot the global PROGRESS counters into JSON each tick so
+    // the binary log carries throughput/files-copied alongside the
+    // latency distributions — readers can time-align them via the
+    // shared unix_micros field. Encoding can't realistically fail
+    // for this struct shape, but on the off chance it does we log
+    // and return an empty Vec — the logger treats empty as "skip
+    // this tick" rather than writing a record readers can't parse.
+    let progress_source: histogram_logger::ProgressSource = Box::new(|| {
+        let snapshot = progress::SerializableProgress::from(&*PROGRESS);
+        serde_json::to_vec(&snapshot).unwrap_or_else(|err| {
+            tracing::warn!(
+                "histogram-logger: SerializableProgress JSON encode failed: {err:#}; \
+                 dropping this tick's progress record"
+            );
+            Vec::new()
+        })
+    });
+    let handle = runtime.spawn(histogram_logger::run_logger(
+        histogram_logger::LoggerConfig {
+            interval: histogram_interval,
+            log_path: resolved_log_path,
+            header,
+            progress_source: Some(progress_source),
+        },
+        logger_units,
+        cancel_rx,
+    ));
+    store_logger_handle(handle);
+}
+
+fn register_slot_histogram(
+    label: &'static str,
+    side: congestion::Side,
+    op: congestion::MetadataOp,
+    accumulator: std::sync::Arc<std::sync::Mutex<congestion::HistogramAccumulator>>,
+    histogram_interval: std::time::Duration,
+) -> histogram_logger::LoggerUnit {
+    let (snap_tx, snap_rx) = tokio::sync::watch::channel(
+        hdrhistogram::Histogram::<u64>::new_with_bounds(
+            congestion::HDR_LOWEST_DISCERNIBLE_MICROS,
+            congestion::HDR_HIGHEST_TRACKABLE_MICROS,
+            congestion::HDR_SIGNIFICANT_FIGURES,
+        )
+        .expect("histogram bounds valid"),
+    );
+    observability::register_histogram(label, snap_rx, histogram_interval);
+    histogram_logger::LoggerUnit {
+        label,
+        side,
+        op,
+        accumulator,
+        snapshot_tx: snap_tx,
+    }
+}
+
 /// Only one auto-meta config is supported per process. If a sample sink
 /// was already installed, it is silently replaced.
 fn spawn_auto_meta_throttle(
@@ -2144,19 +2301,7 @@ fn spawn_auto_meta_throttle(
     // a parallel vec so we can also build the logger's `LoggerUnit` list.
     let mut logger_units: Vec<histogram_logger::LoggerUnit> = Vec::new();
     for slot in slots {
-        let controller = congestion::RatioController::new(congestion::RatioConfig {
-            initial_cwnd: auto.initial_cwnd,
-            min_cwnd: auto.min_cwnd,
-            max_cwnd: auto.max_cwnd,
-            alpha: auto.alpha,
-            beta: auto.beta,
-            increase_step: auto.increase_step,
-            decrease_step: auto.decrease_step,
-            baseline_percentile: auto.baseline_percentile,
-            current_percentile: auto.current_percentile,
-            long_window: auto.long_window,
-            short_window: auto.short_window,
-        });
+        let controller = build_ratio_controller(auto);
         let (unit, decision_rx, snapshot_rx) = congestion::ControlUnit::new(
             slot.label,
             controller,
@@ -2164,23 +2309,14 @@ fn spawn_auto_meta_throttle(
             auto.tick_interval,
         );
         observability::register_unit(slot.label, snapshot_rx);
-        if let Some(acc) = slot.accumulator.as_ref() {
-            let (snap_tx, snap_rx) = tokio::sync::watch::channel(
-                hdrhistogram::Histogram::<u64>::new_with_bounds(
-                    congestion::HDR_LOWEST_DISCERNIBLE_MICROS,
-                    congestion::HDR_HIGHEST_TRACKABLE_MICROS,
-                    congestion::HDR_SIGNIFICANT_FIGURES,
-                )
-                .expect("histogram bounds valid"),
-            );
-            observability::register_histogram(slot.label, snap_rx, histogram_interval);
-            logger_units.push(histogram_logger::LoggerUnit {
-                label: slot.label,
-                side: slot.side,
-                op: slot.op,
-                accumulator: acc.clone(),
-                snapshot_tx: snap_tx,
-            });
+        if let Some(acc) = slot.accumulator {
+            logger_units.push(register_slot_histogram(
+                slot.label,
+                slot.side,
+                slot.op,
+                acc,
+                histogram_interval,
+            ));
         }
         runtime.spawn(unit.run());
         runtime.spawn(auto_meta::run_adapter(
@@ -2192,37 +2328,14 @@ fn spawn_auto_meta_throttle(
     }
 
     if histogram_active {
-        let header = build_histogram_header(&auto, trace_identifier, histogram_interval);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        store_logger_cancel(cancel_tx);
-        // Snapshot the global PROGRESS counters into JSON each tick so
-        // the binary log carries throughput/files-copied alongside the
-        // latency distributions — readers can time-align them via the
-        // shared unix_micros field. Encoding can't realistically fail
-        // for this struct shape, but on the off chance it does we log
-        // and return an empty Vec — the logger treats empty as "skip
-        // this tick" rather than writing a record readers can't parse.
-        let progress_source: histogram_logger::ProgressSource = Box::new(|| {
-            let snapshot = progress::SerializableProgress::from(&*PROGRESS);
-            serde_json::to_vec(&snapshot).unwrap_or_else(|err| {
-                tracing::warn!(
-                    "histogram-logger: SerializableProgress JSON encode failed: {err:#}; \
-                     dropping this tick's progress record"
-                );
-                Vec::new()
-            })
-        });
-        let handle = runtime.spawn(histogram_logger::run_logger(
-            histogram_logger::LoggerConfig {
-                interval: histogram_interval,
-                log_path: resolved_log_path,
-                header,
-                progress_source: Some(progress_source),
-            },
+        spawn_histogram_logger(
+            runtime,
+            &auto,
+            resolved_log_path,
+            histogram_interval,
+            trace_identifier,
             logger_units,
-            cancel_rx,
-        ));
-        store_logger_handle(handle);
+        );
     }
 
     tracing::info!(
@@ -2339,9 +2452,10 @@ mod remote_admission_tests {
                 );
                 assert!(normal >= 2 * streams && reserve >= 2 * streams);
                 let charged = 4 * streams + 2 * (normal + reserve) + streams + 32;
-                assert!(charged <= soft as usize);
+                let soft_usize = usize::try_from(soft).unwrap();
+                assert!(charged <= soft_usize);
                 assert!(
-                    soft as usize - charged <= 1,
+                    soft_usize - charged <= 1,
                     "only an odd descriptor can remain unassigned"
                 );
             }
@@ -2375,7 +2489,9 @@ mod remote_admission_tests {
             assert_eq!(resources.reserved_directories.get(), reserve);
             assert!(normal >= 2 * leaf);
             assert!(reserve >= 2 * leaf);
-            assert!(4 * leaf + 2 * (normal + reserve) + streams + 32 <= soft as usize);
+            assert!(
+                4 * leaf + 2 * (normal + reserve) + streams + 32 <= usize::try_from(soft).unwrap()
+            );
         }
     }
 

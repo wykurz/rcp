@@ -14,6 +14,10 @@
 /// Shared help for the file-like operation concurrency setting.
 pub const FILES_IN_FLIGHT_HELP: &str = "Maximum concurrent file-like operations. Local automatic defaults resolve from available CPU parallelism on this host, with a floor of 4. Use a positive integer for a finite ceiling or 'unlimited' to remove the user ceiling; lower internal safety ceilings may still apply. This applies to file copy, link, comparison, removal, chmod, and generation work.";
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat clap Args struct flattened into every RCP binary CLI"
+)]
 #[derive(Debug, Clone, clap::Args)]
 pub struct CommonArgs {
     // Progress & output

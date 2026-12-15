@@ -32,6 +32,10 @@ pub(super) enum Operation {
     Fatal,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "fields mirror TLA+ boolean state variables in serialized trace events"
+)]
 #[derive(Serialize)]
 struct Event {
     #[serde(flatten)]
@@ -136,7 +140,7 @@ impl DirectoryTracker {
             phase,
             processed,
             parent_processed,
-            root_complete: self.root_complete,
+            root_complete: self.root_state.is_complete(),
             discovered: self.structure_complete,
             closing,
             collected: self.error_collector.has_errors(),

@@ -81,7 +81,8 @@ fn render_unit(out: &mut String, unit: &PanelUnit<'_>) {
     let visible_bands = &bands[lo..hi];
     let max_count = visible_bands.iter().map(|&(_, c)| c).max().unwrap_or(1);
     for &(value, count) in visible_bands {
-        let bar_len = ((count * BAR_WIDTH as u64) / max_count) as usize;
+        let bar_len = usize::try_from((count * BAR_WIDTH as u64) / max_count)
+            .expect("scaled bar length <= BAR_WIDTH fits in usize");
         let bar = "█".repeat(bar_len);
         let _ = writeln!(
             out,
@@ -94,6 +95,10 @@ fn render_unit(out: &mut String, unit: &PanelUnit<'_>) {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display formatting to one decimal place tolerates f64 mantissa rounding"
+)]
 fn format_micros(v: u64) -> String {
     if v < 1_000 {
         format!("{v}µs")

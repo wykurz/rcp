@@ -99,7 +99,7 @@ pub(crate) fn get_xattr_at(path: &std::path::Path, name: &CStr) -> Option<Vec<u8
         );
         return None;
     }
-    let mut buf = vec![0u8; size as usize];
+    let mut buf = vec![0u8; size.cast_unsigned()];
     if buf.is_empty() {
         return Some(buf);
     }
@@ -117,6 +117,6 @@ pub(crate) fn get_xattr_at(path: &std::path::Path, name: &CStr) -> Option<Vec<u8
         "getxattr({name:?}) on {path:?} failed after its size was read: {}",
         std::io::Error::last_os_error()
     );
-    buf.truncate(n as usize);
+    buf.truncate(n.cast_unsigned());
     Some(buf)
 }

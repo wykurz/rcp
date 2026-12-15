@@ -240,6 +240,12 @@ impl RatioController {
 fn percentile_via_select(samples: &mut [u64], percentile: f64) -> u64 {
     debug_assert!(!samples.is_empty());
     let p = percentile.clamp(0.0, 1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "samples.len() <= SAMPLE_WINDOW_CAP (4096) fits exactly in f64, p is clamped to [0.0, 1.0] (or NaN which saturates to 0), and idx is clamped to samples.len() - 1"
+    )]
     let idx = ((samples.len() as f64) * p) as usize;
     let idx = idx.min(samples.len() - 1);
     *samples.select_nth_unstable(idx).1
@@ -332,6 +338,10 @@ impl Controller for RatioController {
         let saw_fresh_sample = self.total_samples > self.last_tick_total_samples;
         self.last_tick_total_samples = self.total_samples;
         if saw_fresh_sample {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "latency ratio for congestion control only needs f64 precision (~15 significant digits)"
+            )]
             let ratio = (current as f64) / (baseline as f64);
             if ratio < self.config.alpha {
                 self.cwnd = self

@@ -3,6 +3,10 @@ use clap::Parser;
 use tracing::instrument;
 
 #[derive(Parser, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to independent boolean options"
+)]
 #[command(
     name = "rchm",
     version,

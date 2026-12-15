@@ -194,8 +194,8 @@ impl tokio::io::AsyncRead for StdioReader {
                                 slice.len(),
                             )
                         };
-                        if read >= 0 {
-                            return Ok(read as usize);
+                        if let Ok(count) = usize::try_from(read) {
+                            return Ok(count);
                         }
                         let error = std::io::Error::last_os_error();
                         if error.kind() != std::io::ErrorKind::Interrupted {
@@ -278,8 +278,8 @@ impl tokio::io::AsyncWrite for StdioWriter {
                                     buf.len(),
                                 )
                             };
-                            if written >= 0 {
-                                return Ok(written as usize);
+                            if let Ok(count) = usize::try_from(written) {
+                                return Ok(count);
                             }
                             let error = std::io::Error::last_os_error();
                             if error.kind() != std::io::ErrorKind::Interrupted {

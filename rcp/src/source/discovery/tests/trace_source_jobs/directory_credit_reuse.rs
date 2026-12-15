@@ -78,6 +78,10 @@ async fn wait_for_sibling(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "turmoil trace scenario covering local-close, peer-release, dereferenced, and disconnect credit reuse"
+)]
 fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
     // the destination offers N=R=3; the source has N=R=2, W=Q=E=1
     let trace = run_copy(

@@ -437,93 +437,88 @@ fn test_progress_reporting_multi_host() -> Result<()> {
     Ok(())
 }
 
-/// Test SSH data transport across real separate containers: download (-L), upload (-R),
-/// 3-host direct (host-b -> host-a), and 3-host with `--ssh-forward-agent` when host-b lacks
-/// a private key to host-a.
-#[test]
-#[ignore = "requires Docker containers (run: just docker-up)"]
-fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
-    struct RestoreHostBKey<'a>(&'a DockerEnv);
-    impl Drop for RestoreHostBKey<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.exec(
-                "host-b",
-                Some("testuser"),
-                &[
-                    "sh",
-                    "-c",
-                    "if [ -f ~/.ssh/id_ed25519.bak ]; then mv -f ~/.ssh/id_ed25519.bak ~/.ssh/id_ed25519; fi",
-                ],
-            );
-        }
+struct RestoreHostBKey<'a>(&'a DockerEnv);
+
+impl Drop for RestoreHostBKey<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.exec(
+            "host-b",
+            Some("testuser"),
+            &[
+                "sh",
+                "-c",
+                "if [ -f ~/.ssh/id_ed25519.bak ]; then mv -f ~/.ssh/id_ed25519.bak ~/.ssh/id_ed25519; fi",
+            ],
+        );
     }
-    struct RestoreMasterSshConfig<'a>(&'a DockerEnv);
-    impl Drop for RestoreMasterSshConfig<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.exec(
-                "master",
-                Some("testuser"),
-                &[
-                    "bash",
-                    "-c",
-                    "if [ -f /home/testuser/.ssh/config.bak ]; then \
-                       mv -f /home/testuser/.ssh/config.bak /home/testuser/.ssh/config; \
-                     fi",
-                ],
-            );
-        }
+}
+
+struct RestoreMasterSshConfig<'a>(&'a DockerEnv);
+
+impl Drop for RestoreMasterSshConfig<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.exec(
+            "master",
+            Some("testuser"),
+            &[
+                "bash",
+                "-c",
+                "if [ -f /home/testuser/.ssh/config.bak ]; then \
+                   mv -f /home/testuser/.ssh/config.bak /home/testuser/.ssh/config; \
+                 fi",
+            ],
+        );
     }
-    let env = DockerEnv::new()?;
-    let payload = b"multi-host ssh transport payload";
-    // 1. Download (host-a -> master) over -L
-    env.write_file("host-a", "/tmp/ssh-dl-src.txt", payload)?;
-    let _ = env.remove_file("master", "/tmp/ssh-dl-dst.txt");
-    let out = env.exec_rcp(&[
-        "--remote-transport=ssh",
-        "--ssh-tunnels=2",
-        "host-a:/tmp/ssh-dl-src.txt",
-        "/tmp/ssh-dl-dst.txt",
-    ])?;
+}
+
+fn assert_ssh_transfer(
+    env: &DockerEnv,
+    args: &[&str],
+    dest_host: &str,
+    dest_path: &str,
+    payload: &[u8],
+    label: &str,
+) -> Result<()> {
+    let _ = env.remove_file(dest_host, dest_path);
+    let out = env.exec_rcp(args)?;
     assert!(
         out.status.success(),
-        "SSH download failed: stdout={}, stderr={}",
+        "{label} failed: stdout={}, stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(env.read_file("master", "/tmp/ssh-dl-dst.txt")?, payload);
-    // 2. Upload (master -> host-b) over -R
-    env.write_file("master", "/tmp/ssh-ul-src.txt", payload)?;
-    let _ = env.remove_file("host-b", "/tmp/ssh-ul-dst.txt");
-    let out = env.exec_rcp(&[
-        "--remote-transport=ssh",
-        "--ssh-tunnels=2",
-        "/tmp/ssh-ul-src.txt",
-        "host-b:/tmp/ssh-ul-dst.txt",
-    ])?;
+    assert_eq!(env.read_file(dest_host, dest_path)?, payload);
+    Ok(())
+}
+
+fn assert_ssh_agent_transfer(
+    env: &DockerEnv,
+    extra_args: &str,
+    dest_path: &str,
+    payload: &[u8],
+    label: &str,
+) -> Result<()> {
+    let _ = env.remove_file("host-b", dest_path);
+    let cmd = format!(
+        "eval \"$(ssh-agent -s)\" >/dev/null && \
+         ssh-add ~/.ssh/id_ed25519 >/dev/null 2>&1 && \
+         /home/testuser/.local/bin/rcp -vv --remote-transport=ssh {extra_args} --ssh-tunnels=2 \
+           host-a:/tmp/ssh-dl-src.txt host-b:{dest_path}; \
+         rc=$?; ssh-agent -k >/dev/null 2>&1 || true; exit $rc"
+    );
+    let out = env.exec("master", Some("testuser"), &["bash", "-c", &cmd])?;
     assert!(
         out.status.success(),
-        "SSH upload failed: stdout={}, stderr={}",
+        "{label} failed: stdout={}, stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(env.read_file("host-b", "/tmp/ssh-ul-dst.txt")?, payload);
-    // 3. 3-Host (host-a -> host-b) using host-b's own SSH key
-    let _ = env.remove_file("host-b", "/tmp/ssh-3h-dst.txt");
-    let out = env.exec_rcp(&[
-        "--remote-transport=ssh",
-        "--ssh-tunnels=2",
-        "host-a:/tmp/ssh-dl-src.txt",
-        "host-b:/tmp/ssh-3h-dst.txt",
-    ])?;
-    assert!(
-        out.status.success(),
-        "SSH 3-host failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(env.read_file("host-b", "/tmp/ssh-3h-dst.txt")?, payload);
-    // 4. 3-Host without a key on host-b: fails with guidance unless --ssh-forward-agent is used
-    let restore_key = RestoreHostBKey(&env);
+    assert_eq!(env.read_file("host-b", dest_path)?, payload);
+    Ok(())
+}
+
+fn assert_ssh_keyless_and_agent_forwarding(env: &DockerEnv, payload: &[u8]) -> Result<()> {
+    let restore_key = RestoreHostBKey(env);
     let moved = env.exec(
         "host-b",
         Some("testuser"),
@@ -557,30 +552,16 @@ fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
     );
     // now start an ssh-agent on master and pass --ssh-forward-agent: host-b authenticates to host-a
     // solely through the forwarded agent
-    let _ = env.remove_file("host-b", "/tmp/ssh-3h-agent.txt");
-    let agent_out = env.exec(
-        "master",
-        Some("testuser"),
-        &[
-            "bash",
-            "-c",
-            "eval \"$(ssh-agent -s)\" >/dev/null && \
-             ssh-add ~/.ssh/id_ed25519 >/dev/null 2>&1 && \
-             /home/testuser/.local/bin/rcp -vv --remote-transport=ssh --ssh-forward-agent --ssh-tunnels=2 \
-               host-a:/tmp/ssh-dl-src.txt host-b:/tmp/ssh-3h-agent.txt; \
-             rc=$?; ssh-agent -k >/dev/null 2>&1 || true; exit $rc",
-        ],
+    assert_ssh_agent_transfer(
+        env,
+        "--ssh-forward-agent",
+        "/tmp/ssh-3h-agent.txt",
+        payload,
+        "3-host SSH with --ssh-forward-agent",
     )?;
-    assert!(
-        agent_out.status.success(),
-        "3-host SSH with --ssh-forward-agent failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&agent_out.stdout),
-        String::from_utf8_lossy(&agent_out.stderr)
-    );
-    assert_eq!(env.read_file("host-b", "/tmp/ssh-3h-agent.txt")?, payload);
     // 5. 3-Host without --ssh-forward-agent, relying on ~/.ssh/config `ForwardAgent yes`
     //    (AgentForwardMode::InheritConfig)
-    let restore_config = RestoreMasterSshConfig(&env);
+    let restore_config = RestoreMasterSshConfig(env);
     let enable_cfg = env.exec(
         "master",
         Some("testuser"),
@@ -598,39 +579,83 @@ fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
         "failed to enable ForwardAgent in master ~/.ssh/config: {}",
         String::from_utf8_lossy(&enable_cfg.stderr)
     );
-    let _ = env.remove_file("host-b", "/tmp/ssh-3h-inherit-agent.txt");
-    let inherit_out = env.exec(
-        "master",
-        Some("testuser"),
-        &[
-            "bash",
-            "-c",
-            "eval \"$(ssh-agent -s)\" >/dev/null && \
-             ssh-add ~/.ssh/id_ed25519 >/dev/null 2>&1 && \
-             /home/testuser/.local/bin/rcp -vv --remote-transport=ssh --ssh-tunnels=2 \
-               host-a:/tmp/ssh-dl-src.txt host-b:/tmp/ssh-3h-inherit-agent.txt; \
-             rc=$?; ssh-agent -k >/dev/null 2>&1 || true; exit $rc",
-        ],
+    assert_ssh_agent_transfer(
+        env,
+        "",
+        "/tmp/ssh-3h-inherit-agent.txt",
+        payload,
+        "3-host SSH with ~/.ssh/config ForwardAgent",
     )?;
-    assert!(
-        inherit_out.status.success(),
-        "3-host SSH with ~/.ssh/config ForwardAgent failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&inherit_out.stdout),
-        String::from_utf8_lossy(&inherit_out.stderr)
-    );
-    assert_eq!(
-        env.read_file("host-b", "/tmp/ssh-3h-inherit-agent.txt")?,
-        payload
-    );
     drop(restore_config);
     drop(restore_key);
-    let _ = env.remove_file("host-a", "/tmp/ssh-dl-src.txt");
-    let _ = env.remove_file("master", "/tmp/ssh-dl-dst.txt");
-    let _ = env.remove_file("master", "/tmp/ssh-ul-src.txt");
-    let _ = env.remove_file("host-b", "/tmp/ssh-ul-dst.txt");
-    let _ = env.remove_file("host-b", "/tmp/ssh-3h-dst.txt");
-    let _ = env.remove_file("host-b", "/tmp/ssh-3h-agent.txt");
-    let _ = env.remove_file("host-b", "/tmp/ssh-3h-inherit-agent.txt");
+    Ok(())
+}
+
+/// Test SSH data transport across real separate containers: download (-L), upload (-R),
+/// 3-host direct (host-b -> host-a), and 3-host with `--ssh-forward-agent` when host-b lacks
+/// a private key to host-a.
+#[test]
+#[ignore = "requires Docker containers (run: just docker-up)"]
+fn test_multi_host_ssh_transport_and_agent_forwarding() -> Result<()> {
+    let env = DockerEnv::new()?;
+    let payload = b"multi-host ssh transport payload";
+    // 1. Download (host-a -> master) over -L
+    env.write_file("host-a", "/tmp/ssh-dl-src.txt", payload)?;
+    assert_ssh_transfer(
+        &env,
+        &[
+            "--remote-transport=ssh",
+            "--ssh-tunnels=2",
+            "host-a:/tmp/ssh-dl-src.txt",
+            "/tmp/ssh-dl-dst.txt",
+        ],
+        "master",
+        "/tmp/ssh-dl-dst.txt",
+        payload,
+        "SSH download",
+    )?;
+    // 2. Upload (master -> host-b) over -R
+    env.write_file("master", "/tmp/ssh-ul-src.txt", payload)?;
+    assert_ssh_transfer(
+        &env,
+        &[
+            "--remote-transport=ssh",
+            "--ssh-tunnels=2",
+            "/tmp/ssh-ul-src.txt",
+            "host-b:/tmp/ssh-ul-dst.txt",
+        ],
+        "host-b",
+        "/tmp/ssh-ul-dst.txt",
+        payload,
+        "SSH upload",
+    )?;
+    // 3. 3-Host (host-a -> host-b) using host-b's own SSH key
+    assert_ssh_transfer(
+        &env,
+        &[
+            "--remote-transport=ssh",
+            "--ssh-tunnels=2",
+            "host-a:/tmp/ssh-dl-src.txt",
+            "host-b:/tmp/ssh-3h-dst.txt",
+        ],
+        "host-b",
+        "/tmp/ssh-3h-dst.txt",
+        payload,
+        "SSH 3-host",
+    )?;
+    // 4. 3-Host without a key on host-b: fails with guidance unless --ssh-forward-agent is used
+    assert_ssh_keyless_and_agent_forwarding(&env, payload)?;
+    for (host, path) in [
+        ("host-a", "/tmp/ssh-dl-src.txt"),
+        ("master", "/tmp/ssh-dl-dst.txt"),
+        ("master", "/tmp/ssh-ul-src.txt"),
+        ("host-b", "/tmp/ssh-ul-dst.txt"),
+        ("host-b", "/tmp/ssh-3h-dst.txt"),
+        ("host-b", "/tmp/ssh-3h-agent.txt"),
+        ("host-b", "/tmp/ssh-3h-inherit-agent.txt"),
+    ] {
+        let _ = env.remove_file(host, path);
+    }
     eprintln!(
         "✓ Multi-host SSH transport (download, upload, 3-host, --ssh-forward-agent, InheritConfig) passed"
     );

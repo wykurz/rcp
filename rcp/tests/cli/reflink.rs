@@ -261,10 +261,50 @@ async fn rejects_a_buffer_retention_limit_that_is_not_a_size_before_copying() {
     assert!(!dst.exists());
 }
 
+fn run_rcp_sparse_case(args: &[&str], src: &std::path::Path, dst: &std::path::Path) -> String {
+    let output = Command::cargo_bin("rcp")
+        .unwrap()
+        .args(args)
+        .arg(src)
+        .arg(dst)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn assert_copy_settings_contains(stdout: &str, expected: &str) {
+    let settings = stdout
+        .lines()
+        .find(|line| line.contains("copy settings: Settings {"))
+        .expect("the copy settings must be logged at debug level");
+    assert!(
+        settings.contains(expected),
+        "expected {expected:?} in copy settings: {settings}"
+    );
+}
+
+fn assert_sparse_allocation(dst: &std::path::Path, expected: &[u8], logical: u64, sparse: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    assert_eq!(std::fs::read(dst).unwrap(), expected);
+    let probe =
+        common::copy_data::probe_initial_sparse_extent(&std::fs::File::open(dst).unwrap(), logical)
+            .unwrap();
+    if sparse {
+        assert!(std::fs::metadata(dst).unwrap().blocks() * 512 < 6 * 1024 * 1024);
+        assert!(matches!(
+            probe,
+            common::copy_data::InitialSparseProbe::Sparse(_)
+        ));
+    } else {
+        assert_eq!(probe, common::copy_data::InitialSparseProbe::Dense);
+    }
+}
+
 #[test]
 fn sparse_cli_policies_control_local_userspace_allocation() {
     use std::io::Write as _;
-    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    use std::os::unix::fs::FileExt as _;
     let tmp = tempfile::tempdir().unwrap();
     let logical: u64 = 8 * 1024 * 1024;
     // sparse fixture leaving 2 MiB-aligned holes even on THP tmpfs
@@ -284,7 +324,7 @@ fn sparse_cli_policies_control_local_userspace_allocation() {
     let sparse_expected = std::fs::read(&sparse_src).unwrap();
     // dense zero-filled fixture
     let dense_zeros_src = tmp.path().join("dense_zeros.bin");
-    let mut dense_zeros = vec![0u8; logical as usize];
+    let mut dense_zeros = vec![0u8; usize::try_from(logical).unwrap()];
     dense_zeros[..4].copy_from_slice(b"ZERO");
     dense_zeros[4 * 1024 * 1024..4 * 1024 * 1024 + 4].copy_from_slice(b"MID!");
     {
@@ -294,124 +334,56 @@ fn sparse_cli_policies_control_local_userspace_allocation() {
     }
     // --sparse=auto preserves holes under --reflink=never
     let dst_auto = tmp.path().join("dst_auto");
-    Command::cargo_bin("rcp")
-        .unwrap()
-        .args(["--reflink=never", "--sparse=auto"])
-        .arg(&sparse_src)
-        .arg(&dst_auto)
-        .assert()
-        .success();
-    assert_eq!(std::fs::read(&dst_auto).unwrap(), sparse_expected);
-    assert!(std::fs::metadata(&dst_auto).unwrap().blocks() * 512 < 6 * 1024 * 1024);
-    assert!(matches!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(&dst_auto).unwrap(),
-            logical
-        )
-        .unwrap(),
-        common::copy_data::InitialSparseProbe::Sparse(_)
-    ));
+    run_rcp_sparse_case(
+        &["--reflink=never", "--sparse=auto"],
+        &sparse_src,
+        &dst_auto,
+    );
+    assert_sparse_allocation(&dst_auto, &sparse_expected, logical, true);
     // --sparse-min-size above the file size causes --sparse=auto to skip hole probing and copy densely
     let dst_min_size = tmp.path().join("dst_min_size");
-    let min_size_out = Command::cargo_bin("rcp")
-        .unwrap()
-        .args([
+    let min_size_stdout = run_rcp_sparse_case(
+        &[
             "-vv",
             "--reflink=never",
             "--sparse=auto",
             "--sparse-min-size=16MiB",
-        ])
-        .arg(&sparse_src)
-        .arg(&dst_min_size)
-        .output()
-        .unwrap();
-    assert!(min_size_out.status.success(), "{min_size_out:?}");
-    let min_size_stdout = String::from_utf8(min_size_out.stdout).unwrap();
-    let min_size_settings = min_size_stdout
-        .lines()
-        .find(|line| line.contains("copy settings: Settings {"))
-        .expect("the copy settings must be logged at debug level");
-    assert!(
-        min_size_settings.contains("sparse: Auto(SparseMinSize(16777216))"),
-        "expected configured sparse min size in settings: {min_size_settings}"
+        ],
+        &sparse_src,
+        &dst_min_size,
     );
-    assert_eq!(std::fs::read(&dst_min_size).unwrap(), sparse_expected);
-    assert_eq!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(&dst_min_size).unwrap(),
-            logical
-        )
-        .unwrap(),
-        common::copy_data::InitialSparseProbe::Dense
-    );
+    assert_copy_settings_contains(&min_size_stdout, "sparse: Auto(SparseMinSize(16777216))");
+    assert_sparse_allocation(&dst_min_size, &sparse_expected, logical, false);
     // --sparse=never writes holes densely under --reflink=never
     let dst_never = tmp.path().join("dst_never");
-    Command::cargo_bin("rcp")
-        .unwrap()
-        .args(["--reflink=never", "--sparse=never"])
-        .arg(&sparse_src)
-        .arg(&dst_never)
-        .assert()
-        .success();
-    assert_eq!(std::fs::read(&dst_never).unwrap(), sparse_expected);
-    let dst_never_file = std::fs::File::open(&dst_never).unwrap();
-    assert_eq!(
-        common::copy_data::probe_initial_sparse_extent(&dst_never_file, logical).unwrap(),
-        common::copy_data::InitialSparseProbe::Dense
+    run_rcp_sparse_case(
+        &["--reflink=never", "--sparse=never"],
+        &sparse_src,
+        &dst_never,
     );
+    assert_sparse_allocation(&dst_never, &sparse_expected, logical, false);
     // --sparse=always punches holes in dense zero blocks under --reflink=never
     let dst_always = tmp.path().join("dst_always");
-    Command::cargo_bin("rcp")
-        .unwrap()
-        .args(["--reflink=never", "--sparse=always"])
-        .arg(&dense_zeros_src)
-        .arg(&dst_always)
-        .assert()
-        .success();
-    assert_eq!(std::fs::read(&dst_always).unwrap(), dense_zeros);
-    assert!(std::fs::metadata(&dst_always).unwrap().blocks() * 512 < 6 * 1024 * 1024);
-    assert!(matches!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(&dst_always).unwrap(),
-            logical
-        )
-        .unwrap(),
-        common::copy_data::InitialSparseProbe::Sparse(_)
-    ));
+    run_rcp_sparse_case(
+        &["--reflink=never", "--sparse=always"],
+        &dense_zeros_src,
+        &dst_always,
+    );
+    assert_sparse_allocation(&dst_always, &dense_zeros, logical, true);
     // --sparse-zero-block-size overrides the zero-scan granularity independently of I/O chunking
     let dst_always_64k = tmp.path().join("dst_always_64k");
-    let output = Command::cargo_bin("rcp")
-        .unwrap()
-        .args([
+    let stdout = run_rcp_sparse_case(
+        &[
             "-vv",
             "--reflink=never",
             "--sparse=always",
             "--sparse-zero-block-size=64KiB",
-        ])
-        .arg(&dense_zeros_src)
-        .arg(&dst_always_64k)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let settings = stdout
-        .lines()
-        .find(|line| line.contains("copy settings: Settings {"))
-        .expect("the copy settings must be logged at debug level");
-    assert!(
-        settings.contains("sparse: Always(SparseZeroBlockSize(65536))"),
-        "expected configured zero-scan block size in settings: {settings}"
+        ],
+        &dense_zeros_src,
+        &dst_always_64k,
     );
-    assert_eq!(std::fs::read(&dst_always_64k).unwrap(), dense_zeros);
-    assert!(std::fs::metadata(&dst_always_64k).unwrap().blocks() * 512 < 6 * 1024 * 1024);
-    assert!(matches!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(&dst_always_64k).unwrap(),
-            logical
-        )
-        .unwrap(),
-        common::copy_data::InitialSparseProbe::Sparse(_)
-    ));
+    assert_copy_settings_contains(&stdout, "sparse: Always(SparseZeroBlockSize(65536))");
+    assert_sparse_allocation(&dst_always_64k, &dense_zeros, logical, true);
 }
 
 #[test]

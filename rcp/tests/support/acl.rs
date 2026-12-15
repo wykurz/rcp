@@ -101,8 +101,8 @@ pub(crate) fn get_acl(path: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
             buf.len(),
         )
     };
-    if n >= 0 {
-        return Some(buf[..n as usize].to_vec());
+    if let Ok(len) = usize::try_from(n) {
+        return Some(buf[..len].to_vec());
     }
     let err = std::io::Error::last_os_error();
     assert_eq!(

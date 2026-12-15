@@ -134,12 +134,17 @@ impl Aggregate {
         }
         self.total = self.total.saturating_add(elapsed);
         self.max = self.max.max(elapsed);
-        let micros = elapsed.as_micros().min(u128::from(MAX_HISTOGRAM_MICROS)) as u64;
+        let micros = u64::try_from(elapsed.as_micros().min(u128::from(MAX_HISTOGRAM_MICROS)))
+            .expect("clamped to MAX_HISTOGRAM_MICROS");
         self.histogram
             .record(micros)
             .expect("sample is within fixed bounds");
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "timing summary JSON reports floating-point seconds from u64 counts and histogram microseconds"
+    )]
     fn summary(&self, name: &'static str) -> ScopeSummary {
         let count = self.finished + self.interrupted;
         ScopeSummary {

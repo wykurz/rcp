@@ -158,7 +158,7 @@ fn parse_scaled_decimal(num: &str, multiplier: u128) -> Result<(u128, bool), Str
         let frac_part: u128 = capped
             .parse()
             .map_err(|err| format!("invalid fractional value in '{num}': {err}"))?;
-        let scale = 10u128.pow(capped.len() as u32);
+        let scale = 10u128.pow(u32::try_from(capped.len()).unwrap_or(18));
         frac_part
             .checked_mul(multiplier)
             .map(|v| v / scale)

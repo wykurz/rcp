@@ -541,7 +541,7 @@ fn compare_file_content_detects_byte_diffs_and_ignores_mtime() -> anyhow::Result
     std::fs::create_dir(&src)?;
     std::fs::create_dir(&dst)?;
     // 1. identical multi-chunk (> 64 KiB) content with different mtime -> Same
-    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0u32..(150 * 1024)).map(|i| (i % 251) as u8).collect();
     std::fs::write(src.join("same.bin"), &payload)?;
     std::fs::write(dst.join("same.bin"), &payload)?;
     let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);

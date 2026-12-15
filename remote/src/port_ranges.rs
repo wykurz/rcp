@@ -11,14 +11,13 @@ impl PortRanges {
     /// Both `-` and `:` are accepted as range separators (e.g., "8000-8999" or "8000:8999").
     pub fn parse(ranges_str: &str) -> anyhow::Result<Self> {
         let mut ranges = Vec::new();
-        for range_str in ranges_str.split(',') {
-            let range_str = range_str.trim();
-            if range_str.is_empty() {
+        for segment in ranges_str.split(',') {
+            let segment = segment.trim();
+            if segment.is_empty() {
                 continue;
             }
-            if let Some((start_str, end_str)) = range_str
-                .split_once('-')
-                .or_else(|| range_str.split_once(':'))
+            if let Some((start_str, end_str)) =
+                segment.split_once('-').or_else(|| segment.split_once(':'))
             {
                 let start: u16 = start_str
                     .trim()
@@ -39,9 +38,9 @@ impl PortRanges {
                 ranges.push(start..end + 1); // range is exclusive of end, so add 1
             } else {
                 // single port
-                let port: u16 = range_str
+                let port: u16 = segment
                     .parse()
-                    .with_context(|| format!("Invalid port: {range_str}"))?;
+                    .with_context(|| format!("Invalid port: {segment}"))?;
                 if port == 0 {
                     return Err(anyhow!("Port 0 is not allowed"));
                 }

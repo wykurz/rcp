@@ -71,9 +71,12 @@ fn thread_cpu_time_ns() -> u64 {
     // safety: `ts` is a valid writable `timespec` and `CLOCK_THREAD_CPUTIME_ID` is a standard Linux clock
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) };
     assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
-    (ts.tv_sec as u64)
+    u64::try_from(ts.tv_sec)
+        .expect("monotonic thread CPU seconds are non-negative")
         .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64)
+        .saturating_add(
+            u64::try_from(ts.tv_nsec).expect("monotonic thread CPU nanoseconds are non-negative"),
+        )
 }
 
 #[inline(never)]
@@ -108,6 +111,10 @@ fn run_isolated_child(test_name: &str, extra_env: &[(&str, &str)]) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end dial9 subprocess test covering setup, workload execution, and trace assertions"
+)]
 fn records_tokio_cpu_process_and_tracing_events_and_symbolizes() {
     if std::env::var_os(CHILD_MODE_ENV).is_none() {
         run_isolated_child(
@@ -327,6 +334,10 @@ fn ctimer_fallback_samples_and_symbolizes_with_cpu_only_scope() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end dial9 subprocess test verifying quiet mode and sequential recorder reuse"
+)]
 fn quiet_mode_records_dial9_tokio_and_tracing_spans_and_supports_sequential_runs() {
     if std::env::var_os(CHILD_MODE_ENV).is_none() {
         run_isolated_child(

@@ -232,7 +232,10 @@ impl WorkProgress {
     pub(super) fn observe(files_copied: u64, hard_links_created: u64) -> Self {
         let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         Self {
-            monotonic_ns: now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64,
+            monotonic_ns: u64::try_from(now.tv_sec)
+                .expect("monotonic clock seconds are non-negative")
+                * 1_000_000_000
+                + u64::try_from(now.tv_nsec).expect("monotonic clock nanoseconds are non-negative"),
             files_copied,
             hard_links_created,
         }
@@ -379,6 +382,10 @@ pub enum LocalProgressKind {
     Modify,
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "progress rate display tolerates f64 mantissa rounding on u64 counters"
+)]
 fn ops_rates(
     progress: &Progress,
     last_ops: u64,
@@ -401,6 +408,19 @@ fn ops_rates(
     (ops, average, current)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display byte-per-second rates are clamped non-negative and saturate cleanly into ByteSize(u64)"
+)]
+fn rate_to_bytesize(rate: f64) -> bytesize::ByteSize {
+    bytesize::ByteSize(rate.max(0.0) as u64)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "progress rate display tolerates f64 mantissa rounding on u64 byte counters"
+)]
 fn bytes_rates(
     total: u64,
     last: u64,
@@ -417,10 +437,7 @@ fn bytes_rates(
     } else {
         0.0
     };
-    (
-        bytesize::ByteSize(average as u64),
-        bytesize::ByteSize(current as u64),
-    )
+    (rate_to_bytesize(average), rate_to_bytesize(current))
 }
 
 /// Progress printer for `rcp` (local copy). Shows COPIED/UNCHANGED/REMOVED/SKIPPED
@@ -887,6 +904,10 @@ impl RcpdProgressPrinter {
         }
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "progress rate display tolerates f64 mantissa rounding on u64 counters"
+    )]
     fn calculate_current_rate(current: u64, last: u64, duration_secs: f64) -> f64 {
         if duration_secs > 0.0 {
             (current - last) as f64 / duration_secs
@@ -895,6 +916,10 @@ impl RcpdProgressPrinter {
         }
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "progress rate display tolerates f64 mantissa rounding on u64 counters"
+    )]
     fn calculate_average_rate(total: u64, total_duration_secs: f64) -> f64 {
         if total_duration_secs > 0.0 {
             total as f64 / total_duration_secs
@@ -903,53 +928,61 @@ impl RcpdProgressPrinter {
         }
     }
 
-    pub fn print(
+    fn compute_rates(
         &mut self,
         source_progress: &SerializableProgress,
         dest_progress: &SerializableProgress,
-    ) -> anyhow::Result<String> {
+    ) -> RcpdRates {
         let time_now = std::time::Instant::now();
         let total_duration_secs = (time_now - self.start_time).as_secs_f64();
         let curr_duration_secs = (time_now - self.last_update).as_secs_f64();
-        // source current rates
-        let source_ops_rate_curr = Self::calculate_current_rate(
-            source_progress.ops_finished,
-            self.last_source_ops,
-            curr_duration_secs,
-        );
-        let source_bytes_rate_curr = Self::calculate_current_rate(
-            source_progress.bytes_copied,
-            self.last_source_bytes,
-            curr_duration_secs,
-        );
-        let source_files_rate_curr = Self::calculate_current_rate(
-            source_progress.files_copied,
-            self.last_source_files,
-            curr_duration_secs,
-        );
-        // source average rates
-        let source_ops_rate_avg =
-            Self::calculate_average_rate(source_progress.ops_finished, total_duration_secs);
-        let source_bytes_rate_avg =
-            Self::calculate_average_rate(source_progress.bytes_copied, total_duration_secs);
-        let source_files_rate_avg =
-            Self::calculate_average_rate(source_progress.files_copied, total_duration_secs);
-        // destination current rates
-        let dest_ops_rate_curr = Self::calculate_current_rate(
-            dest_progress.ops_finished,
-            self.last_dest_ops,
-            curr_duration_secs,
-        );
-        let dest_bytes_rate_curr = Self::calculate_current_rate(
-            dest_progress.bytes_copied,
-            self.last_dest_bytes,
-            curr_duration_secs,
-        );
-        // destination average rates
-        let dest_ops_rate_avg =
-            Self::calculate_average_rate(dest_progress.ops_finished, total_duration_secs);
-        let dest_bytes_rate_avg =
-            Self::calculate_average_rate(dest_progress.bytes_copied, total_duration_secs);
+        let rates = RcpdRates {
+            source_ops_curr: Self::calculate_current_rate(
+                source_progress.ops_finished,
+                self.last_source_ops,
+                curr_duration_secs,
+            ),
+            source_bytes_curr: Self::calculate_current_rate(
+                source_progress.bytes_copied,
+                self.last_source_bytes,
+                curr_duration_secs,
+            ),
+            source_files_curr: Self::calculate_current_rate(
+                source_progress.files_copied,
+                self.last_source_files,
+                curr_duration_secs,
+            ),
+            source_ops_avg: Self::calculate_average_rate(
+                source_progress.ops_finished,
+                total_duration_secs,
+            ),
+            source_bytes_avg: Self::calculate_average_rate(
+                source_progress.bytes_copied,
+                total_duration_secs,
+            ),
+            source_files_avg: Self::calculate_average_rate(
+                source_progress.files_copied,
+                total_duration_secs,
+            ),
+            dest_ops_curr: Self::calculate_current_rate(
+                dest_progress.ops_finished,
+                self.last_dest_ops,
+                curr_duration_secs,
+            ),
+            dest_bytes_curr: Self::calculate_current_rate(
+                dest_progress.bytes_copied,
+                self.last_dest_bytes,
+                curr_duration_secs,
+            ),
+            dest_ops_avg: Self::calculate_average_rate(
+                dest_progress.ops_finished,
+                total_duration_secs,
+            ),
+            dest_bytes_avg: Self::calculate_average_rate(
+                dest_progress.bytes_copied,
+                total_duration_secs,
+            ),
+        };
         // update last values
         self.last_source_ops = source_progress.ops_finished;
         self.last_source_bytes = source_progress.bytes_copied;
@@ -957,6 +990,15 @@ impl RcpdProgressPrinter {
         self.last_dest_ops = dest_progress.ops_finished;
         self.last_dest_bytes = dest_progress.bytes_copied;
         self.last_update = time_now;
+        rates
+    }
+
+    pub fn print(
+        &mut self,
+        source_progress: &SerializableProgress,
+        dest_progress: &SerializableProgress,
+    ) -> anyhow::Result<String> {
+        let rates = self.compute_rates(source_progress, dest_progress);
         Ok(format!(
             "==== SOURCE =======\n\
             OPS:\n\
@@ -1009,14 +1051,14 @@ impl RcpdProgressPrinter {
             source_progress
                 .ops_started
                 .saturating_sub(source_progress.ops_finished), // pending
-            source_ops_rate_avg,
-            source_ops_rate_curr,
-            bytesize::ByteSize(source_bytes_rate_avg as u64),
-            bytesize::ByteSize(source_bytes_rate_curr as u64),
+            rates.source_ops_avg,
+            rates.source_ops_curr,
+            rate_to_bytesize(rates.source_bytes_avg),
+            rate_to_bytesize(rates.source_bytes_curr),
             bytesize::ByteSize(source_progress.bytes_copied),
             source_progress.files_copied,
-            source_files_rate_avg,
-            source_files_rate_curr,
+            rates.source_files_avg,
+            rates.source_files_curr,
             // source skipped
             source_progress.files_skipped,
             source_progress.symlinks_skipped,
@@ -1026,10 +1068,10 @@ impl RcpdProgressPrinter {
             dest_progress
                 .ops_started
                 .saturating_sub(dest_progress.ops_finished), // pending
-            dest_ops_rate_avg,
-            dest_ops_rate_curr,
-            bytesize::ByteSize(dest_bytes_rate_avg as u64),
-            bytesize::ByteSize(dest_bytes_rate_curr as u64),
+            rates.dest_ops_avg,
+            rates.dest_ops_curr,
+            rate_to_bytesize(rates.dest_bytes_avg),
+            rate_to_bytesize(rates.dest_bytes_curr),
             bytesize::ByteSize(dest_progress.bytes_copied),
             // destination detailed stats
             dest_progress.files_copied,
@@ -1048,6 +1090,19 @@ impl RcpdProgressPrinter {
             dest_progress.directories_removed,
         ))
     }
+}
+
+struct RcpdRates {
+    source_ops_curr: f64,
+    source_bytes_curr: f64,
+    source_files_curr: f64,
+    source_ops_avg: f64,
+    source_bytes_avg: f64,
+    source_files_avg: f64,
+    dest_ops_curr: f64,
+    dest_bytes_curr: f64,
+    dest_ops_avg: f64,
+    dest_bytes_avg: f64,
 }
 
 impl Default for RcpdProgressPrinter {

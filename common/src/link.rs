@@ -335,6 +335,10 @@ fn run_after_update_precheck_hook(update_path: &std::path::Path) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU dual-tree root setup keeping strict pre-filter parent validation, update precheck, and fd-admission scope linear"
+)]
 async fn link_inner(
     prog_track: &'static progress::Progress,
     cwd: &std::path::Path,
@@ -1149,6 +1153,10 @@ async fn compare_update_file_contents(
     clippy::too_many_arguments,
     reason = "recursive dual-tree link threads source, update, destination, and admission state"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU dual-tree entry dispatch keeping classification handles, admission release before directory recursion, and filter rechecks linear"
+)]
 async fn link_internal(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -1618,6 +1626,10 @@ async fn delegate_copy(
     clippy::too_many_arguments,
     reason = "internal helper threading dual-tree roots, paths, and destination context"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU dual-tree directory admission threading src/update handles into destination.enter and link_dir_contents_prepared"
+)]
 async fn link_dir_entry(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -2070,6 +2082,10 @@ enum UpdateEntries {
 #[expect(
     clippy::too_many_arguments,
     reason = "prepared directory link body receives source, update, destination, and test-injection inputs"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU dual-tree directory walk keeping acquire-then-spawn loops, fail-early abort, delete pruning, and reused-dir metadata finalization linear"
 )]
 async fn link_dir_contents_prepared(
     prog_track: &'static progress::Progress,
@@ -7731,6 +7747,10 @@ mod link_tests {
             Ok(())
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "parameterized async test harness gating source workers against an injected update read error"
+        )]
         async fn check_update_read_error(
             fail_early: bool,
             child_error: bool,
@@ -7930,6 +7950,10 @@ mod link_tests {
         }
 
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "four-case matrix test verifying directory finalization after source read errors"
+        )]
         async fn source_read_error_finalizes_without_dispatching_update_entries()
         -> anyhow::Result<()> {
             use std::os::unix::fs::MetadataExt as _;
@@ -8116,6 +8140,10 @@ mod link_tests {
         /// A completed source error must be reaped while the producer waits to admit a later
         /// entry. Otherwise two blocked symlink workers can retain the whole pool forever.
         #[tokio::test(flavor = "current_thread")]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "multi-barrier test proving fail-early reaps source error while later admission is saturated"
+        )]
         async fn source_fail_early_reaps_error_while_later_admission_is_saturated()
         -> Result<(), anyhow::Error> {
             let root = testutils::create_temp_dir().await?;
@@ -8567,6 +8595,10 @@ mod link_tests {
         /// A vanished update-only classification is a child error: keep-going still materializes
         /// both successful siblings and folds their summaries into the returned combined error.
         #[tokio::test(flavor = "current_thread")]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "multi-barrier test verifying keep-going folds siblings after a vanished update-only entry"
+        )]
         async fn update_only_classification_error_keeps_going_and_folds_siblings()
         -> Result<(), anyhow::Error> {
             let root = testutils::create_temp_dir().await?;

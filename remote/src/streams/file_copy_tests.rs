@@ -106,7 +106,7 @@ async fn payloads_reach_the_writer_whole_and_frame_boundaries_hold() -> anyhow::
         .enumerate()
         .map(|(index, size)| {
             (0..size)
-                .map(|offset| ((offset + index * 17) % 251) as u8)
+                .map(|offset| u8::try_from((offset + index * 17) % 251).unwrap())
                 .collect()
         })
         .collect();
@@ -132,7 +132,7 @@ async fn payloads_reach_the_writer_whole_and_frame_boundaries_hold() -> anyhow::
 #[tokio::test]
 async fn every_write_carries_a_full_chunk_however_short_the_reads() -> anyhow::Result<()> {
     let admission = throttle::open_file_permit().await;
-    let payload: Vec<u8> = (0..2500).map(|offset| (offset % 251) as u8).collect();
+    let payload: Vec<u8> = (0u32..2500).map(|offset| (offset % 251) as u8).collect();
     for max_read in [1, 7, 1000, usize::MAX] {
         let mut recv = recv_stream(Reader::new(payload.clone(), max_read));
         let writes = Writes::default();
@@ -277,8 +277,8 @@ async fn read_and_write_errors_keep_their_io_cause() {
     let admission = throttle::open_file_permit().await;
     for fail_read in [false, true] {
         let mut reader = Reader::new(vec![1; 20], 3);
-        let writes = Writes::default();
-        let mut writer = Writer::new(&writes);
+        let recorded = Writes::default();
+        let mut writer = Writer::new(&recorded);
         let expected = if fail_read {
             reader.fail_at = Some(12);
             ErrorKind::ConnectionReset
@@ -306,7 +306,7 @@ async fn read_and_write_errors_keep_their_io_cause() {
                 .is_none()
         );
         // one whole chunk reached the writer before either failure
-        assert_eq!(writes.sizes(), [8]);
+        assert_eq!(recorded.sizes(), [8]);
     }
 }
 
@@ -457,21 +457,22 @@ fn the_chunk_bound_caps_sizes_before_narrowing() {
 #[tokio::test]
 async fn final_write_errors_preserve_the_following_frame() -> anyhow::Result<()> {
     let admission = throttle::open_file_permit().await;
-    for size in [7u64, 8, 20, 24] {
+    for size in [7usize, 8, 20, 24] {
+        let size_u64 = size as u64;
         for max_read in [1, usize::MAX] {
             let mut wire = Vec::new();
-            append_frame(&mut wire, size)?;
-            wire.extend(vec![1; size as usize]);
+            append_frame(&mut wire, size_u64)?;
+            wire.extend(vec![1; size]);
             append_frame(&mut wire, 3u64)?;
             wire.extend_from_slice(b"end");
             let mut recv =
                 recv_stream(Reader::new(wire, max_read)).with_copy_buffer_retention_limit(8);
-            assert_eq!(recv.recv_object::<u64>().await?, Some(size));
-            let writes = Writes::default();
-            let mut writer = Writer::new(&writes);
-            writer.fail_at = Some(((size - 1) / 8 * 8) as usize);
+            assert_eq!(recv.recv_object::<u64>().await?, Some(size_u64));
+            let recorded = Writes::default();
+            let mut writer = Writer::new(&recorded);
+            writer.fail_at = Some((size - 1) / 8 * 8);
             let error = recv
-                .copy_exact_to_blocking_writer(writer, size, 8, &admission)
+                .copy_exact_to_blocking_writer(writer, size_u64, 8, &admission)
                 .await
                 .err()
                 .unwrap();

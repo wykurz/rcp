@@ -93,12 +93,14 @@ pub async fn scope_tasks<F>(future: F) -> F::Output
 where
     F: std::future::Future,
 {
-    if TASK_TRACKER.try_with(Clone::clone).is_ok() {
-        return future.await;
-    }
-    let tracker = TaskTracker::new();
+    let (tracker, owned) = match TASK_TRACKER.try_with(Clone::clone) {
+        Ok(existing) => (existing, false),
+        Err(_) => (TaskTracker::new(), true),
+    };
     let output = TASK_TRACKER.scope(tracker.clone(), future).await;
-    tracker.wait_idle().await;
+    if owned {
+        tracker.wait_idle().await;
+    }
     output
 }
 
@@ -111,12 +113,12 @@ where
     let tracker = TASK_TRACKER
         .try_with(Clone::clone)
         .expect("tracked work must run inside a task scope");
-    let tracked = tracker.enter();
+    let task_guard = tracker.enter();
     let scoped = TASK_TRACKER.scope(
         tracker,
         TrackedFuture {
             future,
-            _tracked: tracked,
+            _tracked: task_guard,
         },
     );
     let use_dry_run_tracing = dry_run_uses_tracing();

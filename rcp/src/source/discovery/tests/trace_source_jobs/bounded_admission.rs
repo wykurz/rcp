@@ -27,6 +27,10 @@ fn bounded_admission_waits_for_stream() -> turmoil::Result {
     run_bounded("bounded_admission_waits_for_stream", 2, 49)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "turmoil trace scenario driving bounded admission waits and verifying trace order"
+)]
 fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Result {
     // both peers resolve P=4, W=1, E=1. The negotiated N=2 or 3 reduces Q to 1 or 2.
     let trace = run_copy(

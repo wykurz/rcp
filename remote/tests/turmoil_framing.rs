@@ -225,6 +225,10 @@ fn truncated_data_does_not_close_the_control_stream() -> turmoil::Result {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Turmoil virtual-time simulation keeping lockstep source/destination phases inline"
+)]
 fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_time()
 -> turmoil::Result {
     install_crypto_provider();
@@ -431,6 +435,10 @@ fn mtls_auto_handshake_round_trips_and_stalled_handshake_times_out_in_virtual_ti
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Turmoil virtual-time simulation keeping lockstep source/destination phases inline"
+)]
 fn auto_control_rejects_non_loopback_ssh_auth_and_accepts_simulated_loopback() -> turmoil::Result {
     install_crypto_provider();
     let src_cert = Arc::new(generate_self_signed_cert().unwrap());
