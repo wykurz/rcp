@@ -82,7 +82,7 @@ impl Capture {
     fn events(&self) -> Vec<Event> {
         self.events.0.lock().unwrap().clone()
     }
-    fn report(mut self) -> anyhow::Result<serde_json::Value> {
+    fn report(self) -> anyhow::Result<serde_json::Value> {
         self.guard.finish()?;
         Ok(serde_json::from_reader(self.file.reopen()?)?)
     }
@@ -626,7 +626,10 @@ fn async_metadata_panic_interrupts_execution_and_releases_admission() -> anyhow:
             congestion::MetadataOp::Stat,
             async {
                 panic!("async metadata panic");
-                #[allow(unreachable_code)]
+                #[expect(
+                    unreachable_code,
+                    reason = "provides the Result return type expected by run_metadata_probed_no_rate"
+                )]
                 std::io::Result::Ok(())
             },
         )
@@ -806,7 +809,7 @@ fn moved_metadata_scopes_release_their_original_parent_under_another_subscriber(
             ),
         ] {
             let file = tempfile::NamedTempFile::new()?;
-            let (layer, mut guard) = crate::timing::TimingLayer::new(
+            let (layer, guard) = crate::timing::TimingLayer::new(
                 "moved-metadata".into(),
                 Some(file.reopen()?),
                 None,

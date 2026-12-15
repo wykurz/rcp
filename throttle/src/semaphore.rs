@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-pub struct Semaphore {
+pub(crate) struct Semaphore {
     flag: AtomicBool,
     epoch: std::sync::RwLock<std::sync::Arc<Epoch>>,
     // per-interval replenish count, read by `run_replenish_thread` on every
@@ -9,6 +9,7 @@ pub struct Semaphore {
     replenish: AtomicUsize,
 }
 
+#[derive(Debug)]
 struct Epoch {
     sem: std::sync::Arc<tokio::sync::Semaphore>,
     // current intended concurrency cap — tracked separately from the inner
@@ -124,7 +125,8 @@ impl Epoch {
 
 /// RAII guard wrapping a tokio semaphore permit. On drop, if its epoch has outstanding shrink
 /// debt, the permit is forgotten rather than released into that epoch's pool.
-pub struct Permit {
+#[derive(Debug)]
+pub(crate) struct Permit {
     epoch: std::sync::Arc<Epoch>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -144,7 +146,7 @@ impl Drop for Permit {
 }
 
 impl Semaphore {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             flag: AtomicBool::new(false),
             epoch: std::sync::RwLock::new(std::sync::Arc::new(Epoch::new(0))),
@@ -171,7 +173,7 @@ impl Semaphore {
     ///
     /// Outstanding permits and queued waiters remain attached to the retired epoch. Closing it
     /// wakes queued waiters so they can observe the fresh configuration.
-    pub fn setup(&self, value: usize) {
+    pub(crate) fn setup(&self, value: usize) {
         let next = std::sync::Arc::new(Epoch::new(value));
         let mut current = self
             .epoch
@@ -192,7 +194,7 @@ impl Semaphore {
     /// by the next acquire before it can admit work. Growth first cancels pending debt, then adds
     /// only its remaining delta. Together these rules keep the effective in-flight count converging
     /// to `value` without overshooting a later growth target.
-    pub fn set_max(&self, value: usize) {
+    pub(crate) fn set_max(&self, value: usize) {
         self.set_max_inner(value, || {});
     }
 
@@ -238,7 +240,7 @@ impl Semaphore {
     /// calls become no-ops rather than pausing token replenishment. A caller
     /// already parked in the current epoch can still receive a replenished
     /// token.
-    pub fn disable(&self) {
+    pub(crate) fn disable(&self) {
         self.flag.store(false, Ordering::Release);
     }
 
@@ -247,7 +249,7 @@ impl Semaphore {
     /// a nonzero configured limit — otherwise there are no permits for callers
     /// to wait on, and flipping the flag would strand them. Returns `true` if
     /// the flag was flipped on, `false` if the current limit is zero.
-    pub fn enable(&self) -> bool {
+    pub(crate) fn enable(&self) -> bool {
         let epoch = self
             .epoch
             .read()
@@ -262,17 +264,17 @@ impl Semaphore {
     /// Return the currently-configured cap. Intended for metrics and tests
     /// that want to observe the most recent `set_max` / `setup` value
     /// without having to probe the inner semaphore.
-    pub fn current_limit(&self) -> usize {
+    pub(crate) fn current_limit(&self) -> usize {
         self.current_epoch().limit.load(Ordering::Acquire)
     }
 
     /// Update the per-interval replenish count. Takes effect on the next
     /// iteration of `run_replenish_thread` without restarting the loop.
-    pub fn set_replenish(&self, value: usize) {
+    pub(crate) fn set_replenish(&self, value: usize) {
         self.replenish.store(value, Ordering::Release);
     }
 
-    pub async fn acquire(&self) -> Option<Permit> {
+    pub(crate) async fn acquire(&self) -> Option<Permit> {
         loop {
             let epoch = self.enabled_epoch()?;
             match epoch.sem.clone().acquire_owned().await {
@@ -292,7 +294,7 @@ impl Semaphore {
         }
     }
 
-    pub async fn consume(&self) {
+    pub(crate) async fn consume(&self) {
         loop {
             let Some(epoch) = self.enabled_epoch() else {
                 return;
@@ -307,7 +309,7 @@ impl Semaphore {
         }
     }
 
-    pub async fn consume_many(&self, value: u32) {
+    pub(crate) async fn consume_many(&self, value: u32) {
         loop {
             let Some(epoch) = self.enabled_epoch() else {
                 return;
@@ -322,7 +324,11 @@ impl Semaphore {
         }
     }
 
-    pub async fn run_replenish_thread(&self, replenish: usize, interval: std::time::Duration) {
+    pub(crate) async fn run_replenish_thread(
+        &self,
+        replenish: usize,
+        interval: std::time::Duration,
+    ) -> ! {
         // No early-return on `flag == false`: the auto-meta bootstrap path
         // spawns this thread and then immediately calls `disable()` so the
         // adapter can enable rate capping later via
@@ -352,7 +358,6 @@ impl Semaphore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::Future;
 
     /// Yield repeatedly so a just-woken task has a chance to actually run its
     /// loop body before the next assertion. A single `yield_now` is often

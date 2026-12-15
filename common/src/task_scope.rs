@@ -45,7 +45,7 @@ mod tests {
         ));
         let a = Arc::new(crate::progress::Progress::new());
         let b = Arc::new(crate::progress::Progress::new());
-        let run_endpoint = |prog: Arc<crate::progress::Progress>, count: u64| async move {
+        let run_endpoint = async |prog: Arc<crate::progress::Progress>, count: u64| {
             scope_progress(Arc::clone(&prog), async move {
                 scope_tasks(async move {
                     let mut set = tokio::task::JoinSet::new();

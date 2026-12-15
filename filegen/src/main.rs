@@ -28,7 +28,7 @@ impl std::str::FromStr for Dirwidth {
                 index + 1
             );
         }
-        Ok(Dirwidth { value })
+        Ok(Self { value })
     }
 }
 
@@ -171,17 +171,15 @@ fn main() -> Result<(), anyhow::Error> {
     let tracing = args.common.tracing_config("filegen");
     // note: filegen historically does not treat --progress-delay alone as
     // implying --progress (unlike rrm/rlink). preserve that behavior here.
-    let progress = if args.common.progress || args.common.progress_type.is_some() {
-        Some(common::ProgressSettings {
+    let progress = (args.common.progress || args.common.progress_type.is_some()).then(|| {
+        common::ProgressSettings {
             progress_type: common::GeneralProgressType::User {
                 progress_type: args.common.progress_type.unwrap_or_default(),
                 kind: common::progress::LocalProgressKind::Filegen,
             },
-            progress_delay: args.common.progress_delay.clone(),
-        })
-    } else {
-        None
-    };
+            progress_delay: args.common.progress_delay,
+        }
+    });
     let res = common::run(progress, output, runtime, throttle, tracing, func);
     if res.is_none() {
         std::process::exit(1);

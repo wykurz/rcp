@@ -98,6 +98,7 @@ impl Default for ProgressCounter {
     }
 }
 
+#[derive(Debug)]
 pub struct ProgressGuard<'a> {
     progress: &'a ProgressCounter,
 }
@@ -115,6 +116,7 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct Status {
     pub started: u64,
     pub finished: u64,
@@ -151,6 +153,7 @@ impl ProgressCounter {
     }
 }
 
+#[derive(Debug)]
 pub struct Progress {
     pub ops: ProgressCounter,
     pub bytes_copied: TlsCounter,
@@ -217,7 +220,7 @@ impl Default for Progress {
 }
 
 /// One observed pair of cumulative work counters on the reporting host's monotonic clock.
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 #[serde(tag = "schema", rename = "rcp-progress-v1")]
 pub(super) struct WorkProgress {
     monotonic_ns: u64,
@@ -244,7 +247,7 @@ impl WorkProgress {
 }
 
 /// Latest destination and source counters received by the master.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct RemoteProgress {
     /// Current values for the human-readable two-endpoint display.
     pub counters: enum_map::EnumMap<crate::RcpdType, SerializableProgress>,
@@ -272,6 +275,10 @@ impl RemoteProgress {
     }
 }
 
+#[expect(
+    missing_copy_implementations,
+    reason = "SerializableProgress is 168 bytes and serialized over the wire; explicit Clone avoids accidental large copies"
+)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SerializableProgress {
     pub ops_started: u64,
@@ -419,6 +426,7 @@ fn bytes_rates(
 /// Progress printer for `rcp` (local copy). Shows COPIED/UNCHANGED/REMOVED/SKIPPED
 /// for files, symlinks, and directories. Hard-link counters are omitted because
 /// `rcp` never creates hard links.
+#[derive(Debug)]
 pub struct CopyProgressPrinter<'a> {
     progress: &'a Progress,
     last_ops: u64,
@@ -437,7 +445,7 @@ impl<'a> CopyProgressPrinter<'a> {
     }
 }
 
-impl<'a> LocalProgressReport for CopyProgressPrinter<'a> {
+impl LocalProgressReport for CopyProgressPrinter<'_> {
     fn print(&mut self) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
         let (ops, avg_ops, cur_ops) =
@@ -506,6 +514,7 @@ impl<'a> LocalProgressReport for CopyProgressPrinter<'a> {
 
 /// Progress printer for `rrm`. Only shows REMOVED and SKIPPED — `rrm` never
 /// creates, copies, or leaves entries unchanged.
+#[derive(Debug)]
 pub struct RemoveProgressPrinter<'a> {
     progress: &'a Progress,
     last_ops: u64,
@@ -524,7 +533,7 @@ impl<'a> RemoveProgressPrinter<'a> {
     }
 }
 
-impl<'a> LocalProgressReport for RemoveProgressPrinter<'a> {
+impl LocalProgressReport for RemoveProgressPrinter<'_> {
     fn print(&mut self) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
         let (ops, avg_ops, cur_ops) =
@@ -578,6 +587,7 @@ impl<'a> LocalProgressReport for RemoveProgressPrinter<'a> {
 
 /// Progress printer for `rchm`. Reports CHANGED / UNCHANGED / SKIPPED counts per
 /// entry type; rchm performs only metadata ops, so there are no byte counters.
+#[derive(Debug)]
 pub struct ModifyProgressPrinter<'a> {
     progress: &'a Progress,
     last_ops: u64,
@@ -594,7 +604,7 @@ impl<'a> ModifyProgressPrinter<'a> {
     }
 }
 
-impl<'a> LocalProgressReport for ModifyProgressPrinter<'a> {
+impl LocalProgressReport for ModifyProgressPrinter<'_> {
     fn print(&mut self) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
         let (ops, avg_ops, cur_ops) =
@@ -641,6 +651,7 @@ impl<'a> LocalProgressReport for ModifyProgressPrinter<'a> {
 /// Progress printer for `rlink`. Like [`CopyProgressPrinter`] but also reports
 /// hard-link counters, since `rlink`'s primary output is hard links (with copies
 /// as a fallback for `--update` changes).
+#[derive(Debug)]
 pub struct LinkProgressPrinter<'a> {
     progress: &'a Progress,
     last_ops: u64,
@@ -659,7 +670,7 @@ impl<'a> LinkProgressPrinter<'a> {
     }
 }
 
-impl<'a> LocalProgressReport for LinkProgressPrinter<'a> {
+impl LocalProgressReport for LinkProgressPrinter<'_> {
     fn print(&mut self) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
         let (ops, avg_ops, cur_ops) =
@@ -732,6 +743,7 @@ impl<'a> LocalProgressReport for LinkProgressPrinter<'a> {
 
 /// Progress printer for `rcmp`. Compare operations only drive the ops counter —
 /// they don't copy, remove, or modify anything — so only OPS is shown.
+#[derive(Debug)]
 pub struct CompareProgressPrinter<'a> {
     progress: &'a Progress,
     last_ops: u64,
@@ -748,7 +760,7 @@ impl<'a> CompareProgressPrinter<'a> {
     }
 }
 
-impl<'a> LocalProgressReport for CompareProgressPrinter<'a> {
+impl LocalProgressReport for CompareProgressPrinter<'_> {
     fn print(&mut self) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
         let (ops, avg_ops, cur_ops) =
@@ -772,6 +784,7 @@ impl<'a> LocalProgressReport for CompareProgressPrinter<'a> {
 
 /// Progress printer for `filegen`. Shows a GENERATED section instead of COPIED,
 /// because `filegen` creates files and directories rather than copying them.
+#[derive(Debug)]
 pub struct FilegenProgressPrinter<'a> {
     progress: &'a Progress,
     last_ops: u64,
@@ -790,7 +803,7 @@ impl<'a> FilegenProgressPrinter<'a> {
     }
 }
 
-impl<'a> LocalProgressReport for FilegenProgressPrinter<'a> {
+impl LocalProgressReport for FilegenProgressPrinter<'_> {
     fn print(&mut self) -> anyhow::Result<String> {
         let now = std::time::Instant::now();
         let (ops, avg_ops, cur_ops) =
@@ -844,6 +857,11 @@ pub fn make_local_printer<'a>(
     }
 }
 
+#[expect(
+    missing_copy_implementations,
+    reason = "RcpdProgressPrinter is a stateful progress tracker whose implicit copies would duplicate delta state"
+)]
+#[derive(Debug)]
 pub struct RcpdProgressPrinter {
     start_time: std::time::Instant,
     last_source_ops: u64,

@@ -109,7 +109,10 @@ use crate::walk::{self, AdmittedEntry, AdmittedLeaf, EntryAdmission, EntryKind, 
 /// Every tool's `Summary` (copy/chmod/rm/link) already satisfies these bounds
 /// (`Default + Add + Send + 'static`); requiring exactly them keeps the driver
 /// generic over the tool without depending on any tool's concrete counters.
-pub trait WalkSummary: Default + std::ops::Add<Output = Self> + Send + Sized + 'static {}
+pub(crate) trait WalkSummary:
+    Default + std::ops::Add<Output = Self> + Send + Sized + 'static
+{
+}
 
 impl<T> WalkSummary for T where T: Default + std::ops::Add<Output = T> + Send + Sized + 'static {}
 
@@ -119,7 +122,7 @@ impl<T> WalkSummary for T where T: Default + std::ops::Add<Output = T> + Send + 
 /// are `'static`). It carries the hardened parent [`Dir`] (an `Arc`, cloned, never
 /// borrowed) and the entry's accumulated paths.
 #[derive(Clone)]
-pub struct EntryCx {
+pub(crate) struct EntryCx {
     /// The hardened directory that contains this entry. Cloned into each child
     /// task; every open below it is `O_NOFOLLOW`.
     pub parent: Arc<Dir>,
@@ -211,9 +214,9 @@ impl PreparedChild<'_> {
 ///
 /// An exact exclusion borrows its existing display path. A hint-only exclusion builds its display
 /// path only if logging or dry-run reporting requests it; neither form owns a directory handle.
-pub struct SkippedEntry<'a> {
+pub(crate) struct SkippedEntry<'a> {
     /// The excluded entry's name within its enumerated parent.
-    pub name: &'a std::ffi::OsStr,
+    pub(crate) name: &'a std::ffi::OsStr,
     real_path: SkippedPath<'a>,
 }
 
@@ -237,7 +240,7 @@ impl<'a> SkippedEntry<'a> {
     }
     /// Borrow an exact entry's display path, or construct a hinted child's path on request.
     #[must_use]
-    pub fn real_path(&self) -> std::borrow::Cow<'_, Path> {
+    pub(crate) fn real_path(&self) -> std::borrow::Cow<'_, Path> {
         match &self.real_path {
             SkippedPath::Existing(path) => std::borrow::Cow::Borrowed(path),
             SkippedPath::Child { parent } => {
@@ -279,7 +282,7 @@ pub(crate) fn skipped_path_builds() -> usize {
 /// per-directory inherited `Ctx` (carried by [`Self::Descend`] to this
 /// directory's children), and the per-directory `State` (carried by
 /// [`Self::Descend`] to [`WalkVisitor::dir_post`]).
-pub enum DirAction<Sum, Ctx, State> {
+pub(crate) enum DirAction<Sum, Ctx, State> {
     /// Do not descend; the whole subtree contributes `Sum` and nothing else
     /// (e.g. `--ignore-existing` hit a non-directory destination, or a
     /// filtered-out directory).
@@ -305,7 +308,7 @@ pub enum DirAction<Sum, Ctx, State> {
 
 /// Requested child-name evidence for a successful directory walk.
 #[derive(Debug)]
-pub enum NameCollection {
+pub(crate) enum NameCollection {
     /// Do not retain names.
     None,
     /// Retain ordered names under the test visitor's filtering policy.
@@ -346,7 +349,7 @@ impl<N> CollectedNames<N> {
 /// Ordinary collection follows the visitor's filter policy; only [`NameCollection::Delete`]
 /// supplies exact delete evidence. A successful non-collecting walk has no names.
 #[derive(Debug, Default)]
-pub struct ProcessedChildren {
+pub(crate) struct ProcessedChildren {
     names: CollectedNames<Vec<OsString>>,
 }
 
@@ -372,7 +375,7 @@ impl ProcessedChildren {
 /// The `Result` a [`WalkVisitor::dir_pre`] produces: a [`DirAction`] over the
 /// visitor's three associated types, or its [`OperationError`]. A named alias so
 /// the trait method's signature stays readable.
-pub type DirPreResult<V> = Result<
+pub(crate) type DirPreResult<V> = Result<
     DirAction<
         <V as WalkVisitor>::Summary,
         <V as WalkVisitor>::DirContext,
@@ -383,13 +386,13 @@ pub type DirPreResult<V> = Result<
 
 /// Successful child summary and collected names, or a child error with its partial summary.
 /// Names are available only in the successful input to [`WalkVisitor::dir_post`].
-pub type DirPostInput<V> = Result<
+pub(crate) type DirPostInput<V> = Result<
     (<V as WalkVisitor>::Summary, ProcessedChildren),
     OperationError<<V as WalkVisitor>::Summary>,
 >;
 
 /// A completed hinted leaf, a request for ordinary classification, or an operation error.
-pub type HintedLeafResult<S> = Result<Option<S>, OperationError<S>>;
+pub(crate) type HintedLeafResult<S> = Result<Option<S>, OperationError<S>>;
 
 /// A tool's policy for a single-tree safe walk.
 ///
@@ -397,7 +400,7 @@ pub type HintedLeafResult<S> = Result<Option<S>, OperationError<S>>;
 /// it owns everything else (enumeration, permit lifecycle, spawning, the
 /// drop-before-recurse invariant, error fold). All futures are `+ Send` (RPITIT)
 /// so the driver can spawn them; the visitor is shared as `Arc<V>`.
-pub trait WalkVisitor: Send + Sync + 'static {
+pub(crate) trait WalkVisitor: Send + Sync + 'static {
     /// Per-run summary type (the tool's `Summary`).
     type Summary: WalkSummary;
     /// Inherited per-directory context: what a directory's children need *from
@@ -574,7 +577,7 @@ pub trait WalkVisitor: Send + Sync + 'static {
 /// entry. `cx.parent` must be that (hardened) directory. On a classification
 /// error the entry's own error is surfaced — the same fail-closed behavior the
 /// per-tool walks have.
-pub async fn process_entry<V>(
+pub(crate) async fn process_entry<V>(
     visitor: Arc<V>,
     cx: EntryCx,
     parent_ctx: V::DirContext,
@@ -794,7 +797,7 @@ where
 /// block on permit `N+1` while the first `N` permits are held by not-yet-running
 /// tasks — a self-deadlock against a saturated pool. Spawning each task as soon as
 /// its permit is taken lets running tasks release permits the loop is waiting on.
-pub async fn walk_dir_contents<V>(
+pub(crate) async fn walk_dir_contents<V>(
     visitor: Arc<V>,
     dir: Arc<Dir>,
     parent_cx: &EntryCx,
@@ -1300,7 +1303,6 @@ where
 mod tests {
     use super::*;
     use crate::filter::FilterSettings;
-    use crate::progress::Progress;
     use std::ffi::OsStr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -2324,7 +2326,8 @@ mod tests {
             ) -> Result<CountSummary, OperationError<CountSummary>> {
                 let raw_fd = leaf.handle().as_fd().as_raw_fd();
                 let _dropped = self.dropped.as_ref().map(|events| events.probe("leaf"));
-                if let Some(started) = self.started.lock().expect("started lock poisoned").take() {
+                let started = self.started.lock().expect("started lock poisoned").take();
+                if let Some(started) = started {
                     let _ = started.send(raw_fd);
                 }
                 self.release.notified().await;
@@ -2727,7 +2730,7 @@ mod tests {
                 "entry reached fd-based classification before pending-metadata admission"
             );
             let summary = result
-                .map_err(|_| anyhow::anyhow!("entry did not resume after capacity was released"))?
+                .context("entry did not resume after capacity was released")?
                 .map_err(|error| error.source)?;
             assert_eq!(summary.files, 1);
             assert_eq!(leaves_seen.load(Ordering::SeqCst), 1);
@@ -2789,11 +2792,7 @@ mod tests {
                 "DT_UNKNOWN filter classification bypassed admission"
             );
             let (summary, processed) = result
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "filtered entry did not resume after stat capacity was released"
-                    )
-                })?
+                .context("filtered entry did not resume after stat capacity was released")?
                 .map_err(|error| error.source)?;
             assert_eq!(summary, CountSummary::default());
             assert!(
@@ -3545,9 +3544,7 @@ mod tests {
                     .await?
                     .into_tree(),
             );
-            let visitor = Arc::new(CountingVisitor {
-                ..Default::default()
-            });
+            let visitor = Arc::new(CountingVisitor::default());
             let parent_cx = root_cx(Arc::clone(&parent), OsStr::new("root"), root.to_path_buf());
             let result = admission
                 .run_with_timeout(
@@ -3591,9 +3588,7 @@ mod tests {
                 throttle::Resource::meta(throttle::Side::Source, throttle::MetadataOp::Stat);
             admission.set_max_ops_in_flight(stat_resource, 1);
             let held_stat = throttle::ops_in_flight_permit(stat_resource).await;
-            let visitor = Arc::new(CountingVisitor {
-                ..Default::default()
-            });
+            let visitor = Arc::new(CountingVisitor::default());
             let cx = root_cx(parent, OsStr::new("entry"), entry.clone());
             let mut operation = Box::pin(process_entry(
                 visitor,
@@ -3768,11 +3763,9 @@ mod tests {
                 )
                 .await;
             let summary = result
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "process_entry hung — leaf permit held across directory recursion (deadlock)"
-                    )
-                })?
+                .context(
+                    "process_entry hung — leaf permit held across directory recursion (deadlock)",
+                )?
                 .map_err(|e| e.source)?;
             assert_eq!(
                 summary,

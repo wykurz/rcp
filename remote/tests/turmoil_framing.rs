@@ -82,17 +82,12 @@ impl TransportStream for TurmoilStream {
 
     fn into_split(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
         let (read_half, write_half) = tokio::io::split(*self);
-        (
-            Box::new(read_half) as BoxedRead,
-            Box::new(write_half) as BoxedWrite,
-        )
+        (Box::new(read_half), Box::new(write_half))
     }
 }
 
 fn install_crypto_provider() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn file(name: &str, size: u64) -> File {

@@ -588,6 +588,25 @@ pub struct DaemonSessionConfig {
     pub copy_settings_base: common::copy::Settings,
 }
 
+impl std::fmt::Debug for DaemonSessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonSessionConfig")
+            .field("preview_only", &self.preview_only)
+            .field(
+                "overwrite_manifest_max_entries",
+                &self.overwrite_manifest_max_entries,
+            )
+            .field("bind_ip", &self.bind_ip)
+            .field("tcp_config", &self.tcp_config)
+            .field("concurrency", &self.concurrency)
+            .field("admission", &self.admission)
+            .field("files_source", &self.files_source)
+            .field("has_cert_key", &self.cert_key.is_some())
+            .field("copy_settings_base", &self.copy_settings_base)
+            .finish()
+    }
+}
+
 async fn run_operation<R>(
     config: DaemonSessionConfig,
     master_control: remote::stdio::DaemonControlSender,

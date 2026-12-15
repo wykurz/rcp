@@ -15,7 +15,7 @@ use congestion::ControllerSnapshot;
 /// receiver for its snapshot stream. The receiver is cheap to clone
 /// (one ref-count bump), so renderers can pull the latest value
 /// non-blockingly with `borrow()`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RegisteredUnit {
     pub label: &'static str,
     pub snapshot_rx: tokio::sync::watch::Receiver<ControllerSnapshot>,
@@ -65,7 +65,7 @@ pub fn clear() {
 }
 
 /// One entry in the histogram registry.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RegisteredHistogram {
     pub label: &'static str,
     pub snapshot_rx: tokio::sync::watch::Receiver<hdrhistogram::Histogram<u64>>,
@@ -146,12 +146,9 @@ pub fn render_lines() -> String {
     }
     // Snapshot once per render so a probe completing mid-render can't
     // make a row appear/disappear between the empty check and the loop.
-    let snapshots: Vec<(&'static str, ControllerSnapshot)> = units
+    let visible: Vec<(&'static str, ControllerSnapshot)> = units
         .iter()
         .map(|u| (u.label, *u.snapshot_rx.borrow()))
-        .collect();
-    let visible: Vec<(&'static str, ControllerSnapshot)> = snapshots
-        .into_iter()
         .filter(|(_, snap)| snap.samples_seen > 0)
         .collect();
     if visible.is_empty() {

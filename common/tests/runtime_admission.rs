@@ -18,7 +18,7 @@ fn operation_observes_the_capacity_installed_in_both_leaf_pools() {
             ..Default::default()
         },
         common::TracingConfig::default(),
-        |admission| async move {
+        async move |admission| {
             let common::EndpointAdmission::Configured {
                 soft_limit,
                 leaf_capacity,

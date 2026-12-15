@@ -154,7 +154,7 @@ pub fn file_buffer_size(size: u64, configured: usize) -> usize {
 ///
 /// This error context marks a reusable frame boundary, not a successful file copy. Read errors,
 /// truncated payloads, and blocking worker failures never carry this marker.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PayloadConsumedOnWriteError;
 
 impl std::fmt::Display for PayloadConsumedOnWriteError {
@@ -418,7 +418,10 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     /// allocate no payload buffer. On error, the source descriptor is dropped on an admitted
     /// blocking thread. The caller must discard the stream on failure or cancellation.
     #[instrument(level = "trace", skip(self, obj, file, admission))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "header, owned fd, size, chunk bound, sparse plan, zero-scan mode, and admission guard are distinct per-file inputs"
+    )]
     pub async fn send_message_with_sparse_file<T: serde::Serialize>(
         &mut self,
         obj: &T,
@@ -715,6 +718,16 @@ pub type BoxedSharedSendStream = SharedSendStream<BoxedWrite>;
 pub struct BufferedFile<'a> {
     buffer: &'a mut bytes::BytesMut,
     len: usize,
+}
+
+impl std::fmt::Debug for BufferedFile<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // framing buffer may hold file payload bytes; expose only lengths
+        f.debug_struct("BufferedFile")
+            .field("len", &self.len)
+            .field("buffered_len", &self.buffer.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BufferedFile<'_> {

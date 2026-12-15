@@ -36,7 +36,7 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
         soft_limit,
         soft_limit,
         ExpectedCopy::All,
-        move |mut endpoint, mut flushes| async move {
+        async move |mut endpoint, mut flushes| {
             let parent = endpoint.root.dst.join(PARENT);
             let gated = parent.clone();
             let (forward, reply_held) = endpoint.hold_first_reply(move |reply| match reply {

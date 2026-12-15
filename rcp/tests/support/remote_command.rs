@@ -2,7 +2,7 @@
 //!
 //! Each integration-test binary includes this module independently, so not every consumer uses
 //! every helper.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared across integration test binaries")]
 
 /// Quote a path for the POSIX shell wrappers used by remote tests.
 pub(super) fn shell_quote_for_test(value: &std::path::Path) -> String {

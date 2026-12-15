@@ -4,7 +4,7 @@
 //! orchestration (`master_session` + real loopback TCP/TLS + stdio framing) executes against
 //! namespace-private mounts or per-test FUSE mounts without relying on host `sshd`.
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared across integration test binaries")]
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -132,7 +132,7 @@ impl RemoteBackend for LocalRcpdBackend {
 
 /// Options for [`run_remote_copy_with_options`].
 #[derive(Clone, Debug)]
-pub struct RemoteCopyOptions {
+pub(crate) struct RemoteCopyOptions {
     pub fail_early: bool,
     pub overwrite: bool,
     pub ignore_existing: bool,
@@ -159,7 +159,7 @@ impl Default for RemoteCopyOptions {
 }
 
 /// Run a full remote copy session (`master_session` + source/destination `rcpd` over loopback TLS).
-pub async fn run_remote_copy(
+pub(crate) async fn run_remote_copy(
     src: &Path,
     dst: &Path,
     fail_early: bool,
@@ -180,14 +180,12 @@ pub async fn run_remote_copy(
 }
 
 /// Run a full remote copy session with explicit [`RemoteCopyOptions`].
-pub async fn run_remote_copy_with_options(
+pub(crate) async fn run_remote_copy_with_options(
     src: &Path,
     dst: &Path,
     options: RemoteCopyOptions,
 ) -> anyhow::Result<MasterSessionOutcome> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let max_connections = NonZeroUsize::new(options.max_connections).expect("nonzero");
     let pending_writes_multiplier = NonZeroUsize::new(4).expect("nonzero");
     let tcp = remote::TcpConfig {

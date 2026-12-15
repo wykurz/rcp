@@ -6,26 +6,26 @@
 //!
 //! Per CLAUDE.md these fail fast rather than skip: a filesystem that cannot hold an ACL makes the
 //! fixture panic with a message saying so, instead of silently turning the test vacuous.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared across integration test binaries")]
 
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-pub const ACL_ACCESS: &std::ffi::CStr = c"system.posix_acl_access";
-pub const ACL_DEFAULT: &std::ffi::CStr = c"system.posix_acl_default";
+pub(crate) const ACL_ACCESS: &std::ffi::CStr = c"system.posix_acl_access";
+pub(crate) const ACL_DEFAULT: &std::ffi::CStr = c"system.posix_acl_default";
 
 // entry tags, from `<linux/posix_acl.h>`
-pub const ACL_USER_OBJ: u16 = 0x01;
-pub const ACL_USER: u16 = 0x02;
-pub const ACL_GROUP_OBJ: u16 = 0x04;
-pub const ACL_MASK: u16 = 0x10;
-pub const ACL_OTHER: u16 = 0x20;
-pub const ACL_UNDEFINED_ID: u32 = 0xffff_ffff;
+pub(crate) const ACL_USER_OBJ: u16 = 0x01;
+pub(crate) const ACL_USER: u16 = 0x02;
+pub(crate) const ACL_GROUP_OBJ: u16 = 0x04;
+pub(crate) const ACL_MASK: u16 = 0x10;
+pub(crate) const ACL_OTHER: u16 = 0x20;
+pub(crate) const ACL_UNDEFINED_ID: u32 = 0xffff_ffff;
 
 /// The uid used in every named entry — `nobody`, which exists everywhere and owns nothing here.
-pub const NOBODY: u32 = 65534;
+pub(crate) const NOBODY: u32 = 65534;
 
-pub fn encode_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+pub(crate) fn encode_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
     let mut out = 2u32.to_le_bytes().to_vec();
     for &(tag, perm, id) in entries {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -39,7 +39,7 @@ pub fn encode_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
 /// can express. Applying it leaves the entry's own mode at `0o755` (group bits come from `MASK`),
 /// so a destination that keeps the mode and drops the ACL grants 65534 read+execute on something
 /// the source denied it entirely.
-pub fn denying_acl() -> Vec<u8> {
+pub(crate) fn denying_acl() -> Vec<u8> {
     encode_acl(&[
         (ACL_USER_OBJ, 7, ACL_UNDEFINED_ID),
         (ACL_USER, 0, NOBODY),
@@ -51,7 +51,7 @@ pub fn denying_acl() -> Vec<u8> {
 
 /// `u::rwx u:65534:rwx g::r-x m::rwx o::r-x` — what an administrator sets as a DEFAULT ACL on a
 /// destination tree so that new children inherit it.
-pub fn granting_acl() -> Vec<u8> {
+pub(crate) fn granting_acl() -> Vec<u8> {
     encode_acl(&[
         (ACL_USER_OBJ, 7, ACL_UNDEFINED_ID),
         (ACL_USER, 7, NOBODY),
@@ -61,7 +61,7 @@ pub fn granting_acl() -> Vec<u8> {
     ])
 }
 
-pub fn set_acl(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
+pub(crate) fn set_acl(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
     let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: both pointers are NUL-terminated C strings that outlive the call, and `value` points
     // at `value.len()` readable bytes.
@@ -88,7 +88,7 @@ pub fn set_acl(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
 /// ONLY `ENODATA` yields `None`. Every other errno panics, `ENOENT` above all: a getter that
 /// reported "no ACL" for a path that does not exist would let `assert_eq!(get_acl(p), None)` pass
 /// for a misspelled `p`, so a test walking a subtree could check nothing and still be green.
-pub fn get_acl(path: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
+pub(crate) fn get_acl(path: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
     let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     let mut buf = [0u8; 1024];
     // SAFETY: both pointers are NUL-terminated C strings that outlive the call, and the kernel
@@ -115,7 +115,7 @@ pub fn get_acl(path: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
 }
 
 /// Decode a blob into `(tag, perm, id)` entries, for assertion messages that a human can read.
-pub fn describe_acl(blob: Option<&Vec<u8>>) -> String {
+pub(crate) fn describe_acl(blob: Option<&Vec<u8>>) -> String {
     let Some(blob) = blob else {
         return "(none)".to_string();
     };

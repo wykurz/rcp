@@ -67,9 +67,7 @@ async fn tracker_for_two_files(
     fail_early: bool,
     errors: Arc<common::error_collector::ErrorCollector>,
 ) -> directory_tracker::SharedDirectoryTracker {
-    let send = remote::streams::SendStream::new(
-        Box::new(tokio::io::sink()) as remote::streams::BoxedWrite
-    );
+    let send = remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink()));
     let tracker = directory_tracker::SharedDirectoryTracker::new(
         Arc::new(tokio::sync::Mutex::new(send)),
         common::preserve::preserve_none(),
@@ -315,13 +313,12 @@ fn receiver_writes_whole_configured_chunks_and_reads_nothing_ahead() {
             let (started, first_read) = tokio::sync::oneshot::channel();
             let (resume, resumed) = tokio::sync::oneshot::channel();
             let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut stream = remote::streams::RecvStream::new(Box::new(GatedPayload {
+            let mut stream = remote::streams::BoxedRecvStream::new(Box::new(GatedPayload {
                 started: Some(started),
                 resume: Some(resumed),
                 remaining: configured + 1,
                 read: read.clone(),
-            })
-                as remote::streams::BoxedRead);
+            }));
             let settings = common::copy::Settings {
                 remote_copy_buffer_size: configured,
                 ..testutils::copy_settings()
@@ -460,9 +457,8 @@ fn receiver_write_failure_keeps_the_file_private_and_uncounted() {
             .await
             .unwrap();
         wire.extend_from_slice(b"next");
-        let mut stream = remote::streams::RecvStream::new(
-            Box::new(std::io::Cursor::new(wire)) as remote::streams::BoxedRead
-        );
+        let mut stream =
+            remote::streams::BoxedRecvStream::new(Box::new(std::io::Cursor::new(wire)));
         let settings = testutils::copy_settings();
         let preservation = common::preserve::preserve_all();
         let counts = (progress().files_copied.get(), progress().bytes_copied.get());
@@ -474,11 +470,13 @@ fn receiver_write_failure_keeps_the_file_private_and_uncounted() {
             rlim_cur: 8,
             rlim_max: 8,
         };
-        // SAFETY: both calls take plain values; the limit outlives the call that reads it.
+        // SAFETY: ignoring `SIGXFSZ` uses plain signal constants in this isolated child process.
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit), 0);
         }
+        // SAFETY: `&raw const limit` points to a valid initialized `libc::rlimit` for the call.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) };
+        assert_eq!(rc, 0);
         let error = process_single_file(
             &settings,
             &preservation,
@@ -611,9 +609,7 @@ async fn receiver_metadata_failure_counts_payload_and_preserves_the_next_frame()
         .await
         .unwrap();
     wire.extend_from_slice(PAYLOAD);
-    let mut stream = remote::streams::RecvStream::new(
-        Box::new(std::io::Cursor::new(wire)) as remote::streams::BoxedRead
-    );
+    let mut stream = remote::streams::BoxedRecvStream::new(Box::new(std::io::Cursor::new(wire)));
     let parent = Arc::new(
         Dir::open_root_dir(tmp.path(), false, common::Side::Destination)
             .await
@@ -762,11 +758,13 @@ fn final_write_failure_collects_and_continues_but_fail_early_stops() {
             rlim_cur: 8,
             rlim_max: 8,
         };
-        // SAFETY: this isolated child owns the limit and ignores its associated signal.
+        // SAFETY: ignoring `SIGXFSZ` uses plain signal constants in this isolated child process.
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit), 0);
         }
+        // SAFETY: `&raw const limit` points to a valid initialized `libc::rlimit` for the call.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) };
+        assert_eq!(rc, 0);
         for (parent_was_created, fail_early) in
             [(false, false), (false, true), (true, false), (true, true)]
         {

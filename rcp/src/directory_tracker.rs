@@ -50,8 +50,10 @@ pub(super) fn validate_keep_name(name: &std::path::Path) -> anyhow::Result<std::
 
 /// An accepted directory, with resource ownership transferred out during finalization.
 #[derive(Debug)]
-// keep active records inline instead of adding an allocation to every directory lifetime
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep active records inline instead of adding an allocation to every directory lifetime"
+)]
 enum DirectoryRecord {
     Pending(DirectoryState),
     Finalizing,
@@ -205,7 +207,7 @@ pub(super) struct DirectoryTracker {
 }
 
 impl DirectoryTracker {
-    pub fn new(
+    pub(crate) fn new(
         control_send_stream: remote::streams::BoxedSharedSendStream,
         preserve: common::preserve::Settings,
         fail_early: bool,
@@ -240,14 +242,14 @@ impl DirectoryTracker {
             error_collector,
         }
     }
-    pub fn add_dry_run_rm_summary(&mut self, summary: common::rm::Summary) {
+    pub(crate) fn add_dry_run_rm_summary(&mut self, summary: common::rm::Summary) {
         self.dry_run_rm_summary = self.dry_run_rm_summary + summary;
     }
-    pub fn dry_run_rm_summary(&self) -> common::rm::Summary {
+    pub(crate) fn dry_run_rm_summary(&self) -> common::rm::Summary {
         self.dry_run_rm_summary
     }
     /// Check if any ancestor of the given path is a failed directory.
-    pub fn has_failed_ancestor(&self, path: &std::path::Path) -> bool {
+    pub(crate) fn has_failed_ancestor(&self, path: &std::path::Path) -> bool {
         let mut current = path;
         while let Some(parent) = current.parent() {
             if self.failed_subtrees.contains(parent) {
@@ -263,11 +265,11 @@ impl DirectoryTracker {
     /// caller releases the lock and then performs the fd-relative syscall, so the
     /// lock is never held across a syscall and the fd stays alive for the operation
     /// even if the directory completes and is dropped from the map meanwhile.
-    pub fn get_dir(&self, dst: &std::path::Path) -> Option<Arc<Dir>> {
+    pub(crate) fn get_dir(&self, dst: &std::path::Path) -> Option<Arc<Dir>> {
         self.get_dir_with_creation(dst).map(|(dir, _)| dir)
     }
     /// Return the held directory and whether this receiver created it in this transfer.
-    pub fn get_dir_with_creation(&self, dst: &std::path::Path) -> Option<(Arc<Dir>, bool)> {
+    pub(crate) fn get_dir_with_creation(&self, dst: &std::path::Path) -> Option<(Arc<Dir>, bool)> {
         let state = self.directories.get(dst)?.pending()?;
         match &state.phase {
             DirectoryPhase::Preparing => None,
@@ -281,11 +283,11 @@ impl DirectoryTracker {
     /// This is the trusted user-specified destination parent (opened via
     /// `open_parent_dir`), used to create the root directory itself and to `rmdir_at`
     /// it during empty-directory cleanup.
-    pub fn root_parent_dir(&self) -> Option<Arc<Dir>> {
+    pub(crate) fn root_parent_dir(&self) -> Option<Arc<Dir>> {
         self.root_parent_dir.clone()
     }
     /// Record the root directory's PARENT `Dir` (opened once via `open_parent_dir`).
-    pub fn set_root_parent_dir(&mut self, dir: Arc<Dir>) -> Option<Arc<Dir>> {
+    pub(crate) fn set_root_parent_dir(&mut self, dir: Arc<Dir>) -> Option<Arc<Dir>> {
         self.root_parent_dir.replace(dir)
     }
     /// Retain an accepted Begin's descriptor, metadata, and reused-directory lockdown.
@@ -334,7 +336,7 @@ impl DirectoryTracker {
         Ok(())
     }
     /// Reject structural messages after the discovery marker.
-    pub fn ensure_discovering(&self) -> anyhow::Result<()> {
+    pub(crate) fn ensure_discovering(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.structure_complete,
             "structural message after DiscoveryComplete"
@@ -444,7 +446,7 @@ impl DirectoryTracker {
         Ok(())
     }
     /// Record a root header before starting its filesystem work.
-    pub fn observe_root(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn observe_root(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.root_observed, "duplicate root item");
         anyhow::ensure!(
             !(self.structure_complete && self.root_complete),
@@ -454,7 +456,7 @@ impl DirectoryTracker {
         Ok(())
     }
     /// Whether the root item has already been observed or completed.
-    pub fn is_root_observed_or_complete(&self) -> bool {
+    pub(crate) fn is_root_observed_or_complete(&self) -> bool {
         self.root_observed || self.root_complete
     }
     fn in_rejected_subtree(&self, dst: &std::path::Path) -> bool {
@@ -850,7 +852,7 @@ impl DirectoryTracker {
         }
     }
     /// Mark the root item as complete.
-    pub fn set_root_complete(&mut self) {
+    pub(crate) fn set_root_complete(&mut self) {
         self.root_observed = true;
         self.root_complete = true;
         #[cfg(test)]
@@ -860,7 +862,7 @@ impl DirectoryTracker {
         }
     }
     /// Validate discovery completion without waiting for Ready or file payloads.
-    pub fn finish_discovery(&mut self, has_root_item: bool) -> anyhow::Result<()> {
+    pub(crate) fn finish_discovery(&mut self, has_root_item: bool) -> anyhow::Result<()> {
         self.ensure_discovering()?;
         anyhow::ensure!(
             has_root_item || !self.root_observed,
@@ -899,7 +901,7 @@ impl DirectoryTracker {
         Ok(())
     }
     /// Whether tracker bookkeeping is complete; lifetime releases and Done remain separate gates.
-    pub fn is_done(&self) -> bool {
+    pub(crate) fn is_done(&self) -> bool {
         self.structure_complete
             && self.directories.is_empty()
             && self.root_complete
@@ -907,14 +909,14 @@ impl DirectoryTracker {
     }
     /// Whether teardown has been latched, independently of completed stream I/O.
     /// A data worker uses this with [`Self::is_done`] to distinguish teardown closure from truncation.
-    pub fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.shutdown.is_cancelled()
     }
     /// Successful wire completion remains sticky through ordinary cleanup.
-    pub fn destination_done_sent(&self) -> bool {
+    pub(crate) fn destination_done_sent(&self) -> bool {
         self.done_phase == DonePhase::Sent
     }
-    pub fn transfer_complete(&self) -> bool {
+    pub(crate) fn transfer_complete(&self) -> bool {
         self.is_done() && self.destination_done_sent()
     }
 }
@@ -1550,7 +1552,6 @@ impl SharedDirectoryTracker {
         self.finish_finalization(work, FinalizationOrigin::Announce)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn register_directory(
         &self,
         admission: DirectoryAdmission,
@@ -2444,8 +2445,9 @@ mod tests {
     async fn cancelled_done_is_not_sent() {
         use tokio::io::AsyncReadExt as _;
         let (writer, mut reader) = tokio::io::duplex(1);
+        let writer: remote::streams::BoxedWrite = Box::new(writer);
         let stream = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(writer) as remote::streams::BoxedWrite,
+            writer,
         )));
         let tracker = SharedDirectoryTracker::new(
             stream,

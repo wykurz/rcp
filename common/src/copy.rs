@@ -52,12 +52,13 @@ pub enum OverwriteFilter {
 impl std::fmt::Display for OverwriteFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OverwriteFilter::Newer => write!(f, "newer"),
+            Self::Newer => write!(f, "newer"),
         }
     }
 }
 
 /// A destination entry the source compares against, taken from the directory manifest.
+#[derive(Debug)]
 pub struct ExistingDst<'a, M: crate::preserve::Metadata> {
     /// The destination entry's metadata (with `size()` populated).
     pub meta: &'a M,
@@ -299,7 +300,7 @@ impl std::ops::Add for Summary {
 }
 
 impl std::fmt::Display for Summary {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "copy:\n\
@@ -359,7 +360,7 @@ pub async fn copy(
 
 /// Shared input/output identities for all source operands of one local copy invocation.
 /// Clones retain the same registry, including when strict-mode roots run sequentially.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CopySession {
     overlap: Arc<safedir::overlap::DirectoryOverlap>,
     protection: Arc<crate::input_protection::InputProtection>,
@@ -379,6 +380,7 @@ impl Default for CopySession {
 
 /// One explicit operand prepared without retaining descriptors or scanning its descendants.
 /// Keep every prepared operand alive until dispatch to protect inputs that have not started yet.
+#[derive(Debug)]
 pub struct PreparedCopy {
     src: PathBuf,
     dst: PathBuf,
@@ -523,7 +525,10 @@ impl PreparedCopy {
 /// here, so a wide set of symlinks cannot fan out into unadmitted target walks. The shared driver
 /// releases the guard if authoritative target classification proves it is a directory.
 #[instrument(skip(prog_track, settings, preserve, open_file_guard))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "root setup threads paths, settings, preservation, destination context, and transferable permit"
+)]
 async fn copy_root_admitted(
     prog_track: &'static progress::Progress,
     src: &std::path::Path,
@@ -819,7 +824,10 @@ impl From<EntryAdmission> for CopyEntryAdmission {
 /// `destination` independently carries the held preview parent or its known absence, so
 /// preview authority never comes from a display or filter path. `dst_parent` is absent only in dry-run.
 #[instrument(skip(prog_track, src_parent, dst_parent, settings, preserve, admission))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "delegated copy entry point receives held parents, filter coordinate, and pre-admitted entry"
+)]
 pub(crate) async fn copy_child(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -935,7 +943,10 @@ impl CopyVisitor {
     // `Err` type, independently of the borrowed success value. the error arm is
     // unreachable in practice (`copy_root_admitted` pre-validates the root's file name and a
     // delegated `copy_child` root path always has one) — keep it as defense-in-depth.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns copy::Error directly for defense-in-depth without boxing on the error path"
+    )]
     fn dst_name_for<'a>(&'a self, cx: &'a EntryCx) -> Result<&'a OsStr, Error> {
         if cx.rel_path.as_os_str().is_empty() {
             self.dst_root.file_name().ok_or_else(|| {
@@ -1177,7 +1188,10 @@ async fn filter_and_process_admitted_root(
 /// The root is processed exactly like a nested child via
 /// [`process_entry`] or [`process_admitted_entry`], then dispatched to `visit_leaf`
 /// (file/symlink/special) or `dir_pre`/recurse/`dir_post` (directory).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal root runner wires CopyVisitor from shared copy and copy_child entry points"
+)]
 async fn run_copy_root(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -1655,7 +1669,10 @@ async fn dry_run_dst_exists(dst_path: &std::path::Path) -> Result<bool, Error> {
 /// copy the bytes with `copy_file_data`, then apply metadata through the destination's own
 /// fd — the open is held from creation through metadata, closing the path-based re-open TOCTOU
 /// window.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fd-relative regular file copy threads parent handles, paths, settings, and destination context"
+)]
 async fn copy_file_fd(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -1764,7 +1781,12 @@ async fn copy_file_fd(
                     )
                     .await?
                     {
-                        LocalContentCheckOutcome::Unchanged(summary) => return Ok(summary),
+                        LocalContentCheckOutcome::Unchanged => {
+                            return Ok(Summary {
+                                files_unchanged: 1,
+                                ..Default::default()
+                            });
+                        }
                         LocalContentCheckOutcome::Replace(src_file) => {
                             current.file = src_file;
                         }
@@ -1863,7 +1885,10 @@ fn copy_file_payload(
 }
 
 /// Copies one already-open current regular source after destination-only preflight has completed.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper executing copy from an already-open source after destination preflight"
+)]
 async fn copy_current_regular(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -2029,8 +2054,14 @@ async fn copy_current_regular(
                                     .map_err(|err| {
                                         Error::new(err.source, err.summary + copy_summary)
                                     })? {
-                                        LocalContentCheckOutcome::Unchanged(summary) => {
-                                            return Ok(skip_summary(summary, &copy_summary));
+                                        LocalContentCheckOutcome::Unchanged => {
+                                            return Ok(skip_summary(
+                                                Summary {
+                                                    files_unchanged: 1,
+                                                    ..Default::default()
+                                                },
+                                                &copy_summary,
+                                            ));
                                         }
                                         LocalContentCheckOutcome::Replace(rewound_source) => {
                                             source = rewound_source;
@@ -2127,7 +2158,10 @@ async fn copy_current_regular(
 
 /// Create a symlink fd-relative and apply its metadata through the created link's own handle.
 /// `--overwrite`/`--ignore-existing`/dry-run semantics mirror the path-based symlink handling.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fd-relative symlink copy threads parent handles, paths, settings, and destination context"
+)]
 async fn copy_symlink_fd(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -2378,7 +2412,7 @@ enum OverwriteCandidateDecision {
 /// Outcome of streaming byte-for-byte content verification for a local `--overwrite` candidate.
 enum LocalContentCheckOutcome {
     /// Source and destination bytes match; destination stays untouched.
-    Unchanged(Summary),
+    Unchanged,
     /// Content differed (or destination could not be verified as matching); carries the open
     /// source descriptor rewound to offset 0 for the subsequent copy.
     Replace(std::fs::File),
@@ -2402,7 +2436,10 @@ fn dst_content_open_falls_back_to_replace(err: &std::io::Error) -> bool {
 /// when the destination's opened metadata no longer matches `overwrite_compare`. On mismatch,
 /// rewinds `src_file` to offset 0 on the blocking thread so the caller copies from the exact same
 /// source descriptor (preserving read-side fidelity).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local overwrite content check threads open source, destination parent, paths, and compare settings"
+)]
 async fn check_local_overwrite_content(
     prog_track: &'static progress::Progress,
     src_file: std::fs::File,
@@ -2425,10 +2462,7 @@ async fn check_local_overwrite_content(
         .await;
         tracing::debug!("source and destination share the same inode, skipping");
         prog_track.files_unchanged.inc();
-        return Ok(LocalContentCheckOutcome::Unchanged(Summary {
-            files_unchanged: 1,
-            ..Default::default()
-        }));
+        return Ok(LocalContentCheckOutcome::Unchanged);
     }
     let (mut dst_file, dst_open_meta) = match dst_parent.open_file_read(dst_name).await {
         Ok(pair) => pair,
@@ -2462,10 +2496,7 @@ async fn check_local_overwrite_content(
         .await;
         tracing::debug!("source and destination share the same inode, skipping");
         prog_track.files_unchanged.inc();
-        return Ok(LocalContentCheckOutcome::Unchanged(Summary {
-            files_unchanged: 1,
-            ..Default::default()
-        }));
+        return Ok(LocalContentCheckOutcome::Unchanged);
     }
     match classify_overwrite_skip(
         &settings.overwrite_compare,
@@ -2486,10 +2517,7 @@ async fn check_local_overwrite_content(
             .await;
             tracing::debug!("destination matches after open, skipping");
             prog_track.files_unchanged.inc();
-            return Ok(LocalContentCheckOutcome::Unchanged(Summary {
-                files_unchanged: 1,
-                ..Default::default()
-            }));
+            return Ok(LocalContentCheckOutcome::Unchanged);
         }
         OverwriteSkipDecision::Transfer => {
             let _ = safedir::run_fd_admitted_blocking(move || {
@@ -2536,10 +2564,7 @@ async fn check_local_overwrite_content(
         None => {
             tracing::debug!("file content is identical, skipping");
             prog_track.files_unchanged.inc();
-            Ok(LocalContentCheckOutcome::Unchanged(Summary {
-                files_unchanged: 1,
-                ..Default::default()
-            }))
+            Ok(LocalContentCheckOutcome::Unchanged)
         }
         Some(src_file) => {
             tracing::info!("destination content differs, will replace existing entry");
@@ -2570,7 +2595,10 @@ fn skip_summary(skip: Summary, copy_summary: &Summary) -> Summary {
 /// before actually unlinking. Separating these steps ensures a source-open failure leaves the
 /// existing destination intact. The split buys nothing against *cancellation* — see
 /// [`copy_file_fd`] for why rcp does not chase that.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "executes preflighted destination removal while accumulating partial summary counts"
+)]
 async fn execute_dst_plan(
     prog_track: &'static progress::Progress,
     dst_parent: &Arc<Dir>,
@@ -3073,7 +3101,6 @@ pub(crate) async fn remove_existing_guarded(
 #[cfg(test)]
 mod copy_tests {
     use crate::testutils;
-    use anyhow::Context;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
     use tracing_test::traced_test;
@@ -4176,11 +4203,7 @@ mod copy_tests {
                     &task_root,
                     &src,
                     &task_dst,
-                    &if mode == PreviewOperation::DelegatedCopy {
-                        Some(update)
-                    } else {
-                        None
-                    },
+                    &(mode == PreviewOperation::DelegatedCopy).then_some(update),
                     &crate::link::Settings {
                         copy_settings: settings.clone(),
                         update_compare: Default::default(),
@@ -8128,8 +8151,12 @@ mod copy_tests {
                 throttle::Resource::meta(throttle::Side::Source, throttle::MetadataOp::ReadLink);
             admission.set_max_ops_in_flight(readlink_resource, 1);
             let held_readlink = throttle::ops_in_flight_permit(readlink_resource).await;
-            let leaf = AdmittedLeaf::try_new(handle, permit)
-                .map_err(|_| anyhow::anyhow!("symlink classification returned a directory"))?;
+            let leaf = AdmittedLeaf::try_new(handle, permit).map_err(|(dir_handle, _permit)| {
+                anyhow::anyhow!(
+                    "symlink classification returned {:?} instead of non-directory",
+                    dir_handle.kind()
+                )
+            })?;
             let visit = visitor.visit_leaf(&cx, &parent_ctx, leaf);
             tokio::pin!(visit);
             let stopped_at_readlink_gate = futures::poll!(visit.as_mut()).is_pending();
@@ -8206,8 +8233,12 @@ mod copy_tests {
                 throttle::Resource::meta(throttle::Side::Source, throttle::MetadataOp::Stat);
             admission.set_max_ops_in_flight(stat_resource, 1);
             let held_stat = throttle::ops_in_flight_permit(stat_resource).await;
-            let leaf = AdmittedLeaf::try_new(handle, permit)
-                .map_err(|_| anyhow::anyhow!("symlink classification returned a directory"))?;
+            let leaf = AdmittedLeaf::try_new(handle, permit).map_err(|(dir_handle, _permit)| {
+                anyhow::anyhow!(
+                    "symlink classification returned {:?} instead of non-directory",
+                    dir_handle.kind()
+                )
+            })?;
             let visit = visitor.visit_leaf(&cx, &parent_ctx, leaf);
             tokio::pin!(visit);
             let stopped_at_canonicalize_gate = futures::poll!(visit.as_mut()).is_pending();
@@ -11076,7 +11107,7 @@ mod copy_tests {
             None,
             false,
             &src,
-            None::<ExistingDst<CmpMeta>>,
+            None::<ExistingDst<'_, CmpMeta>>,
         );
         assert_eq!(r, OverwriteSkipDecision::Transfer);
     }

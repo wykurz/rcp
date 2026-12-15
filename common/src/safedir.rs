@@ -185,6 +185,10 @@ pub fn openat2_available() -> bool {
 /// Implements [`crate::preserve::Metadata`] so callers can apply these fields
 /// to another entry with the existing `set_*_metadata` helpers.
 #[derive(Clone, Debug)]
+#[expect(
+    missing_copy_implementations,
+    reason = "96-byte metadata snapshot is cloned explicitly rather than implicitly copied"
+)]
 pub struct FileMeta {
     uid: u32,
     gid: u32,
@@ -480,8 +484,8 @@ impl Handle {
     /// cannot be redirected by a concurrent rename/symlink swap). It lets a walk
     /// that classifies an entry once hand an owned handle to a deferred (post-order)
     /// step without a second `openat`/`fstatat` on the entry.
-    pub fn try_clone(&self) -> std::io::Result<Handle> {
-        Ok(Handle {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
             fd: self.fd.try_clone()?,
             kind: self.kind,
             dev: self.dev,
@@ -666,6 +670,22 @@ pub struct DirectoryCursor {
     state: CursorState,
     #[cfg(test)]
     read_hook: Option<CursorReadHook>,
+}
+
+impl std::fmt::Debug for DirectoryCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.state {
+            CursorState::Open { position, .. } => match position {
+                CursorPosition::Unread => "Open(Unread)",
+                CursorPosition::Reading => "Open(Reading)",
+            },
+            CursorState::Exhausted => "Exhausted",
+            CursorState::Failed => "Failed",
+        };
+        f.debug_struct("DirectoryCursor")
+            .field("state", &state)
+            .finish_non_exhaustive()
+    }
 }
 
 enum CursorState {
@@ -893,9 +913,13 @@ impl OwnedDirectoryStream {
 /// from `raw` through the name's NUL must lie within one live allocation. The type and name bytes
 /// must remain readable and unchanged until this returns.
 unsafe fn directory_entry_from_raw(raw: *const libc::dirent) -> DirectoryEntry {
-    // SAFETY: the caller guarantees the readable type field and NUL-terminated name. libc records
-    // can be smaller or larger than dirent, so borrow neither the struct nor its d_name array
-    let name = unsafe { CStr::from_ptr((&raw const (*raw).d_name).cast()) };
+    // SAFETY: the caller guarantees `raw` is non-null, aligned, and covers `d_name` within one
+    // live allocation. libc records can be smaller or larger than `libc::dirent`, so project
+    // `d_name` without borrowing the nominal struct or fixed-size array.
+    let name_ptr = unsafe { (&raw const (*raw).d_name).cast::<libc::c_char>() };
+    // SAFETY: the caller guarantees `d_name` is a readable, NUL-terminated C string until return.
+    let name = unsafe { CStr::from_ptr(name_ptr) };
+    // SAFETY: the caller guarantees `raw` is non-null, aligned, and `d_type` is initialized.
     let dtype = unsafe { (*raw).d_type };
     DirectoryEntry {
         name: OsStr::from_bytes(name.to_bytes()).to_owned(),
@@ -963,7 +987,7 @@ impl<F: FnOnce()> Drop for MutationCommit<F> {
 impl Dir {
     /// Wrap a directory fd rcp merely OPENED (as opposed to created): its inherited-ACL state is
     /// unknown, so files created in it must assume the worst — see `children_may_inherit`.
-    fn opened(fd: OwnedFd, side: congestion::Side) -> Dir {
+    fn opened(fd: OwnedFd, side: congestion::Side) -> Self {
         Self::opened_with_credit(fd, side, None)
     }
 
@@ -971,8 +995,8 @@ impl Dir {
         fd: OwnedFd,
         side: congestion::Side,
         credit: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
-    ) -> Dir {
-        Dir {
+    ) -> Self {
+        Self {
             captured_identity: None,
             fd: Arc::new(DirectoryDescriptor { fd, credit }),
             side,
@@ -1009,7 +1033,7 @@ impl Dir {
         path: &Path,
         dereference: bool,
         side: congestion::Side,
-    ) -> std::io::Result<Dir> {
+    ) -> std::io::Result<Self> {
         let path = path.to_owned();
         // run the blocking openat inside spawn_blocking, gated by the congestion
         // controller, matching the per-metadata-syscall pattern used across the crate.
@@ -1029,17 +1053,17 @@ impl Dir {
                         ));
                     }
                     return openat2_no_symlinks(&path, flags)
-                        .map(|fd| Dir::opened(fd, side))
+                        .map(|fd| Self::opened(fd, side))
                         .map_err(nix_to_io);
                 }
             }
             match openat(AT_FDCWD, &path, flags, mode) {
-                Ok(fd) => Ok(Dir::opened(fd, side)),
+                Ok(fd) => Ok(Self::opened(fd, side)),
                 Err(nix::errno::Errno::ELOOP) if dereference => {
                     // final component is a symlink; follow it only when dereference=true
                     let follow_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
                     openat(AT_FDCWD, &path, follow_flags, mode)
-                        .map(|fd| Dir::opened(fd, side))
+                        .map(|fd| Self::opened(fd, side))
                         .map_err(nix_to_io)
                 }
                 Err(e) => Err(nix_to_io(e)),
@@ -1086,14 +1110,14 @@ impl Dir {
             {
                 if strict_operand_resolution() {
                     return openat2_no_symlinks(&path, flags)
-                        .map(|fd| TrustedDir(Dir::opened(fd, side)))
+                        .map(|fd| TrustedDir(Self::opened(fd, side)))
                         .map_err(nix_to_io);
                 }
             }
             // a normal directory open: the kernel resolves the whole path following
             // symlinks, including the final (trusted parent) component. No O_NOFOLLOW.
             openat(AT_FDCWD, &path, flags, Mode::empty())
-                .map(|fd| TrustedDir(Dir::opened(fd, side)))
+                .map(|fd| TrustedDir(Self::opened(fd, side)))
                 .map_err(nix_to_io)
         })
         .await
@@ -1104,7 +1128,7 @@ impl Dir {
     /// Fails with `ELOOP` if `name` refers to a symlink, or `ENOTDIR` if it
     /// refers to a non-directory entry. The returned `Dir` carries the same
     /// congestion side as `self`.
-    pub async fn open_dir(&self, name: &OsStr) -> std::io::Result<Dir> {
+    pub async fn open_dir(&self, name: &OsStr) -> std::io::Result<Self> {
         self.open_dir_with_credit(name, None, Ok).await
     }
 
@@ -1115,7 +1139,7 @@ impl Dir {
     pub(crate) async fn open_dir_with_meta(
         &self,
         name: &OsStr,
-    ) -> std::io::Result<(Dir, FileMeta)> {
+    ) -> std::io::Result<(Self, FileMeta)> {
         self.open_dir_with_credit(name, None, Self::with_metadata_snapshot)
             .await
     }
@@ -1128,7 +1152,7 @@ impl Dir {
         &self,
         name: &OsStr,
         credit: Arc<dyn std::fmt::Debug + Send + Sync>,
-    ) -> std::io::Result<Dir> {
+    ) -> std::io::Result<Self> {
         self.open_dir_with_credit(name, Some(credit), Ok).await
     }
 
@@ -1140,7 +1164,7 @@ impl Dir {
     ) -> std::io::Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(Dir) -> std::io::Result<T> + Send + 'static,
+        F: FnOnce(Self) -> std::io::Result<T> + Send + 'static,
     {
         // `O_NOFOLLOW`/`O_PATH` only guard the final path component, so a `name`
         // containing `/` could let openat traverse an intermediate symlink. Reject
@@ -1159,7 +1183,7 @@ impl Dir {
             let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
             let fd =
                 openat(dir.as_fd(), name.as_bytes(), flags, Mode::empty()).map_err(nix_to_io)?;
-            let opened = Dir::opened_with_credit(fd, side, credit);
+            let opened = Self::opened_with_credit(fd, side, credit);
             #[cfg(test)]
             let _visit = resource_tests::gate_opened_descriptor(opened.fd.as_raw_fd())?;
             finish(opened)
@@ -1167,7 +1191,7 @@ impl Dir {
         .await
     }
 
-    fn with_metadata_snapshot(mut self) -> std::io::Result<(Dir, FileMeta)> {
+    fn with_metadata_snapshot(mut self) -> std::io::Result<(Self, FileMeta)> {
         let meta = snapshot_directory_meta(self.fd.as_fd())?;
         self.captured_identity = Some((meta.dev(), meta.ino()));
         Ok((self, meta))
@@ -1602,7 +1626,7 @@ impl Dir {
     /// `d:acl` is the escape for a caller who wants the SOURCE's ACLs instead of none, and a caller
     /// who wants the destination tree's inheritance policy honored should not be using this flag on
     /// that tree.
-    pub async fn make_dir(&self, name: &OsStr, mode: u32) -> std::io::Result<Dir> {
+    pub async fn make_dir(&self, name: &OsStr, mode: u32) -> std::io::Result<Self> {
         self.make_dir_with_credit(name, mode, None, |_| Ok(()), || {})
             .await
     }
@@ -1620,7 +1644,7 @@ impl Dir {
         mode: u32,
         check: impl FnOnce(&FileMeta) -> std::io::Result<()> + Send + 'static,
         on_mutation: impl FnOnce() + Send + 'static,
-    ) -> std::io::Result<Dir> {
+    ) -> std::io::Result<Self> {
         self.make_dir_with_credit(
             name,
             mode,
@@ -1641,7 +1665,7 @@ impl Dir {
         name: &OsStr,
         mode: u32,
         credit: Arc<dyn std::fmt::Debug + Send + Sync>,
-    ) -> std::io::Result<Dir> {
+    ) -> std::io::Result<Self> {
         self.make_dir_with_credit(name, mode, Some(credit), |_| Ok(()), || {})
             .await
     }
@@ -1651,9 +1675,9 @@ impl Dir {
         name: &OsStr,
         mode: u32,
         credit: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
-        check: impl FnOnce(&mut Dir) -> std::io::Result<()> + Send + 'static,
+        check: impl FnOnce(&mut Self) -> std::io::Result<()> + Send + 'static,
         on_mutation: impl FnOnce() + Send + 'static,
-    ) -> std::io::Result<Dir> {
+    ) -> std::io::Result<Self> {
         if !is_single_component(name) {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -1682,7 +1706,7 @@ impl Dir {
                 .map_err(nix_to_io)?;
                 // own the descriptor before any fallible ACL/stat action or task handoff can
                 // outlive the awaiting caller; failure closes it before releasing its credit
-                let created = created.insert(Dir {
+                let created = created.insert(Self {
                     captured_identity: None,
                     fd: Arc::new(DirectoryDescriptor { fd, credit }),
                     side,
@@ -2023,7 +2047,7 @@ impl Dir {
     pub async fn hard_link_at(
         &self,
         name: &OsStr,
-        dst: &Dir,
+        dst: &Self,
         dst_name: &OsStr,
     ) -> std::io::Result<()> {
         if !is_single_component(name) {
@@ -4029,8 +4053,8 @@ pub async fn set_file_metadata_owned<Meta: crate::preserve::Metadata>(
         .await?
     } else {
         let fd = if ut.uid || ut.gid {
-            let uid = if ut.uid { Some(meta.uid()) } else { None };
-            let gid = if ut.gid { Some(meta.gid()) } else { None };
+            let uid = ut.uid.then(|| meta.uid());
+            let gid = ut.gid.then(|| meta.gid());
             fchown_owned(fd, side, uid, gid).await?
         } else {
             fd
@@ -4159,8 +4183,8 @@ async fn set_dir_metadata_fd_inner<Meta: crate::preserve::Metadata>(
     let fd = dir.fd.as_fd();
     let ut = &settings.dir.user_and_time;
     if ut.uid || ut.gid {
-        let uid = if ut.uid { Some(meta.uid()) } else { None };
-        let gid = if ut.gid { Some(meta.gid()) } else { None };
+        let uid = ut.uid.then(|| meta.uid());
+        let gid = ut.gid.then(|| meta.gid());
         fchown_fd(fd, side, uid, gid).await?;
     }
     let acls = acls_to_apply(settings.dir.acl, acls)?;
@@ -4380,8 +4404,8 @@ pub async fn set_symlink_metadata_fd<Meta: crate::preserve::Metadata>(
 ) -> std::io::Result<()> {
     let ut = &settings.symlink.user_and_time;
     if ut.uid || ut.gid {
-        let uid = if ut.uid { Some(meta.uid()) } else { None };
-        let gid = if ut.gid { Some(meta.gid()) } else { None };
+        let uid = ut.uid.then(|| meta.uid());
+        let gid = ut.gid.then(|| meta.gid());
         // chown the link itself: fchown_handle already operates inode-exact on the O_PATH handle
         // via AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW.
         fchown_handle(handle, side, uid, gid).await?;
@@ -4873,7 +4897,6 @@ mod tests {
     use crate::preserve::Metadata;
     use crate::testutils;
     use std::io::Read;
-    use std::num::NonZeroUsize;
 
     fn read_directory_record(name: &[u8], dtype: libc::c_uchar) -> (DirectoryEntry, usize) {
         let name_offset = std::mem::offset_of!(libc::dirent, d_name);
@@ -4882,17 +4905,16 @@ mod tests {
         let allocation_len = std::mem::size_of_val(storage.as_ref());
         const { assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<libc::dirent>()) };
         let raw = storage.as_mut_ptr().cast::<libc::dirent>();
-        // SAFETY: aligned, zeroed storage covers the record through the name's NUL. The field
-        // accesses do not borrow the nominal struct or fixed-size name array
-        let entry = unsafe {
-            (*raw).d_type = dtype;
-            std::ptr::copy_nonoverlapping(
-                name.as_ptr(),
-                (&raw mut (*raw).d_name).cast::<u8>(),
-                name.len(),
-            );
-            directory_entry_from_raw(raw)
-        };
+        // SAFETY: aligned, zeroed storage covers `d_type` without borrowing the nominal struct.
+        unsafe { (*raw).d_type = dtype };
+        // SAFETY: aligned, zeroed storage covers `d_name` through its trailing NUL without
+        // borrowing the nominal struct or fixed-size name array.
+        let dst_name = unsafe { (&raw mut (*raw).d_name).cast::<u8>() };
+        // SAFETY: `storage` has space for `name.len() + 1` bytes at `d_name` and does not overlap `name`.
+        unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), dst_name, name.len()) };
+        // SAFETY: `raw` is non-null, aligned for `libc::dirent`, has initialized `d_type`, and has
+        // a NUL-terminated `d_name` inside the live `storage` allocation.
+        let entry = unsafe { directory_entry_from_raw(raw) };
         // storage drops before the caller inspects the owned name
         (entry, allocation_len)
     }
@@ -4924,7 +4946,9 @@ mod tests {
         let raw_fd = fd.as_raw_fd();
         let error = OwnedDirectoryStream::from_fd(fd, None).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
-        assert_eq!(unsafe { libc::fcntl(raw_fd, libc::F_GETFD) }, -1);
+        // SAFETY: probing whether `raw_fd` was closed; `fcntl(F_GETFD)` safely returns `-1`/`EBADF` for closed fds.
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+        assert_eq!(flags, -1);
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EBADF)
@@ -5323,8 +5347,7 @@ mod tests {
         let error = root
             .entries()
             .await
-            .err()
-            .expect("unreadable directory reopened");
+            .expect_err("unreadable directory reopened");
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
         let error = root
             .fd
@@ -5459,11 +5482,9 @@ mod tests {
             cursor.next_batch(limit).await.is_err(),
             "a failed cursor restarted"
         );
-        assert_eq!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) },
-            -1,
-            "failed cursor leaked its fd"
-        );
+        // SAFETY: probing whether the failed cursor closed `fd`; `fcntl(F_GETFD)` safely returns `-1`/`EBADF`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags, -1, "failed cursor leaked its fd");
 
         let mut independent = root.entries().await?;
         assert_eq!(independent.next_batch(limit).await?.len(), 3);
@@ -5526,9 +5547,10 @@ mod tests {
         let fd = started_rx.await.context("blocking batch did not start")?;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        // SAFETY: probing whether the detached blocking batch still owns `fd`; `fcntl(F_GETFD)` does not mutate `fd`.
+        let flags_before_release = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_ne!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) },
-            -1,
+            flags_before_release, -1,
             "cancelled batch lost its owned fd"
         );
         let mut second = Box::pin(throttle::open_file_permit());
@@ -5544,11 +5566,9 @@ mod tests {
             .await
             .context("admission was not released after blocking batch exited")?;
         drop(permit);
-        assert_eq!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) },
-            -1,
-            "cancelled batch leaked its fd"
-        );
+        // SAFETY: probing whether `fd` was closed after release; `fcntl(F_GETFD)` safely returns `-1`/`EBADF`.
+        let flags_after_release = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags_after_release, -1, "cancelled batch leaked its fd");
         assert!(
             raw_reads.load(std::sync::atomic::Ordering::SeqCst) >= 3,
             "the blocking job stopped before reading past dot entries; raw reads: {}",
@@ -5798,7 +5818,7 @@ mod tests {
                 let destination = tmp.path().join("destination");
                 let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let continuation_called = Arc::clone(&called);
-                assert_queued_owner_closes_before_admission(|owner| async move {
+                assert_queued_owner_closes_before_admission(async move |owner| {
                     root.create_file_and_then(OsStr::new("destination"), move |created| {
                         let _owner = owner;
                         continuation_called.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6409,7 +6429,7 @@ mod tests {
                 .build()?;
             runtime.block_on(async {
                 let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-                assert_queued_owner_closes_before_admission(|owner| async move {
+                assert_queued_owner_closes_before_admission(async move |owner| {
                     run_fd_admitted_blocking(move || {
                         let _owner = owner;
                         let _ = started_tx.send(());
@@ -6562,7 +6582,7 @@ mod tests {
         #[tokio::test]
         async fn abandoned_metadata_output_keeps_admission_until_returned_fd_drops()
         -> anyhow::Result<()> {
-            assert_abandoned_output_closes_before_admission(|owner| async move {
+            assert_abandoned_output_closes_before_admission(async |owner| {
                 run_metadata_probed_blocking(
                     congestion::Side::Source,
                     congestion::MetadataOp::Stat,
@@ -6581,7 +6601,7 @@ mod tests {
         #[tokio::test]
         async fn abandoned_unprobed_output_keeps_admission_until_returned_fd_drops()
         -> anyhow::Result<()> {
-            assert_abandoned_output_closes_before_admission(|owner| async move {
+            assert_abandoned_output_closes_before_admission(async |owner| {
                 run_fd_admitted_blocking(move || {
                     let _visit = resource_tests::gate_opened_descriptor(owner.as_raw_fd())?;
                     Ok(owner)
@@ -6925,6 +6945,10 @@ mod tests {
         // "0.txt" contains the single byte "0"
         assert_eq!(meta.size(), 1);
         let mut buf = String::new();
+        #[expect(
+            clippy::verbose_file_reads,
+            reason = "test reads from the already-opened File returned by open_file_read"
+        )]
         file.read_to_string(&mut buf)?;
         assert_eq!(buf, "0");
         Ok(())
@@ -8163,7 +8187,7 @@ mod tests {
                 file,
                 &gate_path,
                 throttle::Resource::meta(throttle::Side::Destination, throttle::MetadataOp::Chmod),
-                |file| async move {
+                async move |file| {
                     set_file_metadata_owned(
                         &crate::preserve::preserve_all(),
                         &source_meta,
@@ -8897,6 +8921,10 @@ mod tests {
         assert_eq!(acls.access.as_deref(), Some(blob.as_slice()));
         assert_eq!(acls.default, None);
         let mut bytes = Vec::new();
+        #[expect(
+            clippy::verbose_file_reads,
+            reason = "test reads from the pinned File handle after the path was replaced"
+        )]
         file.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"original");
         Ok(())
@@ -9484,6 +9512,10 @@ mod tests {
         std::fs::write(&file_path, b"replaced-inode-bytes")?;
         let mut reopened = file_handle.open_file_read(congestion::Side::Source).await?;
         let mut buf = Vec::new();
+        #[expect(
+            clippy::verbose_file_reads,
+            reason = "test reads from the reopened File handle after the path was replaced"
+        )]
         reopened.read_to_end(&mut buf)?;
         assert_eq!(buf, b"original-inode-bytes");
         // non-regular handles (directory and symlink) must be rejected with EINVAL

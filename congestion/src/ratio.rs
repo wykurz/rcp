@@ -162,6 +162,7 @@ impl Default for RatioConfig {
 /// inter-quantile spread of the recent distribution, which grows with
 /// queueing — a level signal rather than a change signal. See the
 /// module-level docstring for the trade-offs between the two modes.
+#[derive(Debug)]
 pub struct RatioController {
     config: RatioConfig,
     cwnd: u32,

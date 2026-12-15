@@ -53,7 +53,7 @@ impl PortRanges {
         if ranges.is_empty() {
             return Err(anyhow!("No valid port ranges found"));
         }
-        Ok(PortRanges { ranges })
+        Ok(Self { ranges })
     }
 
     /// Try to bind to a UDP socket within the specified port ranges

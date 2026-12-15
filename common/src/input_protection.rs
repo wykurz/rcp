@@ -3,12 +3,12 @@
 use crate::safedir::overlap::{DirectoryOverlap, Identity};
 use crate::safedir::{Dir, FileMeta};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Default)]
 struct Roots {
-    slots: std::collections::HashMap<Identity, std::collections::HashMap<OsString, Arc<PathBuf>>>,
+    slots: std::collections::HashMap<Identity, std::collections::HashMap<OsString, Arc<Path>>>,
 }
 
 /// Directory participation and explicit leaf input names, shared by one local invocation.
@@ -28,7 +28,7 @@ impl InputProtection {
     }
 
     pub(crate) fn record_leaf(&self, parent: Identity, name: &OsStr, path: &Path) {
-        let path = Arc::new(path.to_owned());
+        let path: Arc<Path> = Arc::from(path);
         let mut roots = self
             .roots
             .lock()
@@ -72,7 +72,7 @@ impl InputProtection {
             .and_then(|slots| slots.values().next())
             .cloned();
         if let Some(root) = root {
-            return Err(protected(path, root.as_path()));
+            return Err(protected(path, &root));
         }
         Ok(())
     }
@@ -95,7 +95,7 @@ impl InputProtection {
             .and_then(|slots| slots.get(name))
             .cloned();
         if let Some(root) = root {
-            return Err(protected(path, root.as_path()));
+            return Err(protected(path, &root));
         }
         Ok(())
     }

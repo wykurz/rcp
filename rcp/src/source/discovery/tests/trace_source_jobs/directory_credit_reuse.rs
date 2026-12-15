@@ -91,7 +91,7 @@ fn run_siblings(scenario: &str, case: Case) -> turmoil::Result {
         } else {
             ExpectedCopy::All
         },
-        move |mut endpoint, mut flushes| async move {
+        async move |mut endpoint, mut flushes| {
             let lane = endpoint.root.dst.join("normal/lane");
             let [left, right] = ["left", "right"].map(|name| lane.join(name));
             let (forward, peer_release) = endpoint.hold_first_reply(move |reply| match reply {

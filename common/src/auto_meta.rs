@@ -494,7 +494,7 @@ mod tests {
     mod feedback {
         use super::*;
         use congestion::{
-            ControlUnit, Controller, Decision, FixedController, RoutingSinkBuilder, Sample, Side,
+            ControlUnit, Controller, FixedController, RoutingSinkBuilder, Sample, Side,
         };
 
         /// Build the wiring used by every feedback test and return the

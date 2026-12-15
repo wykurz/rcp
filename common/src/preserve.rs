@@ -250,7 +250,6 @@ pub fn preserve_none() -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     struct FakeMeta {
         mode: u32,
     }

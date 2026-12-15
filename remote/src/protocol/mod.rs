@@ -178,7 +178,7 @@ impl From<&std::fs::Metadata> for Metadata {
     /// [`Metadata::with_acls`]; a site that cannot (the source failed to read them) correctly
     /// leaves them `Unknown`, which the destination reads as "do not touch", never as a clear.
     fn from(metadata: &std::fs::Metadata) -> Self {
-        Metadata {
+        Self {
             mode: metadata.mode(),
             uid: metadata.uid(),
             gid: metadata.gid(),
@@ -201,7 +201,7 @@ impl From<&common::safedir::FileMeta> for Metadata {
     /// it came from, so it cannot answer an ACL probe. See [`Metadata::with_acls`].
     fn from(meta: &common::safedir::FileMeta) -> Self {
         use common::preserve::Metadata as _;
-        Metadata {
+        Self {
             mode: meta.permissions().mode(),
             uid: meta.uid(),
             gid: meta.gid(),
@@ -322,7 +322,7 @@ pub struct FileMetadata<'a> {
     pub size: u64,
 }
 
-impl<'a> common::preserve::Metadata for FileMetadata<'a> {
+impl common::preserve::Metadata for FileMetadata<'_> {
     fn uid(&self) -> u32 {
         self.metadata.uid()
     }
@@ -832,8 +832,8 @@ pub enum RcpdRole {
 impl std::fmt::Display for RcpdRole {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RcpdRole::Source => write!(f, "source"),
-            RcpdRole::Destination => write!(f, "destination"),
+            Self::Source => write!(f, "source"),
+            Self::Destination => write!(f, "destination"),
         }
     }
 }
@@ -842,8 +842,8 @@ impl std::str::FromStr for RcpdRole {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "source" => Ok(RcpdRole::Source),
-            "destination" | "dest" => Ok(RcpdRole::Destination),
+            "source" => Ok(Self::Source),
+            "destination" | "dest" => Ok(Self::Destination),
             _ => Err(anyhow::anyhow!("invalid role: {}", s)),
         }
     }
@@ -1138,6 +1138,10 @@ pub enum RcpdToMaster {
 /// second bulk encryption layer inside SSH).
 ///
 /// Redacts its bytes in [`std::fmt::Debug`] so logging [`MasterHello`] never exposes key material.
+#[expect(
+    missing_copy_implementations,
+    reason = "32-byte session secret key material; require explicit clones rather than silent bitwise copies"
+)]
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct SshAuthSecret([u8; 32]);

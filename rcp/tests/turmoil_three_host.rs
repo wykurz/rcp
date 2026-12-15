@@ -53,9 +53,7 @@ const SSH_STDERR_PORT: u16 = 2202;
 type ByteHookFn = Arc<dyn Fn(usize) + Send + Sync>;
 
 fn install_crypto_provider() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Captures `rcp::notice` tracing events emitted on the simulation thread without mutating global
@@ -511,13 +509,14 @@ impl Transport for ThreeHostTransport {
                 .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
                 .is_some_and(remote::tls::is_loopback_peer);
             let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-            Ok(Box::new(ThreeHostListener {
+            let listener: Box<dyn TransportListener> = Box::new(ThreeHostListener {
                 inner: listener,
                 host_name: self.host_name,
                 loopback_only,
                 edges: self.edges.clone(),
                 on_data_write_bytes: self.on_data_write_bytes.clone(),
-            }) as Box<dyn TransportListener>)
+            });
+            Ok(listener)
         })
     }
 
@@ -531,13 +530,14 @@ impl Transport for ThreeHostTransport {
                 .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
                 .is_some_and(remote::tls::is_loopback_peer);
             let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-            Ok(Box::new(ThreeHostListener {
+            let listener: Box<dyn TransportListener> = Box::new(ThreeHostListener {
                 inner: listener,
                 host_name: self.host_name,
                 loopback_only,
                 edges: self.edges.clone(),
                 on_data_write_bytes: self.on_data_write_bytes.clone(),
-            }) as Box<dyn TransportListener>)
+            });
+            Ok(listener)
         })
     }
 
@@ -570,7 +570,7 @@ impl Transport for ThreeHostTransport {
             }
             let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
                 .await
-                .map_err(|_| anyhow!("connection timeout after {}s", timeout.as_secs()))?
+                .with_context(|| format!("connection timeout after {}s", timeout.as_secs()))?
                 .with_context(|| format!("failed to connect control stream to {addr}"))?;
             let master_ip = turmoil::lookup(MASTER_HOST);
             let via_master_tunnel = addr.ip() == master_ip;
@@ -1037,11 +1037,11 @@ async fn run_simulated_daemon_task(
             message: notice.clone(),
         });
     }
-    let burst_task = if faults.tracing_burst_count > 0 {
+    let burst_task = (faults.tracing_burst_count > 0).then(|| {
         let tx = tracing_tx.clone();
         let count = faults.tracing_burst_count;
         let role = spec.role;
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             for idx in 0..count {
                 let _ = tx.send(common::remote_tracing::TracingMessage::Log {
                     timestamp: std::time::SystemTime::now(),
@@ -1060,10 +1060,8 @@ async fn run_simulated_daemon_task(
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
-        }))
-    } else {
-        None
-    };
+        })
+    });
     drop(tracing_tx);
     // give daemon's own `IdleTimeoutReader` (1 * keepalive_sec) precedence over transport-level
     // timeout so control-link partitions genuinely exercise daemon_session's KeepaliveTimedOut.
@@ -1128,11 +1126,8 @@ async fn run_simulated_daemon_task(
         None,
         tla_trace::ShutdownTrigger::PollShutdownOnly,
     );
-    let remote_cleanup = if spec.role == RcpdRole::Destination {
-        Some(remote::RemoteCleanup::new().expect("RemoteCleanup::new should succeed"))
-    } else {
-        None
-    };
+    let remote_cleanup = (spec.role == RcpdRole::Destination)
+        .then(|| remote::RemoteCleanup::new().expect("RemoteCleanup::new should succeed"));
     let transport: Arc<dyn Transport> = Arc::new(ThreeHostTransport {
         host_name,
         edges: edges.clone(),
@@ -1713,8 +1708,8 @@ impl RemoteBackend for TurmoilBackend {
             );
             Ok(SpawnedDaemon {
                 readiness,
-                stdin: Box::new(stdin) as BoxedWrite,
-                stdout: Box::new(stdout) as BoxedRead,
+                stdin: Box::new(stdin),
+                stdout: Box::new(stdout),
                 handle: Box::new(TurmoilDaemonHandle { exit_rx }),
             })
         })
@@ -2164,8 +2159,8 @@ where
     let master_done_notify = Arc::new(Notify::new());
     let master_backend_slot = Arc::new(Mutex::new(Some(TurmoilBackend {
         edges: edges.clone(),
-        source_registry: source_registry.clone(),
-        dest_registry: dest_registry.clone(),
+        source_registry,
+        dest_registry,
         bootstrap_timeout,
         keepalive_sec,
         next_spawn_id: AtomicU64::new(1),

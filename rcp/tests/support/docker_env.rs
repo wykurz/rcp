@@ -2,6 +2,8 @@
 //!
 //! This module provides utilities for running RCP tests across multiple Docker containers that simulate separate hosts with SSH connectivity.
 
+#![allow(dead_code, reason = "shared across Docker test binaries")]
+
 use std::process::{Command, Output};
 
 /// The smallest queue a bandwidth limit gets, in bytes: room for the packets of every connection
@@ -9,7 +11,7 @@ use std::process::{Command, Output};
 const SHAPER_QUEUE_FLOOR_BYTES: u32 = 64_000;
 
 /// Result type for docker operations
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Print formatted command output for debugging
 fn print_command_output(output: &Output, context: &str) {
@@ -44,8 +46,7 @@ fn print_command_output(output: &Output, context: &str) {
 /// `combined_output` should be the test's stdout and stderr concatenated: rcp's own errors print
 /// via `println!("{err:?}")` (`common/src/lib.rs`), i.e. to stdout, not stderr, so checking only
 /// one stream isn't reliable.
-#[allow(dead_code)]
-pub fn assert_clean_failure(
+pub(crate) fn assert_clean_failure(
     status: std::process::ExitStatus,
     combined_output: &str,
     context: &str,
@@ -64,7 +65,7 @@ pub fn assert_clean_failure(
 }
 
 /// Represents the Docker test environment with multiple containers
-pub struct DockerEnv {
+pub(crate) struct DockerEnv {
     /// Path to the rcp binary to use
     rcp_binary: String,
 }
@@ -73,7 +74,7 @@ impl DockerEnv {
     /// Create a new Docker test environment
     ///
     /// Assumes containers are already running (via `just docker-up` from the repository root).
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         // check if Docker is available
         let docker_check = Command::new("docker").arg("info").output();
         if docker_check.is_err() || !docker_check?.status.success() {
@@ -96,7 +97,7 @@ impl DockerEnv {
     }
 
     /// Execute rcp command from master container as testuser
-    pub fn exec_rcp(&self, args: &[&str]) -> Result<Output> {
+    pub(crate) fn exec_rcp(&self, args: &[&str]) -> Result<Output> {
         let mut cmd = Command::new("docker");
         cmd.args([
             "exec",
@@ -121,8 +122,7 @@ impl DockerEnv {
     /// This allows killing rcpd or the master process while rcp is running.
     /// The caller is responsible for waiting on the child and handling output.
     /// Output is sent to null to avoid pipe buffer blocking issues.
-    #[allow(dead_code)]
-    pub fn spawn_rcp(&self, args: &[&str]) -> Result<std::process::Child> {
+    pub(crate) fn spawn_rcp(&self, args: &[&str]) -> Result<std::process::Child> {
         let mut cmd = Command::new("docker");
         cmd.args([
             "exec",
@@ -152,8 +152,7 @@ impl DockerEnv {
     ///
     /// The caller is responsible for waiting on the child. The returned temp files must be kept
     /// alive (not dropped) until after their content has been read, since dropping unlinks them.
-    #[allow(dead_code)]
-    pub fn spawn_rcp_capturing(
+    pub(crate) fn spawn_rcp_capturing(
         &self,
         args: &[&str],
     ) -> Result<(
@@ -180,8 +179,12 @@ impl DockerEnv {
     }
 
     /// Execute arbitrary command in a container
-    #[allow(dead_code)]
-    pub fn exec(&self, container: &str, user: Option<&str>, args: &[&str]) -> Result<Output> {
+    pub(crate) fn exec(
+        &self,
+        container: &str,
+        user: Option<&str>,
+        args: &[&str],
+    ) -> Result<Output> {
         let container_name = format!("rcp-test-{}", container);
         let mut cmd = Command::new("docker");
         cmd.arg("exec");
@@ -195,7 +198,7 @@ impl DockerEnv {
     }
 
     /// Write a file to a container
-    pub fn write_file(&self, container: &str, path: &str, content: &[u8]) -> Result<()> {
+    pub(crate) fn write_file(&self, container: &str, path: &str, content: &[u8]) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         // a file supplies arbitrary bytes without argument limits or a pipe writer to manage
         let mut input = tempfile::tempfile()?;
@@ -226,8 +229,7 @@ impl DockerEnv {
     }
 
     /// Read a file from a container
-    #[allow(dead_code, reason = "used by a subset of Docker test binaries")]
-    pub fn read_file(&self, container: &str, path: &str) -> Result<Vec<u8>> {
+    pub(crate) fn read_file(&self, container: &str, path: &str) -> Result<Vec<u8>> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args([
@@ -251,8 +253,7 @@ impl DockerEnv {
     }
 
     /// Check if a file exists in a container
-    #[allow(dead_code, reason = "used by a subset of Docker test binaries")]
-    pub fn file_exists(&self, container: &str, path: &str) -> Result<bool> {
+    pub(crate) fn file_exists(&self, container: &str, path: &str) -> Result<bool> {
         let container_name = format!("rcp-test-{}", container);
         // absence is a successful query; Docker failures must remain errors
         let output = Command::new("docker")
@@ -286,8 +287,7 @@ impl DockerEnv {
     }
 
     /// Remove a file from a container
-    #[allow(dead_code, reason = "used by a subset of Docker test binaries")]
-    pub fn remove_file(&self, container: &str, path: &str) -> Result<()> {
+    pub(crate) fn remove_file(&self, container: &str, path: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "rm", "-f", "--", path])
@@ -312,8 +312,12 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-a")
     /// * `path` - Path to create the file at
     /// * `size_kb` - Size in kilobytes
-    #[allow(dead_code)]
-    pub fn create_file_with_size(&self, container: &str, path: &str, size_kb: u32) -> Result<()> {
+    pub(crate) fn create_file_with_size(
+        &self,
+        container: &str,
+        path: &str,
+        size_kb: u32,
+    ) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args([
@@ -337,8 +341,7 @@ impl DockerEnv {
     }
 
     /// Get the size of a file in a container.
-    #[allow(dead_code)]
-    pub fn file_size(&self, container: &str, path: &str) -> Result<u64> {
+    pub(crate) fn file_size(&self, container: &str, path: &str) -> Result<u64> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "stat", "-c", "%s", path])
@@ -365,7 +368,6 @@ impl DockerEnv {
     /// preserves the production two-second discovery contract.
     ///
     /// `wrapper_path` allows creating wrappers at the same path on multiple hosts.
-    #[allow(dead_code)]
     fn create_delayed_rcpd_wrapper_at_path(
         &self,
         container: &str,
@@ -411,8 +413,7 @@ chmod +x {}"#,
     /// Both wrappers are created at the same unique path on their respective hosts to avoid
     /// concurrent test interference while ensuring rcp can find them.
     // used in a role-ordering test which is #[ignore]'d by default
-    #[allow(dead_code)]
-    pub fn exec_rcp_with_delayed_source_rcpd(
+    pub(crate) fn exec_rcp_with_delayed_source_rcpd(
         &self,
         source_host: &str,
         dest_host: &str,
@@ -440,8 +441,7 @@ chmod +x {}"#,
     }
 
     /// Clean up test files from all containers
-    #[allow(dead_code)]
-    pub fn cleanup(&self) -> Result<()> {
+    pub(crate) fn cleanup(&self) -> Result<()> {
         for container in &["master", "host-a", "host-b"] {
             // remove common test file patterns
             let patterns = &[
@@ -485,8 +485,7 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-a")
     /// * `delay_ms` - Delay in milliseconds to add to each packet
     /// * `jitter_ms` - Optional jitter (variation) in milliseconds
-    #[allow(dead_code)]
-    pub fn add_latency(
+    pub(crate) fn add_latency(
         &self,
         container: &str,
         delay_ms: u32,
@@ -531,8 +530,7 @@ impl DockerEnv {
     /// # Arguments
     /// * `container` - Container name (e.g., "host-a")
     /// * `loss_percent` - Percentage of packets to drop (0.0 to 100.0)
-    #[allow(dead_code)]
-    pub fn add_packet_loss(&self, container: &str, loss_percent: f32) -> Result<()> {
+    pub(crate) fn add_packet_loss(&self, container: &str, loss_percent: f32) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let loss_spec = format!("{}%", loss_percent);
         let output = Command::new("docker")
@@ -568,8 +566,7 @@ impl DockerEnv {
     /// # Arguments
     /// * `container` - Container name (e.g., "host-a")
     /// * `rate_kbit` - Maximum rate in kilobits per second
-    #[allow(dead_code)]
-    pub fn add_bandwidth_limit(&self, container: &str, rate_kbit: u32) -> Result<()> {
+    pub(crate) fn add_bandwidth_limit(&self, container: &str, rate_kbit: u32) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let rate_spec = format!("{}kbit", rate_kbit);
         // tbf requires a burst and a queue, given as a latency or as a limit in bytes.
@@ -626,8 +623,7 @@ impl DockerEnv {
     /// A bandwidth limit is meant to make a host slow, not to lose its packets. A queue that
     /// refuses a packet of one of the host's own TCP connections leaves that connection retrying
     /// every half second, and Linux aborts it after `tcp_retries2` refusals in a row.
-    #[allow(dead_code)]
-    pub fn refused_packets(&self, container: &str) -> Result<u64> {
+    pub(crate) fn refused_packets(&self, container: &str) -> Result<u64> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args([
@@ -667,8 +663,7 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-a")
     /// * `delay_ms` - Delay in milliseconds
     /// * `loss_percent` - Percentage of packets to drop
-    #[allow(dead_code)]
-    pub fn add_network_conditions(
+    pub(crate) fn add_network_conditions(
         &self,
         container: &str,
         delay_ms: u32,
@@ -708,8 +703,7 @@ impl DockerEnv {
     ///
     /// This removes any tc qdisc rules, returning the interface to normal operation.
     /// Safe to call even if no conditions were previously set (ignores "not found" errors).
-    #[allow(dead_code)]
-    pub fn clear_network_conditions(&self, container: &str) -> Result<()> {
+    pub(crate) fn clear_network_conditions(&self, container: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args([
@@ -745,8 +739,7 @@ impl DockerEnv {
     ///
     /// Uses pkill to send SIGKILL to all processes named "rcpd".
     /// Returns Ok even if no rcpd process was running.
-    #[allow(dead_code)]
-    pub fn kill_rcpd(&self, container: &str) -> Result<()> {
+    pub(crate) fn kill_rcpd(&self, container: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "pkill", "-9", "rcpd"])
@@ -766,8 +759,7 @@ impl DockerEnv {
     ///
     /// The process will be frozen until resumed with `resume_rcpd`.
     /// This simulates a hung process.
-    #[allow(dead_code)]
-    pub fn pause_rcpd(&self, container: &str) -> Result<()> {
+    pub(crate) fn pause_rcpd(&self, container: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "pkill", "-STOP", "rcpd"])
@@ -783,8 +775,7 @@ impl DockerEnv {
     }
 
     /// Resume all paused rcpd processes in a container (SIGCONT).
-    #[allow(dead_code)]
-    pub fn resume_rcpd(&self, container: &str) -> Result<()> {
+    pub(crate) fn resume_rcpd(&self, container: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "pkill", "-CONT", "rcpd"])
@@ -800,8 +791,7 @@ impl DockerEnv {
     }
 
     /// Check if any rcpd process is running in a container.
-    #[allow(dead_code)]
-    pub fn is_rcpd_running(&self, container: &str) -> Result<bool> {
+    pub(crate) fn is_rcpd_running(&self, container: &str) -> Result<bool> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "pgrep", "rcpd"])
@@ -810,8 +800,7 @@ impl DockerEnv {
     }
 
     /// Get PIDs of all rcpd processes in a container.
-    #[allow(dead_code)]
-    pub fn get_rcpd_pids(&self, container: &str) -> Result<Vec<u32>> {
+    pub(crate) fn get_rcpd_pids(&self, container: &str) -> Result<Vec<u32>> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "pgrep", "rcpd"])
@@ -843,8 +832,7 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-b")
     /// * `path` - Mount point path (will be created if it doesn't exist)
     /// * `size_kb` - Size limit in kilobytes
-    #[allow(dead_code)]
-    pub fn mount_tmpfs(&self, container: &str, path: &str, size_kb: u32) -> Result<()> {
+    pub(crate) fn mount_tmpfs(&self, container: &str, path: &str, size_kb: u32) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         // create mount point if it doesn't exist (as root)
         let mkdir_output = Command::new("docker")
@@ -896,8 +884,7 @@ impl DockerEnv {
     /// Unmount a tmpfs filesystem.
     ///
     /// Safe to call even if nothing is mounted (ignores "not mounted" errors).
-    #[allow(dead_code)]
-    pub fn unmount_tmpfs(&self, container: &str, path: &str) -> Result<()> {
+    pub(crate) fn unmount_tmpfs(&self, container: &str, path: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "umount", path])
@@ -913,8 +900,7 @@ impl DockerEnv {
     }
 
     /// Get available space in bytes at a path in a container.
-    #[allow(dead_code)]
-    pub fn available_space(&self, container: &str, path: &str) -> Result<u64> {
+    pub(crate) fn available_space(&self, container: &str, path: &str) -> Result<u64> {
         let container_name = format!("rcp-test-{}", container);
         // use df to get available space in bytes
         let output = Command::new("docker")
@@ -940,8 +926,7 @@ impl DockerEnv {
     }
 
     /// Change file permissions in a container.
-    #[allow(dead_code)]
-    pub fn chmod(&self, container: &str, path: &str, mode: &str) -> Result<()> {
+    pub(crate) fn chmod(&self, container: &str, path: &str, mode: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "chmod", mode, path])
@@ -957,8 +942,7 @@ impl DockerEnv {
     }
 
     /// Change file ownership in a container (requires root).
-    #[allow(dead_code)]
-    pub fn chown(&self, container: &str, path: &str, owner: &str) -> Result<()> {
+    pub(crate) fn chown(&self, container: &str, path: &str, owner: &str) -> Result<()> {
         let container_name = format!("rcp-test-{}", container);
         let output = Command::new("docker")
             .args(["exec", &container_name, "chown", owner, path])

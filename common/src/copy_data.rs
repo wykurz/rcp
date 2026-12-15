@@ -485,8 +485,11 @@ pub fn probe_initial_sparse_extent(src: &File, size: u64) -> std::io::Result<Ini
 pub fn seek_end(file: &File) -> std::io::Result<u64> {
     let end = nix::unistd::lseek(file.as_fd(), 0, nix::unistd::Whence::SeekEnd)
         .map_err(std::io::Error::from)?;
-    u64::try_from(end).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "negative SEEK_END offset")
+    u64::try_from(end).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("negative SEEK_END offset {end}: {err}"),
+        )
     })
 }
 
@@ -544,6 +547,7 @@ fn is_all_zero(bytes: &[u8]) -> bool {
 
 /// Iterator yielding contiguous non-zero slices from a buffer, skipping all-zero blocks of the
 /// configured [`SparseZeroBlockSize`] (and an all-zero trailing partial block).
+#[derive(Debug)]
 pub struct NonZeroRuns<'a> {
     base_offset: u64,
     data: &'a [u8],
@@ -689,7 +693,8 @@ fn copy_file_range_all_with(
         let remaining = usize::try_from(len - copied).unwrap_or(usize::MAX);
         // explicit offsets make copying independent of the descriptors' cursors.
         // derive both from confirmed progress, including after an interrupted call.
-        let mut src_offset = i64::try_from(copied).map_err(|_| nix::errno::Errno::EOVERFLOW)?;
+        let mut src_offset =
+            i64::try_from(copied).map_err(|_overflow| nix::errno::Errno::EOVERFLOW)?;
         let mut dst_offset = src_offset;
         match copy_range(&mut src_offset, &mut dst_offset, remaining) {
             Ok(0)
@@ -863,8 +868,11 @@ fn copy_sparse_fallback_with_seek(
     }
     // keep the post-loop EOF observation: a source can shrink even after the last write.
     let actual_eof = seek(0, nix::unistd::Whence::SeekEnd).map_err(std::io::Error::from)?;
-    let actual_eof = u64::try_from(actual_eof).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "negative SEEK_END offset")
+    let actual_eof = u64::try_from(actual_eof).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("negative SEEK_END offset {actual_eof}: {err}"),
+        )
     })?;
     let final_size = len.min(actual_eof).min(read_eof.unwrap_or(len));
     if written_end != final_size {
@@ -960,10 +968,10 @@ fn copy_data_extent(
 /// Convert a `u64` byte offset/length to the libc `off_t` expected by nix's
 /// lseek/ftruncate, mapping overflow to an io error rather than panicking.
 fn to_off_t(value: u64) -> std::io::Result<libc::off_t> {
-    libc::off_t::try_from(value).map_err(|_| {
+    libc::off_t::try_from(value).map_err(|err| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "file offset exceeds off_t range",
+            format!("file offset {value} exceeds off_t range: {err}"),
         )
     })
 }

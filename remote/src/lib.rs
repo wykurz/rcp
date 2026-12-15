@@ -416,27 +416,37 @@ fn spawn_pdeathsig_child(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        // safety: `getpid` is always safe and async-signal-safe; `pre_exec` invokes only
-        // async-signal-safe syscalls (`prctl`, `getppid`, `_exit`) before `exec`.
+        const ZERO: libc::c_ulong = 0;
+        // SAFETY: `getpid` has no preconditions and is always safe to call.
         let parent_pid = unsafe { libc::getpid() };
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(
+        let set_pdeathsig = move || {
+            // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0)` is async-signal-safe and every
+            // variadic argument has the `c_ulong` width expected by Linux `prctl(2)`.
+            let rc = unsafe {
+                libc::prctl(
                     libc::PR_SET_PDEATHSIG,
                     libc::SIGTERM as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                ) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // close the fork-to-prctl race if the parent died before prctl ran
-                if libc::getppid() != parent_pid {
-                    libc::_exit(1);
-                }
-                Ok(())
-            });
+                    ZERO,
+                    ZERO,
+                    ZERO,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // close the fork-to-prctl race if the parent died before prctl ran
+            // SAFETY: `getppid` has no preconditions and is async-signal-safe.
+            if unsafe { libc::getppid() } != parent_pid {
+                // SAFETY: `_exit` is async-signal-safe and exits the forked child immediately
+                // without running parent exit handlers or flushing shared stdio buffers.
+                unsafe { libc::_exit(1) };
+            }
+            Ok(())
+        };
+        // SAFETY: `set_pdeathsig` calls only async-signal-safe syscalls (`prctl`, `getppid`,
+        // `_exit`) and `Error::last_os_error()` (reads `errno` without allocating).
+        unsafe {
+            command.pre_exec(set_pdeathsig);
         }
     }
     command.spawn()
@@ -708,10 +718,12 @@ impl RemoteCleanup {
                 master,
                 reply: reply_tx,
             })
-            .map_err(|_| {
+            // `mpsc::SendError` carries only the unsent message; drop it so `master` cleans up
+            .map_err(|_send_err| {
                 std::io::Error::other("remote cleanup supervisor stopped before spawning child")
             })?;
-        reply_rx.await.map_err(|_| {
+        // oneshot `RecvError` carries no payload beyond the dropped supervisor sender
+        reply_rx.await.map_err(|_closed| {
             std::io::Error::other("remote cleanup supervisor dropped spawn reply channel")
         })?
     }
@@ -907,11 +919,11 @@ impl CleanupState {
                 if start_rx.recv().is_err() {
                     return;
                 }
-                if let Some(job) = worker_job
+                let job = worker_job
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some(job) = job {
                     state.run_cleanup_job(job);
                 }
             }) {
@@ -999,6 +1011,15 @@ impl CleanupState {
 
 /// Owns a Tokio task and aborts it if its supervising future is cancelled.
 pub struct AbortOnDropTask<T>(tokio::task::JoinHandle<T>);
+
+impl<T> std::fmt::Debug for AbortOnDropTask<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortOnDropTask")
+            .field("id", &self.0.id())
+            .field("is_finished", &self.0.is_finished())
+            .finish()
+    }
+}
 
 impl<T> AbortOnDropTask<T> {
     /// Retain a task under cancellation-safe ownership.
@@ -3224,6 +3245,10 @@ fn rcpd_version_mismatch_error(
 }
 
 /// Readiness metadata received from rcpd after startup.
+#[expect(
+    missing_copy_implementations,
+    reason = "contains a 32-byte fingerprint (56 bytes total); prefer explicit clones over implicit stack copies"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RcpdReadiness {
     /// TLS certificate fingerprint for source↔destination mTLS (`None` if encryption disabled).
@@ -3436,45 +3461,27 @@ impl RcpdChild {
     }
 
     fn take_stdout(&mut self) -> Option<streams::BoxedRead> {
-        match self {
-            Self::Mux(child) => child
-                .stdout()
-                .take()
-                .map(|stdout| Box::new(stdout) as streams::BoxedRead),
-            Self::SshProcess { child, .. } => child
-                .child_mut()
-                .stdout
-                .take()
-                .map(|stdout| Box::new(stdout) as streams::BoxedRead),
-        }
+        let stdout: streams::BoxedRead = match self {
+            Self::Mux(child) => Box::new(child.stdout().take()?),
+            Self::SshProcess { child, .. } => Box::new(child.child_mut().stdout.take()?),
+        };
+        Some(stdout)
     }
 
     fn take_stdin(&mut self) -> Option<streams::BoxedWrite> {
-        match self {
-            Self::Mux(child) => child
-                .stdin()
-                .take()
-                .map(|stdin| Box::new(stdin) as streams::BoxedWrite),
-            Self::SshProcess { child, .. } => child
-                .child_mut()
-                .stdin
-                .take()
-                .map(|stdin| Box::new(stdin) as streams::BoxedWrite),
-        }
+        let stdin: streams::BoxedWrite = match self {
+            Self::Mux(child) => Box::new(child.stdin().take()?),
+            Self::SshProcess { child, .. } => Box::new(child.child_mut().stdin.take()?),
+        };
+        Some(stdin)
     }
 
     fn take_stderr(&mut self) -> Option<streams::BoxedRead> {
-        match self {
-            Self::Mux(child) => child
-                .stderr()
-                .take()
-                .map(|stderr| Box::new(stderr) as streams::BoxedRead),
-            Self::SshProcess { child, .. } => child
-                .child_mut()
-                .stderr
-                .take()
-                .map(|stderr| Box::new(stderr) as streams::BoxedRead),
-        }
+        let stderr: streams::BoxedRead = match self {
+            Self::Mux(child) => Box::new(child.stderr().take()?),
+            Self::SshProcess { child, .. } => Box::new(child.child_mut().stderr.take()?),
+        };
+        Some(stderr)
     }
 }
 
@@ -3497,6 +3504,19 @@ pub struct RcpdProcess {
     exit_wait_timeout: std::time::Duration,
 }
 
+impl std::fmt::Debug for RcpdProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RcpdProcess")
+            .field("has_stdin", &self.stdin.is_some())
+            .field("has_stdout", &self.stdout.is_some())
+            .field("child", &self.child)
+            .field("readiness", &self.readiness)
+            .field("stderr_drain", &self.stderr_drain)
+            .field("exit_wait_timeout", &self.exit_wait_timeout)
+            .finish()
+    }
+}
+
 impl RcpdProcess {
     /// Take ownership of the daemon's SSH stdin and stdout pipes for binary master↔rcpd framing.
     ///
@@ -3509,7 +3529,7 @@ impl RcpdProcess {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PreparedRcpd {
     session: ManagedSshSession,
     rcpd_path: String,
@@ -3523,6 +3543,7 @@ pub struct PreparedRcpd {
 /// Retained across optional remote `~` HOME expansion and handed directly to
 /// [`prepare_rcpd_endpoints_with_timeout`] so destination setup reuses the verified master
 /// session without a second handshake.
+#[derive(Debug)]
 pub struct PreauthenticatedDestination {
     session: ManagedSshSession,
     remote: SshSession,
@@ -3581,7 +3602,10 @@ impl PreauthenticatedDestination {
 }
 
 /// Prepare two endpoints with a caller-selected remote bootstrap timeout.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public endpoint bootstrap entrypoint wiring caller-supplied session, deploy, timeout, keepalive, and pre-auth parameters"
+)]
 pub async fn prepare_rcpd_endpoints_with_timeout(
     source: &SshSession,
     destination: &SshSession,
@@ -3770,7 +3794,10 @@ where
 /// 4. Remove all but the newest cached versions. A failure of this step is logged and does not
 ///    fail the preparation.
 #[instrument(skip(preparation, existing_session))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-endpoint bootstrap helper threading session, deploy, context, timeout, keepalive, and optional pre-auth handle"
+)]
 async fn prepare_rcpd_with_context(
     session: &SshSession,
     explicit_rcpd_path: Option<&str>,
@@ -4024,7 +4051,10 @@ fn ssh_mux_exec_args(
 impl PreparedRcpd {
     /// Open `1..=requested_tunnels` SSH port forwards reusing this prepared master session as
     /// tunnel #1 and spawning up to `requested_tunnels - 1` verified extra tunnels in parallel.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public SSH tunnel opener wiring direction, target endpoints, tunnel count, peer identity, timeouts, and cleanup scope"
+    )]
     pub async fn open_ssh_tunnels(
         &self,
         direction: ssh_tunnel::ForwardDirection,
@@ -4839,25 +4869,31 @@ fn unmark_receive_buffer(socket: &socket2::SockRef<'_>) {
     const RECEIVE_BUFFER_MARK: libc::c_int = 2;
     let mut marks: libc::c_int = 0;
     let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // safety: both calls pass pointers to a live integer of the stated size
-    let failed = unsafe {
+    // SAFETY: `socket` is a live descriptor and `marks`/`length` are valid writable pointers of
+    // size `size_of::<libc::c_int>()`.
+    let get_failed = unsafe {
         libc::getsockopt(
             socket.as_raw_fd(),
             libc::SOL_SOCKET,
             SO_BUF_LOCK,
             (&raw mut marks).cast(),
             &raw mut length,
-        ) != 0
-            || {
-                marks &= !RECEIVE_BUFFER_MARK;
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    SO_BUF_LOCK,
-                    (&raw const marks).cast(),
-                    length,
-                ) != 0
-            }
+        )
+    } != 0;
+    let failed = get_failed || {
+        marks &= !RECEIVE_BUFFER_MARK;
+        // SAFETY: `socket` is a live descriptor and `marks` holds a valid `c_int` of the `length`
+        // bytes written by `getsockopt(SO_BUF_LOCK)`.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_BUF_LOCK,
+                (&raw const marks).cast(),
+                length,
+            )
+        };
+        rc != 0
     };
     if failed {
         let error = std::io::Error::last_os_error();
@@ -8004,7 +8040,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_error_prefix_requires_a_token_boundary() {
-        let mut reader = tokio::io::BufReader::new("RCP_ERRORfoo\n".as_bytes());
+        let mut reader = tokio::io::BufReader::new(b"RCP_ERRORfoo\n".as_slice());
         let error = read_rcpd_startup_record(&mut reader)
             .await
             .expect_err("an unknown readiness token must fail");
@@ -9517,7 +9553,7 @@ mod tests {
 
         let release = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
         let release_guard = BlockingDropRelease(release.clone());
-        let worker_release = release.clone();
+        let worker_release = release;
         let (job_started_tx, job_started_rx) = std::sync::mpsc::channel();
         last_owner
             .submit_disposable("rcp-test-last-owner-cleanup", move || {
@@ -9666,11 +9702,11 @@ mod tests {
                 .unwrap();
             let result = runtime.block_on(join_remote_preparations(
                 &cleanup,
-                move |_preparation| async move {
+                async move |_preparation| {
                     success_ready.send(()).unwrap();
                     anyhow::Ok(successful_peer)
                 },
-                move |_preparation| async move {
+                async move |_preparation| {
                     wait_for_success.await.unwrap();
                     Err::<(), _>(anyhow::anyhow!("destination preparation failed"))
                 },
@@ -10795,22 +10831,24 @@ mod tests {
             let size = profile.socket_buffer_size();
             let send = SendBufferRequest::plan(size, limits).size();
             let receive = ReceiveBufferRequest::plan(size, limits).size();
+            let untouched_accepted_sizes = buffer_sizes(&untouched_accepted);
+            let untouched_connected_sizes = buffer_sizes(&untouched_connected);
             assert_eq!(
                 buffer_sizes(&sender),
                 (
-                    send.map_or(buffer_sizes(&untouched_accepted).0, |size| granted(
+                    send.map_or(untouched_accepted_sizes.0, |size| granted(
                         libc::SO_SNDBUF,
                         size
                     )),
-                    buffer_sizes(&untouched_accepted).1
+                    untouched_accepted_sizes.1
                 ),
                 "{profile:?}: the sending end asks for a send buffer of {send:?} and no other"
             );
             assert_eq!(
                 buffer_sizes(&receiver),
                 (
-                    buffer_sizes(&untouched_connected).0,
-                    receive.map_or(buffer_sizes(&untouched_connected).1, |size| granted(
+                    untouched_connected_sizes.0,
+                    receive.map_or(untouched_connected_sizes.1, |size| granted(
                         libc::SO_RCVBUF,
                         size
                     ))

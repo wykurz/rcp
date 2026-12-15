@@ -363,13 +363,9 @@ async fn async_main(
         &args.include,
         &args.exclude,
     )?;
-    let delete = if args.delete {
-        Some(common::copy::DeleteSettings {
-            delete_excluded: args.delete_excluded,
-        })
-    } else {
-        None
-    };
+    let delete = args.delete.then_some(common::copy::DeleteSettings {
+        delete_excluded: args.delete_excluded,
+    });
     let settings = common::link::Settings {
         copy_settings: common::copy::Settings {
             reflink: args.reflink,

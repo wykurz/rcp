@@ -54,27 +54,27 @@ pub struct Decision {
 
 impl Decision {
     /// A decision that imposes no limits.
-    pub const UNLIMITED: Decision = Decision {
+    pub const UNLIMITED: Self = Self {
         max_in_flight: None,
         rate_per_sec: None,
     };
     /// Decision bounded only by concurrency.
-    pub fn with_concurrency(max_in_flight: u32) -> Decision {
-        Decision {
+    pub fn with_concurrency(max_in_flight: u32) -> Self {
+        Self {
             max_in_flight: Some(max_in_flight),
             rate_per_sec: None,
         }
     }
     /// Decision bounded only by rate.
-    pub fn with_rate(rate_per_sec: f64) -> Decision {
-        Decision {
+    pub fn with_rate(rate_per_sec: f64) -> Self {
+        Self {
             max_in_flight: None,
             rate_per_sec: Some(rate_per_sec),
         }
     }
     /// Decision bounded by both concurrency and rate.
-    pub fn with_concurrency_and_rate(max_in_flight: u32, rate_per_sec: f64) -> Decision {
-        Decision {
+    pub fn with_concurrency_and_rate(max_in_flight: u32, rate_per_sec: f64) -> Self {
+        Self {
             max_in_flight: Some(max_in_flight),
             rate_per_sec: Some(rate_per_sec),
         }

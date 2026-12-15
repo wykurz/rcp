@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "internal test helpers compiled into the library crate; individual test modules use subsets"
+)]
 
 #[cfg(test)]
 pub(crate) mod acl;
@@ -197,31 +200,31 @@ impl std::os::unix::fs::FileExt for InterruptedFile {
 }
 
 /// Exclusively configures process-global admission limits for one test.
-pub struct AdmissionLimit {
+pub(crate) struct AdmissionLimit {
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl AdmissionLimit {
     /// Acquires exclusive access and starts from unlimited admission state.
-    pub async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let guard = ADMISSION_LIMIT_LOCK.lock().await;
         reset_admission_limits();
         Self { _guard: guard }
     }
 
     /// Sets the shared file-in-flight limits.
-    pub fn set_files_in_flight(&self, files_in_flight: usize) {
+    pub(crate) fn set_files_in_flight(&self, files_in_flight: usize) {
         let files_in_flight = std::num::NonZeroUsize::new(files_in_flight);
         throttle::set_admission_limits(files_in_flight);
     }
 
     /// Sets one metadata operation's in-flight limit.
-    pub fn set_max_ops_in_flight(&self, resource: throttle::Resource, max_in_flight: usize) {
+    pub(crate) fn set_max_ops_in_flight(&self, resource: throttle::Resource, max_in_flight: usize) {
         throttle::set_max_ops_in_flight(resource, max_in_flight);
     }
 
     /// Runs admission-sensitive work with a timeout and quiesces it before reporting expiry.
-    pub async fn run_with_timeout<F>(
+    pub(crate) async fn run_with_timeout<F>(
         &self,
         duration: std::time::Duration,
         future: F,
@@ -240,7 +243,7 @@ impl AdmissionLimit {
     }
 
     /// Removes configured limits and waits for admission-sensitive work to finish.
-    pub async fn quiesce<F>(&self, future: F)
+    pub(crate) async fn quiesce<F>(&self, future: F)
     where
         F: std::future::Future,
     {
@@ -267,11 +270,11 @@ fn reset_admission_limits() {
 }
 
 /// Signals when a blocking test owner has been dropped.
-pub struct CompletionSignal(Option<tokio::sync::oneshot::Sender<()>>);
+pub(crate) struct CompletionSignal(Option<tokio::sync::oneshot::Sender<()>>);
 
 impl CompletionSignal {
     /// Creates a completion signal and its receiver.
-    pub fn new() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+    pub(crate) fn new() -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         (Self(Some(sender)), receiver)
     }
@@ -286,7 +289,7 @@ impl Drop for CompletionSignal {
 }
 
 /// Waits for blocking work and then for its abandoned output to release capacity.
-pub async fn await_completion_and_capacity<C, F>(
+pub(crate) async fn await_completion_and_capacity<C, F>(
     completion: C,
     capacity: F,
 ) -> (C::Output, F::Output)
@@ -301,7 +304,7 @@ where
 
 /// Captures the identity of a live file descriptor for later closure checks.
 #[derive(Clone, Copy)]
-pub struct FdIdentityProbe {
+pub(crate) struct FdIdentityProbe {
     raw_fd: RawFd,
     device: libc::dev_t,
     inode: libc::ino_t,
@@ -371,7 +374,7 @@ fn take_injected_fd_identity_probe_failure(
 
 impl FdIdentityProbe {
     /// Duplicates `raw_fd` with close-on-exec and records the duplicate's identity.
-    pub fn capture(raw_fd: RawFd) -> std::io::Result<Self> {
+    pub(crate) fn capture(raw_fd: RawFd) -> std::io::Result<Self> {
         #[cfg(test)]
         if let Some(error) =
             take_injected_fd_identity_probe_failure(FdIdentityProbeOperation::Capture)
@@ -398,7 +401,7 @@ impl FdIdentityProbe {
     }
 
     /// Returns whether the captured owner is gone, including when its numeric slot was reused.
-    pub fn original_is_closed(&self) -> std::io::Result<bool> {
+    pub(crate) fn original_is_closed(&self) -> std::io::Result<bool> {
         #[cfg(test)]
         if let Some(error) =
             take_injected_fd_identity_probe_failure(FdIdentityProbeOperation::OriginalIsClosed)
@@ -429,11 +432,11 @@ fn fd_identity(raw_fd: RawFd) -> std::io::Result<(libc::dev_t, libc::ino_t)> {
 /// Records the destruction order of test-only ownership probes.
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub struct DropEvents(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+pub(crate) struct DropEvents(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
 
 /// Records one event when dropped.
 #[cfg(test)]
-pub struct DropEvent {
+pub(crate) struct DropEvent {
     name: &'static str,
     events: DropEvents,
 }
@@ -441,7 +444,7 @@ pub struct DropEvent {
 #[cfg(test)]
 impl DropEvents {
     /// Creates a probe that appends `name` when dropped.
-    pub fn probe(&self, name: &'static str) -> DropEvent {
+    pub(crate) fn probe(&self, name: &'static str) -> DropEvent {
         DropEvent {
             name,
             events: self.clone(),
@@ -449,7 +452,7 @@ impl DropEvents {
     }
 
     /// Returns the events observed so far.
-    pub fn snapshot(&self) -> Vec<&'static str> {
+    pub(crate) fn snapshot(&self) -> Vec<&'static str> {
         lock_unpoisoned(&self.0).clone()
     }
 }
@@ -495,7 +498,7 @@ fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
 
 /// Installs a failure-safe blocking gate for one exact test path.
 #[cfg(test)]
-pub struct BlockingPathGate {
+pub(crate) struct BlockingPathGate {
     path: std::path::PathBuf,
     state: std::sync::Arc<BlockingPathGateState>,
     started: Option<tokio::sync::oneshot::Receiver<std::os::fd::RawFd>>,
@@ -505,7 +508,7 @@ pub struct BlockingPathGate {
 
 /// Holds an abandoned output when its call site places this token after the file owner.
 #[cfg(test)]
-pub struct BlockingPathGateVisit {
+pub(crate) struct BlockingPathGateVisit {
     error: Option<i32>,
     output_drop_started: Option<tokio::sync::oneshot::Sender<()>>,
     output_drop_barrier: std::sync::Arc<BlockingPathDropBarrier>,
@@ -515,7 +518,7 @@ pub struct BlockingPathGateVisit {
 #[cfg(test)]
 impl BlockingPathGateVisit {
     /// Returns the injected error when a fallible descriptor operation consumes this visit.
-    pub fn into_result(self) -> std::io::Result<Self> {
+    pub(crate) fn into_result(self) -> std::io::Result<Self> {
         match self.error {
             Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
             None => Ok(self),
@@ -543,7 +546,7 @@ impl Drop for BlockingPathGateVisit {
 #[cfg(test)]
 impl BlockingPathGate {
     /// Installs a gate that unrelated filesystem paths cannot enter.
-    pub fn install(path: impl Into<std::path::PathBuf>) -> Self {
+    pub(crate) fn install(path: impl Into<std::path::PathBuf>) -> Self {
         let path = path.into();
         let mut gates = lock_unpoisoned(&BLOCKING_PATH_GATES);
         let occupied = gates.get(&path).and_then(std::sync::Weak::upgrade);
@@ -585,7 +588,7 @@ impl BlockingPathGate {
     }
 
     /// Installs a released gate whose first fallible descriptor visit returns `errno`.
-    pub fn fail_once(path: impl Into<std::path::PathBuf>, errno: i32) -> Self {
+    pub(crate) fn fail_once(path: impl Into<std::path::PathBuf>, errno: i32) -> Self {
         assert!(errno > 0);
         let gate = Self::install(path);
         lock_unpoisoned(&gate.state.visit)
@@ -597,7 +600,7 @@ impl BlockingPathGate {
     }
 
     /// Waits until production blocking work enters this path's gate.
-    pub async fn wait_started(&mut self) -> Result<std::os::fd::RawFd> {
+    pub(crate) async fn wait_started(&mut self) -> Result<std::os::fd::RawFd> {
         self.started
             .take()
             .context("the blocking path gate can only be awaited once")?
@@ -606,7 +609,7 @@ impl BlockingPathGate {
     }
 
     /// Waits until an abandoned output begins dropping its visit token.
-    pub async fn wait_output_drop_started(&mut self) -> Result<()> {
+    pub(crate) async fn wait_output_drop_started(&mut self) -> Result<()> {
         self.output_drop_started
             .take()
             .context("the blocking path output-drop start can only be awaited once")?
@@ -615,7 +618,7 @@ impl BlockingPathGate {
     }
 
     /// Waits until an abandoned output passes its drop barrier and releases its visit token.
-    pub async fn wait_completed(&mut self) -> Result<()> {
+    pub(crate) async fn wait_completed(&mut self) -> Result<()> {
         self.completed
             .take()
             .context("the blocking path completion can only be awaited once")?
@@ -624,41 +627,41 @@ impl BlockingPathGate {
     }
 
     /// Releases blocked production work. Calling this more than once is harmless.
-    pub fn release(&self) {
+    pub(crate) fn release(&self) {
         let mut released = lock_unpoisoned(&self.state.released);
         *released = true;
         self.state.released_cv.notify_all();
     }
 
     /// Releases the abandoned-output drop barrier. Calling this more than once is harmless.
-    pub fn release_output_drop(&self) {
+    pub(crate) fn release_output_drop(&self) {
         let mut released = lock_unpoisoned(&self.state.output_drop_barrier.released);
         *released = true;
         self.state.output_drop_barrier.released_cv.notify_all();
     }
 
     /// Releases both blocking phases. Calling this more than once is harmless.
-    pub fn release_all(&self) {
+    pub(crate) fn release_all(&self) {
         self.release();
         self.release_output_drop();
     }
 
     /// Returns how many blocking jobs entered this exact path's gate.
-    pub fn hit_count(&self) -> usize {
+    pub(crate) fn hit_count(&self) -> usize {
         self.state
             .hit_count
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns how many filegen buffers were allocated for this exact path.
-    pub fn allocation_count(&self) -> usize {
+    pub(crate) fn allocation_count(&self) -> usize {
         self.state
             .allocation_count
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns the thread that performed the first recorded filegen buffer allocation.
-    pub fn allocation_thread(&self) -> Option<std::thread::ThreadId> {
+    pub(crate) fn allocation_thread(&self) -> Option<std::thread::ThreadId> {
         *lock_unpoisoned(&self.state.allocation_thread)
     }
 }
@@ -680,11 +683,11 @@ impl Drop for BlockingPathGate {
 
 /// Records one filegen buffer allocation for an installed exact-path gate.
 #[cfg(test)]
-pub fn record_blocking_path_allocation(path: &std::path::Path) {
-    if let Some(state) = lock_unpoisoned(&BLOCKING_PATH_GATES)
+pub(crate) fn record_blocking_path_allocation(path: &std::path::Path) {
+    let state = lock_unpoisoned(&BLOCKING_PATH_GATES)
         .get(path)
-        .and_then(std::sync::Weak::upgrade)
-    {
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(state) = state {
         let mut allocation_thread = lock_unpoisoned(&state.allocation_thread);
         allocation_thread.get_or_insert_with(|| std::thread::current().id());
         drop(allocation_thread);
@@ -697,7 +700,7 @@ pub fn record_blocking_path_allocation(path: &std::path::Path) {
 /// Blocks a production test job and returns its output-lifetime visit token.
 #[cfg(test)]
 #[must_use]
-pub fn wait_on_blocking_path_gate(
+pub(crate) fn wait_on_blocking_path_gate(
     path: &std::path::Path,
     raw_fd: std::os::fd::RawFd,
 ) -> Option<BlockingPathGateVisit> {
@@ -708,7 +711,8 @@ pub fn wait_on_blocking_path_gate(
     state
         .hit_count
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if let Some(started) = lock_unpoisoned(&state.started).take() {
+    let started = lock_unpoisoned(&state.started).take();
+    if let Some(started) = started {
         let _ = started.send(raw_fd);
     }
     let mut released = lock_unpoisoned(&state.released);
@@ -724,17 +728,17 @@ pub fn wait_on_blocking_path_gate(
 
 /// Observations from cancelling one production task at its exact-path blocking boundary.
 #[cfg(test)]
-pub struct CancelledBlockingPathObservations {
-    pub waiter_was_cancelled: bool,
-    pub admission_was_retained_while_work_gated: bool,
-    pub fd_was_open_while_work_gated: bool,
-    pub hit_count_before_release: usize,
-    pub allocation_count_before_release: usize,
-    pub fd_was_closed_at_output_drop_start: bool,
-    pub admission_was_retained_at_output_drop_start: bool,
-    pub final_hit_count: usize,
-    pub final_allocation_count: usize,
-    pub allocation_thread: Option<std::thread::ThreadId>,
+pub(crate) struct CancelledBlockingPathObservations {
+    pub(crate) waiter_was_cancelled: bool,
+    pub(crate) admission_was_retained_while_work_gated: bool,
+    pub(crate) fd_was_open_while_work_gated: bool,
+    pub(crate) hit_count_before_release: usize,
+    pub(crate) allocation_count_before_release: usize,
+    pub(crate) fd_was_closed_at_output_drop_start: bool,
+    pub(crate) admission_was_retained_at_output_drop_start: bool,
+    pub(crate) final_hit_count: usize,
+    pub(crate) final_allocation_count: usize,
+    pub(crate) allocation_thread: Option<std::thread::ThreadId>,
 }
 
 #[cfg(test)]
@@ -795,7 +799,7 @@ fn record_fd_identity_probe_result(
 /// The supplied admission fixture must already have `max_files_in_flight` set to one; the pending
 /// second permit is the old-epoch witness that the gated task still owns the only slot.
 #[cfg(test)]
-pub async fn cancel_at_blocking_path<T, O, F>(
+pub(crate) async fn cancel_at_blocking_path<T, O, F>(
     admission: AdmissionLimit,
     mut gate: BlockingPathGate,
     mut task: tokio::task::JoinHandle<T>,
@@ -1118,14 +1122,14 @@ pub(crate) async fn setup_test_dir() -> Result<TestDir> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileEqualityCheck {
+pub(crate) enum FileEqualityCheck {
     Basic,
     Timestamp,
     HardLink,
 }
 
 #[async_recursion]
-pub async fn check_dirs_identical(
+pub(crate) async fn check_dirs_identical(
     src: &std::path::Path,
     dst: &std::path::Path,
     file_equality_check: FileEqualityCheck,

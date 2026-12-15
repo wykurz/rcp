@@ -374,7 +374,7 @@ pub fn try_set_admission_limits(
 /// extending that lifetime across recursive directory descent, but it is passive: a repository
 /// runner must explicitly call [`Self::blocking_lease`] immediately before non-cancellable work.
 /// Blocking jobs started privately by unrelated async APIs neither inherit nor upgrade it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FdAdmission {
     permit: Option<std::sync::Weak<semaphore::Permit>>,
 }
@@ -391,10 +391,12 @@ impl FdAdmission {
 }
 
 /// Strong admission ownership held by one non-cancellable blocking operation.
+#[derive(Debug)]
 pub struct BlockingFdAdmissionLease {
     _permit: Option<std::sync::Arc<semaphore::Permit>>,
 }
 
+#[derive(Debug)]
 pub struct OpenFileGuard {
     permit: Option<std::sync::Arc<semaphore::Permit>>,
 }
@@ -420,6 +422,7 @@ pub async fn open_file_permit() -> OpenFileGuard {
 /// classification handle while this guard is live.
 /// Kept distinct from [`OpenFileGuard`] so copy/link overwrite leaf work can retain OpenFile
 /// admission while recursively invoking rm without deadlocking against a saturated OpenFile pool.
+#[derive(Debug)]
 pub struct PendingMetaGuard {
     permit: Option<std::sync::Arc<semaphore::Permit>>,
 }
@@ -451,6 +454,7 @@ pub fn set_max_ops_in_flight(resource: Resource, max_in_flight: usize) {
     ops_in_flight_limit(resource).set_max(max_in_flight);
 }
 
+#[derive(Debug)]
 pub struct OpsInFlightGuard {
     _permit: Option<semaphore::Permit>,
 }
@@ -504,14 +508,14 @@ pub async fn get_file_iops_tokens(chunk_size: u64, file_size: u64) {
     }
 }
 
-pub async fn run_ops_replenish_thread(replenish: usize, interval: std::time::Duration) {
-    OPS_THROTTLE.run_replenish_thread(replenish, interval).await;
+pub async fn run_ops_replenish_thread(replenish: usize, interval: std::time::Duration) -> ! {
+    OPS_THROTTLE.run_replenish_thread(replenish, interval).await
 }
 
-pub async fn run_iops_replenish_thread(replenish: usize, interval: std::time::Duration) {
+pub async fn run_iops_replenish_thread(replenish: usize, interval: std::time::Duration) -> ! {
     IOPS_THROTTLE
         .run_replenish_thread(replenish, interval)
-        .await;
+        .await
 }
 
 /// Dynamically update the ops-throttle replenish count.

@@ -19,7 +19,7 @@
 ///
 /// Each tool populates this from its parsed CLI flags. Tools without a
 /// `--dereference` flag (rchm, rrm) always pass `dereference: false`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct VerdictInputs {
     /// Whether `--dereference` / `-L` was requested (following symlinks).
     pub dereference: bool,

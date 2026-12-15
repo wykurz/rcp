@@ -15,7 +15,7 @@ fn disabled_runtime_setup_preserves_existing_admission() {
             ..Default::default()
         },
         common::TracingConfig::default(),
-        |admission| async move {
+        async move |admission| {
             assert_eq!(admission, common::EndpointAdmission::Disabled);
             let open_file = throttle::open_file_permit().await;
             let pending_meta = throttle::pending_meta_permit().await;

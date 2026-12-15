@@ -24,6 +24,7 @@ pub type ProgressSource = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
 
 /// One slot the logger owns: the accumulator (shared with a ControlUnit)
 /// and the watch sender used to publish snapshots to the display.
+#[derive(Debug)]
 pub struct LoggerUnit {
     pub label: &'static str,
     pub side: Side,
@@ -43,6 +44,20 @@ pub struct LoggerConfig {
     /// correlate latency distributions with the throughput counters
     /// from the progress bar.
     pub progress_source: Option<ProgressSource>,
+}
+
+impl std::fmt::Debug for LoggerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoggerConfig")
+            .field("interval", &self.interval)
+            .field("log_path", &self.log_path)
+            .field("header", &self.header)
+            .field(
+                "progress_source",
+                &self.progress_source.as_ref().map(|_| "<fn>"),
+            )
+            .finish()
+    }
 }
 
 /// Run the logger task: ticks, snapshots, publishes, optionally writes
@@ -190,8 +205,8 @@ fn unix_micros_now() -> u64 {
 mod tests {
     use super::*;
     use congestion::format::{
-        AutoMetaSnapshot, FORMAT_VERSION, HdrSnapshot, LogHeader, Record, UnitLabel,
-        read_file_header, read_record,
+        AutoMetaSnapshot, FORMAT_VERSION, HdrSnapshot, Record, UnitLabel, read_file_header,
+        read_record,
     };
 
     fn header() -> LogHeader {

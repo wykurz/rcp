@@ -35,15 +35,98 @@ common = { package = "rcp-tools-common", version = "0.44.0", path = "common", de
 remote = { package = "rcp-tools-remote", version = "0.44.0", path = "remote", default-features = false }
 
 [workspace.lints.clippy]
-# Deny all warnings to enforce code quality
-all = { level = "deny", priority = -1 }
+# CI and `just lint` pass `-D warnings` so warnings fail the build without
+# breaking quick local checks or future toolchain upgrades.
+all = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+# transitive dependency version splits are outside our direct control
+multiple_crate_versions = "allow"
+# sound nursery lints
+derive_partial_eq_without_eq = "warn"
+equatable_if_let = "warn"
+iter_with_drain = "warn"
+needless_collect = "warn"
+needless_pass_by_ref_mut = "warn"
+or_fun_call = "warn"
+redundant_clone = "warn"
+significant_drop_in_scrutinee = "warn"
+string_lit_as_bytes = "warn"
+tuple_array_conversions = "warn"
+unnecessary_struct_initialization = "warn"
+use_self = "warn"
+# safety, error-handling, and suppression hygiene from restriction
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+get_unwrap = "warn"
+if_then_some_else_none = "warn"
+infinite_loop = "warn"
+lossy_float_literal = "warn"
+map_err_ignore = "warn"
+mixed_read_write_in_expression = "warn"
+multiple_unsafe_ops_per_block = "warn"
+mutex_atomic = "warn"
+needless_raw_strings = "warn"
+non_zero_suggestions = "warn"
+pathbuf_init_then_push = "warn"
+precedence_bits = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+redundant_type_annotations = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+same_name_method = "warn"
+string_lit_chars_any = "warn"
+suspicious_xor_used_as_pow = "warn"
+todo = "warn"
+try_err = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"
+verbose_file_reads = "warn"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rcp_nix_sandbox)'] }
+# strict MSRV-compatible opt-in rustc lints
+absolute_paths_not_starting_with_crate = "warn"
+ambiguous_negative_literals = "warn"
+closure_returning_async_block = "warn"
+deprecated_in_future = "warn"
+deref_into_dyn_supertrait = "warn"
+elided_lifetimes_in_paths = "warn"
+explicit_outlives_requirements = "warn"
+ffi_unwind_calls = "warn"
+impl_trait_redundant_captures = "warn"
+macro_use_extern_crate = "warn"
+meta_variable_misuse = "warn"
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+non_ascii_idents = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+single_use_lifetimes = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unit_bindings = "warn"
+unnameable_types = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unstable_features = "warn"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+variant_size_differences = "warn"
 
 [workspace.lints.rustdoc]
-# Deny documentation warnings
-all = { level = "deny", priority = -1 }
+# CI and `just doc` pass `-D warnings` to abort on documentation warnings
+all = { level = "warn", priority = -1 }
 # Allow missing crate-level docs for binary crates
 missing_crate_level_docs = "allow"
 

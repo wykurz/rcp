@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, ensure};
 use remote::protocol::{DestinationMessage, DestinationTransport, DirectoryLimits, File};
-use remote::streams::{BoxedRead, BoxedWrite, RecvStream, SendStream};
+use remote::streams::{
+    BoxedRead, BoxedRecvStream, BoxedSendStream, BoxedWrite, RecvStream, SendStream,
+};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -39,7 +41,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
     let (relay_read, relay_write) = tokio::io::split(relay_control);
     let (source_data, relay_data) = tokio::io::duplex(64 * 1024);
     let (send, receive) = async_channel::bounded(1);
-    send.try_send(SendStream::new(Box::new(source_data) as BoxedWrite))
+    send.try_send(BoxedSendStream::new(Box::new(source_data)))
         .expect("one free stream slot");
     let pool = Arc::new(super::super::super::AcceptingSendStreamPool {
         recv: receive,
@@ -93,9 +95,9 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
                         src,
                         dst: dst.clone(),
                     },
-                    Arc::new(tokio::sync::Mutex::new(SendStream::new(
-                        Box::new(source_write) as BoxedWrite,
-                    ))),
+                    Arc::new(tokio::sync::Mutex::new(BoxedSendStream::new(Box::new(
+                        source_write,
+                    )))),
                     recv,
                     pool,
                     Arc::new(Fatal::new(Default::default())),
@@ -160,10 +162,7 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
         tla_rec.record_limits(&advertised);
         limits
             .0
-            .send((
-                RecvStream::new(Box::new(source_read) as BoxedRead),
-                advertised,
-            ))
+            .send((BoxedRecvStream::new(Box::new(source_read)), advertised))
             .ok()
             .context("source dropped the limits channel")?;
         let uplink = async {
@@ -462,8 +461,8 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         .max_message_latency(std::time::Duration::from_millis(8))
         .rng_seed(42)
         .build();
-    let src_for_source = src.clone();
-    let dst_for_source = dst.clone();
+    let src_for_source = src;
+    let dst_for_source = dst;
     let trace_for_source = trace.clone();
     let tla_for_source = tla_rec.clone();
     let b_waiting_for_source = Arc::clone(&b_waiting);
@@ -472,13 +471,13 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
         let (data, data_addr) = TurmoilTraceListener::bind_source().await?;
         addrs_tx
             .send((control_addr, data_addr))
-            .map_err(|_| anyhow::anyhow!("destination dropped address channel"))?;
+            .map_err(|_addrs| anyhow::anyhow!("destination dropped address channel"))?;
         let (source_control, relay_control) = tokio::io::duplex(64 * 1024);
         let (source_read, source_write) = tokio::io::split(source_control);
         let (relay_read, relay_write) = tokio::io::split(relay_control);
         let (source_data, relay_data) = tokio::io::duplex(64 * 1024);
         let (send, receive) = async_channel::bounded(1);
-        send.try_send(SendStream::new(Box::new(source_data) as BoxedWrite))
+        send.try_send(BoxedSendStream::new(Box::new(source_data)))
             .expect("one free stream slot");
         let pool = Arc::new(super::super::super::AcceptingSendStreamPool {
             recv: receive,
@@ -524,9 +523,9 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
                             src: src_for_source,
                             dst: dst_for_source.clone(),
                         },
-                        Arc::new(tokio::sync::Mutex::new(SendStream::new(
-                            Box::new(source_write) as BoxedWrite,
-                        ))),
+                        Arc::new(tokio::sync::Mutex::new(BoxedSendStream::new(Box::new(
+                            source_write,
+                        )))),
                         recv,
                         pool,
                         Arc::new(Fatal::new(Default::default())),
@@ -563,10 +562,7 @@ fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
             tla_for_ctrl.record_limits(&advertised);
             limits
                 .0
-                .send((
-                    RecvStream::new(Box::new(source_read) as BoxedRead),
-                    advertised,
-                ))
+                .send((BoxedRecvStream::new(Box::new(source_read)), advertised))
                 .ok()
                 .context("source dropped the limits channel")?;
             let uplink = async {

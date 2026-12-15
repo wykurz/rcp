@@ -43,6 +43,7 @@ macro_rules! timing_scope {
 }
 
 /// An explicit scope lifetime, independent of cloned spans and child spans.
+#[derive(Debug)]
 #[must_use = "keep the timing scope alive until the measured work finishes"]
 pub struct Scope {
     span: Option<tracing::Span>,
@@ -360,7 +361,7 @@ pub(crate) struct TimingGuard {
 }
 
 impl TimingGuard {
-    pub(crate) fn finish(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn finish(&self) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -422,7 +423,6 @@ impl TimingGuard {
 impl Drop for TimingGuard {
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
-            use std::io::Write;
             let _ = writeln!(
                 std::io::stderr(),
                 "Failed to write scoped timings: {error:#}"
@@ -445,7 +445,7 @@ mod tests {
         (tracing::Dispatch::new(subscriber), guard, file)
     }
 
-    fn report(guard: &mut TimingGuard, file: &tempfile::NamedTempFile) -> serde_json::Value {
+    fn report(guard: &TimingGuard, file: &tempfile::NamedTempFile) -> serde_json::Value {
         guard.finish().unwrap();
         serde_json::from_reader(file.reopen().unwrap()).unwrap()
     }
@@ -454,14 +454,14 @@ mod tests {
     fn finished_scope_is_recorded_before_clones_and_children_drop() {
         // another ambient registry exposes parent-reference teardown under the wrong subscriber
         tracing::subscriber::with_default(tracing_subscriber::registry(), || {
-            let (dispatch, mut guard, file) = collector(false);
+            let (dispatch, guard, file) = collector(false);
             tracing::dispatcher::with_default(&dispatch, || {
                 let scope = crate::timing_scope!("parent");
                 let clone = scope.span().clone();
                 let child =
                     tracing::info_span!(target: "rcp::timing", parent: scope.span(), "child");
                 scope.finish();
-                let result = report(&mut guard, &file);
+                let result = report(&guard, &file);
                 assert_eq!(result["schema_version"], 1);
                 assert_eq!(result["identifier"], "test-role");
                 assert_eq!(result["pid"], std::process::id());
@@ -477,11 +477,11 @@ mod tests {
 
     #[test]
     fn scope_drop_records_interruption_with_original_subscriber() {
-        let (dispatch, mut guard, file) = collector(false);
+        let (dispatch, guard, file) = collector(false);
         let scope =
             tracing::dispatcher::with_default(&dispatch, || crate::timing_scope!("dropped"));
         drop(scope);
-        let result = report(&mut guard, &file);
+        let result = report(&guard, &file);
         assert_eq!(result["scopes"][0]["count"], 1);
         assert_eq!(result["scopes"][0]["finished"], 0);
         assert_eq!(result["scopes"][0]["interrupted"], 1);
@@ -490,12 +490,12 @@ mod tests {
     #[test]
     fn detail_scopes_require_explicit_enablement() {
         for detail in [false, true] {
-            let (dispatch, mut guard, file) = collector(detail);
+            let (dispatch, guard, file) = collector(detail);
             tracing::dispatcher::with_default(&dispatch, || {
                 crate::timing_scope!("coarse").finish();
                 crate::timing_scope!(trace, "detail").finish();
             });
-            let result = report(&mut guard, &file);
+            let result = report(&guard, &file);
             assert_eq!(
                 result["scopes"].as_array().unwrap().len(),
                 if detail { 2 } else { 1 }
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn elapsed_time_includes_async_suspension_and_cancellation() {
-        let (dispatch, mut guard, file) = collector(false);
+        let (dispatch, guard, file) = collector(false);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -524,7 +524,7 @@ mod tests {
                 assert!(task.await.unwrap_err().is_cancelled());
             })
         });
-        let result = report(&mut guard, &file);
+        let result = report(&guard, &file);
         let scopes = result["scopes"].as_array().unwrap();
         let suspended = scopes.iter().find(|s| s["name"] == "suspension").unwrap();
         assert!(suspended["total_seconds"].as_f64().unwrap() >= 0.015);
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn measured_error_results_are_finished_and_cancelled_futures_are_interrupted() {
-        let (dispatch, mut guard, file) = collector(false);
+        let (dispatch, guard, file) = collector(false);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -552,7 +552,7 @@ mod tests {
                 assert!(task.await.unwrap_err().is_cancelled());
             })
         });
-        let result = report(&mut guard, &file);
+        let result = report(&guard, &file);
         let scopes = result["scopes"].as_array().unwrap();
         assert_eq!(
             scopes.iter().find(|s| s["name"] == "error-result").unwrap()["finished"],
@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn concurrent_scopes_keep_exact_counts() {
-        let (dispatch, mut guard, file) = collector(false);
+        let (dispatch, guard, file) = collector(false);
         std::thread::scope(|threads| {
             for _ in 0..8 {
                 threads.spawn(|| {
@@ -582,7 +582,7 @@ mod tests {
                 });
             }
         });
-        let result = report(&mut guard, &file);
+        let result = report(&guard, &file);
         assert_eq!(result["scopes"][0]["count"], 1600);
         assert_eq!(result["scopes"][0]["finished"], 800);
         assert_eq!(result["scopes"][0]["interrupted"], 800);
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn overlapping_timeline_scopes_have_distinct_lanes() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let (layer, mut guard) =
+        let (layer, guard) =
             TimingLayer::new("timeline".into(), None, Some(file.reopen().unwrap()));
         let subscriber =
             tracing_subscriber::registry().with(layer.with_filter(timing_filter(false)));
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn sequential_timeline_scopes_reuse_lanes_while_another_scope_stays_active() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let (layer, mut guard) =
+        let (layer, guard) =
             TimingLayer::new("timeline".into(), None, Some(file.reopen().unwrap()));
         let subscriber =
             tracing_subscriber::registry().with(layer.with_filter(timing_filter(false)));
@@ -691,7 +691,7 @@ mod tests {
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let (_, mut guard) = TimingLayer::new("unwritable".into(), Some(file), None);
+        let (_, guard) = TimingLayer::new("unwritable".into(), Some(file), None);
         assert!(guard.finish().is_err());
     }
 
@@ -699,7 +699,7 @@ mod tests {
     fn empty_outputs_are_valid_and_finalization_is_idempotent() {
         let summary = tempfile::NamedTempFile::new().unwrap();
         let timeline = tempfile::NamedTempFile::new().unwrap();
-        let (_, mut guard) = TimingLayer::new(
+        let (_, guard) = TimingLayer::new(
             "empty".into(),
             Some(summary.reopen().unwrap()),
             Some(timeline.reopen().unwrap()),
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn extra_scope_names_fold_into_bounded_overflow_bucket() {
-        let (dispatch, mut guard, file) = collector(false);
+        let (dispatch, guard, file) = collector(false);
         drop(dispatch);
         {
             let mut state = guard.state.lock().unwrap();
@@ -733,7 +733,7 @@ mod tests {
                 );
             }
         }
-        let result = report(&mut guard, &file);
+        let result = report(&guard, &file);
         let scopes = result["scopes"].as_array().unwrap();
         assert_eq!(scopes.len(), 256);
         assert_eq!(
@@ -756,7 +756,7 @@ mod tests {
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let (layer, mut guard) = TimingLayer::new("unwritable".into(), None, Some(file));
+        let (layer, guard) = TimingLayer::new("unwritable".into(), None, Some(file));
         let subscriber =
             tracing_subscriber::registry().with(layer.with_filter(timing_filter(false)));
         tracing::subscriber::with_default(subscriber, || crate::timing_scope!("scope").finish());

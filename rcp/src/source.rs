@@ -177,7 +177,10 @@ async fn report_source_file_read_error(
     error_collector,
     fatal
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates source read handle, manifest entry, control stream, hash registry, and cancellation state"
+)]
 async fn check_remote_content(
     settings: &common::copy::Settings,
     src: &std::path::Path,
@@ -489,7 +492,10 @@ async fn check_remote_content(
 }
 
 #[instrument(skip(error_collector, control_send_stream, stream_pool, file_read, fatal))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes per-file metadata, stream pool, control channel, open handle, and cancellation token"
+)]
 async fn send_file_tcp(
     settings: &common::copy::Settings,
     capture: ExtendedMetadataCapture,
@@ -920,7 +926,7 @@ impl AcceptingSendStreamPool {
             .recv
             .recv()
             .await
-            .map_err(|_| anyhow::anyhow!("data connection pool closed"))?;
+            .context("data connection pool closed")?;
         Ok(PooledAcceptedSendStream {
             stream: Some(stream),
             return_tx: self.return_tx.clone(),
@@ -969,7 +975,10 @@ impl Drop for PooledAcceptedSendStream {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wires accepted control/data transport, copy settings, concurrency, admission, and TLS acceptor"
+)]
 async fn handle_connection(
     control_stream: remote::transport::BoxedTransportStream,
     data_listener: Box<dyn remote::transport::TransportListener>,
@@ -1077,7 +1086,10 @@ async fn handle_connection(
 /// This path-based reporter follows symlinks by request (documented not hardened); the
 /// default path uses the fd-relative [`dry_run_traverse_fd`].
 #[async_recursion]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive dry-run traversal threads path context, settings, summary, and error collector"
+)]
 async fn dry_run_traverse(
     settings: &common::copy::Settings,
     src: &std::path::Path,
@@ -1393,7 +1405,10 @@ struct DryRunControlSendError;
 /// any collected error occurred inside this subtree (used to propagate `delete_authorized = false`
 /// to ancestor directories).
 #[async_recursion]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive fd-relative dry-run traversal threads parent handle, path context, delete stream, and accumulators"
+)]
 async fn dry_run_traverse_fd(
     settings: &common::copy::Settings,
     parent: &DryRunDirSource,
@@ -1842,7 +1857,10 @@ async fn maybe_run_dry_run_progress_hook() {
 
 /// Handle a dry-run connection: traverse, log entries, and complete without transferring data.
 /// Destination completes after receiving the empty discovery marker.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles authenticated dry-run session with settings, paths, TLS acceptor, and peer-connection flag"
+)]
 async fn handle_dry_run_connection(
     stream: remote::transport::BoxedTransportStream,
     settings: &common::copy::Settings,
@@ -2024,7 +2042,7 @@ async fn handle_dry_run_connection(
         }
     }
     // close streams
-    control_send_stream.lock().await.close().await.ok();
+    let _ = control_send_stream.lock().await.close().await;
     tracing::info!("Dry-run complete");
     // log source-side dry-run summary (master prints the full merged summary when --summary is set)
     tracing::info!(
@@ -2042,7 +2060,10 @@ async fn handle_dry_run_connection(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public source entrypoint mirroring daemon session configuration fields"
+)]
 pub async fn run_source(
     master_control: &remote::stdio::DaemonControlSender,
     src: &std::path::Path,
@@ -2084,7 +2105,10 @@ pub async fn run_source(
 }
 
 #[instrument(name = "run_source", skip(master_control, cert_key, transport))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transport-parameterized source entrypoint mirroring daemon session configuration fields"
+)]
 pub async fn run_source_with_transport(
     master_control: &remote::stdio::DaemonControlSender,
     src: &std::path::Path,

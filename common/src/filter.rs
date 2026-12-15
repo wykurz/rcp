@@ -422,7 +422,7 @@ impl FilterSettings {
 ///
 /// `created_before` uses the file's birth time (`std::fs::Metadata::created()`).
 /// A creation-time filter returns an error when the filesystem does not expose birth time.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TimeFilter {
     /// minimum age based on mtime; entry matches when mtime is at least this old
     pub modified_before: Option<std::time::Duration>,
@@ -473,10 +473,10 @@ impl TimeFilterResult {
     /// Returns the skip reason when this result represents a skip, or `None` when matched.
     pub fn as_skip_reason(self) -> Option<TimeSkipReason> {
         match self {
-            TimeFilterResult::Matched => None,
-            TimeFilterResult::TooNewModified => Some(TimeSkipReason::TooNewModified),
-            TimeFilterResult::TooNewCreated => Some(TimeSkipReason::TooNewCreated),
-            TimeFilterResult::TooNewBoth => Some(TimeSkipReason::TooNewBoth),
+            Self::Matched => None,
+            Self::TooNewModified => Some(TimeSkipReason::TooNewModified),
+            Self::TooNewCreated => Some(TimeSkipReason::TooNewCreated),
+            Self::TooNewBoth => Some(TimeSkipReason::TooNewBoth),
         }
     }
 }
@@ -522,7 +522,7 @@ impl TimeFilter {
     pub fn from_cli_args(
         modified_before: Option<&str>,
         created_before: Option<&str>,
-    ) -> anyhow::Result<Option<TimeFilter>> {
+    ) -> anyhow::Result<Option<Self>> {
         let modified_before = modified_before
             .map(|v| parse_duration_arg("--modified-before", v))
             .transpose()?;
@@ -532,7 +532,7 @@ impl TimeFilter {
         if modified_before.is_none() && created_before.is_none() {
             return Ok(None);
         }
-        Ok(Some(TimeFilter {
+        Ok(Some(Self {
             modified_before,
             created_before,
         }))
@@ -575,7 +575,7 @@ impl TimeFilter {
             .transpose()
             .context("failed to read birth time (created) from metadata")?;
         Ok(TimeFilterSnapshot {
-            filter: self.clone(),
+            filter: *self,
             mtime,
             btime,
         })
@@ -641,7 +641,7 @@ impl Serialize for FilterSettings {
 impl<'de> Deserialize<'de> for FilterSettings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let dto = FilterSettingsDto::deserialize(deserializer)?;
-        let mut settings = FilterSettings::new();
+        let mut settings = Self::new();
         for pattern in dto.includes {
             settings
                 .add_include(&pattern)
@@ -767,14 +767,14 @@ mod tests {
     }
     #[test]
     fn test_filter_file_basic() {
-        let content = r#"
+        let content = "
 # this is a comment
 --include *.rs
 --include Cargo.toml
 
 --exclude target/
 --exclude *.log
-"#;
+";
         let settings = FilterSettings::parse_content(content).unwrap();
         assert_eq!(settings.includes.len(), 2);
         assert_eq!(settings.excludes.len(), 2);

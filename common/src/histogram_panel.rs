@@ -11,6 +11,7 @@ use hdrhistogram::Histogram;
 /// One unit's data for the panel: its label, the snapshot, and the
 /// snapshot's covered duration (so the header line can name the
 /// window).
+#[derive(Debug)]
 pub struct PanelUnit<'a> {
     pub label: &'a str,
     pub histogram: &'a Histogram<u64>,
@@ -30,7 +31,7 @@ const SEPARATOR: &str = "-----------------------";
 /// samples) are skipped. Returns an empty string if every unit is
 /// empty.
 #[must_use]
-pub fn render_histogram_panel(units: &[PanelUnit]) -> String {
+pub fn render_histogram_panel(units: &[PanelUnit<'_>]) -> String {
     let visible: Vec<_> = units.iter().filter(|u| !u.histogram.is_empty()).collect();
     if visible.is_empty() {
         return String::new();
@@ -45,7 +46,7 @@ pub fn render_histogram_panel(units: &[PanelUnit]) -> String {
     out
 }
 
-fn render_unit(out: &mut String, unit: &PanelUnit) {
+fn render_unit(out: &mut String, unit: &PanelUnit<'_>) {
     let n = unit.histogram.len();
     out.push_str(&format!(
         "{label} distribution (last {secs:.1}s, n={n}):\n",

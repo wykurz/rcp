@@ -186,15 +186,15 @@ pub enum RcpdType {
 impl std::fmt::Display for RcpdType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RcpdType::Source => write!(f, "source"),
-            RcpdType::Destination => write!(f, "destination"),
+            Self::Source => write!(f, "source"),
+            Self::Destination => write!(f, "destination"),
         }
     }
 }
 
 /// Runtime statistics collected from a process: CPU time, memory usage, context switches and
 /// page faults, each for the whole process (every thread).
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct RuntimeStats {
     /// User-mode CPU time in milliseconds.
     pub cpu_time_user_ms: u64,
@@ -377,12 +377,12 @@ pub enum GeneralProgressType {
 impl std::fmt::Debug for GeneralProgressType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            GeneralProgressType::User {
+            Self::User {
                 progress_type,
                 kind,
             } => write!(f, "User(progress_type: {progress_type:?}, kind: {kind:?})"),
-            GeneralProgressType::Remote(_) => write!(f, "Remote(<sender>)"),
-            GeneralProgressType::RemoteMaster { progress_type, .. } => {
+            Self::Remote(_) => write!(f, "Remote(<sender>)"),
+            Self::RemoteMaster { progress_type, .. } => {
                 write!(
                     f,
                     "RemoteMaster(progress_type: {progress_type:?}, <function>)"
@@ -552,7 +552,7 @@ fn remote_master_updates<F>(
 }
 
 impl ProgressTracker {
-    pub fn new(progress_type: GeneralProgressType, delay_opt: Option<std::time::Duration>) -> Self {
+    fn new(progress_type: GeneralProgressType, delay_opt: Option<std::time::Duration>) -> Self {
         let lock_cvar =
             std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let lock_cvar_clone = lock_cvar.clone();
@@ -681,7 +681,7 @@ fn render_panel_from_registry() -> String {
         .iter()
         .map(|e| (*e.snapshot_rx.borrow()).clone())
         .collect();
-    let units: Vec<histogram_panel::PanelUnit> = entries
+    let units: Vec<histogram_panel::PanelUnit<'_>> = entries
         .iter()
         .zip(snapshots.iter())
         .map(|(e, snap)| histogram_panel::PanelUnit {
@@ -770,7 +770,7 @@ where
         print_startup_configuration_error(startup_error_prefix, &error);
         return None;
     }
-    let mut tracing_guards =
+    let tracing_guards =
         match runtime_setup::install_tracing_subscriber(quiet, verbose, tracing_config) {
             Ok(guards) => guards,
             Err(error) => {

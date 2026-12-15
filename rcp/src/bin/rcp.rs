@@ -1209,13 +1209,9 @@ async fn async_main(
         &args.exclude,
     )
     .map_err(|err| common::copy::Error::new(err, Default::default()))?;
-    let delete = if args.delete {
-        Some(common::copy::DeleteSettings {
-            delete_excluded: args.delete_excluded,
-        })
-    } else {
-        None
-    };
+    let delete = args.delete.then_some(common::copy::DeleteSettings {
+        delete_excluded: args.delete_excluded,
+    });
     let settings = common::copy::Settings {
         reflink: args.reflink,
         sparse: args
@@ -1273,13 +1269,12 @@ async fn async_main(
     } else {
         let mut join_set = tokio::task::JoinSet::new();
         for operand in prepared {
-            let do_copy = || async move {
+            join_set.spawn(async move {
                 match operand {
                     Ok(operand) => common::copy_prepared(operand, &preserve).await,
                     Err(error) => Err(error),
                 }
-            };
-            join_set.spawn(do_copy());
+            });
         }
         while let Some(res) = join_set.join_next().await {
             match res {
@@ -1467,8 +1462,8 @@ fn main() -> Result<(), anyhow::Error> {
         tokio_console_port: args.tokio_console_port,
         ..args.common.tracing_config("rcp-master")
     };
-    let progress = if !is_dry_run && args.common.progress_requested() {
-        Some(common::ProgressSettings {
+    let progress =
+        (!is_dry_run && args.common.progress_requested()).then(|| common::ProgressSettings {
             progress_type: if is_remote_operation {
                 common::GeneralProgressType::RemoteMaster {
                     progress_type: args.common.progress_type.unwrap_or_default(),
@@ -1481,10 +1476,7 @@ fn main() -> Result<(), anyhow::Error> {
                 }
             },
             progress_delay: args.common.progress_delay,
-        })
-    } else {
-        None
-    };
+        });
     let res = common::run(progress, output, runtime, throttle, tracing, func);
     if let Some(remote_cleanup) = remote_cleanup {
         remote_cleanup.finish();

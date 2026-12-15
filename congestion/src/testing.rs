@@ -11,12 +11,12 @@ use crate::measurement::{ResourceKind, SampleSink, Side};
 ///
 /// Thread-safe and intended for tests. For high-rate production use a real
 /// control-loop sink instead.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct CollectingSink {
     inner: std::sync::Mutex<CollectingInner>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct CollectingInner {
     metadata_src: Vec<Sample>,
     metadata_dst: Vec<Sample>,

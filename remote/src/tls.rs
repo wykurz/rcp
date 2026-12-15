@@ -40,6 +40,16 @@ pub struct CertifiedKey {
     pub fingerprint: Fingerprint,
 }
 
+impl std::fmt::Debug for CertifiedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertifiedKey")
+            .field("cert_der_len", &self.cert_der.len())
+            .field("key_der", &"[REDACTED]")
+            .field("fingerprint", &fingerprint_to_hex(&self.fingerprint))
+            .finish()
+    }
+}
+
 /// Generates an ephemeral self-signed certificate using Ed25519.
 ///
 /// The certificate is valid for 1 day (doesn't matter since ephemeral).
@@ -363,6 +373,16 @@ pub enum StreamAcceptor {
     Plaintext,
 }
 
+impl std::fmt::Debug for StreamAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tls(_) => f.debug_tuple("Tls").finish_non_exhaustive(),
+            Self::SshAuth(secret) => f.debug_tuple("SshAuth").field(secret).finish(),
+            Self::Plaintext => f.write_str("Plaintext"),
+        }
+    }
+}
+
 impl StreamAcceptor {
     /// Human-readable label for logging.
     #[must_use]
@@ -389,6 +409,20 @@ pub enum ControlStreamAcceptor {
         ssh_auth: crate::protocol::SshAuthSecret,
     },
     Plaintext,
+}
+
+impl std::fmt::Debug for ControlStreamAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tls(_) => f.debug_tuple("Tls").finish_non_exhaustive(),
+            Self::SshAuth(secret) => f.debug_tuple("SshAuth").field(secret).finish(),
+            Self::Auto { ssh_auth, .. } => f
+                .debug_struct("Auto")
+                .field("ssh_auth", ssh_auth)
+                .finish_non_exhaustive(),
+            Self::Plaintext => f.write_str("Plaintext"),
+        }
+    }
 }
 
 impl ControlStreamAcceptor {
@@ -447,6 +481,16 @@ pub enum StreamConnector {
     Tls(Arc<tokio_rustls::TlsConnector>),
     SshAuth(crate::protocol::SshAuthSecret),
     Plaintext,
+}
+
+impl std::fmt::Debug for StreamConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tls(_) => f.debug_tuple("Tls").finish_non_exhaustive(),
+            Self::SshAuth(secret) => f.debug_tuple("SshAuth").field(secret).finish(),
+            Self::Plaintext => f.write_str("Plaintext"),
+        }
+    }
 }
 
 impl StreamConnector {
@@ -655,8 +699,8 @@ where
         .with_context(|| format!("TLS handshake failed for {purpose} connection"))?;
     let (read_half, write_half) = tokio::io::split(tls_stream);
     Ok(split_into_streams(
-        Box::new(write_half) as crate::streams::BoxedWrite,
-        Box::new(read_half) as crate::streams::BoxedRead,
+        Box::new(write_half),
+        Box::new(read_half),
     ))
 }
 
@@ -937,8 +981,8 @@ pub async fn connect_bounded(
                 .with_context(|| format!("TLS handshake failed for {purpose} connection"))?;
             let (read_half, write_half) = tokio::io::split(tls_stream);
             Ok(split_into_streams(
-                Box::new(write_half) as crate::streams::BoxedWrite,
-                Box::new(read_half) as crate::streams::BoxedRead,
+                Box::new(write_half),
+                Box::new(read_half),
             ))
         }
         StreamConnector::SshAuth(secret) => tokio::time::timeout(
@@ -972,9 +1016,8 @@ mod tests {
     use super::*;
 
     fn install_crypto_provider() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok(); // ignore if already installed
+        // ignore if already installed
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
     #[test]
@@ -1090,14 +1133,11 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     fn install_crypto_provider() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
     /// Test TLS handshake succeeds with correct fingerprints.

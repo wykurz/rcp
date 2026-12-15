@@ -143,6 +143,7 @@ fn register_nonblocking(
         .map_err(std::io::Error::from)
 }
 
+#[derive(Debug)]
 enum StdioReaderInner {
     NonBlocking(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>),
     File(tokio::fs::File),
@@ -153,6 +154,7 @@ enum StdioReaderInner {
 /// Uses non-blocking `AsyncFd` on pipes and socketpairs (the SSH exec channel path) so
 /// cancelled reads never leave a blocking-pool thread parked in `read(2)`. Falls back to
 /// `tokio::fs::File` for non-pollable descriptors such as `/dev/null` or regular files.
+#[derive(Debug)]
 pub struct StdioReader(StdioReaderInner);
 
 impl StdioReader {
@@ -214,6 +216,7 @@ impl tokio::io::AsyncRead for StdioReader {
     }
 }
 
+#[derive(Debug)]
 enum StdioWriterInner {
     NonBlocking {
         async_fd: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
@@ -228,6 +231,7 @@ enum StdioWriterInner {
 /// immediately without leaving a blocking-pool thread stuck in `write(2)`. Closing via
 /// `AsyncWriteExt::shutdown` shuts down socket write halves and drops the owned descriptor,
 /// delivering immediate EOF to the peer.
+#[derive(Debug)]
 pub struct StdioWriter(StdioWriterInner);
 
 impl StdioWriter {
@@ -383,12 +387,13 @@ struct ControlOutbound {
 
 /// Cloneable sender for high-priority `rcpd`→master control frames (`SourceHello`,
 /// `DirectConnectFailed`, `RcpdResult`).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DaemonControlSender {
     tx: tokio::sync::mpsc::UnboundedSender<ControlOutbound>,
 }
 
 /// Receiving half paired with [`DaemonControlSender`], consumed by [`run_daemon_stdout_writer`].
+#[derive(Debug)]
 pub struct DaemonControlReceiver {
     rx: tokio::sync::mpsc::UnboundedReceiver<ControlOutbound>,
 }
@@ -442,7 +447,8 @@ impl DaemonControlSender {
                 message,
                 ack: ack_tx,
             })
-            .map_err(|_| anyhow::anyhow!("master stdout writer is no longer running"))?;
+            // `mpsc::SendError` carries only the unsent message because the receiver closed
+            .map_err(|_closed| anyhow::anyhow!("master stdout writer is no longer running"))?;
         ack_rx
             .await
             .context("master stdout writer exited before confirming frame flush")?
@@ -584,6 +590,7 @@ pub enum DestinationControlEvent {
 }
 
 /// Master-side receiver for control frames demuxed from one `rcpd`'s stdout stream.
+#[derive(Debug)]
 pub struct MasterControlReceiver {
     rx: tokio::sync::mpsc::UnboundedReceiver<anyhow::Result<MasterControlMessage>>,
 }
@@ -716,6 +723,14 @@ pub struct MasterStdinSender<W = crate::streams::BoxedWrite> {
     stream: std::sync::Arc<tokio::sync::Mutex<Option<crate::streams::SendStream<W>>>>,
 }
 
+impl<W> std::fmt::Debug for MasterStdinSender<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterStdinSender")
+            .field("heartbeat", &self.heartbeat)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> MasterStdinSender<W> {
     /// Wrap a daemon's SSH stdin stream and start periodic heartbeats when `keepalive_sec > 0`.
     #[must_use]
@@ -817,39 +832,34 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn os_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
-        let mut fds = [0 as std::os::fd::RawFd; 2];
+        let mut fds = [0; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        // SAFETY: both descriptors were freshly created by `pipe2`.
-        unsafe {
-            (
-                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
-                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
-            )
-        }
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0);
+        // SAFETY: `fds[0]` was freshly created by `pipe2` and is exclusively owned here.
+        let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` was freshly created by `pipe2` and is exclusively owned here.
+        let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        (read_fd, write_fd)
     }
 
     fn os_socketpair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
-        let mut fds = [0 as std::os::fd::RawFd; 2];
+        let mut fds = [0; 2];
         // SAFETY: `fds` is a valid 2-element array for `socketpair`.
-        assert_eq!(
-            unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    fds.as_mut_ptr(),
-                )
-            },
-            0
-        );
-        // SAFETY: both descriptors were freshly created by `socketpair`.
-        unsafe {
-            (
-                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
-                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
             )
-        }
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `fds[0]` was freshly created by `socketpair` and is exclusively owned here.
+        let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` was freshly created by `socketpair` and is exclusively owned here.
+        let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        (read_fd, write_fd)
     }
 
     #[test]
@@ -963,10 +973,8 @@ mod tests {
         drop(writer);
         // rewind shared file description to read back from offset 0
         // SAFETY: `file` is live and `SEEK_SET` to 0 is valid on a regular file.
-        assert_eq!(
-            unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) },
-            0
-        );
+        let offset = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) };
+        assert_eq!(offset, 0);
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, b"regular-file");

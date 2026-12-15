@@ -87,8 +87,10 @@ impl PreparedDestination {
     }
 }
 
-// keep the per-directory return allocation-free; callers immediately unpack entered state
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep per-directory return allocation-free; callers immediately unpack entered state"
+)]
 pub(crate) enum Admission {
     Skip(Summary),
     Entered {
@@ -292,7 +294,10 @@ impl DestinationContext {
         Ok((entry, evidence))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "directory admission threads traversal, preservation, and dry-run context directly"
+    )]
     pub(crate) async fn enter(
         &self,
         prog_track: &'static crate::progress::Progress,

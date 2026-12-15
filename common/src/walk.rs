@@ -31,6 +31,10 @@ use anyhow::Context;
 /// suffix replacement, and the trailing separator added by an empty suffix. Callers that use an
 /// empty suffix to mean the root verbatim should use [`join_rel`].
 #[must_use]
+#[expect(
+    clippy::pathbuf_init_then_push,
+    reason = "pre-allocates combined capacity for base and suffix before pushing both"
+)]
 pub(crate) fn join_path(base: &std::path::Path, suffix: &std::path::Path) -> std::path::PathBuf {
     let mut path =
         std::path::PathBuf::with_capacity(base.as_os_str().len() + 1 + suffix.as_os_str().len());
@@ -154,6 +158,7 @@ pub enum PermitKind {
 /// it before descending so a directory entry never holds a leaf permit across its recursive walk
 /// — the single home for the invariant that previously lived at 4/7/1/1 per-tool branch sites and
 /// shipped as a deadlock when a single-site tool forgot it.
+#[derive(Debug)]
 pub enum LeafPermit {
     /// A permit from the open-files pool.
     OpenFile(throttle::OpenFileGuard),
@@ -168,6 +173,7 @@ pub enum LeafPermit {
 /// without leaf admission, but a stale hint that resolves to a leaf must close that first handle,
 /// acquire, and classify again. Roots and delegated entries have no enumeration hint and acquire
 /// before classification.
+#[derive(Debug)]
 pub enum EntryAdmission {
     /// The possible leaf already owns admission from its scheduling loop.
     Held(LeafPermit),
@@ -324,7 +330,6 @@ impl AdmittedEntry {
     /// The directory outcome is the sole explicit drop-before-recursion transition: it returns the
     /// authoritative handle after releasing provisional leaf admission. The leaf outcome preserves
     /// handle-before-permit ownership in [`AdmittedLeaf`].
-    #[allow(clippy::result_large_err)]
     pub(crate) fn into_leaf(self) -> Result<AdmittedLeaf, crate::safedir::Handle> {
         let mut this = self;
         let handle = this
@@ -355,6 +360,7 @@ impl Drop for AdmittedEntry {
 /// The private handle-then-permit fields document the lifetime invariant, while the explicit drop
 /// implementation enforces it in one testable place on every destructing exit: ordinary return,
 /// error, panic unwind, and cancellation. Directory dispatch never constructs this type.
+#[derive(Debug)]
 pub struct AdmittedLeaf {
     handle: Option<NonDirectoryHandle>,
     permit: Option<LeafPermit>,
@@ -370,7 +376,10 @@ impl AdmittedLeaf {
 
     /// Bundle a non-directory fixture with admission for tests that start at leaf dispatch.
     #[cfg(test)]
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "test helper returns the rejected Handle and permit directly without boxing"
+    )]
     pub(crate) fn try_new(
         handle: crate::safedir::Handle,
         permit: Option<LeafPermit>,
@@ -759,6 +768,7 @@ pub fn without_trailing_separators(path: &std::path::Path) -> std::path::PathBuf
 }
 
 /// A root operand decomposed for the fd-relative walk entry point.
+#[derive(Debug)]
 pub struct RootOperand {
     /// The operand's parent directory — opened TRUSTED (follows symlinks) via
     /// [`crate::safedir::Dir::open_parent_dir`].
@@ -1112,7 +1122,12 @@ mod tests {
             handle,
             Some(LeafPermit::OpenFile(throttle::open_file_permit().await)),
         )
-        .map_err(|_| anyhow::anyhow!("file classification returned a directory outcome"))?;
+        .map_err(|(dir_handle, _permit)| {
+            anyhow::anyhow!(
+                "file classification returned {:?} instead of non-directory",
+                dir_handle.kind()
+            )
+        })?;
         assert_eq!(leaf.kind(), EntryKind::File);
         assert_eq!(leaf.handle().as_fd().as_raw_fd(), raw_fd);
         assert!(leaf.admission().is_some());

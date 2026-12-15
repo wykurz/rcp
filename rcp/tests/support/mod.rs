@@ -1,3 +1,3 @@
 //! Test support utilities
 
-pub mod docker_env;
+pub(crate) mod docker_env;

@@ -27,7 +27,7 @@ impl std::ops::Add for Summary {
 }
 
 impl std::fmt::Display for Summary {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "files created: {}\n\
@@ -225,7 +225,7 @@ pub async fn filegen(
             chunk_size: *chunk_size,
             leaf_files: *leaf_files,
         };
-        let recurse = || async move {
+        let recurse = async move {
             // Bracket the create_dir metadata syscall with the cwnd permit
             // + probe so filegen participates in the same adaptive control
             // loop as copy/rm/link.
@@ -245,7 +245,7 @@ pub async fn filegen(
             let recurse_summary = filegen(prog_track, &recurse_config).await?;
             Ok(dir_summary + recurse_summary)
         };
-        join_set.spawn(recurse());
+        join_set.spawn(recurse);
     }
     // generate files (only if we're not in leaf_files mode, or if we are a leaf directory)
     // a directory is a leaf when dirwidth is empty (no more subdirectories to create)
