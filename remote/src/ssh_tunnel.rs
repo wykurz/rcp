@@ -911,7 +911,10 @@ impl SshTunnelSet {
     /// Extra tunnels try `node_endpoint` first when available, verify `expected_peer` before
     /// advertising any forwarded port, and degrade gracefully down to 1 if `sshd` rate-limits
     /// additional connections or routes them to another load-balanced backend.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors PreparedRcpd::open_ssh_tunnels inputs for reusing an existing mux session and opening verified extra tunnels"
+    )]
     pub(crate) async fn open_on_existing_session(
         direction: ForwardDirection,
         primary: &crate::ManagedSshSession,
@@ -1027,7 +1030,10 @@ impl SshTunnelSet {
     /// extra tunnels `2..=K` are verified before advertising their ports (degrading gracefully down
     /// to 1). `admitted_tunnels` caps total local SSH tunnel processes to destination descriptor
     /// headroom while keeping `requested_tunnels` for notice reporting.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public 3-host direct tunnel opener wiring source target, endpoints, tunnel caps, peer identity, timeouts, and cleanup scope"
+    )]
     pub async fn open_direct_local_tunnels(
         source_ssh: &crate::protocol::SshTarget,
         target_control: std::net::SocketAddr,
@@ -1507,9 +1513,11 @@ async fn close_primary_forwards(
     opened: Vec<PrimaryForward>,
     pending: Option<std::io::Result<MuxClient<std::os::unix::net::UnixStream>>>,
 ) -> anyhow::Result<()> {
-    let confirmed = futures::future::join_all(opened.into_iter().map(|forward| async move {
-        MuxClient::connect(path).await?.close_forward(forward).await
-    }));
+    let confirmed = futures::future::join_all(
+        opened
+            .into_iter()
+            .map(async |forward| MuxClient::connect(path).await?.close_forward(forward).await),
+    );
     let outstanding = async {
         if let Some(mux) = pending {
             mux?.try_map_stream(tokio::net::UnixStream::from_std)?
@@ -1600,7 +1608,10 @@ async fn open_primary_forwards_with_timeout(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper passing borrowed target, peer identity, preparation context, mux semaphore, budget, and log labels across attempts"
+)]
 async fn connect_and_verify_extra_session(
     target_session: &crate::SshSession,
     options: crate::SshConnectOptions,
@@ -1692,7 +1703,10 @@ async fn connect_and_verify_extra_session(
     Some(session)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading per-tunnel index, base/pinned targets, shared failure flag, deadlines, cleanup scope, and mux semaphore"
+)]
 async fn open_one_extra_data_tunnel(
     idx: usize,
     direction: ForwardDirection,
@@ -1779,7 +1793,7 @@ async fn open_one_extra_data_tunnel(
         let _permit = mux_semaphore
             .acquire()
             .await
-            .map_err(|_| anyhow::anyhow!("extra SSH tunnel mux semaphore closed"))?;
+            .context("extra SSH tunnel mux semaphore closed")?;
         let mut mux = MuxClient::connect(&control_path).await?;
         mux.open_forward(direction, target_data, address_family)
             .await
@@ -1804,7 +1818,10 @@ async fn open_one_extra_data_tunnel(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal coordinator fanning out extra data tunnels from borrowed session, pinned candidate, peer identity, deadline, and cleanup inputs"
+)]
 async fn open_extra_data_tunnels(
     direction: ForwardDirection,
     base_session: &crate::SshSession,
@@ -2145,7 +2162,7 @@ proxyjump jump.internal
         let literal_pct_b = ResolvedSshConfig {
             original_host: "node-b".to_owned(),
             proxy_command: Some("router %%n %h %p".to_owned()),
-            ..base.clone()
+            ..base
         };
         assert!(literal_pct_a.same_endpoint(&literal_pct_b));
     }

@@ -135,11 +135,9 @@ fn plan_peer_auth(
 
 /// Extract an IPv4 literal from a host string for explicit source binding.
 fn extract_bind_ip_from_host(host: &str) -> Option<String> {
-    if host.parse::<std::net::Ipv4Addr>().is_ok() {
-        Some(host.to_string())
-    } else {
-        None
-    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok()
+        .then(|| host.to_string())
 }
 
 /// Select the source `rcpd` bind IP, giving explicit `--bind-ip` precedence over an IPv4
@@ -687,6 +685,14 @@ pub struct SpawnedDaemon {
     pub handle: Box<dyn DaemonHandle>,
 }
 
+impl std::fmt::Debug for SpawnedDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnedDaemon")
+            .field("readiness", &self.readiness)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Parameters for opening master-managed SSH port forwards (`-L` download or `-R` upload).
 #[derive(Debug, Clone)]
 pub struct TunnelRequest {
@@ -706,6 +712,16 @@ pub struct OpenedTunnels {
     pub data_addrs: Vec<std::net::SocketAddr>,
     pub summary: String,
     pub handle: Box<dyn TunnelHandle>,
+}
+
+impl std::fmt::Debug for OpenedTunnels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedTunnels")
+            .field("control_addr", &self.control_addr)
+            .field("data_addrs", &self.data_addrs)
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Backend boundary separating master orchestration from OS/SSH process and tunnel mechanics.
@@ -1035,7 +1051,10 @@ async fn dest_end_after_source(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates both daemon streams, stdin channels, fallback opener, and grace timer"
+)]
 async fn await_daemon_results_with_fallback<W, FallbackOpener, FallbackFut>(
     source_control_rx: &mut remote::stdio::MasterControlReceiver,
     dest_control_rx: &mut remote::stdio::MasterControlReceiver,
@@ -1282,6 +1301,7 @@ fn merge_summaries(
 }
 
 /// Complete session inputs required to run [`run_master_session`].
+#[derive(Debug)]
 pub struct MasterSessionPlan {
     pub src_host: String,
     pub src_path: std::path::PathBuf,
@@ -1304,6 +1324,7 @@ pub struct MasterSessionPlan {
 
 /// Result of [`run_master_session`], returning remote runtime stats separately instead of mutating
 /// process-global display state.
+#[derive(Debug)]
 pub struct MasterSessionOutcome {
     pub result: anyhow::Result<common::copy::Summary>,
     pub runtime_stats: Option<common::RemoteRuntimeStats>,
@@ -1817,7 +1838,7 @@ pub async fn run_master_session(
         tracing::info!("Forwarded source connection info to destination");
         let open_fallback = master_fallback.map(|plan| {
             let teardown = &mut teardown;
-            move |reason: String| async move {
+            async move |reason: String| {
                 let tunnels = open_master_tunnels(backend, &plan)
                     .await
                     .with_context(|| {
@@ -1876,7 +1897,7 @@ pub async fn run_master_session(
             error,
             summary,
             runtime_stats,
-            peer_connected: _,
+            ..
         } => {
             // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
             tracing::error!("Source rcpd failed: {error}");
@@ -1897,7 +1918,7 @@ pub async fn run_master_session(
             error,
             summary,
             runtime_stats,
-            peer_connected: _,
+            ..
         } => {
             // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
             tracing::error!("Destination rcpd failed: {error}");

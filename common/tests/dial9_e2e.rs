@@ -137,7 +137,7 @@ fn records_tokio_cpu_process_and_tracing_events_and_symbolizes() {
             dial9: Some(dial9),
             ..Default::default()
         },
-        |_admission| async move {
+        async |_admission| {
             let mut handles = Vec::new();
             for i in 0..4 {
                 handles.push(tokio::spawn(async move {
@@ -262,7 +262,7 @@ fn ctimer_fallback_samples_and_symbolizes_with_cpu_only_scope() {
                 dial9: Some(dial9),
                 ..Default::default()
             },
-            |_admission| async move {
+            async |_admission| {
                 let worker = tokio::spawn(async {
                     let _ = burn_thread_cpu_ms(120);
                 });
@@ -356,7 +356,7 @@ fn quiet_mode_records_dial9_tokio_and_tracing_spans_and_supports_sequential_runs
             dial9: Some(dial9_1),
             ..Default::default()
         },
-        |_admission| async move {
+        async |_admission| {
             tokio::spawn(async {
                 let span = tracing::info_span!("quiet_traced_span");
                 let _guard = span.enter();
@@ -415,7 +415,7 @@ fn quiet_mode_records_dial9_tokio_and_tracing_spans_and_supports_sequential_runs
             dial9: Some(dial9_2),
             ..Default::default()
         },
-        |_admission| async move {
+        async |_admission| {
             tokio::spawn(async {
                 tokio::task::yield_now().await;
             })

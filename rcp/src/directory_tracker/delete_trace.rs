@@ -217,7 +217,10 @@ impl DeleteTrace {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records a complete TLA+ finalizer step snapshot in one call"
+    )]
     pub(super) fn record_finalizer_step(
         &mut self,
         op: &'static str,
@@ -301,7 +304,7 @@ impl DirectoryTracker {
             })
     }
 
-    pub(super) fn record_delete_admit(&mut self, dst: &Path) {
+    pub(super) fn record_delete_admit(&self, dst: &Path) {
         let Some(handle) = self.delete_trace.clone() else {
             return;
         };
@@ -336,7 +339,7 @@ impl DirectoryTracker {
         trace.events.push(event);
     }
 
-    pub(super) fn record_delete_secure(&mut self, dst: &Path) {
+    pub(super) fn record_delete_secure(&self, dst: &Path) {
         let Some(handle) = self.delete_trace.clone() else {
             return;
         };
@@ -373,7 +376,7 @@ impl DirectoryTracker {
         }));
     }
 
-    pub(super) fn record_delete_ready(&mut self, dst: &Path) {
+    pub(super) fn record_delete_ready(&self, dst: &Path) {
         let Some(handle) = self.delete_trace.clone() else {
             return;
         };
@@ -410,7 +413,7 @@ impl DirectoryTracker {
         }));
     }
 
-    pub(super) fn record_delete_extra_keep(&mut self, dst: &Path, names: &[OsString]) {
+    pub(super) fn record_delete_extra_keep(&self, dst: &Path, names: &[OsString]) {
         let Some(handle) = self.delete_trace.clone() else {
             return;
         };
@@ -454,7 +457,7 @@ impl DirectoryTracker {
     }
 
     pub(super) fn record_delete_end(
-        &mut self,
+        &self,
         dst: &Path,
         expected_arg: usize,
         delete_authorized: bool,
@@ -499,7 +502,7 @@ impl DirectoryTracker {
         trace.events.push(event);
     }
 
-    pub(super) fn record_delete_leaf(&mut self, parent: &Path, name: &OsStr, ok: bool) {
+    pub(super) fn record_delete_leaf(&self, parent: &Path, name: &OsStr, ok: bool) {
         let Some(handle) = self.delete_trace.clone() else {
             return;
         };
@@ -515,7 +518,7 @@ impl DirectoryTracker {
         let dir = trace.id(parent);
         let child_id = format!("{dir}/{}", name.to_str().expect("UTF-8 fixture child name"));
         let keep_set = self.observed_keep_set(parent, &dir);
-        let shadow = trace.shadows.entry(dir.clone()).or_default();
+        let shadow = trace.shadows.entry(dir).or_default();
         if let Some(err) = has_error {
             shadow.has_error = err;
         }
@@ -551,7 +554,7 @@ impl DirectoryTracker {
     }
 
     pub(super) fn record_delete_claim(
-        &mut self,
+        &self,
         dst: &Path,
         has_error: bool,
         was_created: bool,
@@ -586,7 +589,7 @@ impl DirectoryTracker {
     /// Record a fail-early finalizer failure AFTER `DirectoryFinalization` (and its
     /// `FinalizationClaim`) has dropped, sampling real `phase`, `closing`, and `done`.
     pub(super) fn record_delete_finalizer_failed(
-        &mut self,
+        &self,
         op: &'static str,
         dst: &Path,
         shadow: DirShadow,
@@ -623,7 +626,7 @@ impl DirectoryTracker {
         }));
     }
 
-    pub(super) fn record_delete_discover(&mut self, root: &Path) {
+    pub(super) fn record_delete_discover(&self, root: &Path) {
         let Some(handle) = self.delete_trace.clone() else {
             return;
         };
@@ -654,14 +657,14 @@ impl DirectoryTracker {
         }));
     }
 
-    pub(super) fn delete_trace_settling(&mut self, op: SettlingOp, dst: &Path) {
+    pub(super) fn delete_trace_settling(&self, op: SettlingOp, dst: &Path) {
         if let Some(handle) = &self.delete_trace {
             let mut trace = handle.lock().expect("delete trace mutex poisoned");
             assert!(trace.settling.replace((op, dst.to_owned())).is_none());
         }
     }
 
-    pub(super) fn delete_trace_settled(&mut self) -> bool {
+    pub(super) fn delete_trace_settled(&self) -> bool {
         let Some(handle) = self.delete_trace.clone() else {
             return false;
         };

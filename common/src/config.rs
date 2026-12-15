@@ -437,6 +437,7 @@ pub struct OutputConfig {
 /// output) and `--summary` is suppressed unless `-v` is also active (verbose
 /// independently enables summary in `common::run()`). This struct collects
 /// warnings about the suppressed flags to print after the operation completes.
+#[derive(Debug)]
 pub struct DryRunWarnings {
     warnings: Vec<String>,
 }
@@ -578,7 +579,6 @@ impl Default for TracingConfig {
 #[cfg(test)]
 mod files_in_flight_policy_tests {
     use super::*;
-    use std::num::NonZeroUsize;
 
     #[test]
     fn limit_meet_uses_the_lower_finite_value() {

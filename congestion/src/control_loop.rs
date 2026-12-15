@@ -34,7 +34,7 @@ pub const DEFAULT_TICK_INTERVAL: std::time::Duration = std::time::Duration::from
 /// Default per-resource sample channel capacity. At a probe rate of 100k/sec
 /// this is ~40ms of headroom; enough to survive a brief stall in the
 /// control-task scheduler without dropping samples.
-pub const DEFAULT_CHANNEL_CAPACITY: usize = 4096;
+const DEFAULT_CHANNEL_CAPACITY: usize = 4096;
 
 /// A single resource's control task.
 ///
@@ -75,6 +75,16 @@ pub struct ControlUnit<C: Controller> {
     decision_tx: tokio::sync::watch::Sender<Decision>,
     snapshot_tx: tokio::sync::watch::Sender<ControllerSnapshot>,
     tick_interval: std::time::Duration,
+}
+
+impl<C: Controller> std::fmt::Debug for ControlUnit<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlUnit")
+            .field("label", &self.label)
+            .field("controller", &self.controller.name())
+            .field("tick_interval", &self.tick_interval)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<C: Controller + 'static> ControlUnit<C> {
@@ -214,6 +224,7 @@ fn metadata_index(side: Side, op: MetadataOp) -> usize {
 /// Built via [`RoutingSinkBuilder`]. When a channel is full, samples are
 /// dropped rather than blocking or allocating; the drop count is exposed
 /// by [`RoutingSink::dropped_samples`].
+#[derive(Debug)]
 pub struct RoutingSink {
     /// One slot per `(Side, MetadataOp)` pair, indexed by
     /// [`metadata_index`]. `None` slots are silently dropped — that's
@@ -294,6 +305,7 @@ impl SampleSink for RoutingSink {
 /// Incrementally opt resources into the routing sink. Each `*_receiver`
 /// call registers a channel for the corresponding [`ResourceKind`] and
 /// returns the receiver the caller must hand to a [`ControlUnit`].
+#[derive(Debug)]
 pub struct RoutingSinkBuilder {
     metadata: [Option<tokio::sync::mpsc::Sender<Sample>>; N_META_RESOURCES],
     histograms: [Option<std::sync::Arc<std::sync::Mutex<crate::histogram::HistogramAccumulator>>>;

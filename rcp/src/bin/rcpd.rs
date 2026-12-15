@@ -439,7 +439,10 @@ fn write_stderr_best_effort(args: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "{args}");
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "entry point forwards pre-validated startup components from main"
+)]
 #[instrument(skip(tracing_receiver, remote_cleanup))]
 async fn async_main(
     args: Args,
@@ -456,9 +459,8 @@ async fn async_main(
     }
     // install rustls crypto provider (ring) before any TLS operations
     if !args.no_encryption {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok(); // ignore if already installed
+        // ignore if already installed
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let tcp_config = args.to_tcp_config();
     let copy_settings_base = args.to_copy_settings_base(overwrite_compare, &tcp_config);
@@ -515,17 +517,8 @@ async fn async_main(
     )
     .await;
     match result {
-        remote::protocol::RcpdResult::Success {
-            message,
-            summary: _,
-            runtime_stats: _,
-        } => Ok(message),
-        remote::protocol::RcpdResult::Failure {
-            error,
-            summary: _,
-            runtime_stats: _,
-            peer_connected: _,
-        } => {
+        remote::protocol::RcpdResult::Success { message, .. } => Ok(message),
+        remote::protocol::RcpdResult::Failure { error, .. } => {
             // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
             tracing::error!("rcpd operation failed: {error}");
             Err(anyhow::anyhow!("rcpd operation failed: {error}"))
@@ -648,14 +641,10 @@ fn main() -> Result<(), anyhow::Error> {
     // --progress (see RcpdConfig::to_args). This intentionally diverges from
     // CommonArgs's "--progress-delay implies --progress" doc, which targets
     // user-facing tools.
-    let progress = if args.common.progress {
-        Some(common::ProgressSettings {
-            progress_type: common::GeneralProgressType::Remote(tracing_sender),
-            progress_delay: args.common.progress_delay,
-        })
-    } else {
-        None
-    };
+    let progress = args.common.progress.then(|| common::ProgressSettings {
+        progress_type: common::GeneralProgressType::Remote(tracing_sender),
+        progress_delay: args.common.progress_delay,
+    });
     let res = common::run(progress, output, runtime, throttle, tracing, func);
     if let Some(remote_cleanup) = remote_cleanup {
         remote_cleanup.finish();

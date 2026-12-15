@@ -237,8 +237,11 @@ async fn strict_copy_rejects_dereference_before_traversal() -> anyhow::Result<()
 /// The current process's effective uid/gid (the copier's identity), read via libc
 /// as the rest of this binary already does for raw errnos.
 fn effective_owner() -> (u32, u32) {
-    // SAFETY: geteuid/getegid are always-successful, argument-free syscalls.
-    unsafe { (libc::geteuid(), libc::getegid()) }
+    // SAFETY: geteuid is an always-successful, argument-free syscall
+    let uid = unsafe { libc::geteuid() };
+    // SAFETY: getegid is an always-successful, argument-free syscall
+    let gid = unsafe { libc::getegid() };
+    (uid, gid)
 }
 
 /// Strict reuse of an owned `0o500` directory makes it writable for the copy and

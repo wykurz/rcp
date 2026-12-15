@@ -4,7 +4,7 @@
 //! into the exact byte totals represented by the production summary type.
 
 #[derive(Debug, Default)]
-pub struct DisplayedSummary {
+pub(crate) struct DisplayedSummary {
     pub bytes_copied: String,
     pub files_copied: usize,
     pub symlinks_created: usize,
@@ -20,7 +20,7 @@ pub struct DisplayedSummary {
 }
 
 #[derive(Debug, Default)]
-pub struct DisplayedRemovalSummary {
+pub(crate) struct DisplayedRemovalSummary {
     pub bytes_removed: String,
     pub files_removed: usize,
     pub symlinks_removed: usize,
@@ -46,7 +46,7 @@ macro_rules! parse_field {
 }
 
 #[rustfmt::skip]
-pub fn parse_summary_from_output(output: &std::process::Output) -> Option<DisplayedSummary> {
+pub(crate) fn parse_summary_from_output(output: &std::process::Output) -> Option<DisplayedSummary> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut summary = DisplayedSummary::default();
     let mut section = None;

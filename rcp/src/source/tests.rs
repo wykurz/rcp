@@ -340,9 +340,9 @@ async fn send(
         true,
         pool,
         &Default::default(),
-        Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        ))),
+        Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        )),
         read,
         &fatal,
     )
@@ -652,10 +652,10 @@ async fn payload_failure_precedes_stream_drop(panic_on_write: bool) -> anyhow::R
             src: path.clone(),
             dst: "/destination/file".into(),
         },
-        Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(write) as remote::streams::BoxedWrite,
-        ))),
-        remote::streams::RecvStream::new(Box::new(read) as remote::streams::BoxedRead),
+        Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(write)),
+        )),
+        remote::streams::BoxedRecvStream::new(Box::new(read)),
         pool,
         fatal,
         1,
@@ -790,9 +790,9 @@ async fn completion_panic_is_published_before_the_poisoned_stream_drops() -> any
         true,
         pool,
         &errors,
-        Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        ))),
+        Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        )),
         FileRead::Hardened(parent, name),
         &fatal,
     );

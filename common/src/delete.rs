@@ -221,7 +221,10 @@ impl LinkChildOutcomes {
 /// Candidates absent from `keep` are checked against `sources` using their current type and the
 /// source filter. A lookup error leaves that candidate untouched and is reported. This narrows
 /// enumeration races; it is not atomic with deletion or a snapshot of a concurrently changing tree.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading prune configuration and protection context"
+)]
 async fn prune_extraneous<K>(
     prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,
@@ -272,7 +275,10 @@ where
 /// (`filter` + `delete_settings.delete_excluded`) and `dry_run` mode. In real mode (`dry_run` is
 /// `None`), `common::rm` updates `prog_track` removal counters as entries are removed; in dry-run
 /// mode, would-be removal counts are returned in [`crate::rm::Summary`] without touching disk.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remote destination pruning receives separate keep-set, filter, and policy arguments"
+)]
 pub async fn prune_remote_directory<K>(
     prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,
@@ -325,7 +331,10 @@ pub(crate) fn select_scan_dir<'a>(
 
 /// Prune through a held destination and fold successful or partial removal counts exactly once.
 /// The caller retains its fail-early/finalization policy; the original error chain is returned.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwarding prune arguments while folding summary counts"
+)]
 pub(crate) async fn prune_and_fold<K>(
     prog_track: &'static progress::Progress,
     dst_dir: &Arc<Dir>,
@@ -369,7 +378,10 @@ where
 ///
 /// Production callers arrive through [`prune_extraneous`]. Separating enumeration lets tests
 /// inject stale and `DT_UNKNOWN` hints deterministically without requiring an NFS/FUSE fixture.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper taking pre-enumerated entries alongside prune policy arguments"
+)]
 async fn prune_entries<K>(
     prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,

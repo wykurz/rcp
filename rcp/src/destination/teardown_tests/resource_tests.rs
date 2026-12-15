@@ -43,9 +43,9 @@ impl LifetimeReceiver {
         let (source, input) = tokio::io::duplex(4096);
         let (consumed, observations) = tokio::sync::watch::channel(0);
         let (output, replies) = tokio::io::duplex(4096);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(output) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(output)),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -65,10 +65,10 @@ impl LifetimeReceiver {
                 NonZeroUsize::MIN,
                 NonZeroUsize::new(2).unwrap(),
                 &common::preserve::preserve_none(),
-                remote::streams::RecvStream::new(Box::new(ObservedRead {
+                remote::streams::BoxedRecvStream::new(Box::new(ObservedRead {
                     inner: input,
                     consumed,
-                }) as remote::streams::BoxedRead),
+                })),
                 job_tracker.clone(),
                 job_send,
                 test_pool(&job_tracker),

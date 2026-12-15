@@ -93,7 +93,7 @@ impl std::ops::Add for Summary {
 }
 
 impl std::fmt::Display for Summary {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "bytes removed: {}\n\
@@ -369,7 +369,6 @@ enum RmChildSource {
     Admitted(AdmittedEntry),
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn rm_child_with_source(
     prog_track: crate::ProgressRef,
     parent: &Arc<Dir>,
@@ -1893,7 +1892,6 @@ mod tests {
     }
     mod time_filter_tests {
         use super::*;
-        use crate::filter::TimeFilter;
 
         fn set_mtime_age(path: &std::path::Path, age: std::time::Duration) -> anyhow::Result<()> {
             let past = filetime::FileTime::from_system_time(std::time::SystemTime::now() - age);
@@ -2555,8 +2553,12 @@ mod tests {
                     .into_tree(),
             );
             let handle = parent.child(OsStr::new("entry")).await?;
-            let leaf = AdmittedLeaf::try_new(handle, None)
-                .map_err(|_| anyhow::anyhow!("file fixture classified as a directory"))?;
+            let leaf = AdmittedLeaf::try_new(handle, None).map_err(|(dir_handle, _permit)| {
+                anyhow::anyhow!(
+                    "file fixture classified as {:?} instead of non-directory",
+                    dir_handle.kind()
+                )
+            })?;
             tokio::fs::rename(&entry, &original).await?;
             tokio::fs::create_dir(&entry).await?;
             tokio::fs::write(entry.join("replacement-child"), b"replacement").await?;

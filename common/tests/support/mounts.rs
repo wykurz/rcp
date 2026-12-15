@@ -1,6 +1,11 @@
+#![allow(
+    dead_code,
+    reason = "shared test support module included across integration tests that use different subsets of helpers"
+)]
+
 use std::path::Path;
 
-pub fn isolated(test_name: &str) -> anyhow::Result<bool> {
+pub(crate) fn isolated(test_name: &str) -> anyhow::Result<bool> {
     let namespace = std::fs::read_link("/proc/self/ns/mnt")?;
     let marker = format!("RCP_MOUNT_TEST_ENTERED:{test_name}");
     let Ok(parent_namespace) = std::env::var("RCP_TEST_PARENT_MOUNT_NS") else {
@@ -52,11 +57,10 @@ pub fn isolated(test_name: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-pub struct BindMount(std::ffi::CString);
+pub(crate) struct BindMount(std::ffi::CString);
 
 impl BindMount {
-    #[allow(dead_code)]
-    pub fn new(source: &Path, destination: &Path) -> std::io::Result<Self> {
+    pub(crate) fn new(source: &Path, destination: &Path) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
         let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
@@ -76,9 +80,7 @@ impl BindMount {
         Ok(Self(destination))
     }
 
-    // this helper module is also compiled by CLI tests that need only bind mounts
-    #[allow(dead_code)]
-    pub fn tmpfs(destination: &Path) -> std::io::Result<Self> {
+    pub(crate) fn tmpfs(destination: &Path) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
         // SAFETY: all strings are live and NUL-terminated; tmpfs needs no source or mount data
@@ -109,12 +111,10 @@ impl Drop for BindMount {
 
 /// A namespace-owned `tmpfs` mount that can safely be remounted read-only without affecting any
 /// host superblock (unlike a [`BindMount`] over a host directory).
-#[allow(dead_code)]
-pub struct TmpfsMount(std::ffi::CString);
+pub(crate) struct TmpfsMount(std::ffi::CString);
 
-#[allow(dead_code)]
 impl TmpfsMount {
-    pub fn new(destination: &Path, options: Option<&str>) -> std::io::Result<Self> {
+    pub(crate) fn new(destination: &Path, options: Option<&str>) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
         let options = options.map(std::ffi::CString::new).transpose()?;
@@ -137,7 +137,7 @@ impl TmpfsMount {
         Ok(Self(destination))
     }
 
-    pub fn remount_readonly(&self) -> std::io::Result<()> {
+    pub(crate) fn remount_readonly(&self) -> std::io::Result<()> {
         // SAFETY: self.0 is a live NUL-terminated private tmpfs mount owned by this namespace
         let result = unsafe {
             libc::mount(

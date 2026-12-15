@@ -169,11 +169,10 @@ async fn async_main(
         let settings = common::rm::Settings {
             fail_early: args.fail_early,
             filter: filter.clone(),
-            time_filter: time_filter.clone(),
+            time_filter,
             dry_run: args.dry_run,
         };
-        let do_rm = || async move { common::rm(&path, &settings).await };
-        join_set.spawn(do_rm());
+        join_set.spawn(async move { common::rm(&path, &settings).await });
     }
     let error_collector = common::error_collector::ErrorCollector::default();
     let mut rm_summary = common::rm::Summary::default();

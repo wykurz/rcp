@@ -61,6 +61,7 @@ async fn plain_preview_reports_existing_destination_without_overwrite() {
 #[tokio::test]
 async fn strict_plain_preview_accepts_unreadable_destination_parents() {
     use std::os::unix::fs::PermissionsExt;
+    // SAFETY: `geteuid` is an always-safe POSIX syscall taking no pointers.
     if !common::safedir::openat2_available() || unsafe { libc::geteuid() } == 0 {
         return;
     }

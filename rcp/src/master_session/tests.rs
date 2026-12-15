@@ -429,7 +429,7 @@ fn master_rejects_readiness_encryption_mismatch() {
     let plain = readiness(common::ConcurrencyLimit::Unlimited, 4);
     let encrypted = remote::RcpdReadiness {
         fingerprint: Some([0xabu8; 32]),
-        ..plain.clone()
+        ..plain
     };
     assert!(validate_readiness_encryption("source", false, &plain).is_ok());
     assert!(validate_readiness_encryption("source", true, &encrypted).is_ok());
@@ -784,7 +784,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_source_fails() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dropped_clone = dropped.clone();
-    let open_fallback = Some(move |_reason: String| async move {
+    let open_fallback = Some(async move |_reason: String| {
         let _flag = DropFlag(dropped_clone);
         let _ = started_tx.send(());
         std::future::pending::<anyhow::Result<(std::net::SocketAddr, Vec<std::net::SocketAddr>)>>()
@@ -902,7 +902,7 @@ async fn await_daemon_results_delivers_fallback_endpoints_and_completes() {
         &mut dst_rx,
         &mut src_stdin,
         &mut dst_stdin,
-        Some(move |reason: String| async move {
+        Some(async move |reason: String| {
             assert_eq!(reason, "firewall dropped SYN");
             anyhow::Ok((fallback_ctrl, fallback_data))
         }),
@@ -1164,7 +1164,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_dest_dies() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dropped_clone = dropped.clone();
-    let open_fallback = Some(move |_reason: String| async move {
+    let open_fallback = Some(async move |_reason: String| {
         let _flag = DropFlag(dropped_clone);
         let _ = started_tx.send(());
         std::future::pending::<anyhow::Result<(std::net::SocketAddr, Vec<std::net::SocketAddr>)>>()

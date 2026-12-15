@@ -26,6 +26,7 @@ pub const HDR_SIGNIFICANT_FIGURES: u8 = 3;
 /// accessor; `snapshot_and_reset` is called by the logger task at its
 /// configured interval and returns a clone of the histogram while
 /// resetting the local one to empty.
+#[derive(Debug)]
 pub struct HistogramAccumulator {
     histogram: hdrhistogram::Histogram<u64>,
 }

@@ -171,24 +171,30 @@ impl RequestProbe {
         let request: libc::c_int = libc::c_int::MAX;
         let mut granted: libc::c_int = 0;
         let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // safety: both calls pass pointers to live integers of the stated size
-        let failed = unsafe {
+        // SAFETY: `request` is a live `c_int` matching `length`
+        let set_rc = unsafe {
             libc::setsockopt(
                 self.0.as_raw_fd(),
                 libc::SOL_SOCKET,
                 option,
                 (&raw const request).cast(),
                 length,
-            ) != 0
-                || libc::getsockopt(
-                    self.0.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    option,
-                    (&raw mut granted).cast(),
-                    &raw mut length,
-                ) != 0
+            )
         };
-        if failed {
+        if set_rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `granted` is a live writable `c_int` and `length` holds its byte size
+        let get_rc = unsafe {
+            libc::getsockopt(
+                self.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw mut granted).cast(),
+                &raw mut length,
+            )
+        };
+        if get_rc != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(u64::try_from(granted).unwrap_or(0) / 2)

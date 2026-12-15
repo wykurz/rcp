@@ -27,7 +27,7 @@ pub struct OperationError<S> {
 impl<S> OperationError<S> {
     #[must_use]
     pub fn new(source: anyhow::Error, summary: S) -> Self {
-        OperationError { source, summary }
+        Self { source, summary }
     }
 }
 
@@ -48,7 +48,7 @@ pub struct RunError<S> {
 impl<S> RunError<S> {
     #[must_use]
     pub fn new(error: anyhow::Error, summary: Option<S>) -> Self {
-        RunError { error, summary }
+        Self { error, summary }
     }
 }
 
@@ -57,6 +57,6 @@ where
     E: Into<anyhow::Error>,
 {
     fn from(error: E) -> Self {
-        RunError::new(error.into(), None)
+        Self::new(error.into(), None)
     }
 }

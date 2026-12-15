@@ -70,8 +70,8 @@ impl RemotePath {
     /// The caller must supply a single filename component, keeping an absolute path absolute
     /// and a home-relative suffix relative.
     #[must_use]
-    fn joined(&self, name: &std::ffi::OsStr) -> RemotePath {
-        RemotePath {
+    fn joined(&self, name: &std::ffi::OsStr) -> Self {
+        Self {
             path: self.path.join(name),
             ..self.clone()
         }
@@ -87,10 +87,10 @@ pub enum PathType {
 impl PartialEq for PathType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (PathType::Local(_), PathType::Local(_)) => true, // Local paths are always equal
-            (PathType::Local(_), PathType::Remote(_)) => false,
-            (PathType::Remote(_), PathType::Local(_)) => false,
-            (PathType::Remote(remote1), PathType::Remote(remote2)) => {
+            (Self::Local(_), Self::Local(_)) => true, // Local paths are always equal
+            (Self::Local(_), Self::Remote(_)) => false,
+            (Self::Remote(_), Self::Local(_)) => false,
+            (Self::Remote(remote1), Self::Remote(remote2)) => {
                 remote1.session() == remote2.session()
             }
         }
@@ -100,8 +100,8 @@ impl PartialEq for PathType {
 impl Clone for PathType {
     fn clone(&self) -> Self {
         match self {
-            PathType::Local(p) => PathType::Local(p.clone()),
-            PathType::Remote(r) => PathType::Remote(r.clone()),
+            Self::Local(p) => Self::Local(p.clone()),
+            Self::Remote(r) => Self::Remote(r.clone()),
         }
     }
 }

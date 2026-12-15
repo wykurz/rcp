@@ -361,7 +361,7 @@ impl DirectoryOverlap {
             .entry(position)
             .or_default()
             .clone();
-        cell.get_or_try_init(|| async { ancestors(current, side, position).await.map(Arc::new) })
+        cell.get_or_try_init(async || ancestors(current, side, position).await.map(Arc::new))
             .await
             .cloned()
     }

@@ -1038,7 +1038,7 @@ enum DirectoryCreateResult {
     /// directory already existed (reused), with its open fd and, under strict operand resolution,
     /// what the lockdown must undo at completion — the original owner and the original ACLs
     /// (`None` in the default path — see [`common::safedir::lockdown_reused_dir`])
-    AlreadyExisted(Arc<Dir>, Option<common::safedir::ReusedDirLock>),
+    AlreadyExisted(Arc<Dir>, Option<Box<common::safedir::ReusedDirLock>>),
     /// skipped due to --ignore-existing (destination is not a directory)
     Skipped,
     /// failed to create directory
@@ -1210,7 +1210,7 @@ async fn create_directory_admitted(
                 prog.directories_unchanged.inc();
                 Ok(DirectoryCreateResult::AlreadyExisted(
                     Arc::new(dir),
-                    reused_lock,
+                    reused_lock.map(Box::new),
                 ))
             } else if settings.ignore_existing {
                 // not a directory but ignore_existing is set - skip the subtree
@@ -1457,7 +1457,8 @@ async fn wait_for_directory_parent(
     common::timing_scope!("destination.directory.wait_parent")
         .measure(async {
             loop {
-                match creation.borrow_and_update().clone() {
+                let state = creation.borrow_and_update().clone();
+                match state {
                     directory_tracker::DirectoryCreation::Created(dir) => return Ok(Some(dir)),
                     directory_tracker::DirectoryCreation::Rejected => return Ok(None),
                     directory_tracker::DirectoryCreation::Pending => {}
@@ -1476,7 +1477,10 @@ async fn wait_for_directory_parent(
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates directory creation, manifest inventory, control replies, and admission permits"
+)]
 async fn prepare_and_announce_directory(
     settings: &common::copy::Settings,
     tracker: &directory_tracker::SharedDirectoryTracker,
@@ -1547,7 +1551,9 @@ async fn prepare_and_announce_directory(
     let was_created = matches!(result, DirectoryCreateResult::Created(_));
     let resolved = match result {
         DirectoryCreateResult::Created(dir) => Some((dir, None)),
-        DirectoryCreateResult::AlreadyExisted(dir, lockdown) => Some((dir, lockdown)),
+        DirectoryCreateResult::AlreadyExisted(dir, lockdown) => {
+            Some((dir, lockdown.map(|lock| *lock)))
+        }
         DirectoryCreateResult::Skipped | DirectoryCreateResult::Failed => None,
     };
     if let Some((dir, lockdown)) = resolved {
@@ -1700,7 +1706,10 @@ impl Drop for CancelOnDrop {
 /// missing, non-regular, unreadable, or size-drifting files reply `ContentHashOutcome::Mismatch`
 /// so the source transfers the file and `process_single_file` remains the single authority for
 /// replacement and error reporting.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles one content-hash request with settings, tracker, control stream, cancellation flag, and metadata"
+)]
 async fn handle_content_hash_request(
     settings: &common::copy::Settings,
     tracker: &directory_tracker::SharedDirectoryTracker,
@@ -2001,7 +2010,10 @@ impl DryRunDeleteState {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "closes a dry-run delete frame with delete settings, mode, tracker, and error collector"
+    )]
     async fn end_dir(
         &mut self,
         dst: &std::path::Path,
@@ -2104,7 +2116,10 @@ impl DryRunDeleteState {
     control_send_stream,
     data_pool
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drives the destination control loop across settings, limits, streams, tracker, data pool, and error collector"
+)]
 async fn process_control_stream(
     directory_limits: Option<remote::protocol::DirectoryLimits>,
     settings: &common::copy::Settings,
@@ -2744,7 +2759,10 @@ struct ConnectedDestinationTransport {
     via_ssh_tunnel: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connects direct, tunneled, or fallback destination transport from session endpoints and control channels"
+)]
 async fn connect_destination_transport(
     src_control_addr: &std::net::SocketAddr,
     src_data_addrs: &[std::net::SocketAddr],
@@ -2819,8 +2837,8 @@ async fn connect_destination_transport(
                     let endpoints = fallback_rx
                         .context("destination missing SSH fallback receiver for AutoMasterSsh")?
                         .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
+                        .with_context(|| {
+                            format!(
                                 "master closed fallback channel before supplying SSH tunnel endpoints \
                                  (direct TCP probe failed: {reason})"
                             )
@@ -2922,7 +2940,10 @@ async fn connect_destination_transport(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "opens direct destination-to-source SSH tunnels from peer target, identity, TCP, and cleanup config"
+)]
 async fn connect_direct_ssh_tunnels(
     source_ssh: &remote::protocol::SshTarget,
     tunnel_target_ip: std::net::IpAddr,
@@ -3006,7 +3027,10 @@ async fn connect_direct_ssh_tunnels(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public destination entrypoint mirroring daemon session configuration fields"
+)]
 pub async fn run_destination(
     src_control_addr: &std::net::SocketAddr,
     src_data_addrs: &[std::net::SocketAddr],
@@ -3053,7 +3077,10 @@ pub async fn run_destination(
     name = "run_destination",
     skip(cert_key, master_control, fallback_rx, cleanup, transport_layer)
 )]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transport-parameterized destination entrypoint mirroring daemon session configuration fields"
+)]
 pub async fn run_destination_with_transport(
     src_control_addr: &std::net::SocketAddr,
     src_data_addrs: &[std::net::SocketAddr],
@@ -3412,9 +3439,9 @@ mod teardown_tests {
             .await
             .unwrap();
         let (writer, replies) = tokio::io::duplex(4096);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(writer) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(writer)),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -3429,9 +3456,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::new(4).unwrap(),
             std::num::NonZeroUsize::new(8).unwrap(),
             &common::preserve::preserve_none(),
-            remote::streams::RecvStream::new(
-                Box::new(std::io::Cursor::new(frame)) as remote::streams::BoxedRead
-            ),
+            remote::streams::BoxedRecvStream::new(Box::new(std::io::Cursor::new(frame))),
             tracker.clone(),
             send,
             test_pool(&tracker),
@@ -3493,9 +3518,9 @@ mod teardown_tests {
                 .await
                 .unwrap();
         }
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -3513,7 +3538,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::new(2).unwrap(),
             std::num::NonZeroUsize::new(8).unwrap(),
             &preserve,
-            remote::streams::RecvStream::new(Box::new(destination) as remote::streams::BoxedRead),
+            remote::streams::BoxedRecvStream::new(Box::new(destination)),
             tracker.clone(),
             send.clone(),
             test_pool(&tracker),
@@ -3651,9 +3676,9 @@ mod teardown_tests {
         fn new(tmp: &std::path::Path, e: usize, p: usize, fail_early: bool) -> Self {
             let (source, receive) = tokio::io::duplex(65536);
             let (writer, replies) = tokio::io::duplex(65536);
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(writer) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(writer)),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -3674,9 +3699,7 @@ mod teardown_tests {
                     std::num::NonZeroUsize::new(e).unwrap(),
                     std::num::NonZeroUsize::new(p).unwrap(),
                     &common::preserve::preserve_none(),
-                    remote::streams::RecvStream::new(
-                        Box::new(receive) as remote::streams::BoxedRead
-                    ),
+                    remote::streams::BoxedRecvStream::new(Box::new(receive)),
                     job_tracker,
                     job_send,
                     job_pool,
@@ -4145,9 +4168,9 @@ mod teardown_tests {
         let gate = PreparationGate::new(&root, 0);
         let (mut source, receive) = tokio::io::duplex(4096);
         let (writer, replies) = tokio::io::duplex(4096);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(writer) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(writer)),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -4163,7 +4186,7 @@ mod teardown_tests {
                 std::num::NonZeroUsize::MIN,
                 std::num::NonZeroUsize::new(2).unwrap(),
                 &common::preserve::preserve_none(),
-                remote::streams::RecvStream::new(Box::new(receive) as remote::streams::BoxedRead),
+                remote::streams::BoxedRecvStream::new(Box::new(receive)),
                 tracker.clone(),
                 send,
                 test_pool(&tracker),
@@ -4236,9 +4259,9 @@ mod teardown_tests {
         let root = tmp.path().join("root");
         let gate = PreparationGate::new(&root, 0);
         let (mut source, destination) = tokio::io::duplex(4096);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -4256,9 +4279,7 @@ mod teardown_tests {
                 std::num::NonZeroUsize::MIN,
                 std::num::NonZeroUsize::new(2).unwrap(),
                 &preserve,
-                remote::streams::RecvStream::new(
-                    Box::new(destination) as remote::streams::BoxedRead
-                ),
+                remote::streams::BoxedRecvStream::new(Box::new(destination)),
                 tracker.clone(),
                 send,
                 test_pool(&tracker),
@@ -4302,9 +4323,9 @@ mod teardown_tests {
         let sibling = root.join("sibling");
         std::fs::create_dir_all(&failed).unwrap();
         std::fs::create_dir(&sibling).unwrap();
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let mut preserve = common::preserve::preserve_none();
         preserve.dir.user_and_time.time = true;
@@ -4394,9 +4415,9 @@ mod teardown_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finalizer_failure_is_published_before_its_cancelled_job_finishes() {
         let tmp = tempfile::tempdir().unwrap();
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let mut preserve = common::preserve::preserve_none();
         preserve.dir.user_and_time.time = true;
@@ -4479,9 +4500,9 @@ mod teardown_tests {
         let mut source = remote::streams::SendStream::new(source);
         source.send_control_message(&message).await.unwrap();
         source.close().await.unwrap();
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -4502,7 +4523,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(8).unwrap(),
             &common::preserve::preserve_none(),
-            remote::streams::RecvStream::new(Box::new(destination) as remote::streams::BoxedRead),
+            remote::streams::BoxedRecvStream::new(Box::new(destination)),
             tracker.clone(),
             send,
             test_pool(&tracker),
@@ -4619,14 +4640,14 @@ mod teardown_tests {
                 .await
                 .unwrap();
             let io_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(FailAfterReadyWriter {
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(FailAfterReadyWriter {
                     failure,
                     done_frame,
                     done_started: false,
                     io_calls: io_calls.clone(),
-                }) as remote::streams::BoxedWrite,
-            )));
+                })),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -4670,9 +4691,7 @@ mod teardown_tests {
                 std::num::NonZeroUsize::MIN,
                 std::num::NonZeroUsize::new(2).unwrap(),
                 &preserve,
-                remote::streams::RecvStream::new(
-                    Box::new(destination) as remote::streams::BoxedRead
-                ),
+                remote::streams::BoxedRecvStream::new(Box::new(destination)),
                 tracker.clone(),
                 send.clone(),
                 pool.clone(),
@@ -4735,9 +4754,9 @@ mod teardown_tests {
             )
             .into(),
         );
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
             common::preserve::preserve_none(),
@@ -4751,9 +4770,9 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(2).unwrap(),
             &common::preserve::preserve_none(),
-            remote::streams::RecvStream::new(
-                Box::new(std::io::Cursor::new(vec![0u8, 0, 0, 0])) as remote::streams::BoxedRead
-            ),
+            remote::streams::BoxedRecvStream::new(Box::new(std::io::Cursor::new(vec![
+                0u8, 0, 0, 0,
+            ]))),
             tracker.clone(),
             send,
             test_pool(&tracker),
@@ -4859,9 +4878,9 @@ mod teardown_tests {
     #[tokio::test]
     async fn queued_directory_releases_share_a_bounded_flush() {
         let output = Arc::new(std::sync::Mutex::new(ReleaseWriterState::default()));
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(ReleaseWriter(output.clone())) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(ReleaseWriter(output.clone()))),
+        ));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
             common::preserve::preserve_none(),
@@ -4914,9 +4933,9 @@ mod teardown_tests {
             fail_flush: true,
             ..Default::default()
         }));
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(ReleaseWriter(output.clone())) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(ReleaseWriter(output.clone()))),
+        ));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
             common::preserve::preserve_none(),
@@ -4972,9 +4991,9 @@ mod teardown_tests {
         );
         let (writer, peer) = tokio::io::duplex(64);
         drop(peer);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(writer) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(writer)),
+        ));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
             common::preserve::preserve_none(),
@@ -5021,9 +5040,9 @@ mod teardown_tests {
                 )
                 .into(),
             );
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+            ));
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
                 common::preserve::preserve_none(),
@@ -5037,9 +5056,7 @@ mod teardown_tests {
                 std::num::NonZeroUsize::MIN,
                 std::num::NonZeroUsize::new(2).unwrap(),
                 &common::preserve::preserve_none(),
-                remote::streams::RecvStream::new(
-                    Box::new(FailingReader(kind)) as remote::streams::BoxedRead
-                ),
+                remote::streams::BoxedRecvStream::new(Box::new(FailingReader(kind))),
                 tracker.clone(),
                 send,
                 test_pool(&tracker),
@@ -5067,9 +5084,9 @@ mod teardown_tests {
     async fn control_tls_closure_is_benign_only_after_done_was_sent() {
         for sent in [false, true] {
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+            ));
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
                 common::preserve::preserve_none(),
@@ -5144,9 +5161,9 @@ mod teardown_tests {
     #[tokio::test]
     async fn done_write_and_close_failures_return_the_original_cause() {
         for fail_close in [false, true] {
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(FailingDoneWriter { fail_close }) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(FailingDoneWriter { fail_close })),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -5202,9 +5219,9 @@ mod teardown_tests {
     }
     #[tokio::test]
     async fn cancelled_control_done_leaves_the_transfer_incomplete() {
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -5229,9 +5246,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(8).unwrap(),
             &preserve,
-            remote::streams::RecvStream::new(
-                Box::new(std::io::Cursor::new(frame)) as remote::streams::BoxedRead
-            ),
+            remote::streams::BoxedRecvStream::new(Box::new(std::io::Cursor::new(frame))),
             tracker.clone(),
             send.clone(),
             test_pool(&tracker),
@@ -5301,9 +5316,9 @@ mod teardown_tests {
             } else {
                 Box::new(FailingReader(std::io::ErrorKind::ConnectionReset))
             };
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -5424,9 +5439,9 @@ mod teardown_tests {
                 .unwrap();
             let (writer, closed_peer) = tokio::io::duplex(4096);
             drop(closed_peer);
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(writer) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(writer)),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -5450,9 +5465,7 @@ mod teardown_tests {
                     std::num::NonZeroUsize::MIN,
                     std::num::NonZeroUsize::new(8).unwrap(),
                     &common::preserve::preserve_none(),
-                    remote::streams::RecvStream::new(
-                        Box::new(destination) as remote::streams::BoxedRead
-                    ),
+                    remote::streams::BoxedRecvStream::new(Box::new(destination)),
                     tracker.clone(),
                     send,
                     pool.clone(),
@@ -5491,9 +5504,9 @@ mod teardown_tests {
         for failed_reply in [false, true] {
             let (writer, closed_peer) = tokio::io::duplex(4096);
             drop(closed_peer);
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(writer) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(writer)),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -5659,9 +5672,7 @@ mod teardown_tests {
     }
 
     fn tracker_over_sink() -> directory_tracker::SharedDirectoryTracker {
-        let send = remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite
-        );
+        let send = remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink()));
         directory_tracker::SharedDirectoryTracker::new(
             std::sync::Arc::new(tokio::sync::Mutex::new(send)),
             common::preserve::Settings::default(),
@@ -5803,7 +5814,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(8).unwrap(),
             &common::preserve::preserve_none(),
-            remote::streams::RecvStream::new(Box::new(destination) as remote::streams::BoxedRead),
+            remote::streams::BoxedRecvStream::new(Box::new(destination)),
             tracker.clone(),
             send,
             test_pool(&tracker),
@@ -5818,9 +5829,9 @@ mod teardown_tests {
         let file = tmp.path().join("file");
         let link = tmp.path().join("link");
         let metadata = remote::protocol::Metadata::from(&std::fs::metadata(tmp.path()).unwrap());
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -5858,8 +5869,8 @@ mod teardown_tests {
                 is_root: true,
             }],
         );
-        let (file_result, link_result) = tokio::join!(file_receive, link_receive);
-        for result in [file_result, link_result] {
+        let results: [_; 2] = tokio::join!(file_receive, link_receive).into();
+        for result in results {
             assert!(format!("{:#}", result.unwrap_err()).contains("duplicate root item"));
         }
         for path in [&root, &file, &link] {
@@ -5876,9 +5887,9 @@ mod teardown_tests {
         let first = tmp.path().join("first");
         let second = tmp.path().join("second");
         let metadata = remote::protocol::Metadata::from(&std::fs::metadata(tmp.path()).unwrap());
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -5928,9 +5939,9 @@ mod teardown_tests {
             let second = tmp.path().join("second");
             let metadata =
                 remote::protocol::Metadata::from(&std::fs::metadata(tmp.path()).unwrap());
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -6050,9 +6061,9 @@ mod teardown_tests {
     async fn final_ready_flushes_before_destination_done_exactly_once() {
         let tmp = tempfile::tempdir().unwrap();
         let (writer, reader) = tokio::io::duplex(4096);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(writer) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(writer)),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -6099,7 +6110,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(2).unwrap(),
             &preserve,
-            remote::streams::RecvStream::new(Box::new(destination) as remote::streams::BoxedRead),
+            remote::streams::BoxedRecvStream::new(Box::new(destination)),
             tracker.clone(),
             send.clone(),
             pool.clone(),
@@ -6186,9 +6197,9 @@ mod teardown_tests {
             source.send_control_message(&message).await.unwrap();
         }
         let (writer, reader) = tokio::io::duplex(4096);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(writer) as remote::streams::BoxedWrite,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(writer)),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -6205,7 +6216,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(8).unwrap(),
             &common::preserve::preserve_none(),
-            remote::streams::RecvStream::new(Box::new(destination) as remote::streams::BoxedRead),
+            remote::streams::BoxedRecvStream::new(Box::new(destination)),
             tracker.clone(),
             send,
             test_pool(&tracker),
@@ -6276,9 +6287,9 @@ mod teardown_tests {
                 .unwrap();
             source.send_control_message(&message).await.unwrap();
             source.close().await.unwrap();
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-            )));
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+            ));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),
@@ -6293,9 +6304,7 @@ mod teardown_tests {
                 std::num::NonZeroUsize::MIN,
                 std::num::NonZeroUsize::new(8).unwrap(),
                 &common::preserve::preserve_none(),
-                remote::streams::RecvStream::new(
-                    Box::new(destination) as remote::streams::BoxedRead
-                ),
+                remote::streams::BoxedRecvStream::new(Box::new(destination)),
                 tracker.clone(),
                 send,
                 test_pool(&tracker),
@@ -6343,12 +6352,12 @@ mod teardown_tests {
         let tmp = tempfile::tempdir().unwrap();
         let (source_receive, destination_send) = tokio::io::duplex(4096);
         let mut source_receive = remote::streams::RecvStream::new(source_receive);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(PanicOnce {
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(PanicOnce {
                 panicked: false,
                 stream: destination_send,
-            }) as remote::streams::BoxedWrite,
-        )));
+            })),
+        ));
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send.clone(),
@@ -6380,7 +6389,7 @@ mod teardown_tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(8).unwrap(),
             &preserve,
-            remote::streams::RecvStream::new(Box::new(destination) as remote::streams::BoxedRead),
+            remote::streams::BoxedRecvStream::new(Box::new(destination)),
             tracker,
             send,
             pool.clone(),
@@ -6444,11 +6453,7 @@ mod teardown_tests {
         tracker: directory_tracker::SharedDirectoryTracker,
         kind: std::io::ErrorKind,
     ) -> anyhow::Result<()> {
-        run_over_reader(
-            tracker,
-            Box::new(FailingReader(kind)) as remote::streams::BoxedRead,
-        )
-        .await
+        run_over_reader(tracker, Box::new(FailingReader(kind))).await
     }
 
     #[tokio::test]
@@ -6490,9 +6495,7 @@ mod teardown_tests {
                 handle_file_stream(
                     settings,
                     common::preserve::preserve_none(),
-                    remote::streams::RecvStream::new(
-                        Box::new(destination_stream) as remote::streams::BoxedRead
-                    ),
+                    remote::streams::BoxedRecvStream::new(Box::new(destination_stream)),
                     tracker.clone(),
                     Arc::new(common::error_collector::ErrorCollector::default()),
                     &peer_connected,
@@ -6517,9 +6520,7 @@ mod teardown_tests {
         let copied = temp.path().join("copied");
         std::fs::write(&existing, b"original").unwrap();
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
-        let send = remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite
-        );
+        let send = remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink()));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             Arc::new(tokio::sync::Mutex::new(send)),
             common::preserve::preserve_none(),
@@ -6575,9 +6576,7 @@ mod teardown_tests {
             handle_file_stream(
                 testutils::copy_settings(),
                 common::preserve::preserve_none(),
-                remote::streams::RecvStream::new(
-                    Box::new(destination) as remote::streams::BoxedRead
-                ),
+                remote::streams::BoxedRecvStream::new(Box::new(destination)),
                 tracker.clone(),
                 errors.clone(),
                 &peer_connected,
@@ -6604,9 +6603,7 @@ mod teardown_tests {
         let copied = temp.path().join("copied_sparse");
         std::fs::write(&existing, b"original").unwrap();
         let errors = Arc::new(common::error_collector::ErrorCollector::default());
-        let send = remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite
-        );
+        let send = remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink()));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             Arc::new(tokio::sync::Mutex::new(send)),
             common::preserve::preserve_none(),
@@ -6674,9 +6671,7 @@ mod teardown_tests {
                 handle_file_stream(
                     testutils::copy_settings(),
                     common::preserve::preserve_none(),
-                    remote::streams::RecvStream::new(
-                        Box::new(destination) as remote::streams::BoxedRead
-                    ),
+                    remote::streams::BoxedRecvStream::new(Box::new(destination)),
                     tracker.clone(),
                     errors.clone(),
                     &peer_connected,
@@ -6711,11 +6706,7 @@ mod teardown_tests {
     /// worker reconnecting into an idle socket while the source waited for `DestinationDone`.
     #[tokio::test]
     async fn pre_completion_clean_eof_is_fatal() {
-        let r = run_over_reader(
-            tracker_over_sink(),
-            Box::new(tokio::io::empty()) as remote::streams::BoxedRead,
-        )
-        .await;
+        let r = run_over_reader(tracker_over_sink(), Box::new(tokio::io::empty())).await;
         let e = format!(
             "{:#}",
             r.expect_err("a pre-completion clean EOF must be fatal")
@@ -6727,12 +6718,9 @@ mod teardown_tests {
     async fn clean_eof_during_teardown_is_benign() {
         let tracker = tracker_over_sink();
         tracker.begin_close();
-        run_over_reader(
-            tracker,
-            Box::new(tokio::io::empty()) as remote::streams::BoxedRead,
-        )
-        .await
-        .expect("a clean EOF during teardown is benign");
+        run_over_reader(tracker, Box::new(tokio::io::empty()))
+            .await
+            .expect("a clean EOF during teardown is benign");
     }
 
     #[tokio::test]
@@ -7604,9 +7592,9 @@ mod ssh_transport_tests {
                 .is_err()
         );
         let (send, _recv) = tokio::io::duplex(256);
-        let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-            Box::new(send) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
-        )));
+        let send = Arc::new(tokio::sync::Mutex::new(
+            remote::streams::BoxedSendStream::new(Box::new(send)),
+        ));
         let tracker = directory_tracker::SharedDirectoryTracker::new(
             send,
             common::preserve::preserve_none(),
@@ -7739,12 +7727,10 @@ mod ssh_transport_tests {
         ) -> anyhow::Result<()> {
             let (mut src_write, dst_read) = tokio::io::duplex(4096);
             let (dst_write, _src_read) = tokio::io::duplex(4096);
-            let send = Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(dst_write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
-            )));
-            let recv = remote::streams::RecvStream::new(
-                Box::new(dst_read) as Box<dyn tokio::io::AsyncRead + Unpin + Send>
-            );
+            let send = Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(dst_write)),
+            ));
+            let recv = remote::streams::BoxedRecvStream::new(Box::new(dst_read));
             let errors = Arc::new(common::error_collector::ErrorCollector::default());
             let tracker = directory_tracker::SharedDirectoryTracker::new(
                 send.clone(),

@@ -47,9 +47,7 @@ type FinishHookFn = Arc<dyn Fn(&EndpointResult) + Send + Sync>;
 const WALL_CLOCK_LIMIT: Duration = Duration::from_secs(60);
 
 fn install_crypto_provider() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Shared simulated link-health state used by [`TurmoilStream`] to model Linux `TCP_KEEPALIVE` and
@@ -283,10 +281,7 @@ impl TransportStream for TurmoilStream {
         // receiver channel so a peer's FIN triggers `Segment::Rst` on unidirectional data sockets
         // whose unused half is dropped after setup
         let (read_half, write_half) = tokio::io::split(*self);
-        (
-            Box::new(read_half) as BoxedRead,
-            Box::new(write_half) as BoxedWrite,
-        )
+        (Box::new(read_half), Box::new(write_half))
     }
 }
 
@@ -430,7 +425,7 @@ impl Transport for TurmoilTransport {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
         Box::pin(async move {
             let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-            Ok(Box::new(TurmoilListener {
+            let listener: Box<dyn TransportListener> = Box::new(TurmoilListener {
                 inner: listener,
                 host_name: self.host_name,
                 peer_ip_override: self.peer_ip_override,
@@ -439,7 +434,8 @@ impl Transport for TurmoilTransport {
                 on_accept_data: self.on_accept_data.clone(),
                 on_control_write_bytes: self.on_control_write_bytes.clone(),
                 on_data_write_bytes: self.on_data_write_bytes.clone(),
-            }) as Box<dyn TransportListener>)
+            });
+            Ok(listener)
         })
     }
 
@@ -450,7 +446,7 @@ impl Transport for TurmoilTransport {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
         Box::pin(async move {
             let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-            Ok(Box::new(TurmoilListener {
+            let listener: Box<dyn TransportListener> = Box::new(TurmoilListener {
                 inner: listener,
                 host_name: self.host_name,
                 peer_ip_override: self.peer_ip_override,
@@ -459,7 +455,8 @@ impl Transport for TurmoilTransport {
                 on_accept_data: self.on_accept_data.clone(),
                 on_control_write_bytes: self.on_control_write_bytes.clone(),
                 on_data_write_bytes: self.on_data_write_bytes.clone(),
-            }) as Box<dyn TransportListener>)
+            });
+            Ok(listener)
         })
     }
 
@@ -687,7 +684,10 @@ fn populate_sample_tree(root: &Path, file_count: usize, file_size: usize) {
     std::os::unix::fs::symlink("file_00.bin", root.join("alpha/link_to_first")).unwrap();
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test harness accepts all simulation parameters directly instead of introducing a one-off options struct"
+)]
 fn run_simulated_pair(
     mut sim: turmoil::Sim<'_>,
     src_path: PathBuf,
@@ -783,8 +783,6 @@ fn run_simulated_pair(
         remote_concurrency_with_budget(max_connections, hooks.fd_budget, hooks.max_files_in_flight);
     let src_settings = settings.clone();
     let src_tcp = tcp_config.clone();
-    let src_path_c = src_path.clone();
-    let dst_path_c = dst_path.clone();
     let source_out_c = Arc::clone(&source_out);
     let source_progress_c = Arc::clone(&source_progress);
     let src_peer_connected_c = Arc::clone(&src_peer_connected);
@@ -813,8 +811,8 @@ fn run_simulated_pair(
             source_progress_c,
             common::task_scope::scope_tasks(run_source_with_transport(
                 &master_tx,
-                &src_path_c,
-                &dst_path_c,
+                &src_path,
+                &dst_path,
                 &src_settings,
                 ExtendedMetadataCapture::default(),
                 &src_tcp,
@@ -1055,8 +1053,8 @@ fn simulated_mid_transfer_partition_tears_down_cleanly_without_hang() -> turmoil
         .build();
     let outcome = run_simulated_pair(
         sim,
-        src.clone(),
-        dst.clone(),
+        src,
+        dst,
         default_copy_settings(),
         common::preserve::preserve_none(),
         default_tcp_config(5, 3),
@@ -1707,14 +1705,14 @@ impl TransportStream for TracingTurmoilStream {
 
     fn into_split(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
         let (read, write) = tokio::io::split(self.inner);
-        let read = Box::new(read) as BoxedRead;
-        let write = Box::new(write) as BoxedWrite;
+        let read: BoxedRead = Box::new(read);
+        let write: BoxedWrite = Box::new(write);
         (
             Box::new(ObservingControlRead {
                 inner: read,
                 recorded_eof: false,
                 trace: self.trace,
-            }) as BoxedRead,
+            }),
             write,
         )
     }
@@ -1772,10 +1770,11 @@ impl Transport for TeardownFaultTransport {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
         Box::pin(async move {
             let inner = self.inner.bind_control(config, bind_ip).await?;
-            Ok(Box::new(TeardownFaultListener {
+            let listener: Box<dyn TransportListener> = Box::new(TeardownFaultListener {
                 inner,
                 trace: Arc::clone(&self.trace),
-            }) as Box<dyn TransportListener>)
+            });
+            Ok(listener)
         })
     }
 
@@ -2122,20 +2121,17 @@ fn simulated_source_host_crash_fails_destination_cleanly() -> turmoil::Result {
         .max_message_latency(Duration::from_millis(15))
         .rng_seed(1101)
         .build();
-    let src_c = src.clone();
-    let dst_c = dst.clone();
     let src_settings = settings.clone();
     let src_tcp = tcp_config.clone();
     let src_cert_c = Arc::clone(&src_cert);
-    let src_auth_c = src_auth.clone();
     let health_src = Arc::clone(&health);
     sim.host("source", move || {
-        let src_c = src_c.clone();
-        let dst_c = dst_c.clone();
+        let src_c = src.clone();
+        let dst_c = dst.clone();
         let src_settings = src_settings.clone();
         let src_tcp = src_tcp.clone();
         let src_cert_c = Arc::clone(&src_cert_c);
-        let src_auth_c = src_auth_c.clone();
+        let src_auth_c = src_auth.clone();
         let hello_tx = Arc::clone(&hello_tx);
         let health_src = Arc::clone(&health_src);
         async move {
@@ -2250,6 +2246,10 @@ fn simulated_source_host_crash_fails_destination_cleanly() -> turmoil::Result {
     Ok(())
 }
 
+#[expect(
+    variant_size_differences,
+    reason = "test-only stream discriminator; Control holds a single bool while Data carries an optional 24-byte truncation handle"
+)]
 enum TransferStreamKind {
     Control {
         dry_run: bool,
@@ -2310,7 +2310,7 @@ impl TransportStream for TransferTapStream {
             TransferStreamKind::Data { truncate } => {
                 let base_read: BoxedRead = match truncate {
                     Some((remaining_before_eof, trace)) => Box::new(TruncatingDataRead {
-                        inner: Box::new(read_half) as BoxedRead,
+                        inner: Box::new(read_half),
                         remaining_before_eof,
                         truncated: false,
                         trace,
@@ -2462,7 +2462,10 @@ fn traced_transfer_endpoints(
     (recorder, dst_transport, hooks)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper threads per-case scenario, paths, settings, and transport directly to run_simulated_pair"
+)]
 fn run_traced_transfer_case(
     scenario: &str,
     src: PathBuf,
@@ -2540,11 +2543,12 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
         rlim_cur: FILE_LIMIT as libc::rlim_t,
         rlim_max: FILE_LIMIT as libc::rlim_t,
     };
-    // SAFETY: this child runs only this test and owns its file-size limit and signal disposition.
-    unsafe {
-        assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
-        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit), 0);
-    }
+    // SAFETY: this child runs only this test and owns its SIGXFSZ disposition.
+    let prev_sigxfsz = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    assert_ne!(prev_sigxfsz, libc::SIG_ERR);
+    // SAFETY: `limit` is a valid `libc::rlimit` and this isolated child owns its RLIMIT_FSIZE.
+    let setrlimit_rc = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) };
+    assert_eq!(setrlimit_rc, 0);
     let root = Path::new(&fixture);
     let copy = |scenario, src: &str, dst: &str, seed| -> turmoil::Result<_> {
         let health = TurmoilLinkHealth::healthy();
@@ -3434,7 +3438,7 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         let (outcome, rec) = run_traced_transfer_case(
             "overwrite_content_compare_root_unchanged",
             src_file,
-            dst_file.clone(),
+            dst_file,
             settings,
             2,
             None,
@@ -3515,7 +3519,7 @@ fn simulated_remote_delete_unreadable_child_dir_file_skipped_never_wipes_destina
         .build();
     let outcome = run_simulated_pair(
         sim,
-        src.clone(),
+        src,
         dst.clone(),
         settings,
         common::preserve::preserve_none(),
@@ -3579,7 +3583,7 @@ fn simulated_remote_delete_unreadable_root_dir_tombstone_never_wipes_destination
         .build();
     let outcome = run_simulated_pair(
         sim,
-        src.clone(),
+        src,
         dst.clone(),
         settings,
         common::preserve::preserve_none(),
@@ -3998,7 +4002,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
         let outcome = run_simulated_pair(
             sim,
             src,
-            dst.clone(),
+            dst,
             settings,
             common::preserve::preserve_none(),
             default_tcp_config(10, 3),
@@ -4407,7 +4411,9 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
             path: dst_file.clone(),
             mode: 0o644,
         };
-        if unsafe { libc::geteuid() } != 0 {
+        // SAFETY: `libc::geteuid` has no preconditions and is always safe to call.
+        let is_non_root = unsafe { libc::geteuid() } != 0;
+        if is_non_root {
             std::fs::set_permissions(&dst_file, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         let mut settings = default_copy_settings();
@@ -4458,8 +4464,9 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         std::fs::write(dst.join("empty.bin"), b"").unwrap();
         std::fs::write(dst.join("stale.bin"), b"delete-me").unwrap();
         // mode 0000 unreadable dst without newer -> destination replies Mismatch -> replaced
+        // SAFETY: `libc::geteuid` has no preconditions and is always safe to call.
         let has_unreadable = unsafe { libc::geteuid() } != 0;
-        let _restore_unreadable = if has_unreadable {
+        let _restore_unreadable = has_unreadable.then(|| {
             std::fs::write(src.join("unreadable.bin"), b"replacement").unwrap();
             std::fs::write(dst.join("unreadable.bin"), b"replacement").unwrap();
             std::fs::set_permissions(
@@ -4467,13 +4474,11 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
                 std::fs::Permissions::from_mode(0o000),
             )
             .unwrap();
-            Some(RestoreMode {
+            RestoreMode {
                 path: dst.join("unreadable.bin"),
                 mode: 0o644,
-            })
-        } else {
-            None
-        };
+            }
+        });
         let mut settings = default_copy_settings();
         settings.overwrite = true;
         settings.overwrite_compare = content_only;
@@ -4645,7 +4650,9 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
     }
     // 7. unreadable source file inside check_remote_content: collect-errors emits FileSkipped and
     //    copies healthy sibling; root unreadable source file fails fatally without hanging
-    if unsafe { libc::geteuid() } != 0 {
+    // SAFETY: `libc::geteuid` has no preconditions and is always safe to call.
+    let is_non_root = unsafe { libc::geteuid() } != 0;
+    if is_non_root {
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");

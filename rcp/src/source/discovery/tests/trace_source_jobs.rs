@@ -8,10 +8,9 @@ use super::{Fatal, HOOKS, Hooks, SrcDst, run, settings};
 use crate::tla_trace::{DataStreamDecoder, DataWireEvent, SourceEvent, TransferTraceRecorder};
 use anyhow::Context as _;
 use remote::protocol::{DestinationMessage, DestinationTransport, DirectoryLimits, PeerAuth};
-use remote::streams::{BoxedRead, BoxedWrite, RecvStream, SendStream};
+use remote::streams::{BoxedRecvStream, BoxedSendStream, BoxedWrite, SendStream};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -152,10 +151,8 @@ impl SourceEndpoint {
         HeldReply,
     ) {
         let (to_source, delayed) = tokio::io::duplex(4096);
-        let mut from_peer = std::mem::replace(
-            &mut self.replies,
-            RecvStream::new(Box::new(delayed) as BoxedRead),
-        );
+        let mut from_peer =
+            std::mem::replace(&mut self.replies, BoxedRecvStream::new(Box::new(delayed)));
         let (held, notification) = oneshot::channel();
         let trace = self.trace.clone();
         let forward = async move {
@@ -168,7 +165,7 @@ impl SourceEndpoint {
                     let (resume, wait) = oneshot::channel();
                     held.send((path.to_owned(), resume))
                         .expect("control driver is live");
-                    if let ReplyAction::Disconnect = wait.await? {
+                    if matches!(wait.await?, ReplyAction::Disconnect) {
                         // closing this relay half delivers EOF in place of the held reply
                         trace.record_control_dst_eof();
                         break;
@@ -280,7 +277,7 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
             .expect("destination dropped the listening addresses");
         let control = control.accept_stream().await?;
         let (reader, writer) = control.into_split();
-        let mut control_rx = RecvStream::new(Box::new(reader) as BoxedRead);
+        let mut control_rx = BoxedRecvStream::new(Box::new(reader));
         let limits = control_rx
             .recv_object::<DirectoryLimits>()
             .await?
@@ -297,16 +294,16 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
                 release: None,
             };
             return_tx
-                .try_send(SendStream::new(Box::new(writer) as BoxedWrite))
+                .try_send(BoxedSendStream::new(Box::new(writer)))
                 .expect("room for each configured stream");
         }
         drop(waiting);
         let endpoint = SourceEndpoint {
             root: SrcDst { src, dst: dst_path },
             settings: source_settings,
-            control: Arc::new(tokio::sync::Mutex::new(SendStream::new(
-                Box::new(writer) as BoxedWrite
-            ))),
+            control: Arc::new(tokio::sync::Mutex::new(BoxedSendStream::new(Box::new(
+                writer,
+            )))),
             replies: control_rx,
             pool: Arc::new(crate::source::AcceptingSendStreamPool { recv, return_tx }),
             limits,
@@ -430,7 +427,7 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
         1024,
         1024,
         ExpectedCopy::All,
-        move |endpoint, mut flushes| async move {
+        async move |endpoint, mut flushes| {
             let source_trace = endpoint.trace.clone();
             let done = Arc::new(Notify::new());
             let observed_done = done.clone();

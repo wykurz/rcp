@@ -20,15 +20,12 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
 impl TransportStream for tokio::net::TcpStream {
     fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
-        tokio::net::TcpStream::peer_addr(self)
+        Self::peer_addr(self)
     }
 
     fn into_split(self: Box<Self>) -> (crate::streams::BoxedRead, crate::streams::BoxedWrite) {
         let (read_half, write_half) = (*self).into_split();
-        (
-            Box::new(read_half) as crate::streams::BoxedRead,
-            Box::new(write_half) as crate::streams::BoxedWrite,
-        )
+        (Box::new(read_half), Box::new(write_half))
     }
 }
 
@@ -209,7 +206,8 @@ impl Transport for ConfiguredTcpTransport {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
         Box::pin(async move {
             let listener = crate::create_tcp_control_listener(config, bind_ip).await?;
-            Ok(Box::new(ConfiguredTcpListener(listener)) as Box<dyn TransportListener>)
+            let listener: Box<dyn TransportListener> = Box::new(ConfiguredTcpListener(listener));
+            Ok(listener)
         })
     }
 
@@ -220,7 +218,8 @@ impl Transport for ConfiguredTcpTransport {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn TransportListener>>> {
         Box::pin(async move {
             let listener = crate::create_tcp_data_listener(config, bind_ip).await?;
-            Ok(Box::new(ConfiguredTcpListener(listener)) as Box<dyn TransportListener>)
+            let listener: Box<dyn TransportListener> = Box::new(ConfiguredTcpListener(listener));
+            Ok(listener)
         })
     }
 
@@ -332,10 +331,7 @@ mod tests {
 
         fn into_split(self: Box<Self>) -> (crate::streams::BoxedRead, crate::streams::BoxedWrite) {
             let (r, w) = tokio::io::split(*self);
-            (
-                Box::new(r) as crate::streams::BoxedRead,
-                Box::new(w) as crate::streams::BoxedWrite,
-            )
+            (Box::new(r), Box::new(w))
         }
     }
 

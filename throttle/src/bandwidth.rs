@@ -4,7 +4,7 @@
 //! exact integer nanosecond accounting and no background task. Concurrent tasks calling
 //! [`BandwidthLimiter::acquire`] receive evenly spaced wakeups rather than periodic batch bursts.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroU128};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -25,8 +25,8 @@ const MAX_RESERVATION_DURATION: Duration = Duration::from_secs(u32::MAX as u64);
 /// Computes the exact time cost of transmitting `bytes` at `bytes_per_sec`, rounding up to the
 /// nearest nanosecond so tiny writes at high rates never truncate to zero.
 fn duration_for_bytes(bytes: u64, bytes_per_sec: NonZeroU64) -> Duration {
-    let rate = u128::from(bytes_per_sec.get());
-    let nanos = (u128::from(bytes) * 1_000_000_000).div_ceil(rate);
+    let rate = NonZeroU128::from(bytes_per_sec);
+    let nanos = (u128::from(bytes) * 1_000_000_000).div_ceil(rate.get());
     let secs = (nanos / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
     let subsec_nanos = (nanos % 1_000_000_000) as u32;
     Duration::new(secs, subsec_nanos)

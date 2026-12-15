@@ -58,7 +58,10 @@ impl UpdateRootRequirement {
         }
     }
 
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns link::Error directly so callers propagate partial summaries without boxing"
+    )]
     fn classify<T>(
         self,
         result: std::io::Result<T>,
@@ -134,7 +137,7 @@ impl std::ops::Add for Summary {
 }
 
 impl std::fmt::Display for Summary {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "{}\n\
@@ -168,7 +171,6 @@ impl std::fmt::Display for Summary {
 /// source's metadata verbatim, which is the whole point of a hard link. `f:acl` therefore applies
 /// only on rlink's real copy path ([`copy::copy_child`], for changed files under `--update`).
 #[instrument(skip(prog_track, settings, file), fields(src_handle = ?file.source))]
-#[allow(clippy::too_many_arguments)]
 async fn hard_link_entry_fd(
     prog_track: &'static progress::Progress,
     file: AdmittedHardLink,
@@ -344,8 +346,10 @@ async fn link_inner(
     // reserve root admission before any strict probe or operand-parent open, then transfer it into
     // link_internal. an authoritative directory releases it before dual-tree descent.
     let permit = walk::ensure_leaf_permit(PermitKind::OpenFile, None).await;
-    // setup is immediately unpacked; keep its held authority and admission allocation-free.
-    #[allow(clippy::large_enum_variant)]
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "setup is immediately unpacked; keep held handles and admission allocation-free"
+    )]
     enum LinkRootSetup {
         Complete(Summary),
         Ready {
@@ -1162,7 +1166,10 @@ async fn compare_update_file_contents(
 /// consumes the already-classified update entry and owns its leaf-or-directory transition.
 #[instrument(skip(prog_track, src_parent, update, dst_parent, settings, admission))]
 #[async_recursion]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive dual-tree link threads source, update, destination, and admission state"
+)]
 async fn link_internal(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -1568,7 +1575,10 @@ async fn link_internal(
 /// matches include/exclude patterns at the entry's true path). `destination` independently
 /// carries the held preview parent or its known absence. The returned copy
 /// summary is folded into a link `Summary`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwarding dual-tree copy delegation arguments to copy::copy_child"
+)]
 async fn delegate_copy(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -1628,7 +1638,10 @@ async fn delegate_copy(
 /// Open the source and optional update directory, then admit the destination through the shared
 /// copy/link path before traversing their contents. Admission captures preservation metadata and
 /// ACLs from the selected input and retains held destination authority for the child traversal.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading dual-tree roots, paths, and destination context"
+)]
 async fn link_dir_entry(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -1896,7 +1909,10 @@ async fn select_exact_update_only_for_dispatch(
 
 /// Process one scheduled update-only entry from exact classification through its terminal keep
 /// decision. Every spawned child returns a [`LinkTaskResult`], including filter and special skips.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawned worker helper receiving owned update-only entry context and admission"
+)]
 async fn process_update_only_entry(
     prog_track: &'static progress::Progress,
     update_parent: Arc<Dir>,
@@ -2075,7 +2091,10 @@ enum UpdateEntries {
 /// `dst_dir == None` / `dst_parent == None` means dry-run (no destination mutation). `preview_dir`
 /// is independently held from pre-order for dry-run deletion scans only. `base` carries
 /// the `directories_created`/`directories_unchanged` contribution from resolving this directory.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prepared directory link body receives source, update, destination, and test-injection inputs"
+)]
 async fn link_dir_contents_prepared(
     prog_track: &'static progress::Progress,
     src_dir: &Arc<Dir>,
@@ -2173,7 +2192,7 @@ async fn link_dir_contents_prepared(
             let dst_root = dst_root.to_owned();
             let update_root = update_root.map(std::path::Path::to_path_buf);
             let destination = destination.child();
-            let do_link = move || async move {
+            let do_link = async move {
                 let update_ref = update_parent
                     .as_ref()
                     .map(|dir| (dir, entry_name.as_os_str()));
@@ -2196,7 +2215,7 @@ async fn link_dir_contents_prepared(
                 .await
                 .map(|result| LinkTaskResult::from_link(entry_name, result))
             };
-            crate::task_scope::spawn_tracked(&mut join_set, do_link());
+            crate::task_scope::spawn_tracked(&mut join_set, do_link);
         }
         // only process update if the path was provided and the directory is present
         if let Some(update_dir) = update_dir {
@@ -2268,7 +2287,7 @@ async fn link_dir_contents_prepared(
                             update_root.to_owned(),
                         )
                     });
-                let do_copy = move || async move {
+                let do_copy = async move {
                     if let Some((src_parent, src_root, update_root)) = source_for_delete {
                         // a source name omitted from enumeration is not necessarily update-only.
                         // joint dispatch preserves source-only descendants of a live directory;
@@ -2324,7 +2343,7 @@ async fn link_dir_contents_prepared(
                     )
                     .await
                 };
-                crate::task_scope::spawn_tracked(&mut join_set, do_copy());
+                crate::task_scope::spawn_tracked(&mut join_set, do_copy);
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -2508,7 +2527,10 @@ async fn link_dir_contents_prepared(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test wrapper forwarding arguments to link_dir_contents_prepared"
+)]
 async fn link_dir_contents(
     prog_track: &'static progress::Progress,
     src_dir: &Arc<Dir>,
@@ -3685,7 +3707,7 @@ mod link_tests {
         Ok(())
     }
 
-    pub async fn setup_update_dir(tmp_dir: &std::path::Path) -> Result<(), anyhow::Error> {
+    async fn setup_update_dir(tmp_dir: &std::path::Path) -> Result<(), anyhow::Error> {
         // update
         // |- 0.txt
         // |- bar

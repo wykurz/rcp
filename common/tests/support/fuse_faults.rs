@@ -4,7 +4,10 @@
 //! unprivileged FUSE mounts (or privileged mounts when `RCP_TEST_FUSE_SUDO=1`) with deterministic
 //! per-opcode fault rules and positive hit assertions via the JSONL fault log.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared test support module included across integration tests that use different subsets of helpers"
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// Action executed by `rcp_test_fuse` when a [`FaultRule`] matches an incoming FUSE request.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum FaultAction {
+pub(crate) enum FaultAction {
     /// Fail the FUSE operation immediately with `-errno`.
     Errno { errno: i32 },
     /// Cap a `read` or `write` operation to at most `max_bytes` bytes (short I/O).
@@ -26,7 +29,7 @@ pub enum FaultAction {
 
 /// Declarative fault rule serialized to `rcp_test_fuse --faults-file`.
 #[derive(Clone, Debug, Serialize)]
-pub struct FaultRule {
+pub(crate) struct FaultRule {
     op: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
@@ -47,7 +50,7 @@ pub struct FaultRule {
 
 impl FaultRule {
     /// Return `-errno` whenever `op` matches.
-    pub fn errno(op: impl Into<String>, errno: i32) -> Self {
+    pub(crate) fn errno(op: impl Into<String>, errno: i32) -> Self {
         Self {
             op: op.into(),
             path: None,
@@ -63,7 +66,7 @@ impl FaultRule {
     }
 
     /// Cap `read` or `write` length to at most `max_bytes`.
-    pub fn short_io(op: impl Into<String>, max_bytes: u32) -> Self {
+    pub(crate) fn short_io(op: impl Into<String>, max_bytes: u32) -> Self {
         Self {
             op: op.into(),
             path: None,
@@ -79,7 +82,7 @@ impl FaultRule {
     }
 
     /// Observe matching calls in the fault log without injecting an error or short I/O.
-    pub fn observe(op: impl Into<String>) -> Self {
+    pub(crate) fn observe(op: impl Into<String>) -> Self {
         Self {
             op: op.into(),
             path: None,
@@ -95,49 +98,49 @@ impl FaultRule {
     }
 
     /// Match only this exact relative path inside the mount (e.g. `"dst/file.bin"`).
-    pub fn path(mut self, path: impl Into<String>) -> Self {
+    pub(crate) fn path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
         self
     }
 
     /// Match relative paths ending with `suffix`.
-    pub fn path_suffix(mut self, suffix: impl Into<String>) -> Self {
+    pub(crate) fn path_suffix(mut self, suffix: impl Into<String>) -> Self {
         self.path_suffix = Some(suffix.into());
         self
     }
 
     /// Match relative paths starting with `prefix`.
-    pub fn path_prefix(mut self, prefix: impl Into<String>) -> Self {
+    pub(crate) fn path_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.path_prefix = Some(prefix.into());
         self
     }
 
     /// Match only file descriptors opened for writing (`O_WRONLY` / `O_RDWR`).
-    pub fn writable_only(mut self) -> Self {
+    pub(crate) fn writable_only(mut self) -> Self {
         self.writable_only = true;
         self
     }
 
     /// Match only `read` / `write` / `readdir` requests with `offset >= min_offset`.
-    pub fn min_offset(mut self, min_offset: u64) -> Self {
+    pub(crate) fn min_offset(mut self, min_offset: u64) -> Self {
         self.min_offset = Some(min_offset);
         self
     }
 
     /// For `setattr`, match only calls setting `"owner"`, `"mode"`, `"time"`, or `"size"`.
-    pub fn setattr_kind(mut self, kind: impl Into<String>) -> Self {
+    pub(crate) fn setattr_kind(mut self, kind: impl Into<String>) -> Self {
         self.setattr_kind = Some(kind.into());
         self
     }
 
     /// Allow the first `skip` matching calls to succeed before triggering.
-    pub fn skip(mut self, skip: u64) -> Self {
+    pub(crate) fn skip(mut self, skip: u64) -> Self {
         self.skip = skip;
         self
     }
 
     /// Trigger at most `count` times after `skip`.
-    pub fn count(mut self, count: u64) -> Self {
+    pub(crate) fn count(mut self, count: u64) -> Self {
         self.count = Some(count);
         self
     }
@@ -145,19 +148,19 @@ impl FaultRule {
 
 /// One triggered fault event recorded by `rcp_test_fuse --fault-log`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct FaultHit {
-    pub rule_index: usize,
-    pub op: String,
-    pub path: String,
-    pub offset: u64,
+pub(crate) struct FaultHit {
+    pub(crate) rule_index: usize,
+    pub(crate) op: String,
+    pub(crate) path: String,
+    pub(crate) offset: u64,
     #[serde(default)]
-    pub errno: Option<i32>,
+    pub(crate) errno: Option<i32>,
     #[serde(default)]
-    pub short_io: Option<u32>,
+    pub(crate) short_io: Option<u32>,
 }
 
 /// Builder for a disposable per-test fault-injecting FUSE mount.
-pub struct FaultFuseBuilder {
+pub(crate) struct FaultFuseBuilder {
     rules: Vec<FaultRule>,
     direct_io: bool,
     nonseekable: bool,
@@ -184,49 +187,49 @@ impl Default for FaultFuseBuilder {
 
 impl FaultFuseBuilder {
     /// Append a fault-injection rule evaluated in order.
-    pub fn rule(mut self, rule: FaultRule) -> Self {
+    pub(crate) fn rule(mut self, rule: FaultRule) -> Self {
         self.rules.push(rule);
         self
     }
 
     /// Enable or disable `FOPEN_DIRECT_IO` on file opens/creates (enabled by default).
-    pub fn direct_io(mut self, enabled: bool) -> Self {
+    pub(crate) fn direct_io(mut self, enabled: bool) -> Self {
         self.direct_io = enabled;
         self
     }
 
     /// Enable `FOPEN_NONSEEKABLE` on directories (`--nonseekable`).
-    pub fn nonseekable(mut self, enabled: bool) -> Self {
+    pub(crate) fn nonseekable(mut self, enabled: bool) -> Self {
         self.nonseekable = enabled;
         self
     }
 
     /// Disable `SEEK_DATA`/`SEEK_HOLE` and `copy_file_range` (`--no-seek-data`).
-    pub fn no_seek_data(mut self, enabled: bool) -> Self {
+    pub(crate) fn no_seek_data(mut self, enabled: bool) -> Self {
         self.no_seek_data = enabled;
         self
     }
 
     /// Disable xattr/ACL support (`--no-xattr`).
-    pub fn no_xattr(mut self, enabled: bool) -> Self {
+    pub(crate) fn no_xattr(mut self, enabled: bool) -> Self {
         self.no_xattr = enabled;
         self
     }
 
     /// Force `DT_UNKNOWN` in `readdir` (`--dt-unknown`).
-    pub fn dt_unknown(mut self, enabled: bool) -> Self {
+    pub(crate) fn dt_unknown(mut self, enabled: bool) -> Self {
         self.dt_unknown = enabled;
         self
     }
 
     /// Report compressed `st_blocks` (`< size / 512`) on regular files (`--compressed-blocks`).
-    pub fn compressed_blocks(mut self, enabled: bool) -> Self {
+    pub(crate) fn compressed_blocks(mut self, enabled: bool) -> Self {
         self.compressed_blocks = enabled;
         self
     }
 
     /// Start `rcp_test_fuse` and block until the mount is ready.
-    pub fn mount(self) -> anyhow::Result<FaultFuseMount> {
+    pub(crate) fn mount(self) -> anyhow::Result<FaultFuseMount> {
         let bin = resolve_fuse_binary()?;
         let use_sudo = std::env::var("RCP_TEST_FUSE_SUDO").ok().as_deref() == Some("1");
         let temp = tempfile::Builder::new()
@@ -244,8 +247,10 @@ impl FaultFuseBuilder {
         let log_stdout = std::fs::File::create(&log_path)?;
         let log_stderr = log_stdout.try_clone()?;
         let mut cmd = if use_sudo {
-            // SAFETY: `getuid` and `getgid` are always safe to call.
-            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            // SAFETY: `getuid` has no preconditions and is always safe to call
+            let uid = unsafe { libc::getuid() };
+            // SAFETY: `getgid` has no preconditions and is always safe to call
+            let gid = unsafe { libc::getgid() };
             let mut c = Command::new("sudo");
             c.args(["-n"])
                 .arg(&bin)
@@ -317,7 +322,7 @@ impl FaultFuseBuilder {
 }
 
 /// Live disposable FUSE mount with fault injection; unmounted and reaped automatically on drop.
-pub struct FaultFuseMount {
+pub(crate) struct FaultFuseMount {
     temp: tempfile::TempDir,
     backing: PathBuf,
     mount: PathBuf,
@@ -328,22 +333,22 @@ pub struct FaultFuseMount {
 
 impl FaultFuseMount {
     /// Start configuring a new disposable FUSE mount.
-    pub fn builder() -> FaultFuseBuilder {
+    pub(crate) fn builder() -> FaultFuseBuilder {
         FaultFuseBuilder::default()
     }
 
     /// Mounted FUSE root path (operations through here trigger fault rules).
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.mount
     }
 
     /// Underlying backing directory (bypasses FUSE for fixture setup and post-fault verification).
-    pub fn backing(&self) -> &Path {
+    pub(crate) fn backing(&self) -> &Path {
         &self.backing
     }
 
     /// Read all fault hits logged so far by the FUSE daemon.
-    pub fn fault_hits(&self) -> Vec<FaultHit> {
+    pub(crate) fn fault_hits(&self) -> Vec<FaultHit> {
         let Ok(raw) = std::fs::read_to_string(&self.fault_log) else {
             return Vec::new();
         };
@@ -357,7 +362,7 @@ impl FaultFuseMount {
     }
 
     /// Assert that at least one rule fired `op` with `errno`.
-    pub fn assert_errno_hit(&self, op: &str, errno: i32) {
+    pub(crate) fn assert_errno_hit(&self, op: &str, errno: i32) {
         let hits = self.fault_hits();
         assert!(
             hits.iter()
@@ -367,7 +372,7 @@ impl FaultFuseMount {
     }
 
     /// Assert that at least one rule fired a `ShortIo` cap on `op`.
-    pub fn assert_short_io_hit(&self, op: &str) {
+    pub(crate) fn assert_short_io_hit(&self, op: &str) {
         let hits = self.fault_hits();
         assert!(
             hits.iter()
@@ -377,7 +382,7 @@ impl FaultFuseMount {
     }
 
     /// Assert that `op` was observed on `path` at least once.
-    pub fn assert_observed(&self, op: &str, path: &str) {
+    pub(crate) fn assert_observed(&self, op: &str, path: &str) {
         let hits = self.fault_hits();
         assert!(
             hits.iter()
@@ -387,7 +392,7 @@ impl FaultFuseMount {
     }
 
     /// Assert that `op` was never observed on `path`.
-    pub fn assert_not_observed(&self, op: &str, path: &str) {
+    pub(crate) fn assert_not_observed(&self, op: &str, path: &str) {
         let hits = self.fault_hits();
         assert!(
             !hits.iter().any(|hit| hit.op == op && hit.path == path),

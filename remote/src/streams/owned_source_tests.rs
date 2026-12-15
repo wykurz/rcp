@@ -701,7 +701,8 @@ struct CompletionWake(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
 
 impl futures::task::ArcWake for CompletionWake {
     fn wake_by_ref(this: &Arc<Self>) {
-        if let Some(sender) = this.0.lock().unwrap().take() {
+        let sender = this.0.lock().unwrap().take();
+        if let Some(sender) = sender {
             let _ = sender.send(());
         }
     }

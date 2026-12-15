@@ -1912,7 +1912,7 @@ fn test_remote_debug_log_file_creation() {
         );
         assert!(!log_content.is_empty(), "Log files should contain content");
         // Clean up test log files
-        std::fs::remove_file(entry.path()).ok();
+        let _ = std::fs::remove_file(entry.path());
     }
 }
 
@@ -3411,6 +3411,10 @@ fn read_held_proc_file(proc_dir: &std::fs::File, name: &std::ffi::CStr) -> Optio
     // SAFETY: `openat` returned a new owned descriptor on the success path above.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut raw = Vec::new();
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "reads from a descriptor opened via openat on a held /proc/<pid> directory fd"
+    )]
     file.read_to_end(&mut raw).ok()?;
     Some(raw)
 }
@@ -4316,7 +4320,7 @@ fn test_remote_auto_deploy_rcpd() {
             "Removing existing deployed rcpd to force re-deployment: {}",
             deployed_rcpd.display()
         );
-        std::fs::remove_file(&deployed_rcpd).ok();
+        let _ = std::fs::remove_file(&deployed_rcpd);
     }
     // use --rcpd-path=/nonexistent to force discovery failure and trigger auto-deployment.
     // this allows deployment to find the correct local rcpd binary (same build as rcp) to transfer.
@@ -4587,7 +4591,7 @@ fn test_remote_auto_deploy_cleanup_old_versions() {
     );
     // cleanup our fake binaries that were kept
     for version in &old_versions[2..] {
-        std::fs::remove_file(cache_dir.join(format!("rcpd-{}", version))).ok();
+        let _ = std::fs::remove_file(cache_dir.join(format!("rcpd-{}", version)));
     }
     eprintln!("✓ Cleanup of old versions works correctly");
 }
@@ -5034,7 +5038,7 @@ fn test_remote_auto_deploy_redeploys_and_verifies_after_cache_eviction() {
     let deployed_binary = deployed_binary.expect("should find deployed rcpd binary in cache");
     eprintln!("found deployed binary: {}", deployed_binary.display());
     // clear the destination file so we try to copy again
-    std::fs::remove_file(&dst_file).ok();
+    let _ = std::fs::remove_file(&dst_file);
     // note: the current implementation verifies checksum during DEPLOYMENT, not when USING the cached binary.
     // so we need to trigger a re-deployment, not reuse. we can do this by deleting the cached binary and re-deploying.
     // we can't easily simulate checksum mismatch during transfer because the transfer happens over SSH with base64 encoding.
@@ -5160,7 +5164,7 @@ fn test_remote_copy_very_deep_nesting() {
     let dst_remote = format!("localhost:{}", dst_root.to_str().unwrap());
     let output = run_rcp_and_expect_success(&["--summary", &src_remote, &dst_remote]);
     // verify deepest file exists
-    let mut verify_path = dst_root.clone();
+    let mut verify_path = dst_root;
     for i in 0..100 {
         verify_path = verify_path.join(format!("level{}", i));
     }
@@ -7870,8 +7874,8 @@ fn test_remote_source_file_swap_never_transfers_sentinel() {
     create_test_file(&target, "real racer", 0o644);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_thread = stop.clone();
-    let target_thread = target.clone();
-    let sentinel_thread = sentinel.clone();
+    let target_thread = target;
+    let sentinel_thread = sentinel;
     let swapper = std::thread::spawn(move || {
         let mut as_link = false;
         while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
@@ -7961,8 +7965,8 @@ fn test_remote_source_intermediate_dir_swap_never_escapes() {
     std::fs::create_dir(&mid).unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_thread = stop.clone();
-    let mid_thread = mid.clone();
-    let sentinel_thread = sentinel_dir.clone();
+    let mid_thread = mid;
+    let sentinel_thread = sentinel_dir;
     let swapper = std::thread::spawn(move || {
         let mut as_link = false;
         while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8017,7 +8021,7 @@ fn test_remote_dest_intermediate_dir_swap_never_escapes() {
     let dst_mid = dst_tree.join("mid");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_thread = stop.clone();
-    let dst_mid_thread = dst_mid.clone();
+    let dst_mid_thread = dst_mid;
     let escape_thread = escape.clone();
     let swapper = std::thread::spawn(move || {
         // repeatedly try to replace the destination's intermediate dir with a symlink to escape.
@@ -8905,6 +8909,7 @@ fn test_remote_source_counted_child_open_failure_does_not_hang() {
     require_local_ssh();
     // root bypasses directory permission bits, so a `0o000` dir would still open and
     // the counted-child-open-failure path would not be exercised. Skip under root.
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("skipping: running as root, cannot make a directory unopenable to self");
         return;

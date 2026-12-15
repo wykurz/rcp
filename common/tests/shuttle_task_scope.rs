@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[path = "support/shuttle_schedules.rs"]
 mod shuttle_schedules;
+#[expect(
+    unreachable_pub,
+    reason = "tracked.rs re-exports these items as public from common::task_scope"
+)]
 #[path = "../src/task_scope/tracked.rs"]
 mod tracked;
 

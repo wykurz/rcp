@@ -72,7 +72,9 @@ async fn plain_preview_reports_existing_destination_without_overwrite() {
 #[tokio::test]
 async fn strict_plain_preview_accepts_unreadable_destination_parents() {
     use std::os::unix::fs::PermissionsExt;
-    if !common::safedir::openat2_available() || unsafe { libc::geteuid() } == 0 {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if !common::safedir::openat2_available() || is_root {
         return;
     }
     let temp = plain_preview_fixture().await;
@@ -739,13 +741,13 @@ fn test_remote_direct_rcpd_drains_chrome_trace_notice_on_pre_hello_eof_under_bac
     let (mut stdout_read, mut stdout_write) = std::io::pipe().unwrap();
     // fill the stdout pipe until full so rcpd's stdout writer blocks on backpressure
     let write_fd = stdout_write.as_raw_fd();
+    // SAFETY: `write_fd` is a valid open pipe file descriptor owned by `stdout_write`.
     let orig_flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
     assert!(orig_flags >= 0, "F_GETFL failed");
-    assert_eq!(
-        unsafe { libc::fcntl(write_fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) },
-        0,
-        "F_SETFL O_NONBLOCK failed"
-    );
+    // SAFETY: `write_fd` is a valid open pipe fd and `F_SETFL` takes an `int` flags argument.
+    let set_nonblock =
+        unsafe { libc::fcntl(write_fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) };
+    assert_eq!(set_nonblock, 0, "F_SETFL O_NONBLOCK failed");
     let pad_chunk = [0u8; 4096];
     let mut pad_bytes = 0usize;
     loop {
@@ -757,9 +759,10 @@ fn test_remote_direct_rcpd_drains_chrome_trace_notice_on_pre_hello_eof_under_bac
         }
     }
     assert!(pad_bytes > 0, "pipe must hold pre-filled padding bytes");
+    // SAFETY: `write_fd` is still open and `orig_flags` came from `F_GETFL` on the same fd.
+    let restore_flags = unsafe { libc::fcntl(write_fd, libc::F_SETFL, orig_flags) };
     assert_eq!(
-        unsafe { libc::fcntl(write_fd, libc::F_SETFL, orig_flags) },
-        0,
+        restore_flags, 0,
         "restoring blocking mode on stdout pipe failed"
     );
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rcpd"))

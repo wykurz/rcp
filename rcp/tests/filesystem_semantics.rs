@@ -655,6 +655,10 @@ fn reflink_and_sparse_copy_match_filesystem_capabilities() {
             "compressed dense file on {profile:?} must probe as Dense"
         );
         let mut read_back = Vec::new();
+        #[expect(
+            clippy::verbose_file_reads,
+            reason = "must read from the already-open file handle to verify cursor rewind to offset 0"
+        )]
         f.read_to_end(&mut read_back)
             .expect("reading compressed dense file after probe failed");
         assert_eq!(
@@ -847,13 +851,17 @@ async fn directory_enumeration_cutoffs_nonseekable_and_delete_across_filesystems
         assert!(!dirp.is_null(), "opendir failed on FUSE dir");
         let mut saw_entry = false;
         loop {
+            // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
+            let errno_ptr = unsafe { libc::__errno_location() };
             // SAFETY: clearing thread-local errno before readdir per POSIX contract.
-            unsafe { *libc::__errno_location() = 0 };
+            unsafe { *errno_ptr = 0 };
             // SAFETY: `dirp` is a valid open DIR*.
             let ent = unsafe { libc::readdir(dirp) };
             if ent.is_null() {
+                // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
+                let errno_ptr = unsafe { libc::__errno_location() };
                 // SAFETY: reading thread-local errno immediately after readdir returned NULL.
-                let err = unsafe { *libc::__errno_location() };
+                let err = unsafe { *errno_ptr };
                 assert_eq!(
                     err,
                     0,
@@ -862,11 +870,12 @@ async fn directory_enumeration_cutoffs_nonseekable_and_delete_across_filesystems
                 );
                 break;
             }
-            // SAFETY: `ent` is non-null for the duration of this iteration.
-            let (name, d_type) = unsafe {
-                let ptr = (&raw const (*ent).d_name).cast::<libc::c_char>();
-                (std::ffi::CStr::from_ptr(ptr).to_bytes(), (*ent).d_type)
-            };
+            // SAFETY: `ent` is non-null and points to a valid `libc::dirent` for this iteration.
+            let name_ptr = unsafe { &raw const (*ent).d_name }.cast::<libc::c_char>();
+            // SAFETY: `d_name` is a NUL-terminated C string valid until the next `readdir`/`closedir`.
+            let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_bytes();
+            // SAFETY: `ent` is non-null and `d_type` is initialized in the `libc::dirent`.
+            let d_type = unsafe { (*ent).d_type };
             if name != b"." && name != b".." {
                 saw_entry = true;
                 assert_eq!(

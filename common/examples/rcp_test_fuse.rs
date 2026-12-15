@@ -975,7 +975,10 @@ impl_pod!(
 fn as_bytes<T: Pod>(value: &T) -> &[u8] {
     // SAFETY: `T: Pod` guarantees `value` has no uninitialized padding bytes.
     unsafe {
-        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(value).cast::<u8>(),
+            std::mem::size_of::<T>(),
+        )
     }
 }
 
@@ -997,7 +1000,7 @@ fn read_struct<T: Pod + Default>(bytes: &[u8]) -> Result<T, i32> {
 
 fn split_cstr(bytes: &[u8]) -> Result<(&CStr, &[u8]), i32> {
     let pos = bytes.iter().position(|&b| b == 0).ok_or(libc::EINVAL)?;
-    let cstr = CStr::from_bytes_with_nul(&bytes[..=pos]).map_err(|_| libc::EINVAL)?;
+    let cstr = CStr::from_bytes_with_nul(&bytes[..=pos]).map_err(|_invalid_cstr| libc::EINVAL)?;
     Ok((cstr, &bytes[pos + 1..]))
 }
 
@@ -1023,7 +1026,15 @@ fn fstat_empty_path(fd: RawFd) -> Result<libc::stat, i32> {
 }
 
 fn stat_to_fuse_attr(st: &libc::stat, compressed_blocks: bool) -> FuseAttr {
-    #[allow(clippy::unnecessary_cast)] // nlink_t is u64 on x86_64 and u32 on aarch64
+    #[expect(
+        clippy::allow_attributes,
+        reason = "target-dependent cast only triggers on architectures where nlink_t is u32"
+    )]
+    #[allow(
+        trivial_numeric_casts,
+        clippy::unnecessary_cast,
+        reason = "nlink_t is u64 on x86_64 and u32 on aarch64"
+    )]
     let nlink = st.st_nlink as u32;
     let mut blocks = st.st_blocks as u64;
     if compressed_blocks
@@ -1130,17 +1141,18 @@ fn read_all_dir_records(dir_fd: RawFd, force_dt_unknown: bool) -> Result<Vec<Dir
             }
             break Ok(());
         }
-        // SAFETY: `entry` is non-null and valid until the next `readdir` / `closedir`.
-        let (ino, d_type, name) = unsafe {
-            let name_ptr = (&raw const (*entry).d_name).cast::<libc::c_char>();
-            let name = CStr::from_ptr(name_ptr).to_bytes().to_vec();
-            let d_type = if force_dt_unknown {
-                libc::DT_UNKNOWN as u32
-            } else {
-                (*entry).d_type as u32
-            };
-            ((*entry).d_ino, d_type, name)
+        // SAFETY: `entry` is non-null and points to a valid `libc::dirent` until the next `readdir` / `closedir`.
+        let name_ptr = unsafe { (&raw const (*entry).d_name).cast::<libc::c_char>() };
+        // SAFETY: `d_name` is a NUL-terminated C string populated by `readdir`.
+        let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes().to_vec();
+        let d_type = if force_dt_unknown {
+            libc::DT_UNKNOWN as u32
+        } else {
+            // SAFETY: `entry` is non-null and `d_type` is initialized by `readdir`.
+            unsafe { (*entry).d_type as u32 }
         };
+        // SAFETY: `entry` is non-null and `d_ino` is initialized by `readdir`.
+        let ino = unsafe { (*entry).d_ino };
         records.push(DirRecord { ino, name, d_type });
     };
     // SAFETY: `dirp` is non-null and owned here.
@@ -1150,13 +1162,17 @@ fn read_all_dir_records(dir_fd: RawFd, force_dt_unknown: bool) -> Result<Vec<Dir
 }
 
 fn set_errno(val: i32) {
-    // SAFETY: `libc::__errno_location()` returns a valid writable thread-local pointer.
-    unsafe { *libc::__errno_location() = val };
+    // SAFETY: `libc::__errno_location()` returns a valid thread-local errno pointer.
+    let ptr = unsafe { libc::__errno_location() };
+    // SAFETY: `ptr` points to the current thread's writable errno slot.
+    unsafe { *ptr = val };
 }
 
 fn get_errno() -> i32 {
-    // SAFETY: `libc::__errno_location()` returns a valid readable thread-local pointer.
-    unsafe { *libc::__errno_location() }
+    // SAFETY: `libc::__errno_location()` returns a valid thread-local errno pointer.
+    let ptr = unsafe { libc::__errno_location() };
+    // SAFETY: `ptr` points to the current thread's readable errno slot.
+    unsafe { *ptr }
 }
 
 impl Server {
@@ -1926,13 +1942,12 @@ impl Server {
     fn op_fsync(&self, body: &[u8], is_dir: bool) -> Result<(), i32> {
         let req = read_struct::<FuseFsyncIn>(body)?;
         let sync_fd = |raw_fd: RawFd| {
-            // SAFETY: caller holds the owning `Arc<OwnedFd>` or `DirHandle` guard across the call.
-            let rc = unsafe {
-                if (req.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0 {
-                    libc::fdatasync(raw_fd)
-                } else {
-                    libc::fsync(raw_fd)
-                }
+            let rc = if (req.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0 {
+                // SAFETY: caller holds the owning `Arc<OwnedFd>` or `DirHandle` guard across the call.
+                unsafe { libc::fdatasync(raw_fd) }
+            } else {
+                // SAFETY: caller holds the owning `Arc<OwnedFd>` or `DirHandle` guard across the call.
+                unsafe { libc::fsync(raw_fd) }
             };
             if rc != 0 {
                 Err(errno_from_last())
@@ -2259,26 +2274,26 @@ fn mount_fuse_privileged(mount: &Path, uid: u32, gid: u32) -> Result<OwnedFd, St
         ));
     }
     // drop root privileges immediately after mount so backing operations run as the caller user
-    // SAFETY: standard privilege-drop sequence (supplementary groups, gid, then uid).
-    unsafe {
-        if libc::setgroups(0, std::ptr::null()) != 0 {
-            return Err(format!(
-                "setgroups failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if libc::setgid(gid) != 0 {
-            return Err(format!(
-                "setgid failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if libc::setuid(uid) != 0 {
-            return Err(format!(
-                "setuid failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    // SAFETY: clearing supplementary groups with count 0 and null pointer is valid per setgroups(2).
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        return Err(format!(
+            "setgroups failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: dropping process gid to caller's gid before dropping uid.
+    if unsafe { libc::setgid(gid) } != 0 {
+        return Err(format!(
+            "setgid failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: dropping process uid to caller's uid after groups and gid are dropped.
+    if unsafe { libc::setuid(uid) } != 0 {
+        return Err(format!(
+            "setuid failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(dev_fd)
 }
@@ -2292,21 +2307,27 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: both socket fds were just created.
+    // SAFETY: `sv[0]` was just created by `socketpair` and is exclusively owned here.
     let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+    // SAFETY: `sv[1]` was just created by `socketpair` and is exclusively owned here.
     let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
     // clear FD_CLOEXEC on child_sock so fusermount3 inherits `_FUSE_COMMFD`
-    // SAFETY: `child_sock` is a valid fd.
+    // SAFETY: `child_sock` is a valid open fd.
     let flags = unsafe { libc::fcntl(child_sock.as_raw_fd(), libc::F_GETFD) };
-    if flags < 0
-        || unsafe {
+    let clear_cloexec_failed = if flags < 0 {
+        true
+    } else {
+        // SAFETY: `child_sock` is a valid open fd and `flags & !FD_CLOEXEC` is a valid flag mask.
+        let rc = unsafe {
             libc::fcntl(
                 child_sock.as_raw_fd(),
                 libc::F_SETFD,
                 flags & !libc::FD_CLOEXEC,
             )
-        } < 0
-    {
+        };
+        rc < 0
+    };
+    if clear_cloexec_failed {
         return Err(format!(
             "clearing CLOEXEC on commfd failed: {}",
             std::io::Error::last_os_error()
@@ -2350,7 +2371,15 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_space.buf.as_mut_ptr().cast::<libc::c_void>();
-    #[allow(clippy::unnecessary_cast)] // msg_controllen is usize on glibc and u32 on musl
+    #[expect(
+        clippy::allow_attributes,
+        reason = "target-dependent cast only triggers on glibc where msg_controllen is usize"
+    )]
+    #[allow(
+        trivial_numeric_casts,
+        clippy::unnecessary_cast,
+        reason = "msg_controllen is usize on glibc and u32 on musl"
+    )]
     {
         msg.msg_controllen = std::mem::size_of::<CmsgSpace>() as _;
     }
@@ -2377,29 +2406,45 @@ fn mount_fuse_via_fusermount(mount: &Path) -> Result<OwnedFd, String> {
     }
     // SAFETY: `CMSG_LEN` computes the required length for one `RawFd` payload.
     let min_cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize };
-    // SAFETY: iterating valid control messages populated by the kernel in `msg`.
-    let received_fd = unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        let mut found = None;
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                && ((*cmsg).cmsg_len as usize) >= min_cmsg_len
-            {
-                let mut fd: RawFd = -1;
+    // SAFETY: `msg` was populated by a successful `recvmsg` with valid control buffer `cmsg_space`.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    let mut received_fd = None;
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is non-null, aligned to `cmsghdr` via `CmsgSpace`, and lies within `msg.msg_control`.
+        let hdr = unsafe { *cmsg };
+        #[expect(
+            clippy::allow_attributes,
+            reason = "target-dependent cast only triggers on glibc where cmsg_len is usize"
+        )]
+        #[allow(
+            trivial_numeric_casts,
+            clippy::unnecessary_cast,
+            reason = "cmsg_len is usize on glibc and u32 on musl"
+        )]
+        let cmsg_len = hdr.cmsg_len as usize;
+        if hdr.cmsg_level == libc::SOL_SOCKET
+            && hdr.cmsg_type == libc::SCM_RIGHTS
+            && cmsg_len >= min_cmsg_len
+        {
+            // SAFETY: `cmsg` is a valid `SCM_RIGHTS` control message within `msg.msg_control`.
+            let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+            let mut fd: RawFd = -1;
+            // SAFETY: `hdr.cmsg_len >= min_cmsg_len` ensures at least `size_of::<RawFd>()` bytes
+            // follow the header; `data_ptr` and `fd` do not overlap.
+            unsafe {
                 std::ptr::copy_nonoverlapping(
-                    libc::CMSG_DATA(cmsg),
+                    data_ptr,
                     (&raw mut fd).cast::<u8>(),
                     std::mem::size_of::<RawFd>(),
                 );
-                found = Some(fd);
-                break;
             }
-            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+            received_fd = Some(fd);
+            break;
         }
-        found
+        // SAFETY: `cmsg` is a valid control message header returned by `CMSG_FIRSTHDR` / `CMSG_NXTHDR` for `msg`.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) };
     }
-    .ok_or_else(|| format!("{helper} did not pass a /dev/fuse fd"))?;
+    let received_fd = received_fd.ok_or_else(|| format!("{helper} did not pass a /dev/fuse fd"))?;
     if received_fd < 0 {
         return Err(format!("{helper} passed invalid fd {received_fd}"));
     }

@@ -34,12 +34,16 @@ const PINNED_UMASK: libc::mode_t = 0o022;
 /// this stays safe when the test binary runs several tests in one process.
 fn rcp_with_umask(umask: libc::mode_t) -> std::process::Command {
     let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("rcp"));
-    // SAFETY: `umask(2)` is async-signal-safe and touches only the freshly forked child.
-    unsafe {
-        cmd.pre_exec(move || {
+    let set_umask = move || {
+        // SAFETY: `umask(2)` is async-signal-safe and touches only the freshly forked child.
+        unsafe {
             libc::umask(umask);
-            Ok(())
-        });
+        }
+        Ok(())
+    };
+    // SAFETY: `set_umask` invokes only the async-signal-safe `umask(2)` syscall in the child.
+    unsafe {
+        cmd.pre_exec(set_umask);
     }
     cmd
 }

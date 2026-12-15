@@ -65,9 +65,10 @@ impl<'fd> ProcFd<'fd> {
         // flistxattr rejects O_PATH descriptors; following the magic link reaches their inode
         let path = std::ffi::CString::new(self.path())
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-        // SAFETY: path is NUL-terminated and the borrowed descriptor remains open throughout the
-        // retries. listxattr_retry supplies writable storage of len bytes, or null with len == 0
         let probe = |buf, len| {
+            // SAFETY: path is NUL-terminated and the borrowed descriptor remains open throughout
+            // the retries; listxattr_retry supplies writable storage of len bytes, or null with
+            // len == 0
             unsafe { libc::listxattr(path.as_ptr(), buf, len) } // rcp-toctou-allow: proc magic link to a borrowed held fd
         };
         super::listxattr_retry(probe)

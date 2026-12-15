@@ -88,6 +88,10 @@ fn path_to_json_string(path: &std::path::Path) -> String {
     out
 }
 
+#[expect(
+    missing_copy_implementations,
+    reason = "Summary contains nested EnumMaps and is too large for implicit bitwise copies"
+)]
 #[derive(Debug, Default)]
 pub struct Summary {
     pub mismatch: Mismatch,
@@ -126,7 +130,7 @@ impl std::ops::AddAssign for Summary {
 }
 
 impl std::fmt::Display for Summary {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(
             f,
             "src size (compared): {}",
@@ -597,7 +601,13 @@ fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<(std::fs::Fi
 /// never acquires `OpenFile` while holding `PendingMeta` (preserving the workspace's
 /// `OpenFile -> PendingMeta` admission-pool ordering invariant).
 enum LeafGuard {
-    PendingMeta(#[allow(dead_code)] throttle::PendingMetaGuard),
+    PendingMeta(
+        #[expect(
+            dead_code,
+            reason = "guard is held for its Drop side-effect releasing the pending-meta permit"
+        )]
+        throttle::PendingMetaGuard,
+    ),
     OpenFile(throttle::OpenFileGuard),
 }
 
@@ -711,7 +721,10 @@ async fn compare_symlink_targets(src: &std::path::Path, dst: &std::path::Path) -
 
 #[instrument(skip(prog_track, leaf_guard))]
 #[async_recursion]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive comparison threads traversal roots, log, settings, and leaf admission"
+)]
 async fn cmp_internal(
     prog_track: &'static progress::Progress,
     src: &std::path::Path,
@@ -923,7 +936,7 @@ async fn cmp_internal(
             }
             _ => None,
         };
-        let do_cmp = || async move {
+        let do_cmp = async move {
             cmp_internal(
                 prog_track,
                 &entry_path,
@@ -936,7 +949,7 @@ async fn cmp_internal(
             )
             .await
         };
-        children.tasks.spawn(do_cmp());
+        children.tasks.spawn(do_cmp);
     }
     // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
     // one thing we CAN do however is to drop it as soon as we're done with it
@@ -2460,7 +2473,6 @@ mod cmp_tests {
     /// Stress tests exercising max-files-in-flight saturation during cmp.
     mod max_files_in_flight_tests {
         use super::*;
-        use anyhow::Context;
 
         /// Deep + wide cmp: a directory tree deeper than the files-in-flight limit, with files at every
         /// level. Verifies directories do not retain pending-metadata permits across recursion.

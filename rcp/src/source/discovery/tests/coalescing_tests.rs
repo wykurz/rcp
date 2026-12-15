@@ -494,9 +494,9 @@ async fn grouped_unchanged_mixed_capacity_one_preserves_boundaries_and_recovery(
     configured.hooks = Some(hooks.clone());
     let (pool_tx, pool_rx) = async_channel::bounded(1);
     pool_tx
-        .send(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        ))
+        .send(remote::streams::BoxedSendStream::new(Box::new(
+            tokio::io::sink(),
+        )))
         .await
         .unwrap();
     let pool = Arc::new(super::super::super::AcceptingSendStreamPool {

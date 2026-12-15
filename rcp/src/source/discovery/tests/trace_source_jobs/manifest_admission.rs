@@ -22,7 +22,7 @@ fn ready_manifest_preserves_file_while_only_sender_is_blocked() -> turmoil::Resu
             name: "kept",
             existing: EXISTING,
         },
-        |mut endpoint, mut flushes| async move {
+        async move |mut endpoint, mut flushes| {
             let dst = endpoint.root.dst.clone();
             std::fs::create_dir(&dst)?;
             std::fs::write(dst.join("kept"), EXISTING)?;

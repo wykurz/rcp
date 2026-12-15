@@ -144,7 +144,8 @@ fn parse_scaled_decimal(num: &str, multiplier: u128) -> Result<(u128, bool), Str
         int_str.bytes().any(|b| b != b'0') || frac_str.bytes().any(|b| b != b'0');
     let int_part: u128 = int_str
         .parse()
-        .map_err(|_| format!("bandwidth limit '{num}' overflows maximum supported rate"))?;
+        // `int_str` is validated non-empty ASCII digits, so `parse::<u128>()` can only overflow
+        .map_err(|_overflow| format!("bandwidth limit '{num}' overflows maximum supported rate"))?;
     let int_scaled = int_part
         .checked_mul(multiplier)
         .ok_or_else(|| format!("bandwidth limit '{num}' overflows maximum supported rate"))?;
@@ -157,7 +158,7 @@ fn parse_scaled_decimal(num: &str, multiplier: u128) -> Result<(u128, bool), Str
         let capped = &frac_trimmed[..frac_trimmed.len().min(18)];
         let frac_part: u128 = capped
             .parse()
-            .map_err(|_| format!("invalid fractional value in '{num}'"))?;
+            .map_err(|err| format!("invalid fractional value in '{num}': {err}"))?;
         let scale = 10u128.pow(capped.len() as u32);
         frac_part
             .checked_mul(multiplier)
@@ -221,7 +222,10 @@ impl FromStr for BandwidthLimit {
             return Ok(Self::Unlimited);
         }
         let bytes_u64 = u64::try_from(bytes_per_sec)
-            .map_err(|_| format!("bandwidth limit '{raw}' overflows maximum supported rate"))?;
+            // `TryFromIntError` on unsigned `u128 -> u64` carries no info beyond overflow
+            .map_err(|_overflow| {
+                format!("bandwidth limit '{raw}' overflows maximum supported rate")
+            })?;
         match NonZeroU64::new(bytes_u64) {
             Some(rate) => Ok(Self::BytesPerSec(rate)),
             None => Err(format!(

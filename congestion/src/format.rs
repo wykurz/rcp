@@ -84,7 +84,7 @@ pub struct LogHeader {
     pub unit_labels: Vec<UnitLabel>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct AutoMetaSnapshot {
     pub initial_cwnd: u32,
     pub min_cwnd: u32,
@@ -100,7 +100,7 @@ pub struct AutoMetaSnapshot {
     pub tick_interval_micros: u64,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct HdrSnapshot {
     pub lowest_discernible_micros: u64,
     pub highest_trackable_micros: u64,
@@ -108,7 +108,7 @@ pub struct HdrSnapshot {
     pub unit: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct UnitLabel {
     pub side: u8,
     pub op: u8,
@@ -149,8 +149,8 @@ impl Record {
     #[must_use]
     pub fn unix_micros(&self) -> u64 {
         match self {
-            Record::Histogram(h) => h.unix_micros,
-            Record::Progress(p) => p.unix_micros,
+            Self::Histogram(h) => h.unix_micros,
+            Self::Progress(p) => p.unix_micros,
         }
     }
 }

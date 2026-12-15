@@ -162,7 +162,7 @@ impl std::ops::Add for Summary {
 }
 
 impl std::fmt::Display for Summary {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "files changed: {}\n\
@@ -198,15 +198,15 @@ impl IdKind {
     /// The getent database to query for this kind.
     fn getent_database(self) -> &'static str {
         match self {
-            IdKind::User => "passwd",
-            IdKind::Group => "group",
+            Self::User => "passwd",
+            Self::Group => "group",
         }
     }
     /// Human label for error messages.
     fn label(self) -> &'static str {
         match self {
-            IdKind::User => "user",
-            IdKind::Group => "group",
+            Self::User => "user",
+            Self::Group => "group",
         }
     }
 }
@@ -636,7 +636,7 @@ pub fn parse_mode_dsl(s: &str) -> anyhow::Result<ModeProgram> {
         }
     }
     if let Some(b) = bare {
-        prog.file.get_or_insert(b.clone());
+        prog.file.get_or_insert_with(|| b.clone());
         prog.dir.get_or_insert(b);
     }
     Ok(prog)
@@ -695,11 +695,8 @@ pub(crate) fn compute_plan(
         };
         // chmod if the value changes, a chown would clear set-ID bits we keep, or the
         // no-set-ID policy requires an authoritative masked chmod after chown.
-        if desired != cur_mode || (need_chown && (settings.no_setid || desired & SETID_BITS != 0)) {
-            Some(desired)
-        } else {
-            None
-        }
+        (desired != cur_mode || (need_chown && (settings.no_setid || desired & SETID_BITS != 0)))
+            .then_some(desired)
     } else if settings.no_setid && selected && (need_chown || cur_mode & SETID_BITS != 0) {
         // owner/group rules select an entry even when its id is already correct. after an
         // actual chown, always issue the masked chmod so a concurrent set-ID change made
@@ -894,7 +891,7 @@ async fn apply_entry_change(
     let cur_mode = mode_of(meta);
     let plan = compute_plan(cur_mode, meta.uid(), meta.gid(), kind, settings);
     if plan.is_noop() {
-        if let Some(crate::config::DryRunMode::All) = settings.dry_run {
+        if settings.dry_run == Some(crate::config::DryRunMode::All) {
             println!("unchanged {} {:?}", kind.label(), path);
         }
         return Ok(inc_unchanged(prog, kind));
@@ -1183,7 +1180,7 @@ impl ChmodVisitor {
         selected: Option<&Handle>,
     ) -> Result<Summary, Error> {
         let Some(handle) = selected else {
-            if let Some(crate::config::DryRunMode::All) = self.settings.dry_run {
+            if self.settings.dry_run == Some(crate::config::DryRunMode::All) {
                 println!("skip dir {path:?} (only traversed for include matches)");
             }
             self.prog_track.directories_skipped.inc();
@@ -1416,7 +1413,6 @@ mod tests {
     }
     /// Write an executable stub script into `dir` and return its path.
     fn write_stub_getent(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1817,7 +1813,6 @@ mod tests {
         entry_name: &'static str,
         sentinel: std::path::PathBuf,
     ) -> crate::testutils::SwapperGuard {
-        use std::os::unix::fs::PermissionsExt;
         crate::testutils::SwapperGuard::spawn(move |stop| {
             let entry = dir.join(entry_name);
             let staged_real = dir.join("__staged_real");
@@ -1858,7 +1853,6 @@ mod tests {
     }
 
     async fn check_entry_swap_sentinel_mode(swap_entries: bool) -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = crate::testutils::create_temp_dir().await?;
         let root = tmp.as_path();
         // sentinel lives OUTSIDE the rchm target tree, with a distinctive mode we must not touch.
@@ -1943,7 +1937,6 @@ mod tests {
     /// Each test scopes process-wide admission changes with an `AdmissionLimit` guard.
     mod max_files_in_flight_tests {
         use super::*;
-        use crate::walk_driver::process_entry;
 
         static PROGRESS: std::sync::LazyLock<Progress> = std::sync::LazyLock::new(Progress::new);
 

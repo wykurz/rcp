@@ -47,7 +47,7 @@ fn auto_meta_histogram_log_records_real_probes() {
             trace_identifier: "rcp".to_string(),
             ..Default::default()
         },
-        |_admission| async move {
+        async move |_admission| {
             // Fire stat probes by creating + statting files via the
             // probed walk API so the auto-meta sample sink receives samples.
             for i in 0..50 {

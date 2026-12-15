@@ -178,7 +178,7 @@ proptest! {
         }
         let snap_a = a.snapshot_and_reset();
         let snap_b = b.snapshot_and_reset();
-        let mut merged = snap_a.clone();
+        let mut merged = snap_a;
         merged.add(&snap_b).unwrap();
         prop_assert_eq!(single_snap.len(), merged.len());
         // Compare a few percentiles — exact-equality of HDR histograms is

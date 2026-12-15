@@ -905,7 +905,7 @@ impl DiscoveryContext {
             .file_tx
             .reserve()
             .await
-            .map_err(|_| anyhow::anyhow!("file dispatcher closed"))?;
+            .context("file dispatcher closed")?;
         #[cfg(test)]
         self.observe(&job.observation.pair.dst, SourceEvent::Admit);
         slot.send(job);
@@ -1065,7 +1065,10 @@ async fn directory(
 }
 
 /// The scan of one directory, step by step as the module comment describes it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads shared discovery context, parent handle, scan credit, and caller-owned task sets"
+)]
 async fn directory_body(
     context: Arc<DiscoveryContext>,
     parent: Parent,
@@ -1413,7 +1416,8 @@ async fn directory_body(
                 EntryKind::Dir => {
                     let parent = opened.clone();
                     let context = context.clone();
-                    match admission.try_fork(&context.branches)? {
+                    let fork = admission.try_fork(&context.branches)?;
+                    match fork {
                         Some(scan) => common::task_scope::spawn_tracked(children, async move {
                             obligated(
                                 obligation,
@@ -1573,7 +1577,10 @@ impl Drop for Shutdown {
 /// published through [`Fatal`]: the first one is kept, admission closes and the rest is cancelled.
 /// Either way the reader, discovery and the file tasks are joined before this returns. On return
 /// the data pool is cancelled too, and the control send stream goes with the last reference to it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wires discovery settings, control streams, data pool, admission budgets, and error collector"
+)]
 pub(super) async fn run(
     settings: common::copy::Settings,
     capture: remote::protocol::ExtendedMetadataCapture,
@@ -2312,9 +2319,7 @@ mod tests {
                     .expect("depth exhaustion must be collected");
                 assert!(error.is::<resources::ReservedDepthExhausted>(), "{error:#}");
                 assert!(format!("{error:#}").contains("/source/deep"));
-                let mut reader = remote::streams::RecvStream::new(
-                    Box::new(reader) as remote::streams::BoxedRead
-                );
+                let mut reader = remote::streams::BoxedRecvStream::new(Box::new(reader));
                 let message = reader.recv_object::<SourceMessage>().await?.unwrap();
                 assert!(matches!(message, SourceMessage::FileSkipped { src, dst }
                     if src == Path::new("/source/deep") && dst == Path::new("/destination/deep")));
@@ -2911,10 +2916,10 @@ mod tests {
                 src: root.to_owned(),
                 dst: PathBuf::from("/destination"),
             },
-            Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(source_write) as remote::streams::BoxedWrite,
-            ))),
-            remote::streams::RecvStream::new(Box::new(source_read) as remote::streams::BoxedRead),
+            Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(source_write)),
+            )),
+            remote::streams::BoxedRecvStream::new(Box::new(source_read)),
             pool,
             Arc::new(Fatal::new(Default::default())),
             e,
@@ -3012,10 +3017,8 @@ mod tests {
     #[tokio::test]
     async fn fake_peer_retains_ended_ancestors_until_begun_children_finish() -> anyhow::Result<()> {
         let (writer, reader) = tokio::io::duplex(4096);
-        let mut send =
-            remote::streams::SendStream::new(Box::new(writer) as remote::streams::BoxedWrite);
-        let mut receive =
-            remote::streams::RecvStream::new(Box::new(reader) as remote::streams::BoxedRead);
+        let mut send = remote::streams::BoxedSendStream::new(Box::new(writer));
+        let mut receive = remote::streams::BoxedRecvStream::new(Box::new(reader));
         let mut lifetimes = PeerLifetimes::default();
         lifetimes.begin(Path::new("s"), Path::new("d"));
         lifetimes.begin(Path::new("s/c"), Path::new("d/c"));
@@ -3540,8 +3543,9 @@ mod tests {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             let writers = (0..2)
                 .map(|_| {
-                    Box::new(GatedWriter::new(started.clone(), gate.clone()))
-                        as remote::streams::BoxedWrite
+                    let writer: remote::streams::BoxedWrite =
+                        Box::new(GatedWriter::new(started.clone(), gate.clone()));
+                    writer
                 })
                 .collect();
             let (source, send, recv, _) = connection(temp.path(), dereference, 2, 2, writers);
@@ -3694,9 +3698,9 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let parent = Arc::new(Dir::open_root_dir(temp.path(), false, common::Side::Source).await?);
         let (send, receive) = async_channel::bounded(1);
-        send.try_send(remote::streams::SendStream::new(
-            Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-        ))
+        send.try_send(remote::streams::BoxedSendStream::new(Box::new(
+            tokio::io::sink(),
+        )))
         .unwrap();
         let pool = Arc::new(super::super::AcceptingSendStreamPool {
             recv: receive,
@@ -3718,9 +3722,9 @@ mod tests {
                 false,
                 pool,
                 &errors,
-                Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                    Box::new(FailingWriter) as remote::streams::BoxedWrite,
-                ))),
+                Arc::new(tokio::sync::Mutex::new(
+                    remote::streams::BoxedSendStream::new(Box::new(FailingWriter)),
+                )),
                 super::super::FileRead::Hardened(parent, "missing".into()),
                 &fatal,
             ),
@@ -3820,10 +3824,8 @@ mod tests {
         std::fs::write(temp.path().join("file"), b"payload")?;
         let parent = Arc::new(Dir::open_root_dir(temp.path(), false, common::Side::Source).await?);
         let (send, receive) = async_channel::bounded(1);
-        send.try_send(remote::streams::SendStream::new(
-            Box::new(PanicWriter) as remote::streams::BoxedWrite
-        ))
-        .unwrap();
+        send.try_send(remote::streams::BoxedSendStream::new(Box::new(PanicWriter)))
+            .unwrap();
         let pool = Arc::new(super::super::AcceptingSendStreamPool {
             recv: receive,
             return_tx: send,
@@ -3844,9 +3846,9 @@ mod tests {
                 false,
                 pool.clone(),
                 &errors,
-                Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                    Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-                ))),
+                Arc::new(tokio::sync::Mutex::new(
+                    remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+                )),
                 super::super::FileRead::Hardened(parent, "file".into()),
                 &fatal,
             ),
@@ -4326,10 +4328,10 @@ mod tests {
                 src: temp.path().to_owned(),
                 dst: "/destination".into(),
             },
-            Arc::new(tokio::sync::Mutex::new(remote::streams::SendStream::new(
-                Box::new(tokio::io::sink()) as remote::streams::BoxedWrite,
-            ))),
-            remote::streams::RecvStream::new(Box::new(PanicReader) as remote::streams::BoxedRead),
+            Arc::new(tokio::sync::Mutex::new(
+                remote::streams::BoxedSendStream::new(Box::new(tokio::io::sink())),
+            )),
+            remote::streams::BoxedRecvStream::new(Box::new(PanicReader)),
             pool,
             Arc::new(Fatal::new(Default::default())),
             1,
@@ -4404,10 +4406,13 @@ mod tests {
                     let mut unchanged = 0;
                     let mut discovered = false;
                     let mut lifetimes = PeerLifetimes::default();
-                    let delayed = |pair: (PathBuf, PathBuf)| async move {
+                    async fn delayed(
+                        pair: (PathBuf, PathBuf),
+                        delay_ms: u64,
+                    ) -> (PathBuf, PathBuf) {
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                         pair
-                    };
+                    }
                     while !discovered || unchanged != 256 || !replies.is_empty() {
                         tokio::select! {
                             Some((src, dst)) = replies.next(), if !replies.is_empty() => {
@@ -4446,10 +4451,12 @@ mod tests {
                                             initial.push((src, dst));
                                             if initial.len() == pending {
                                                 first_batch = false;
-                                                for pair in initial.drain(..) { replies.push(Box::pin(delayed(pair))); }
+                                                for pair in std::mem::take(&mut initial) {
+                                                    replies.push(Box::pin(delayed(pair, delay_ms)));
+                                                }
                                             }
                                         } else {
-                                            replies.push(Box::pin(delayed((src, dst))));
+                                            replies.push(Box::pin(delayed((src, dst), delay_ms)));
                                         }
                                     }
                                     SourceMessage::FileUnchanged { .. } => unchanged += 1,

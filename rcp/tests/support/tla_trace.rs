@@ -11,7 +11,7 @@
 //! Directory lifetime workloads observe both the last local descriptor lease and the peer
 //! release applied by the source, as well as the actual credit return.
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared across unit and Turmoil test targets")]
 
 #[path = "tla_trace_output.rs"]
 pub(crate) mod output;
@@ -34,16 +34,16 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Incremental decoder for `remote::streams`' 4-byte big-endian length-delimited `bitcode` frames.
 #[derive(Default)]
-pub struct FrameDecoder {
+pub(crate) struct FrameDecoder {
     buf: Vec<u8>,
 }
 
 impl FrameDecoder {
-    pub fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
-    pub fn next_object<T: DeserializeOwned>(&mut self) -> anyhow::Result<Option<T>> {
+    pub(crate) fn next_object<T: DeserializeOwned>(&mut self) -> anyhow::Result<Option<T>> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -68,7 +68,7 @@ impl FrameDecoder {
 /// terminated by `(0, 0)` for [`FilePayloadMode::SparseExtents`], repeating for each file on the
 /// connection).
 #[derive(Default)]
-pub struct DataStreamDecoder {
+pub(crate) struct DataStreamDecoder {
     buf: Vec<u8>,
     state: DataDecoderState,
 }
@@ -98,7 +98,7 @@ enum DataDecoderState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DataWireEvent {
+pub(crate) enum DataWireEvent {
     FileHeader {
         dst: PathBuf,
         is_root: bool,
@@ -115,7 +115,7 @@ pub enum DataWireEvent {
 }
 
 impl DataStreamDecoder {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<DataWireEvent> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<DataWireEvent> {
         self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
         loop {
@@ -264,7 +264,7 @@ impl DataStreamDecoder {
         events
     }
 
-    pub fn on_eof(&mut self) -> Option<DataWireEvent> {
+    pub(crate) fn on_eof(&mut self) -> Option<DataWireEvent> {
         match std::mem::take(&mut self.state) {
             DataDecoderState::RawBody {
                 dst,
@@ -283,23 +283,23 @@ impl DataStreamDecoder {
 /// Controls whether [`TapStream`] triggers `on_write_shutdown` on `Drop` in addition to explicit
 /// `poll_shutdown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShutdownTrigger {
+pub(crate) enum ShutdownTrigger {
     PollShutdownOnly,
     PollShutdownOrDrop,
 }
 
 /// Byte-slice observer callback invoked on tapped stream reads or writes.
-pub type ByteTapCallback = Box<dyn FnMut(&[u8]) + Send>;
+pub(crate) type ByteTapCallback = Box<dyn FnMut(&[u8]) + Send>;
 
 /// Read-EOF observer callback invoked with `true` if the stream terminated with an I/O error.
-pub type ReadEofCallback = Box<dyn FnMut(bool) + Send>;
+pub(crate) type ReadEofCallback = Box<dyn FnMut(bool) + Send>;
 
 /// Write-shutdown observer callback invoked once when the write half closes.
-pub type WriteShutdownCallback = Box<dyn FnMut() + Send>;
+pub(crate) type WriteShutdownCallback = Box<dyn FnMut() + Send>;
 
 /// Async stream wrapper that forwards every read/write/EOF/shutdown byte slice to closures
 /// without altering stream semantics or adding synchronization overhead.
-pub struct TapStream<S> {
+pub(crate) struct TapStream<S> {
     inner: S,
     on_read: Option<ByteTapCallback>,
     on_read_eof: Option<ReadEofCallback>,
@@ -311,7 +311,7 @@ pub struct TapStream<S> {
 }
 
 impl<S> TapStream<S> {
-    pub fn new(
+    pub(crate) fn new(
         inner: S,
         on_read: Option<ByteTapCallback>,
         on_read_eof: Option<ReadEofCallback>,
@@ -406,7 +406,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TapStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let res = Pin::new(&mut self.inner).poll_shutdown(cx);
-        if let Poll::Ready(Ok(())) = &res {
+        if matches!(&res, Poll::Ready(Ok(()))) {
             self.fire_write_shutdown();
         }
         res
@@ -415,7 +415,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TapStream<S> {
 
 /// Recorder for `RemoteSession.tla` traces emitted by `rcp/tests/turmoil_three_host.rs`.
 #[derive(Clone, Default)]
-pub struct SessionTraceRecorder {
+pub(crate) struct SessionTraceRecorder {
     events: Arc<Mutex<Vec<(tokio::time::Instant, Value)>>>,
 }
 
@@ -427,20 +427,20 @@ impl SessionTraceRecorder {
             .push((tokio::time::Instant::now(), event));
     }
 
-    pub fn record(&self, op: &'static str) {
+    pub(crate) fn record(&self, op: &'static str) {
         self.push(json!({ "op": op }));
     }
 
-    pub fn record_ok(&self, op: &'static str, ok: bool) {
+    pub(crate) fn record_ok(&self, op: &'static str, ok: bool) {
         self.push(json!({ "op": op, "ok": ok }));
     }
 
-    pub fn record_result(&self, op: &'static str, ok: bool, peer: bool) {
+    pub(crate) fn record_result(&self, op: &'static str, ok: bool, peer: bool) {
         self.push(json!({ "op": op, "ok": ok, "peer": peer }));
     }
 
     /// Measures two observations on the same simulated host's clock.
-    pub fn elapsed_between(&self, first: &str, last: &str) -> std::time::Duration {
+    pub(crate) fn elapsed_between(&self, first: &str, last: &str) -> std::time::Duration {
         let events = self.events.lock().unwrap();
         let mut events = events.iter();
         let mut next_time = |op: &str| {
@@ -453,7 +453,7 @@ impl SessionTraceRecorder {
         next_time(last) - start
     }
 
-    pub fn write_if_enabled(&self, scenario: &str, mode: &str) {
+    pub(crate) fn write_if_enabled(&self, scenario: &str, mode: &str) {
         if trace_output_dir().is_none() {
             return;
         }
@@ -502,7 +502,7 @@ pub(crate) type SourceObserver = Arc<dyn Fn(&Path, SourceEvent) + Send + Sync>;
 
 /// Recorder for `RemoteTransfer.tla` traces emitted at the Destination wire boundary.
 #[derive(Clone)]
-pub struct TransferTraceRecorder {
+pub(crate) struct TransferTraceRecorder {
     inner: Arc<Mutex<TransferTraceState>>,
 }
 
@@ -554,7 +554,12 @@ impl TransferTraceState {
 }
 
 impl TransferTraceRecorder {
-    pub fn new(dst_root: PathBuf, dry_run: bool, fail_early: bool, allow_manifests: bool) -> Self {
+    pub(crate) fn new(
+        dst_root: PathBuf,
+        dry_run: bool,
+        fail_early: bool,
+        allow_manifests: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(TransferTraceState {
                 dst_root,
@@ -589,19 +594,18 @@ impl TransferTraceRecorder {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn with_delete(self, delete_enabled: bool) -> Self {
+    pub(crate) fn with_delete(self, delete_enabled: bool) -> Self {
         self.inner.lock().unwrap().delete_enabled = delete_enabled;
         self
     }
 
-    pub fn with_content_hash(self, allow_content_hash: bool) -> Self {
+    pub(crate) fn with_content_hash(self, allow_content_hash: bool) -> Self {
         self.inner.lock().unwrap().allow_content_hash = allow_content_hash;
         self
     }
 
     /// Runs a one-shot fault after the destination reads a complete content-hash request.
-    pub fn on_next_hash_request(&self, fault: impl FnOnce() + Send + 'static) {
+    pub(crate) fn on_next_hash_request(&self, fault: impl FnOnce() + Send + 'static) {
         self.inner.lock().unwrap().on_hash_request = Some(Box::new(fault));
     }
 
@@ -626,7 +630,7 @@ impl TransferTraceRecorder {
         }
     }
 
-    pub fn tap_destination_control(
+    pub(crate) fn tap_destination_control(
         &self,
         read_half: BoxedRead,
         write_half: BoxedWrite,
@@ -694,13 +698,10 @@ impl TransferTraceRecorder {
             })),
             ShutdownTrigger::PollShutdownOrDrop,
         );
-        (
-            Box::new(tapped_read) as BoxedRead,
-            Box::new(tapped_write) as BoxedWrite,
-        )
+        (Box::new(tapped_read), Box::new(tapped_write))
     }
 
-    pub fn tap_destination_data(&self, base_read: BoxedRead) -> BoxedRead {
+    pub(crate) fn tap_destination_data(&self, base_read: BoxedRead) -> BoxedRead {
         let decoder = Arc::new(Mutex::new(DataStreamDecoder::default()));
         let dec_read = Arc::clone(&decoder);
         let dec_eof = decoder;
@@ -715,7 +716,8 @@ impl TransferTraceRecorder {
                 }
             })),
             Some(Box::new(move |_is_err: bool| {
-                if let Some(ev) = dec_eof.lock().unwrap().on_eof() {
+                let ev = dec_eof.lock().unwrap().on_eof();
+                if let Some(ev) = ev {
                     eof_rec.record_data_event(ev);
                 }
             })),
@@ -726,7 +728,7 @@ impl TransferTraceRecorder {
         Box::new(tapped_read)
     }
 
-    pub fn record_limits(&self, limits: &DirectoryLimits) {
+    pub(crate) fn record_limits(&self, limits: &DirectoryLimits) {
         let mut s = self.inner.lock().unwrap();
         if s.dst_fatal {
             return;
@@ -736,7 +738,7 @@ impl TransferTraceRecorder {
         s.events.push(json!({ "op": "DestSendLimits" }));
     }
 
-    pub fn record_source_message(&self, msg: &SourceMessage) {
+    pub(crate) fn record_source_message(&self, msg: &SourceMessage) {
         let mut s = self.inner.lock().unwrap();
         if s.dst_fatal {
             return;
@@ -878,7 +880,7 @@ impl TransferTraceRecorder {
         }
     }
 
-    pub fn record_destination_message(&self, msg: &DestinationMessage) {
+    pub(crate) fn record_destination_message(&self, msg: &DestinationMessage) {
         let mut s = self.inner.lock().unwrap();
         let dst_root = s.dst_root.clone();
         match msg {
@@ -932,16 +934,16 @@ impl TransferTraceRecorder {
         }
     }
 
-    pub fn record_data_stream_opened(&self) {
+    pub(crate) fn record_data_stream_opened(&self) {
         let mut s = self.inner.lock().unwrap();
         s.data_streams_opened += 1;
     }
 
-    pub fn data_streams_opened(&self) -> usize {
+    pub(crate) fn data_streams_opened(&self) -> usize {
         self.inner.lock().unwrap().data_streams_opened
     }
 
-    pub fn file_payload_mode(&self, file: &str) -> Option<FilePayloadMode> {
+    pub(crate) fn file_payload_mode(&self, file: &str) -> Option<FilePayloadMode> {
         self.inner
             .lock()
             .unwrap()
@@ -950,11 +952,11 @@ impl TransferTraceRecorder {
             .copied()
     }
 
-    pub fn received_payloads(&self) -> Vec<String> {
+    pub(crate) fn received_payloads(&self) -> Vec<String> {
         self.inner.lock().unwrap().received_payloads.clone()
     }
 
-    pub fn record_drain_progress(&self, dst: &Path, consumed: usize) {
+    pub(crate) fn record_drain_progress(&self, dst: &Path, consumed: usize) {
         let mut s = self.inner.lock().unwrap();
         let file = Self::rel_id(&s.dst_root, dst);
         s.observing_drain = true;
@@ -962,7 +964,7 @@ impl TransferTraceRecorder {
             .push(json!({ "op": "DestDrainProgress", "file": file, "consumed": consumed }));
     }
 
-    pub fn record_data_event(&self, event: DataWireEvent) {
+    pub(crate) fn record_data_event(&self, event: DataWireEvent) {
         let mut s = self.inner.lock().unwrap();
         // a later header after an interrupted drain would contradict the pooled-stream contract
         if s.dst_fatal && !s.observing_drain {
@@ -1002,7 +1004,7 @@ impl TransferTraceRecorder {
         }
     }
 
-    pub fn record_control_dst_eof(&self) {
+    pub(crate) fn record_control_dst_eof(&self) {
         let mut s = self.inner.lock().unwrap();
         if !s.done_sent && !s.control_dst_eof_recorded {
             s.control_dst_eof_recorded = true;
@@ -1011,7 +1013,7 @@ impl TransferTraceRecorder {
         }
     }
 
-    pub fn record_control_src_eof(&self) {
+    pub(crate) fn record_control_src_eof(&self) {
         let mut s = self.inner.lock().unwrap();
         if !s.control_src_eof_recorded {
             s.control_src_eof_recorded = true;
@@ -1019,24 +1021,24 @@ impl TransferTraceRecorder {
         }
     }
 
-    pub fn limits(&self) -> (usize, usize) {
+    pub(crate) fn limits(&self) -> (usize, usize) {
         let s = self.inner.lock().unwrap();
         (s.normal_limit, s.reserve_limit)
     }
 
-    pub fn saw_op(&self, op: &str) -> bool {
+    pub(crate) fn saw_op(&self, op: &str) -> bool {
         let s = self.inner.lock().unwrap();
         s.events
             .iter()
             .any(|ev| ev.get("op").and_then(Value::as_str) == Some(op))
     }
 
-    pub fn saw_event(&self, expected: Value) -> bool {
+    pub(crate) fn saw_event(&self, expected: Value) -> bool {
         let s = self.inner.lock().unwrap();
         s.events.iter().any(|ev| ev == &expected)
     }
 
-    pub fn event_position(&self, expected: Value) -> usize {
+    pub(crate) fn event_position(&self, expected: Value) -> usize {
         let s = self.inner.lock().unwrap();
         s.events
             .iter()
@@ -1044,7 +1046,7 @@ impl TransferTraceRecorder {
             .unwrap_or_else(|| panic!("missing {expected} in {:?}", s.events))
     }
 
-    pub fn saw_reserve_begin(&self) -> bool {
+    pub(crate) fn saw_reserve_begin(&self) -> bool {
         let s = self.inner.lock().unwrap();
         s.events.iter().any(|ev| {
             ev.get("op").and_then(Value::as_str) == Some("DestRecvBegin")
@@ -1052,7 +1054,7 @@ impl TransferTraceRecorder {
         })
     }
 
-    pub fn saw_leaf_outcome(&self, outcome: &str) -> bool {
+    pub(crate) fn saw_leaf_outcome(&self, outcome: &str) -> bool {
         let s = self.inner.lock().unwrap();
         s.events.iter().any(|ev| {
             ev.get("op").and_then(Value::as_str) == Some("DestProcessLeaf")
@@ -1061,18 +1063,18 @@ impl TransferTraceRecorder {
     }
 
     /// Include known input files in model scope even when their headers never reach the receiver.
-    pub fn register_input_files(&self, files: &[&str]) {
+    pub(crate) fn register_input_files(&self, files: &[&str]) {
         self.inner.lock().unwrap().register_input_files(files);
     }
 
     /// Select the source jobs whose local admission and result this fixture observes.
-    pub fn observe_source_jobs(&self, files: &[&str]) {
+    pub(crate) fn observe_source_jobs(&self, files: &[&str]) {
         let mut s = self.inner.lock().unwrap();
         s.register_input_files(files);
         s.observed_source_jobs = files.iter().map(|file| (*file).to_owned()).collect();
     }
 
-    pub fn record_source_event(&self, dst: &Path, event: SourceEvent) {
+    pub(crate) fn record_source_event(&self, dst: &Path, event: SourceEvent) {
         let mut s = self.inner.lock().unwrap();
         let id = Self::rel_id(&s.dst_root, dst);
         let event = match event {
@@ -1124,7 +1126,7 @@ impl TransferTraceRecorder {
         s.events.push(event);
     }
 
-    pub fn record_source_recv_done(&self) {
+    pub(crate) fn record_source_recv_done(&self) {
         self.inner
             .lock()
             .unwrap()
@@ -1132,17 +1134,20 @@ impl TransferTraceRecorder {
             .push(json!({ "op": "SourceRecvDone" }));
     }
 
-    pub fn record_source_outcome(&self, ok: bool) {
+    pub(crate) fn record_source_outcome(&self, ok: bool) {
         let mut s = self.inner.lock().unwrap();
         s.events.push(json!({ "op": "SourceOutcome", "ok": ok }));
     }
 
-    pub fn record_dest_outcome(&self, ok: bool) {
+    pub(crate) fn record_dest_outcome(&self, ok: bool) {
         let mut s = self.inner.lock().unwrap();
         s.events.push(json!({ "op": "DestOutcome", "ok": ok }));
     }
 
-    pub fn record_dest_result(&self, result: &anyhow::Result<(String, common::copy::Summary)>) {
+    pub(crate) fn record_dest_result(
+        &self,
+        result: &anyhow::Result<(String, common::copy::Summary)>,
+    ) {
         if let Err(error) = result
             && let Some(error) = error.downcast_ref::<common::copy::Error>()
             && error
@@ -1168,7 +1173,7 @@ impl TransferTraceRecorder {
         self.record_dest_outcome(result.is_ok());
     }
 
-    pub fn snapshot(&self, scenario: &str) -> Value {
+    pub(crate) fn snapshot(&self, scenario: &str) -> Value {
         let s = self.inner.lock().unwrap();
         let mut snapshot = json!({
             "spec": "RemoteTransfer",
@@ -1205,7 +1210,7 @@ impl TransferTraceRecorder {
         snapshot
     }
 
-    pub fn write_if_enabled(&self, scenario: &str) {
+    pub(crate) fn write_if_enabled(&self, scenario: &str) {
         if trace_output_dir().is_some() {
             write_trace_if_enabled("transfer", scenario, &self.snapshot(scenario));
         }

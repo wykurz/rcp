@@ -1862,7 +1862,7 @@ fn test_sudo_strict_reuse_non_owner_fails_closed() {
     let probe = tmp.join(".probe");
     std::fs::write(&probe, b"").unwrap();
     let my_uid = std::fs::metadata(&probe).unwrap().uid();
-    std::fs::remove_file(&probe).ok();
+    let _ = std::fs::remove_file(&probe);
     if my_uid == 0 {
         eprintln!("Skipping test: running as root, cannot exercise non-owner fail-closed");
         return;

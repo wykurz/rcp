@@ -195,6 +195,11 @@ fn emit(kind: ResourceKind, sample: &Sample) {
 /// Forgetting to call [`Probe::complete`] / [`Probe::complete_ok`] drops the
 /// probe without recording anything. This is intentional: error paths that
 /// bail out early should not produce misleading latency samples.
+#[derive(Debug)]
+#[expect(
+    missing_copy_implementations,
+    reason = "Probe is a one-shot measurement handle consumed by complete/discard; copying would allow duplicate sample emission"
+)]
 #[must_use = "call Probe::complete_ok or Probe::complete to record the measurement"]
 pub struct Probe {
     kind: ResourceKind,

@@ -30,11 +30,11 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimeFormatter {
     }
 }
 
-struct ProgWriter {}
+struct ProgWriter;
 
 impl ProgWriter {
     fn new() -> Self {
-        Self {}
+        Self
     }
 }
 
@@ -398,7 +398,10 @@ fn build_profile_filter_str(profile_level: Option<&str>) -> anyhow::Result<Strin
 /// Guards from chrome/flame tracing layers that must outlive the runtime to
 /// flush traces on shutdown. Hold the returned struct for the lifetime of the
 /// run.
-#[allow(dead_code)] // fields are kept alive only for their Drop side-effects
+#[expect(
+    dead_code,
+    reason = "fields are kept alive only for their Drop side-effects"
+)]
 pub(crate) struct TracingGuards {
     chrome: Option<tracing_chrome::FlushGuard>,
     flame: Option<tracing_flame::FlushGuard<std::io::BufWriter<std::fs::File>>>,
@@ -406,8 +409,8 @@ pub(crate) struct TracingGuards {
 }
 
 impl TracingGuards {
-    pub(crate) fn finish(&mut self) -> anyhow::Result<()> {
-        if let Some(timing) = &mut self.timing {
+    pub(crate) fn finish(&self) -> anyhow::Result<()> {
+        if let Some(timing) = &self.timing {
             timing.finish()?;
         }
         Ok(())
@@ -488,7 +491,7 @@ pub(crate) fn install_tracing_subscriber(
         profile_level,
         tokio_console,
         tokio_console_port,
-        dial9: _,
+        ..
     } = tracing_config;
     let file_layer = debug_log_file
         .map(|log_file_path| {
@@ -1729,11 +1732,9 @@ mod default_leaf_operation_limit_tests {
                 rlim_cur: TARGET_SOFT_LIMIT,
                 rlim_max: TARGET_HARD_LIMIT,
             };
-            // safety: `lowered` is valid and affects only this isolated child process
-            assert_eq!(
-                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lowered) },
-                0
-            );
+            // SAFETY: `lowered` is a valid initialized rlimit affecting only this isolated child process
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lowered) };
+            assert_eq!(rc, 0);
             let throttle = ThrottleConfig {
                 files_in_flight,
                 admission_policy,
@@ -2124,15 +2125,13 @@ fn spawn_auto_meta_throttle(
                 (side, op),
                 (congestion::Side::Destination, congestion::MetadataOp::Stat),
             );
-            let accumulator = if histogram_active {
+            let accumulator = histogram_active.then(|| {
                 let acc = std::sync::Arc::new(std::sync::Mutex::new(
                     congestion::HistogramAccumulator::new(),
                 ));
                 builder.metadata_histogram(side, op, acc.clone());
-                Some(acc)
-            } else {
-                None
-            };
+                acc
+            });
             slots.push(Slot {
                 label: unit_label(side, op),
                 side,
@@ -2973,7 +2972,7 @@ mod timing_output_tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let prefix = directory.path().join("shared").to_str().unwrap().to_owned();
-        let mut guards = super::install_tracing_subscriber(
+        let guards = super::install_tracing_subscriber(
             false,
             0,
             crate::TracingConfig {
