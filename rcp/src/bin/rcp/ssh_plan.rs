@@ -173,6 +173,30 @@ impl ResolvedMasterSshPlan {
     }
 }
 
+async fn resolve_ssh_config_optional(
+    session: &remote::SshSession,
+    role_label: &str,
+    bootstrap_timeout: std::time::Duration,
+    cleanup: &remote::RemoteCleanup,
+) -> Option<remote::ssh_tunnel::ResolvedSshConfig> {
+    match Box::pin(remote::ssh_tunnel::resolve_ssh_config(
+        session,
+        bootstrap_timeout,
+        cleanup,
+    ))
+    .await
+    {
+        Ok(resolved) => Some(resolved),
+        Err(error) => {
+            tracing::debug!(
+                host = %session.host,
+                "could not resolve {role_label} SSH config (defaulting AddressFamily to any): {error:#}"
+            );
+            None
+        }
+    }
+}
+
 async fn resolve_ssh_configs_for_operands(
     operands: &RemoteCopyOperands,
     transport: RemoteTransport,
@@ -189,84 +213,57 @@ async fn resolve_ssh_configs_for_operands(
     let dst = &operands.destination;
     let resolved = match (operands.source_is_local, operands.destination_is_local) {
         (false, true) => {
-            let resolved_src = match remote::ssh_tunnel::resolve_ssh_config(
-                src.session(),
-                bootstrap_timeout,
-                cleanup,
-            )
-            .await
-            {
-                Ok(resolved) => Some(resolved),
-                Err(error) => {
-                    tracing::debug!(
-                        host = %src.session().host,
-                        "could not resolve source SSH config (defaulting AddressFamily to any): {error:#}"
-                    );
-                    None
-                }
-            };
+            let resolved_src =
+                resolve_ssh_config_optional(src.session(), "source", bootstrap_timeout, cleanup)
+                    .await;
             (resolved_src, None)
         }
         (true, false) => {
-            let resolved_dst = match remote::ssh_tunnel::resolve_ssh_config(
+            let resolved_dst = resolve_ssh_config_optional(
                 dst.session(),
+                "destination",
                 bootstrap_timeout,
                 cleanup,
             )
-            .await
-            {
-                Ok(resolved) => Some(resolved),
-                Err(error) => {
-                    tracing::debug!(
-                        host = %dst.session().host,
-                        "could not resolve destination SSH config (defaulting AddressFamily to any): {error:#}"
-                    );
-                    None
-                }
-            };
+            .await;
             (None, resolved_dst)
         }
         (false, false) if src.session() == dst.session() => {
-            let resolved_src = match remote::ssh_tunnel::resolve_ssh_config(
-                src.session(),
-                bootstrap_timeout,
-                cleanup,
-            )
-            .await
-            {
-                Ok(resolved) => Some(resolved),
-                Err(error) => {
-                    tracing::debug!(
-                        host = %src.session().host,
-                        "could not resolve same-host SSH config (defaulting AddressFamily to any): {error:#}"
-                    );
-                    None
-                }
-            };
+            let resolved_src =
+                resolve_ssh_config_optional(src.session(), "same-host", bootstrap_timeout, cleanup)
+                    .await;
             (resolved_src, None)
         }
         (false, false) => {
-            let resolve_src = async {
-                remote::ssh_tunnel::resolve_ssh_config(src.session(), bootstrap_timeout, cleanup)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to resolve SSH configuration for source host '{}'",
-                            src.session().host
-                        )
-                    })
+            let src_lookup = async {
+                Box::pin(remote::ssh_tunnel::resolve_ssh_config(
+                    src.session(),
+                    bootstrap_timeout,
+                    cleanup,
+                ))
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to resolve SSH configuration for source host '{}'",
+                        src.session().host
+                    )
+                })
             };
-            let resolve_dst = async {
-                remote::ssh_tunnel::resolve_ssh_config(dst.session(), bootstrap_timeout, cleanup)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to resolve SSH configuration for destination host '{}'",
-                            dst.session().host
-                        )
-                    })
+            let dst_lookup = async {
+                Box::pin(remote::ssh_tunnel::resolve_ssh_config(
+                    dst.session(),
+                    bootstrap_timeout,
+                    cleanup,
+                ))
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to resolve SSH configuration for destination host '{}'",
+                        dst.session().host
+                    )
+                })
             };
-            let (resolved_src, resolved_dst) = tokio::try_join!(resolve_src, resolve_dst)?;
+            let (resolved_src, resolved_dst) = tokio::try_join!(src_lookup, dst_lookup)?;
             (Some(resolved_src), Some(resolved_dst))
         }
         (true, true) => unreachable!("remote_copy_operands never accepts two local paths"),
@@ -379,6 +376,38 @@ mod tests {
         );
     }
 
+    fn mock_resolved_ssh_config(
+        user: Option<&str>,
+        host: &str,
+        port: Option<u16>,
+    ) -> remote::ssh_tunnel::ResolvedSshConfig {
+        remote::ssh_tunnel::ResolvedSshConfig {
+            original_host: host.to_owned(),
+            target: remote::protocol::SshTarget {
+                user: user.map(str::to_owned),
+                host: host.to_owned(),
+                port,
+            },
+            forward_agent_enabled: false,
+            address_family: remote::ssh_tunnel::SshAddressFamily::Any,
+            strict_host_key_checking: remote::ssh_tunnel::SshStrictHostKeyChecking::Ask,
+            proxy_jump: None,
+            proxy_command: None,
+        }
+    }
+
+    fn classify_initial(
+        src: &path::PathType,
+        dst: &path::PathType,
+        src_cfg: Option<&remote::ssh_tunnel::ResolvedSshConfig>,
+        dst_cfg: Option<&remote::ssh_tunnel::ResolvedSshConfig>,
+    ) -> InitialTopology {
+        remote_copy_operands(src.clone(), dst.clone(), vec![])
+            .unwrap()
+            .unwrap()
+            .initial_topology(src_cfg, dst_cfg)
+    }
+
     #[test]
     fn remote_copy_operands_classify_copy_topology() {
         let remote_a = path::parse_path("host-a:/src").unwrap();
@@ -389,27 +418,9 @@ mod tests {
         let forced_localhost_src = path::parse_path_force_remote("localhost:/src").unwrap();
         let forced_localhost_dst = path::parse_path_force_remote("localhost:/dst").unwrap();
         let forced_ip_src = path::parse_path_force_remote("127.0.0.1:/src").unwrap();
-        let resolved = |user: Option<&str>, host: &str, port: Option<u16>| {
-            remote::ssh_tunnel::ResolvedSshConfig {
-                original_host: host.to_owned(),
-                target: remote::protocol::SshTarget {
-                    user: user.map(str::to_owned),
-                    host: host.to_owned(),
-                    port,
-                },
-                forward_agent_enabled: false,
-                address_family: remote::ssh_tunnel::SshAddressFamily::Any,
-                strict_host_key_checking: remote::ssh_tunnel::SshStrictHostKeyChecking::Ask,
-                proxy_jump: None,
-                proxy_command: None,
-            }
-        };
         // identical (user, host, port) takes SameHost directly without needing ssh -G or peer probe
         assert_eq!(
-            remote_copy_operands(remote_a.clone(), remote_a.clone(), vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&remote_a, &remote_a, None, None),
             InitialTopology::SameHostSharedSession
         );
         assert_eq!(
@@ -417,10 +428,10 @@ mod tests {
             CopyTopology::SameHost
         );
         // different user on the same alias requires live peer verification before taking SameHost
-        let alice_cfg = resolved(Some("alice"), "10.0.0.1", Some(22));
-        let bob_same_cfg = resolved(Some("deploy"), "10.0.0.1", Some(22));
-        let bob_other_host_cfg = resolved(Some("deploy"), "10.0.0.2", Some(22));
-        let bob_other_port_cfg = resolved(Some("deploy"), "10.0.0.1", Some(2202));
+        let alice_cfg = mock_resolved_ssh_config(Some("alice"), "10.0.0.1", Some(22));
+        let bob_same_cfg = mock_resolved_ssh_config(Some("deploy"), "10.0.0.1", Some(22));
+        let bob_other_host_cfg = mock_resolved_ssh_config(Some("deploy"), "10.0.0.2", Some(22));
+        let bob_other_port_cfg = mock_resolved_ssh_config(Some("deploy"), "10.0.0.1", Some(2202));
         let shared_alias = remote_copy_operands(remote_a.clone(), remote_a_user, vec![])
             .unwrap()
             .unwrap();
@@ -462,53 +473,37 @@ mod tests {
             InitialTopology::ThreeHost
         );
         assert_eq!(
-            remote_copy_operands(remote_a.clone(), remote_b.clone(), vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(Some(&alice_cfg), Some(&bob_other_host_cfg)),
+            classify_initial(
+                &remote_a,
+                &remote_b,
+                Some(&alice_cfg),
+                Some(&bob_other_host_cfg)
+            ),
             InitialTopology::ThreeHost
         );
         assert_eq!(
-            remote_copy_operands(remote_a, local_dst.clone(), vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&remote_a, &local_dst, None, None),
             InitialTopology::Download
         );
         assert_eq!(
-            remote_copy_operands(local_src.clone(), remote_b, vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&local_src, &remote_b, None, None),
             InitialTopology::Upload
         );
         // --force-remote distinguishes Download (-L), Upload (-R), SameHost, and ThreeHost locally
         assert_eq!(
-            remote_copy_operands(forced_localhost_src.clone(), local_dst, vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&forced_localhost_src, &local_dst, None, None),
             InitialTopology::Download
         );
         assert_eq!(
-            remote_copy_operands(local_src, forced_localhost_dst.clone(), vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&local_src, &forced_localhost_dst, None, None),
             InitialTopology::Upload
         );
         assert_eq!(
-            remote_copy_operands(forced_localhost_src, forced_localhost_dst.clone(), vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&forced_localhost_src, &forced_localhost_dst, None, None),
             InitialTopology::SameHostSharedSession
         );
         assert_eq!(
-            remote_copy_operands(forced_ip_src, forced_localhost_dst, vec![])
-                .unwrap()
-                .unwrap()
-                .initial_topology(None, None),
+            classify_initial(&forced_ip_src, &forced_localhost_dst, None, None),
             InitialTopology::ThreeHost
         );
     }

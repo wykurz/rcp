@@ -6,6 +6,10 @@ use tracing::instrument;
 /// Chunk size used for streaming local byte-for-byte comparison and remote BLAKE3 hashing.
 const CONTENT_COMPARE_BUF_SIZE: usize = 64 * 1024;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat metadata-comparison flags struct matching --overwrite-compare / --update-compare"
+)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataCmpSettings {
     pub uid: bool,
@@ -326,7 +330,7 @@ mod tests {
     #[test]
     fn files_content_equal_handles_short_reads_and_eintr() {
         let payload: Vec<u8> = (0..(CONTENT_COMPARE_BUF_SIZE * 2 + 123))
-            .map(|i| (i % 251) as u8)
+            .map(|i| u8::try_from(i % 251).expect("remainder < 251 fits in u8"))
             .collect();
         let mut r1 = ChunkyReader {
             data: &payload,
@@ -346,7 +350,7 @@ mod tests {
     #[test]
     fn files_content_equal_detects_first_middle_last_and_length_diffs() {
         let base: Vec<u8> = (0..(CONTENT_COMPARE_BUF_SIZE * 2 + 17))
-            .map(|i| (i % 239) as u8)
+            .map(|i| u8::try_from(i % 239).expect("remainder < 239 fits in u8"))
             .collect();
         assert!(
             files_content_equal_sync(
@@ -380,7 +384,7 @@ mod tests {
     #[test]
     fn blake3_file_sync_matches_reference_and_detects_size_drift_and_cancel() {
         let data: Vec<u8> = (0..(CONTENT_COMPARE_BUF_SIZE * 2 + 53))
-            .map(|i| (i % 251) as u8)
+            .map(|i| u8::try_from(i % 251).expect("remainder < 251 fits in u8"))
             .collect();
         let expected = *blake3::hash(&data).as_bytes();
         // exact size with short reads + EINTR

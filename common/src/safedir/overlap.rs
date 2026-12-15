@@ -609,6 +609,10 @@ mod tests {
         Lockdown,
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parameterized test harness driving five setup-failure scenarios across cancel and non-cancel paths"
+    )]
     fn setup_failure_history(
         test: &str,
         setup: FailedSetup,

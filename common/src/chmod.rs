@@ -662,6 +662,7 @@ impl EntryPlan {
 
 /// Compute the plan for one entry from its current mode/uid/gid. Pure: performs
 /// no I/O. `cur_mode` is the full `st_mode` (only the low 12 bits are used).
+#[expect(clippy::similar_names, reason = "POSIX uid/gid pairs")]
 pub(crate) fn compute_plan(
     cur_mode: u32,
     cur_uid: u32,
@@ -785,6 +786,7 @@ fn skipped_summary_for(kind: EntryKind) -> Summary {
 }
 
 /// Human-readable description of what a plan changes, for dry-run output.
+#[expect(clippy::similar_names, reason = "POSIX uid/gid pair")]
 fn describe_change(cur_mode: u32, cur_uid: u32, cur_gid: u32, plan: &EntryPlan) -> String {
     let mut parts = Vec::new();
     if let Some(mode) = plan.chmod {

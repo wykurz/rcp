@@ -82,7 +82,7 @@ async fn throttled_raw_send_slices_writes_and_paces_accurately() -> anyhow::Resu
     let writer = RecordingWriter::default();
     let mut stream = SendStream::new(writer.clone()).with_bandwidth_limiter(Some(limiter));
     // 500_000 bytes in a single large read buffer -> 10 pacing chunks of 50_000 B each
-    let payload: Vec<u8> = (0..500_000).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0u32..500_000).map(|i| (i % 251) as u8).collect();
     let guard = throttle::open_file_permit().await;
     let start = Instant::now();
     let sent = stream
@@ -128,7 +128,8 @@ async fn throttled_sparse_send_paces_only_transmitted_extents_not_holes() -> any
     let src_path = dir.path().join("sparse.bin");
     // 10 MiB logical file with only 200_000 bytes of actual data at offset 8 MiB
     let logical_size: u64 = 10 * 1024 * 1024;
-    let data_offset: u64 = 8 * 1024 * 1024;
+    let data_offset_len: usize = 8 * 1024 * 1024;
+    let data_offset: u64 = data_offset_len as u64;
     let data = vec![0xabu8; 200_000];
     {
         use std::io::Seek as _;
@@ -176,17 +177,13 @@ async fn throttled_sparse_send_paces_only_transmitted_extents_not_holes() -> any
     drop(dst_file);
     let reconstructed = std::fs::read(&dst_path)?;
     assert_eq!(reconstructed.len() as u64, logical_size);
-    assert!(
-        reconstructed[..data_offset as usize]
-            .iter()
-            .all(|&b| b == 0)
-    );
+    assert!(reconstructed[..data_offset_len].iter().all(|&b| b == 0));
     assert_eq!(
-        &reconstructed[data_offset as usize..data_offset as usize + data.len()],
+        &reconstructed[data_offset_len..data_offset_len + data.len()],
         data.as_slice()
     );
     assert!(
-        reconstructed[data_offset as usize + data.len()..]
+        reconstructed[data_offset_len + data.len()..]
             .iter()
             .all(|&b| b == 0)
     );
@@ -200,13 +197,13 @@ async fn shared_limiter_caps_aggregate_throughput_across_multiple_streams() -> a
     let guard = Arc::new(throttle::open_file_permit().await);
     let start = Instant::now();
     let mut set = tokio::task::JoinSet::new();
-    for idx in 0..4 {
+    for idx in 0u8..4 {
         let limiter = Arc::clone(&limiter);
         let guard = Arc::clone(&guard);
         set.spawn(async move {
             let mut stream =
                 SendStream::new(tokio::io::sink()).with_bandwidth_limiter(Some(limiter));
-            let payload = vec![idx as u8; 250_000]; // 4 × 250 KB = 1 MB total
+            let payload = vec![idx; 250_000]; // 4 × 250 KB = 1 MB total
             stream
                 .send_message_with_file(
                     &format!("f{idx}"),

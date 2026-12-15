@@ -132,6 +132,10 @@ impl RemoteBackend for LocalRcpdBackend {
 
 /// Options for [`run_remote_copy_with_options`].
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test option bag mirroring independent CLI flags"
+)]
 pub(crate) struct RemoteCopyOptions {
     pub fail_early: bool,
     pub overwrite: bool,

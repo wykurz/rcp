@@ -123,12 +123,15 @@ struct Args {
 #[instrument]
 async fn async_main(args: Args) -> Result<common::filegen::Summary> {
     use anyhow::Context;
-    let filesize = args
-        .filesize
-        .parse::<bytesize::ByteSize>()
-        .unwrap()
-        .as_u64() as usize;
-    let writebuf = args.bufsize.parse::<bytesize::ByteSize>().unwrap().as_u64() as usize;
+    let filesize = usize::try_from(
+        args.filesize
+            .parse::<bytesize::ByteSize>()
+            .unwrap()
+            .as_u64(),
+    )
+    .context("filesize exceeds platform usize::MAX")?;
+    let writebuf = usize::try_from(args.bufsize.parse::<bytesize::ByteSize>().unwrap().as_u64())
+        .context("bufsize exceeds platform usize::MAX")?;
     let root = args.root.join("filegen");
     tokio::fs::create_dir(&root)
         .await

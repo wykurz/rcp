@@ -948,6 +948,10 @@ fn build_daemon_session_config(
     Ok((session_config, readiness))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end simulated rcpd task handling bootstrap faults, readiness, and daemon lifecycle"
+)]
 async fn run_simulated_daemon_task(
     host_name: &'static str,
     spec: SpawnSpec,
@@ -1463,6 +1467,10 @@ impl RemoteBackend for TurmoilBackend {
             .store(true, Ordering::SeqCst);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "simulated SSH backend spawning a remote rcpd task with stdin/stdout/stderr streams and readiness handshake"
+    )]
     fn spawn_rcpd<'a>(
         &'a self,
         role: RcpdRole,
@@ -1826,6 +1834,10 @@ fn default_resolved_ssh(host: &str) -> ResolvedSshConfig {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test scenario builder mirroring independent CLI copy flags"
+)]
 struct PlanBuilder {
     src_path: PathBuf,
     dst_path: PathBuf,
@@ -1877,44 +1889,15 @@ impl PlanBuilder {
         }
     }
 
-    fn build(self) -> MasterSessionPlan {
-        let conns = NonZeroUsize::new(self.max_connections).unwrap();
-        let mult = NonZeroUsize::new(4).unwrap();
-        let (files_in_flight, concurrency_policy) = if self.automatic_concurrency {
-            (
-                RcpdFilesInFlight::Automatic,
-                RemoteConcurrencyPolicy::Automatic,
-            )
-        } else {
-            let concurrency = remote::resolve_remote_concurrency(
-                common::ConcurrencyLimit::Limited(conns),
-                conns,
-                mult,
-            )
-            .unwrap();
-            (
-                RcpdFilesInFlight::Explicit(common::ConcurrencyLimit::Limited(conns)),
-                RemoteConcurrencyPolicy::MasterAuthoritative {
-                    files_in_flight: MasterAuthoritativeFilesInFlight::Explicit,
-                    concurrency,
-                },
-            )
-        };
-        let preview_only = self.dry_run.is_some();
-        let encryption = daemons_need_tls_certs(self.no_encryption, self.transport);
-        let tcp = remote::TcpConfig {
-            port_ranges: None,
-            conn_timeout_sec: self.conn_timeout_sec,
-            network_profile: remote::NetworkProfile::Internet,
-            buffer_size: Some(self.buffer_size),
-            buffer_retention_limit: None,
-            keepalive_sec: self.keepalive_sec,
-            bandwidth_limit: self.bandwidth_limit,
-        };
-        let rcpd = RcpdConfig {
+    fn build_rcpd_config(
+        &self,
+        files_in_flight: RcpdFilesInFlight,
+        mult: NonZeroUsize,
+    ) -> RcpdConfig {
+        RcpdConfig {
             verbose: 0,
             fail_early: self.fail_early,
-            preview_only,
+            preview_only: self.dry_run.is_some(),
             max_workers: 0,
             max_blocking_threads: 0,
             files_in_flight,
@@ -1956,9 +1939,44 @@ impl PlanBuilder {
             tokio_console: false,
             tokio_console_port: None,
             dial9: None,
-            encryption,
+            encryption: daemons_need_tls_certs(self.no_encryption, self.transport),
             ssh_tunnels: 0,
+        }
+    }
+
+    fn build(self) -> MasterSessionPlan {
+        let conns = NonZeroUsize::new(self.max_connections).unwrap();
+        let mult = NonZeroUsize::new(4).unwrap();
+        let (files_in_flight, concurrency_policy) = if self.automatic_concurrency {
+            (
+                RcpdFilesInFlight::Automatic,
+                RemoteConcurrencyPolicy::Automatic,
+            )
+        } else {
+            let concurrency = remote::resolve_remote_concurrency(
+                common::ConcurrencyLimit::Limited(conns),
+                conns,
+                mult,
+            )
+            .unwrap();
+            (
+                RcpdFilesInFlight::Explicit(common::ConcurrencyLimit::Limited(conns)),
+                RemoteConcurrencyPolicy::MasterAuthoritative {
+                    files_in_flight: MasterAuthoritativeFilesInFlight::Explicit,
+                    concurrency,
+                },
+            )
         };
+        let tcp = remote::TcpConfig {
+            port_ranges: None,
+            conn_timeout_sec: self.conn_timeout_sec,
+            network_profile: remote::NetworkProfile::Internet,
+            buffer_size: Some(self.buffer_size),
+            buffer_retention_limit: None,
+            keepalive_sec: self.keepalive_sec,
+            bandwidth_limit: self.bandwidth_limit,
+        };
+        let rcpd = self.build_rcpd_config(files_in_flight, mult);
         MasterSessionPlan {
             src_host: SOURCE_HOST.to_owned(),
             src_path: self.src_path,
@@ -2037,7 +2055,7 @@ fn populate_sample_tree(root: &Path, file_count: usize, file_size: usize) {
             root.join("alpha/nested")
         };
         let payload: Vec<u8> = (0..file_size)
-            .map(|j| ((i * 31 + j * 17 + 7) & 0xff) as u8)
+            .map(|j| u8::try_from((i * 31 + j * 17 + 7) & 0xff).unwrap())
             .collect();
         std::fs::write(dir.join(format!("file_{i:02}.bin")), payload).unwrap();
     }
@@ -2089,6 +2107,10 @@ struct ThreeHostRun {
 
 /// Run a full 3-host Turmoil simulation (`"master"`, `"source"`, `"destination"`) with a caller
 /// step callback that can inspect shared state and inject partitions, holds, loss, or host crashes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "core 3-host Turmoil harness setting up master, source, and destination hosts and driving the step loop"
+)]
 fn run_three_host_sim<StepFn>(cfg: ThreeHostConfig, mut on_step: StepFn) -> ThreeHostRun
 where
     StepFn: FnMut(&mut turmoil::Sim<'_>, &ThreeEdgeHealth, Duration),
@@ -2343,6 +2365,10 @@ fn three_host_mtls_happy_path_and_dry_run_summary_merging() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-case 3-host bootstrap readiness fault and source-unwinding test suite"
+)]
 fn three_host_bootstrap_readiness_faults_and_source_unwinding() {
     let src_dir = tempfile::tempdir().unwrap();
     populate_sample_tree(src_dir.path(), 2, 1024);
@@ -2599,6 +2625,10 @@ fn three_host_bootstrap_readiness_faults_and_source_unwinding() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-case 3-host peer identity check resolution suite"
+)]
 fn three_host_same_endpoint_peer_identity_check_resolution() {
     let src_dir = tempfile::tempdir().unwrap();
     populate_sample_tree(src_dir.path(), 3, 4096);
@@ -2778,6 +2808,10 @@ fn three_host_source_fails_before_source_hello_unwinds_destination() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-topology 3-host Auto SSH fallback proxy test suite"
+)]
 fn three_host_auto_fallback_proxies_through_master_across_partitioned_data_plane() {
     let src_dir = tempfile::tempdir().unwrap();
     populate_sample_tree(src_dir.path(), 6, 16 * 1024);
@@ -3046,6 +3080,10 @@ fn three_host_destination_crash_cancels_fallback() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-case 3-host master crash and control-link partition watchdog suite"
+)]
 fn three_host_master_crash_and_control_link_partition_trigger_daemon_watchdogs() {
     let src_dir = tempfile::tempdir().unwrap();
     populate_sample_tree(src_dir.path(), 8, 32 * 1024);
@@ -3227,6 +3265,10 @@ fn three_host_master_crash_and_control_link_partition_trigger_daemon_watchdogs()
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-case 3-host pre-connect and post-connect failure precedence suite"
+)]
 fn three_host_pre_connect_and_post_connect_failures_and_teardown_precedence() {
     // (a) destination pre-connect failure (peer_connected: false) cancels source within
     // PEER_FAILURE_RESULT_GRACE (~2s) instead of stalling on source's 30s accept timeout
@@ -3434,6 +3476,64 @@ fn three_host_stdout_tracing_backpressure_delivers_result_and_drains_notices() {
     );
 }
 
+fn inject_three_host_edge_fault(
+    sim: &mut turmoil::Sim<'_>,
+    edges: &ThreeEdgeHealth,
+    edge_selector: u64,
+) {
+    match edge_selector {
+        0 => {
+            // transient source<->destination partition (auto falls back; tcp recovers or fails cleanly)
+            edges.src_dst.set_partitioned(true);
+            sim.partition(SOURCE_HOST, DEST_HOST);
+        }
+        1 => {
+            // transient master<->source partition
+            edges.master_src.set_partitioned(true);
+            sim.partition(MASTER_HOST, SOURCE_HOST);
+        }
+        2 => {
+            // transient master<->destination partition
+            edges.master_dst.set_partitioned(true);
+            sim.partition(MASTER_HOST, DEST_HOST);
+        }
+        _ => {
+            // packet loss on data plane + brief hold on master<->source
+            edges.src_dst.set_lossy(true);
+            edges.master_src.set_impaired(true);
+            sim.set_link_fail_rate(SOURCE_HOST, DEST_HOST, 0.25);
+            sim.hold(MASTER_HOST, SOURCE_HOST);
+        }
+    }
+}
+
+fn repair_three_host_edge_fault(
+    sim: &mut turmoil::Sim<'_>,
+    edges: &ThreeEdgeHealth,
+    edge_selector: u64,
+) {
+    match edge_selector {
+        0 => {
+            edges.src_dst.set_partitioned(false);
+            sim.repair(SOURCE_HOST, DEST_HOST);
+        }
+        1 => {
+            edges.master_src.set_partitioned(false);
+            sim.repair(MASTER_HOST, SOURCE_HOST);
+        }
+        2 => {
+            edges.master_dst.set_partitioned(false);
+            sim.repair(MASTER_HOST, DEST_HOST);
+        }
+        _ => {
+            edges.src_dst.set_lossy(false);
+            edges.master_src.set_impaired(false);
+            sim.set_link_fail_rate(SOURCE_HOST, DEST_HOST, 0.0);
+            sim.release(MASTER_HOST, SOURCE_HOST);
+        }
+    }
+}
+
 #[test]
 fn three_host_seeded_chaos_across_all_three_edges() {
     let src_dir = tempfile::tempdir().unwrap();
@@ -3475,54 +3575,12 @@ fn three_host_seeded_chaos_across_all_three_edges() {
         let run = run_three_host_sim(cfg, |sim, edges, elapsed| {
             if phase == 0 && elapsed >= inject_at {
                 phase = 1;
-                match edge_selector {
-                    0 => {
-                        // transient source<->destination partition (auto falls back; tcp recovers or fails cleanly)
-                        edges.src_dst.set_partitioned(true);
-                        sim.partition(SOURCE_HOST, DEST_HOST);
-                    }
-                    1 => {
-                        // transient master<->source partition
-                        edges.master_src.set_partitioned(true);
-                        sim.partition(MASTER_HOST, SOURCE_HOST);
-                    }
-                    2 => {
-                        // transient master<->destination partition
-                        edges.master_dst.set_partitioned(true);
-                        sim.partition(MASTER_HOST, DEST_HOST);
-                    }
-                    _ => {
-                        // packet loss on data plane + brief hold on master<->source
-                        edges.src_dst.set_lossy(true);
-                        edges.master_src.set_impaired(true);
-                        sim.set_link_fail_rate(SOURCE_HOST, DEST_HOST, 0.25);
-                        sim.hold(MASTER_HOST, SOURCE_HOST);
-                    }
-                }
+                inject_three_host_edge_fault(sim, edges, edge_selector);
             } else if phase == 1 && elapsed >= repair_at {
                 phase = 2;
                 // seeds divisible by 5 keep the partition permanent so watchdogs/timeouts are also tested
                 if seed % 5 != 0 {
-                    match edge_selector {
-                        0 => {
-                            edges.src_dst.set_partitioned(false);
-                            sim.repair(SOURCE_HOST, DEST_HOST);
-                        }
-                        1 => {
-                            edges.master_src.set_partitioned(false);
-                            sim.repair(MASTER_HOST, SOURCE_HOST);
-                        }
-                        2 => {
-                            edges.master_dst.set_partitioned(false);
-                            sim.repair(MASTER_HOST, DEST_HOST);
-                        }
-                        _ => {
-                            edges.src_dst.set_lossy(false);
-                            edges.master_src.set_impaired(false);
-                            sim.set_link_fail_rate(SOURCE_HOST, DEST_HOST, 0.0);
-                            sim.release(MASTER_HOST, SOURCE_HOST);
-                        }
-                    }
+                    repair_three_host_edge_fault(sim, edges, edge_selector);
                 }
             }
         });

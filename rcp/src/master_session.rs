@@ -1055,6 +1055,10 @@ async fn dest_end_after_source(
     clippy::too_many_arguments,
     reason = "coordinates both daemon streams, stdin channels, fallback opener, and grace timer"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat protocol select loop coordinates source/destination results and SSH fallback race"
+)]
 async fn await_daemon_results_with_fallback<W, FallbackOpener, FallbackFut>(
     source_control_rx: &mut remote::stdio::MasterControlReceiver,
     dest_control_rx: &mut remote::stdio::MasterControlReceiver,
@@ -1116,7 +1120,7 @@ where
                                 dst_event = dest_control_rx.recv_destination_event() => {
                                     FallbackSelect::DestEvent(dst_event)
                                 }
-                                opened = &mut open_fut => FallbackSelect::Opened(opened),
+                                endpoints = &mut open_fut => FallbackSelect::Opened(endpoints),
                             }
                         };
                         let (control_addr, data_addrs) = match selected {
@@ -1164,7 +1168,7 @@ where
                                 )
                                 .await;
                             }
-                            FallbackSelect::Opened(opened) => opened?,
+                            FallbackSelect::Opened(endpoints) => endpoints?,
                         };
                         dest_stdin
                             .as_ref()
@@ -1335,7 +1339,572 @@ impl MasterSessionOutcome {
     }
 }
 
+async fn resolve_session_topology(
+    initial_topology: InitialTopology,
+    transport: RemoteTransport,
+    source_is_local: bool,
+    src_host: &str,
+    dst_host: &str,
+    probe_timeout: std::time::Duration,
+    backend: &mut dyn RemoteBackend,
+) -> (CopyTopology, Option<std::net::SocketAddr>) {
+    if transport == RemoteTransport::Tcp {
+        return (initial_topology.resolve(None), None);
+    }
+    match initial_topology {
+        InitialTopology::SameEndpointNeedsPeerCheck => {
+            // independently opened sessions (e.g., alice@login-pool vs bob@login-pool) may
+            // land on different load-balanced backends even though `ssh -G` resolves to the
+            // same endpoint; verify their actual peers before taking the SameHost shortcut
+            let (src_probe, dst_probe) = tokio::join!(
+                backend.probe_peer_identity(remote::protocol::RcpdRole::Source, probe_timeout),
+                backend.probe_peer_identity(remote::protocol::RcpdRole::Destination, probe_timeout),
+            );
+            match (src_probe, dst_probe) {
+                (Ok((src_peer, src_ep)), Ok((dst_peer, _dst_ep))) => {
+                    let resolved = initial_topology.resolve(Some((&src_peer, &dst_peer)));
+                    if resolved == CopyTopology::SameHost {
+                        tracing::debug!(
+                            host = %src_host,
+                            "verified co-located peer identity across independent SSH sessions; using SameHost direct transport"
+                        );
+                        backend.disable_destination_agent_forward();
+                    } else {
+                        tracing::info!(
+                            src_host = %src_host,
+                            dst_host = %dst_host,
+                            src_peer = %src_peer.hostname,
+                            dst_peer = %dst_peer.hostname,
+                            "independent SSH sessions resolved to the same endpoint but landed on different peers; using ThreeHost transport"
+                        );
+                    }
+                    (resolved, src_ep)
+                }
+                (src_res, dst_res) => {
+                    let src_ep = match src_res {
+                        Ok((_, ep)) => ep,
+                        Err(error) => {
+                            tracing::debug!(
+                                host = %src_host,
+                                "could not verify source peer identity for same-endpoint check (using ThreeHost): {error:#}"
+                            );
+                            None
+                        }
+                    };
+                    if let Err(error) = dst_res {
+                        tracing::debug!(
+                            host = %dst_host,
+                            "could not verify destination peer identity for same-endpoint check (using ThreeHost): {error:#}"
+                        );
+                    }
+                    (CopyTopology::ThreeHost, src_ep)
+                }
+            }
+        }
+        other => {
+            let topology = other.resolve(None);
+            // whenever source is remote, probe the live SSH connection's `SSH_CONNECTION`
+            // server endpoint so `source rcpd` follows the forwarding server's actual address
+            // family (handling both client `any` + server `inet6` and client `inet6` +
+            // ProxyCommand -> IPv4 server)
+            let src_ep = if source_is_local {
+                None
+            } else {
+                match backend
+                    .probe_peer_identity(remote::protocol::RcpdRole::Source, probe_timeout)
+                    .await
+                {
+                    Ok((_, ep)) => ep,
+                    Err(error) => {
+                        tracing::debug!(
+                            host = %src_host,
+                            "could not probe source SSH endpoint address family: {error:#}"
+                        );
+                        None
+                    }
+                }
+            };
+            (topology, src_ep)
+        }
+    }
+}
+
+struct DestinationSetupContext<'a> {
+    request: &'a MasterRemoteRequest,
+    source_readiness: &'a remote::RcpdReadiness,
+    dst_host: &'a str,
+    topology: CopyTopology,
+    transport: RemoteTransport,
+    requested_tunnels: usize,
+    keepalive_sec: u64,
+}
+
+async fn spawn_and_validate_destination(
+    ctx: &DestinationSetupContext<'_>,
+    backend: &dyn RemoteBackend,
+    teardown: &mut SessionTeardown,
+    dest_stdin: &mut Option<remote::stdio::MasterStdinSender>,
+) -> anyhow::Result<(remote::RcpdReadiness, remote::stdio::MasterControlReceiver)> {
+    validate_readiness_encryption("source", ctx.request.rcpd.encryption, ctx.source_readiness)?;
+    let mut destination_config =
+        build_destination_remote_config(ctx.request, ctx.source_readiness)?;
+    if ctx.topology == CopyTopology::ThreeHost
+        && ctx.transport != RemoteTransport::Tcp
+        && !ctx.request.rcpd.preview_only
+    {
+        destination_config.ssh_tunnels = ctx.requested_tunnels;
+    }
+    if let Some(notice) = remote_stream_clamp_notice(
+        ctx.request.concurrency_policy,
+        ctx.source_readiness.files_in_flight,
+        ctx.request.connection_ceiling,
+        ctx.source_readiness.max_connections,
+    ) {
+        tracing::warn!(target: common::NOTICE_TARGET, "{notice}");
+    }
+    tracing::info!(
+        "Effective remote connection count: {}",
+        ctx.source_readiness.max_connections
+    );
+    let SpawnedDaemon {
+        readiness: destination_readiness,
+        stdin: raw_dest_stdin,
+        stdout: raw_dest_stdout,
+        handle: dest_handle,
+    } = backend
+        .spawn_rcpd(
+            remote::protocol::RcpdRole::Destination,
+            &destination_config,
+            None,
+        )
+        .instrument(tracing::trace_span!(
+            "start_rcpd",
+            host = %ctx.dst_host,
+            role = ?remote::protocol::RcpdRole::Destination
+        ))
+        .await?;
+    // retain process ownership before validation introduces another exit
+    teardown.retain_daemon(dest_handle);
+    *dest_stdin = Some(remote::stdio::MasterStdinSender::new(
+        raw_dest_stdin,
+        ctx.keepalive_sec,
+    ));
+    let (dest_control_rx, dest_stdout_demux) = remote::stdio::spawn_master_stdout_demux(
+        remote::streams::RecvStream::new(raw_dest_stdout),
+        remote::tracelog::RcpdType::Destination,
+    );
+    // retain destination stdout demux before validation so destination startup notices drain
+    // symmetrically with source even if readiness validation rejects the destination
+    teardown.retain_tracing_receiver(dest_stdout_demux, remote::tracelog::RcpdType::Destination);
+    validate_destination_readiness(ctx.source_readiness, &destination_readiness)?;
+    validate_readiness_encryption(
+        "destination",
+        ctx.request.rcpd.encryption,
+        &destination_readiness,
+    )?;
+    tracing::info!(
+        "Destination rcpd ready (tls_cert={})",
+        destination_readiness.fingerprint.is_some()
+    );
+    Ok((destination_readiness, dest_control_rx))
+}
+
+async fn recv_source_hello(
+    source_control_rx: &mut remote::stdio::MasterControlReceiver,
+    src_host: &str,
+) -> anyhow::Result<remote::protocol::SourceMasterHello> {
+    async {
+        // built once and used by BOTH arms, so the two cannot drift into describing the same
+        // event differently — which is the whole point of reporting them alike
+        let went_quiet = rcpd_went_quiet("source", src_host, "send its hello");
+        let closed_quietly = rcpd_closed_quietly("source", src_host, "send its hello");
+        match source_control_rx
+            .recv_source_hello()
+            .await
+            .with_context(|| went_quiet)?
+            .ok_or_else(|| anyhow!(closed_quietly))?
+        {
+            remote::stdio::SourceHelloOutcome::Hello(hello) => Ok(hello),
+            remote::stdio::SourceHelloOutcome::Result(remote::protocol::RcpdResult::Failure {
+                error,
+                summary,
+                ..
+            }) => {
+                // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
+                tracing::error!("Source rcpd failed before starting listeners: {error}");
+                Err(
+                    common::copy::Error::new(anyhow!("Source rcpd failed: {error}"), summary)
+                        .into(),
+                )
+            }
+            remote::stdio::SourceHelloOutcome::Result(remote::protocol::RcpdResult::Success {
+                message,
+                ..
+            }) => {
+                anyhow::bail!(
+                    "source rcpd completed unexpectedly before sending its hello: {message}"
+                );
+            }
+        }
+    }
+    .instrument(tracing::trace_span!("recv_source_hello"))
+    .await
+}
+
+struct DestinationTransportContext<'a> {
+    transport: RemoteTransport,
+    topology: CopyTopology,
+    preview_only: bool,
+    requested_tunnels: usize,
+    client_listener_af: remote::ssh_tunnel::SshAddressFamily,
+    bootstrap_timeout: std::time::Duration,
+    effective_probe_timeout_sec: u64,
+    three_host_source_ssh: Option<remote::protocol::SshTarget>,
+    dst_path: &'a std::path::Path,
+}
+
+fn build_master_tunnel_plan(
+    ctx: &DestinationTransportContext<'_>,
+    source_hello: &remote::protocol::SourceMasterHello,
+    topology: CopyTopology,
+) -> MasterTunnelPlan {
+    let direction = match topology {
+        CopyTopology::Download => remote::ssh_tunnel::ForwardDirection::Local,
+        CopyTopology::Upload => remote::ssh_tunnel::ForwardDirection::Remote,
+        _ => unreachable!("master tunnels only apply to Download or Upload topologies"),
+    };
+    let (expected_peer, node_endpoint) = match direction {
+        remote::ssh_tunnel::ForwardDirection::Local => (
+            Some(source_hello.peer_identity.clone()),
+            source_hello.ssh_node_endpoint,
+        ),
+        remote::ssh_tunnel::ForwardDirection::Remote => (None, None),
+    };
+    let target_ip = source_hello.tunnel_target_ip;
+    MasterTunnelPlan {
+        direction,
+        target_control: std::net::SocketAddr::new(target_ip, source_hello.control_addr.port()),
+        target_data: (!ctx.preview_only)
+            .then(|| std::net::SocketAddr::new(target_ip, source_hello.data_addr.port())),
+        requested_tunnels: ctx.requested_tunnels,
+        client_address_family: ctx.client_listener_af,
+        expected_peer,
+        node_endpoint,
+        timeout: ctx.bootstrap_timeout,
+    }
+}
+
+async fn configure_destination_transport(
+    ctx: DestinationTransportContext<'_>,
+    source_hello: &remote::protocol::SourceMasterHello,
+    backend: &dyn RemoteBackend,
+    teardown: &mut SessionTeardown,
+) -> anyhow::Result<(
+    std::net::SocketAddr,
+    Vec<std::net::SocketAddr>,
+    remote::protocol::DestinationTransport,
+    Option<MasterTunnelPlan>,
+)> {
+    let direct_data_addrs = if ctx.preview_only {
+        Vec::new()
+    } else {
+        vec![source_hello.data_addr]
+    };
+    let planned = match (ctx.transport, ctx.topology) {
+        (RemoteTransport::Tcp, _) | (_, CopyTopology::SameHost) => (
+            source_hello.control_addr,
+            direct_data_addrs,
+            remote::protocol::DestinationTransport::Direct,
+            None,
+        ),
+        (RemoteTransport::Ssh, CopyTopology::Download | CopyTopology::Upload) => {
+            let plan = build_master_tunnel_plan(&ctx, source_hello, ctx.topology);
+            let tunnels = open_master_tunnels(backend, &plan).await?;
+            tracing::warn!(
+                target: common::NOTICE_TARGET,
+                "Transferring file data over SSH ({}); throughput will be lower than direct TCP",
+                tunnels.summary
+            );
+            let control_addr = tunnels.control_addr;
+            let data_addrs = tunnels.data_addrs;
+            teardown.retain_tunnels(tunnels.handle);
+            (
+                control_addr,
+                data_addrs,
+                remote::protocol::DestinationTransport::MasterSshTunnel,
+                None,
+            )
+        }
+        (RemoteTransport::Auto, CopyTopology::Download | CopyTopology::Upload) => (
+            source_hello.control_addr,
+            direct_data_addrs,
+            remote::protocol::DestinationTransport::AutoMasterSsh {
+                probe_timeout_sec: ctx.effective_probe_timeout_sec,
+            },
+            Some(build_master_tunnel_plan(&ctx, source_hello, ctx.topology)),
+        ),
+        (RemoteTransport::Ssh, CopyTopology::ThreeHost) => (
+            source_hello.control_addr,
+            direct_data_addrs,
+            remote::protocol::DestinationTransport::DirectSsh {
+                source_ssh: ctx
+                    .three_host_source_ssh
+                    .expect("three-host SSH resolves source SSH config before spawn"),
+                tunnel_target_ip: source_hello.tunnel_target_ip,
+                ssh_tunnels: ctx.requested_tunnels,
+                dest_root: ctx.dst_path.to_path_buf(),
+                source_peer: source_hello.peer_identity.clone(),
+                source_node_endpoint: source_hello.ssh_node_endpoint,
+            },
+            None,
+        ),
+        (RemoteTransport::Auto, CopyTopology::ThreeHost) => (
+            source_hello.control_addr,
+            direct_data_addrs,
+            remote::protocol::DestinationTransport::AutoDirectSsh {
+                probe_timeout_sec: ctx.effective_probe_timeout_sec,
+                source_ssh: ctx
+                    .three_host_source_ssh
+                    .expect("three-host auto resolves source SSH config before spawn"),
+                tunnel_target_ip: source_hello.tunnel_target_ip,
+                ssh_tunnels: ctx.requested_tunnels,
+                dest_root: ctx.dst_path.to_path_buf(),
+                source_peer: source_hello.peer_identity.clone(),
+                source_node_endpoint: source_hello.ssh_node_endpoint,
+            },
+            None,
+        ),
+    };
+    Ok(planned)
+}
+
+struct ActiveDaemonChannels {
+    source_stdin: Option<remote::stdio::MasterStdinSender>,
+    dest_stdin: Option<remote::stdio::MasterStdinSender>,
+    source_control_rx: remote::stdio::MasterControlReceiver,
+    dest_control_rx: remote::stdio::MasterControlReceiver,
+}
+
+struct MasterOperationContext<'a> {
+    src_host: &'a str,
+    dst_host: &'a str,
+    src_path: &'a std::path::Path,
+    dst_path: &'a std::path::Path,
+    no_encryption: bool,
+    transport: RemoteTransport,
+    topology: CopyTopology,
+    source_bind_ip: Option<&'a str>,
+    source_fingerprint: Option<[u8; 32]>,
+    destination_fingerprint: Option<[u8; 32]>,
+    dry_run: Option<common::config::DryRunMode>,
+    preserve: common::preserve::Settings,
+    source_filter: Option<common::filter::FilterSettings>,
+    dest_filter: Option<common::filter::FilterSettings>,
+    preview_only: bool,
+    requested_tunnels: usize,
+    client_listener_af: remote::ssh_tunnel::SshAddressFamily,
+    bootstrap_timeout: std::time::Duration,
+    effective_probe_timeout_sec: u64,
+    accept_timeout_sec: u64,
+    three_host_source_ssh: Option<remote::protocol::SshTarget>,
+}
+
+async fn execute_master_operation(
+    ctx: MasterOperationContext<'_>,
+    channels: &mut ActiveDaemonChannels,
+    backend: &dyn RemoteBackend,
+    teardown: &mut SessionTeardown,
+) -> anyhow::Result<(remote::protocol::RcpdResult, remote::protocol::RcpdResult)> {
+    let (source_peer_auth, destination_peer_auth) = plan_peer_auth(
+        ctx.no_encryption,
+        ctx.transport,
+        ctx.topology,
+        ctx.source_bind_ip,
+        ctx.source_fingerprint,
+        ctx.destination_fingerprint,
+    )?;
+    // send MasterHello to source rcpd with stream authentication policy
+    channels
+        .source_stdin
+        .as_ref()
+        .expect("source stdin remains open until operation teardown")
+        .send_hello(remote::protocol::MasterHello::Source {
+            src: ctx.src_path.to_path_buf(),
+            dst: ctx.dst_path.to_path_buf(),
+            peer_auth: source_peer_auth,
+            filter: ctx.source_filter,
+            dry_run: ctx.dry_run,
+            // derived from the SAME `preserve` the destination is handed below, so what
+            // the source reads and what the destination applies cannot drift apart
+            capture: remote::protocol::ExtendedMetadataCapture::for_preserve(&ctx.preserve),
+            accept_timeout_sec: ctx.accept_timeout_sec,
+        })
+        .instrument(tracing::trace_span!("send_master_hello_to_source"))
+        .await?;
+    tracing::debug!("Waiting for source rcpd to send hello");
+    let source_hello = recv_source_hello(&mut channels.source_control_rx, ctx.src_host).await?;
+    let (dest_control_addr, dest_data_addrs, dest_transport, master_fallback) =
+        configure_destination_transport(
+            DestinationTransportContext {
+                transport: ctx.transport,
+                topology: ctx.topology,
+                preview_only: ctx.preview_only,
+                requested_tunnels: ctx.requested_tunnels,
+                client_listener_af: ctx.client_listener_af,
+                bootstrap_timeout: ctx.bootstrap_timeout,
+                effective_probe_timeout_sec: ctx.effective_probe_timeout_sec,
+                three_host_source_ssh: ctx.three_host_source_ssh,
+                dst_path: ctx.dst_path,
+            },
+            &source_hello,
+            backend,
+            teardown,
+        )
+        .await?;
+    // send MasterHello to destination rcpd with stream authentication policy.
+    // forward filter only when destination-side --delete exclude protection needs it.
+    channels
+        .dest_stdin
+        .as_ref()
+        .expect("destination stdin remains open until operation teardown")
+        .send_hello(remote::protocol::MasterHello::Destination {
+            source_control_addr: dest_control_addr,
+            source_data_addrs: dest_data_addrs,
+            server_name: source_hello.server_name.clone(),
+            preserve: ctx.preserve,
+            peer_auth: destination_peer_auth,
+            dry_run: ctx.dry_run,
+            filter: ctx.dest_filter,
+            transport: Box::new(dest_transport),
+        })
+        .instrument(tracing::trace_span!("send_master_hello_to_dest"))
+        .await?;
+    tracing::info!("Forwarded source connection info to destination");
+    let open_fallback = master_fallback.map(|plan| {
+        let teardown = &mut *teardown;
+        async move |reason: String| {
+            let tunnels = open_master_tunnels(backend, &plan)
+                .await
+                .with_context(|| {
+                    format!("SSH fallback failed after direct TCP connection failed ({reason})")
+                })?;
+            tracing::warn!(
+                target: common::NOTICE_TARGET,
+                "Direct TCP connection failed ({reason}); falling back to SSH ({}); throughput will be lower than direct TCP",
+                tunnels.summary
+            );
+            let control_addr = tunnels.control_addr;
+            let data_addrs = tunnels.data_addrs;
+            teardown.retain_tunnels(tunnels.handle);
+            anyhow::Ok((control_addr, data_addrs))
+        }
+    });
+    await_daemon_results_with_fallback(
+        &mut channels.source_control_rx,
+        &mut channels.dest_control_rx,
+        &mut channels.source_stdin,
+        &mut channels.dest_stdin,
+        open_fallback,
+        ctx.src_host,
+        ctx.dst_host,
+        PEER_FAILURE_RESULT_GRACE,
+    )
+    .await
+}
+
+fn finalize_master_outcome(
+    source_result: remote::protocol::RcpdResult,
+    dest_result: remote::protocol::RcpdResult,
+    src_host: String,
+    dst_host: String,
+    is_dry_run: bool,
+    teardown_result: anyhow::Result<()>,
+) -> MasterSessionOutcome {
+    tracing::debug!("Received RcpdResult from both source and destination rcpds");
+    // check for failures and collect error details + runtime stats
+    let mut errors = Vec::new();
+    let (source_summary, source_runtime_stats) = match source_result {
+        remote::protocol::RcpdResult::Success {
+            message,
+            summary,
+            runtime_stats,
+        } => {
+            tracing::info!("Source rcpd completed successfully: {message}");
+            (summary, runtime_stats)
+        }
+        remote::protocol::RcpdResult::Failure {
+            error,
+            summary,
+            runtime_stats,
+            ..
+        } => {
+            // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
+            tracing::error!("Source rcpd failed: {error}");
+            errors.push(format!("Source: {error}"));
+            (summary, runtime_stats)
+        }
+    };
+    let (dest_summary, dest_runtime_stats) = match dest_result {
+        remote::protocol::RcpdResult::Success {
+            message,
+            summary,
+            runtime_stats,
+        } => {
+            tracing::info!("Destination rcpd completed successfully: {message}");
+            (summary, runtime_stats)
+        }
+        remote::protocol::RcpdResult::Failure {
+            error,
+            summary,
+            runtime_stats,
+            ..
+        } => {
+            // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
+            tracing::error!("Destination rcpd failed: {error}");
+            errors.push(format!("Destination: {error}"));
+            (summary, runtime_stats)
+        }
+    };
+    let runtime_stats = common::RemoteRuntimeStats {
+        source_host: src_host,
+        source_stats: source_runtime_stats,
+        dest_host: dst_host,
+        dest_stats: dest_runtime_stats,
+    };
+    // merge source and destination summaries:
+    // - in dry-run mode the source does all the counting (destination is idle)
+    // - in normal mode the destination is authoritative for copy/create/unchanged/remove
+    //   counts and the source is authoritative for skip counts
+    let summary = merge_summaries(source_summary, dest_summary, is_dry_run);
+    // preserve copy failures ahead of daemon shutdown failures
+    if !errors.is_empty() {
+        let combined_error = errors.join("; ");
+        // rcp-error-log-allow: already-rendered messages joined into a String, not a chain
+        tracing::error!("rcpd operation(s) failed: {combined_error}");
+        return MasterSessionOutcome {
+            result: Err(common::copy::Error::new(
+                anyhow::anyhow!("rcpd operation(s) failed: {combined_error}"),
+                summary,
+            )
+            .into()),
+            runtime_stats: Some(runtime_stats),
+        };
+    }
+    let result = match teardown_result {
+        Ok(()) => Ok(summary),
+        Err(error) => Err(common::copy::Error::new(error, summary).into()),
+    };
+    MasterSessionOutcome {
+        result,
+        runtime_stats: Some(runtime_stats),
+    }
+}
+
 /// Run the full master orchestration protocol against `backend`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates sequential daemon startup, channel ownership, and teardown lifecycle"
+)]
 #[tracing::instrument(
     skip(plan, backend),
     fields(src_host = %plan.src_host, dst_host = %plan.dst_host, transport = ?plan.transport)
@@ -1369,102 +1938,26 @@ pub async fn run_master_session(
     let mut teardown = SessionTeardown::default();
     let source_config = build_source_remote_config(&request);
     let probe_timeout = bootstrap_timeout.min(std::time::Duration::from_secs(5));
-    let (topology, source_ssh_endpoint) = if transport == RemoteTransport::Tcp {
-        (initial_topology.resolve(None), None)
-    } else {
-        match initial_topology {
-            InitialTopology::SameEndpointNeedsPeerCheck => {
-                // independently opened sessions (e.g., alice@login-pool vs bob@login-pool) may
-                // land on different load-balanced backends even though `ssh -G` resolves to the
-                // same endpoint; verify their actual peers before taking the SameHost shortcut
-                let (src_probe, dst_probe) = tokio::join!(
-                    backend.probe_peer_identity(remote::protocol::RcpdRole::Source, probe_timeout),
-                    backend.probe_peer_identity(
-                        remote::protocol::RcpdRole::Destination,
-                        probe_timeout
-                    ),
-                );
-                match (src_probe, dst_probe) {
-                    (Ok((src_peer, src_ep)), Ok((dst_peer, _dst_ep))) => {
-                        let resolved = initial_topology.resolve(Some((&src_peer, &dst_peer)));
-                        if resolved == CopyTopology::SameHost {
-                            tracing::debug!(
-                                host = %src_host,
-                                "verified co-located peer identity across independent SSH sessions; using SameHost direct transport"
-                            );
-                            backend.disable_destination_agent_forward();
-                        } else {
-                            tracing::info!(
-                                src_host = %src_host,
-                                dst_host = %dst_host,
-                                src_peer = %src_peer.hostname,
-                                dst_peer = %dst_peer.hostname,
-                                "independent SSH sessions resolved to the same endpoint but landed on different peers; using ThreeHost transport"
-                            );
-                        }
-                        (resolved, src_ep)
-                    }
-                    (src_res, dst_res) => {
-                        let src_ep = match src_res {
-                            Ok((_, ep)) => ep,
-                            Err(error) => {
-                                tracing::debug!(
-                                    host = %src_host,
-                                    "could not verify source peer identity for same-endpoint check (using ThreeHost): {error:#}"
-                                );
-                                None
-                            }
-                        };
-                        if let Err(error) = dst_res {
-                            tracing::debug!(
-                                host = %dst_host,
-                                "could not verify destination peer identity for same-endpoint check (using ThreeHost): {error:#}"
-                            );
-                        }
-                        (CopyTopology::ThreeHost, src_ep)
-                    }
-                }
-            }
-            other => {
-                let topology = other.resolve(None);
-                // whenever source is remote, probe the live SSH connection's `SSH_CONNECTION`
-                // server endpoint so `source rcpd` follows the forwarding server's actual address
-                // family (handling both client `any` + server `inet6` and client `inet6` +
-                // ProxyCommand -> IPv4 server)
-                let src_ep = if source_is_local {
-                    None
-                } else {
-                    match backend
-                        .probe_peer_identity(remote::protocol::RcpdRole::Source, probe_timeout)
-                        .await
-                    {
-                        Ok((_, ep)) => ep,
-                        Err(error) => {
-                            tracing::debug!(
-                                host = %src_host,
-                                "could not probe source SSH endpoint address family: {error:#}"
-                            );
-                            None
-                        }
-                    }
-                };
-                (topology, src_ep)
-            }
-        }
-    };
+    let (topology, source_ssh_endpoint) = resolve_session_topology(
+        initial_topology,
+        transport,
+        source_is_local,
+        &src_host,
+        &dst_host,
+        probe_timeout,
+        backend,
+    )
+    .await;
     let backend: &dyn RemoteBackend = &*backend;
     let client_listener_af = match topology {
-        CopyTopology::Download => resolved_src_ssh
-            .as_ref()
-            .map_or(remote::ssh_tunnel::SshAddressFamily::Any, |c| {
-                c.address_family
-            }),
+        CopyTopology::Download | CopyTopology::ThreeHost | CopyTopology::SameHost => {
+            resolved_src_ssh
+                .as_ref()
+                .map_or(remote::ssh_tunnel::SshAddressFamily::Any, |c| {
+                    c.address_family
+                })
+        }
         CopyTopology::Upload => resolved_dst_ssh
-            .as_ref()
-            .map_or(remote::ssh_tunnel::SshAddressFamily::Any, |c| {
-                c.address_family
-            }),
-        CopyTopology::ThreeHost | CopyTopology::SameHost => resolved_src_ssh
             .as_ref()
             .map_or(remote::ssh_tunnel::SshAddressFamily::Any, |c| {
                 c.address_family
@@ -1536,7 +2029,7 @@ pub async fn run_master_session(
         raw_source_stdin,
         keepalive_sec,
     ));
-    let (mut source_control_rx, source_stdout_demux) = remote::stdio::spawn_master_stdout_demux(
+    let (source_control_rx, source_stdout_demux) = remote::stdio::spawn_master_stdout_demux(
         remote::streams::RecvStream::new(raw_source_stdout),
         remote::tracelog::RcpdType::Source,
     );
@@ -1553,72 +2046,22 @@ pub async fn run_master_session(
         request.rcpd.preview_only,
     );
     let mut dest_stdin: Option<remote::stdio::MasterStdinSender> = None;
-    let destination_setup = async {
-        validate_readiness_encryption("source", request.rcpd.encryption, &source_readiness)?;
-        let mut destination_config = build_destination_remote_config(&request, &source_readiness)?;
-        if topology == CopyTopology::ThreeHost
-            && transport != RemoteTransport::Tcp
-            && !request.rcpd.preview_only
-        {
-            destination_config.ssh_tunnels = requested_tunnels;
-        }
-        if let Some(notice) = remote_stream_clamp_notice(
-            request.concurrency_policy,
-            source_readiness.files_in_flight,
-            request.connection_ceiling,
-            source_readiness.max_connections,
-        ) {
-            tracing::warn!(target: common::NOTICE_TARGET, "{notice}");
-        }
-        tracing::info!(
-            "Effective remote connection count: {}",
-            source_readiness.max_connections
-        );
-        let SpawnedDaemon {
-            readiness: destination_readiness,
-            stdin: raw_dest_stdin,
-            stdout: raw_dest_stdout,
-            handle: dest_handle,
-        } = backend
-            .spawn_rcpd(
-                remote::protocol::RcpdRole::Destination,
-                &destination_config,
-                None,
-            )
-            .instrument(tracing::trace_span!(
-                "start_rcpd",
-                host = %dst_host,
-                role = ?remote::protocol::RcpdRole::Destination
-            ))
-            .await?;
-        // retain process ownership before validation introduces another exit
-        teardown.retain_daemon(dest_handle);
-        dest_stdin = Some(remote::stdio::MasterStdinSender::new(
-            raw_dest_stdin,
+    let destination_setup = spawn_and_validate_destination(
+        &DestinationSetupContext {
+            request: &request,
+            source_readiness: &source_readiness,
+            dst_host: &dst_host,
+            topology,
+            transport,
+            requested_tunnels,
             keepalive_sec,
-        ));
-        let (dest_control_rx, dest_stdout_demux) = remote::stdio::spawn_master_stdout_demux(
-            remote::streams::RecvStream::new(raw_dest_stdout),
-            remote::tracelog::RcpdType::Destination,
-        );
-        // retain destination stdout demux before validation so destination startup notices drain
-        // symmetrically with source even if readiness validation rejects the destination
-        teardown
-            .retain_tracing_receiver(dest_stdout_demux, remote::tracelog::RcpdType::Destination);
-        validate_destination_readiness(&source_readiness, &destination_readiness)?;
-        validate_readiness_encryption(
-            "destination",
-            request.rcpd.encryption,
-            &destination_readiness,
-        )?;
-        tracing::info!(
-            "Destination rcpd ready (tls_cert={})",
-            destination_readiness.fingerprint.is_some()
-        );
-        anyhow::Ok((destination_readiness, dest_control_rx))
-    }
+        },
+        backend,
+        &mut teardown,
+        &mut dest_stdin,
+    )
     .await;
-    let (destination_readiness, mut dest_control_rx) = match destination_setup {
+    let (destination_readiness, dest_control_rx) = match destination_setup {
         Ok(setup) => setup,
         Err(error) => {
             if let Some(stdin) = source_stdin.take() {
@@ -1641,320 +2084,67 @@ pub async fn run_master_session(
         request.tcp.conn_timeout_sec,
         effective_probe_timeout_sec,
     );
-    let operation_result = async {
-        let dest_filter = if request.rcpd.delete && !request.rcpd.delete_excluded {
-            request.filter.clone()
-        } else {
-            None
-        };
-        let filter = request.filter;
-        let (source_peer_auth, destination_peer_auth) = plan_peer_auth(
+    let mut channels = ActiveDaemonChannels {
+        source_stdin,
+        dest_stdin,
+        source_control_rx,
+        dest_control_rx,
+    };
+    let dest_filter = if request.rcpd.delete && !request.rcpd.delete_excluded {
+        request.filter.clone()
+    } else {
+        None
+    };
+    let operation_result = execute_master_operation(
+        MasterOperationContext {
+            src_host: &src_host,
+            dst_host: &dst_host,
+            src_path: &src_path,
+            dst_path: &dst_path,
             no_encryption,
             transport,
             topology,
-            source_bind_ip.as_deref(),
-            source_readiness.fingerprint,
-            destination_readiness.fingerprint,
-        )?;
-        // send MasterHello to source rcpd with stream authentication policy
-        source_stdin
-            .as_ref()
-            .expect("source stdin remains open until operation teardown")
-            .send_hello(remote::protocol::MasterHello::Source {
-                src: src_path.clone(),
-                dst: dst_path.clone(),
-                peer_auth: source_peer_auth,
-                filter,
-                dry_run,
-                // derived from the SAME `preserve` the destination is handed below, so what
-                // the source reads and what the destination applies cannot drift apart
-                capture: remote::protocol::ExtendedMetadataCapture::for_preserve(&preserve),
-                accept_timeout_sec,
-            })
-            .instrument(tracing::trace_span!("send_master_hello_to_source"))
-            .await?;
-        tracing::debug!("Waiting for source rcpd to send hello");
-        let source_hello = async {
-            // built once and used by BOTH arms, so the two cannot drift into describing the same
-            // event differently — which is the whole point of reporting them alike
-            let went_quiet = rcpd_went_quiet("source", &src_host, "send its hello");
-            let closed_quietly = rcpd_closed_quietly("source", &src_host, "send its hello");
-            match source_control_rx
-                .recv_source_hello()
-                .await
-                .with_context(|| went_quiet)?
-                .ok_or_else(|| anyhow!(closed_quietly))?
-            {
-                remote::stdio::SourceHelloOutcome::Hello(hello) => Ok(hello),
-                remote::stdio::SourceHelloOutcome::Result(
-                    remote::protocol::RcpdResult::Failure { error, summary, .. },
-                ) => {
-                    // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
-                    tracing::error!("Source rcpd failed before starting listeners: {error}");
-                    Err(common::copy::Error::new(
-                        anyhow!("Source rcpd failed: {error}"),
-                        summary,
-                    )
-                    .into())
-                }
-                remote::stdio::SourceHelloOutcome::Result(
-                    remote::protocol::RcpdResult::Success { message, .. },
-                ) => {
-                    anyhow::bail!(
-                        "source rcpd completed unexpectedly before sending its hello: {message}"
-                    );
-                }
-            }
-        }
-        .instrument(tracing::trace_span!("recv_source_hello"))
-        .await?;
-        let build_master_tunnel_plan = |direction| {
-            let (expected_peer, node_endpoint) = match direction {
-                remote::ssh_tunnel::ForwardDirection::Local => (
-                    Some(source_hello.peer_identity.clone()),
-                    source_hello.ssh_node_endpoint,
-                ),
-                remote::ssh_tunnel::ForwardDirection::Remote => (None, None),
-            };
-            let target_ip = source_hello.tunnel_target_ip;
-            MasterTunnelPlan {
-                direction,
-                target_control: std::net::SocketAddr::new(
-                    target_ip,
-                    source_hello.control_addr.port(),
-                ),
-                target_data: (!request.rcpd.preview_only).then(|| {
-                    std::net::SocketAddr::new(target_ip, source_hello.data_addr.port())
-                }),
-                requested_tunnels,
-                client_address_family: client_listener_af,
-                expected_peer,
-                node_endpoint,
-                timeout: bootstrap_timeout,
-            }
-        };
-        let direct_data_addrs = if request.rcpd.preview_only {
-            Vec::new()
-        } else {
-            vec![source_hello.data_addr]
-        };
-        let (dest_control_addr, dest_data_addrs, dest_transport, master_fallback) =
-            match (transport, topology) {
-                (RemoteTransport::Tcp, _) | (_, CopyTopology::SameHost) => (
-                    source_hello.control_addr,
-                    direct_data_addrs,
-                    remote::protocol::DestinationTransport::Direct,
-                    None,
-                ),
-                (RemoteTransport::Ssh, CopyTopology::Download | CopyTopology::Upload) => {
-                    let direction = match topology {
-                        CopyTopology::Download => remote::ssh_tunnel::ForwardDirection::Local,
-                        CopyTopology::Upload => remote::ssh_tunnel::ForwardDirection::Remote,
-                        _ => unreachable!("matched Download or Upload above"),
-                    };
-                    let plan = build_master_tunnel_plan(direction);
-                    let tunnels = open_master_tunnels(backend, &plan).await?;
-                    tracing::warn!(
-                        target: common::NOTICE_TARGET,
-                        "Transferring file data over SSH ({}); throughput will be lower than direct TCP",
-                        tunnels.summary
-                    );
-                    let control_addr = tunnels.control_addr;
-                    let data_addrs = tunnels.data_addrs;
-                    teardown.retain_tunnels(tunnels.handle);
-                    (
-                        control_addr,
-                        data_addrs,
-                        remote::protocol::DestinationTransport::MasterSshTunnel,
-                        None,
-                    )
-                }
-                (RemoteTransport::Auto, CopyTopology::Download | CopyTopology::Upload) => {
-                    let direction = match topology {
-                        CopyTopology::Download => remote::ssh_tunnel::ForwardDirection::Local,
-                        CopyTopology::Upload => remote::ssh_tunnel::ForwardDirection::Remote,
-                        _ => unreachable!("matched Download or Upload above"),
-                    };
-                    (
-                        source_hello.control_addr,
-                        direct_data_addrs,
-                        remote::protocol::DestinationTransport::AutoMasterSsh {
-                            probe_timeout_sec: effective_probe_timeout_sec,
-                        },
-                        Some(build_master_tunnel_plan(direction)),
-                    )
-                }
-                (RemoteTransport::Ssh, CopyTopology::ThreeHost) => (
-                    source_hello.control_addr,
-                    direct_data_addrs,
-                    remote::protocol::DestinationTransport::DirectSsh {
-                        source_ssh: three_host_source_ssh
-                            .expect("three-host SSH resolves source SSH config before spawn"),
-                        tunnel_target_ip: source_hello.tunnel_target_ip,
-                        ssh_tunnels: requested_tunnels,
-                        dest_root: dst_path.clone(),
-                        source_peer: source_hello.peer_identity.clone(),
-                        source_node_endpoint: source_hello.ssh_node_endpoint,
-                    },
-                    None,
-                ),
-                (RemoteTransport::Auto, CopyTopology::ThreeHost) => (
-                    source_hello.control_addr,
-                    direct_data_addrs,
-                    remote::protocol::DestinationTransport::AutoDirectSsh {
-                        probe_timeout_sec: effective_probe_timeout_sec,
-                        source_ssh: three_host_source_ssh
-                            .expect("three-host auto resolves source SSH config before spawn"),
-                        tunnel_target_ip: source_hello.tunnel_target_ip,
-                        ssh_tunnels: requested_tunnels,
-                        dest_root: dst_path.clone(),
-                        source_peer: source_hello.peer_identity.clone(),
-                        source_node_endpoint: source_hello.ssh_node_endpoint,
-                    },
-                    None,
-                ),
-            };
-        // send MasterHello to destination rcpd with stream authentication policy.
-        // forward filter only when destination-side --delete exclude protection needs it.
-        dest_stdin
-            .as_ref()
-            .expect("destination stdin remains open until operation teardown")
-            .send_hello(remote::protocol::MasterHello::Destination {
-                source_control_addr: dest_control_addr,
-                source_data_addrs: dest_data_addrs,
-                server_name: source_hello.server_name.clone(),
-                preserve,
-                peer_auth: destination_peer_auth,
-                dry_run,
-                filter: dest_filter,
-                transport: Box::new(dest_transport),
-            })
-            .instrument(tracing::trace_span!("send_master_hello_to_dest"))
-            .await?;
-        tracing::info!("Forwarded source connection info to destination");
-        let open_fallback = master_fallback.map(|plan| {
-            let teardown = &mut teardown;
-            async move |reason: String| {
-                let tunnels = open_master_tunnels(backend, &plan)
-                    .await
-                    .with_context(|| {
-                        format!("SSH fallback failed after direct TCP connection failed ({reason})")
-                    })?;
-                tracing::warn!(
-                    target: common::NOTICE_TARGET,
-                    "Direct TCP connection failed ({reason}); falling back to SSH ({}); throughput will be lower than direct TCP",
-                    tunnels.summary
-                );
-                let control_addr = tunnels.control_addr;
-                let data_addrs = tunnels.data_addrs;
-                teardown.retain_tunnels(tunnels.handle);
-                anyhow::Ok((control_addr, data_addrs))
-            }
-        });
-        await_daemon_results_with_fallback(
-            &mut source_control_rx,
-            &mut dest_control_rx,
-            &mut source_stdin,
-            &mut dest_stdin,
-            open_fallback,
-            &src_host,
-            &dst_host,
-            PEER_FAILURE_RESULT_GRACE,
-        )
-        .await
-    }
+            source_bind_ip: source_bind_ip.as_deref(),
+            source_fingerprint: source_readiness.fingerprint,
+            destination_fingerprint: destination_readiness.fingerprint,
+            dry_run,
+            preserve,
+            source_filter: request.filter,
+            dest_filter,
+            preview_only: request.rcpd.preview_only,
+            requested_tunnels,
+            client_listener_af,
+            bootstrap_timeout,
+            effective_probe_timeout_sec,
+            accept_timeout_sec,
+            three_host_source_ssh,
+        },
+        &mut channels,
+        backend,
+        &mut teardown,
+    )
     .await;
-    if let Some(stdin) = source_stdin.take() {
+    if let Some(stdin) = channels.source_stdin.take() {
         stdin.close().await;
     }
-    if let Some(stdin) = dest_stdin.take() {
+    if let Some(stdin) = channels.dest_stdin.take() {
         stdin.close().await;
     }
-    drop(source_control_rx);
-    drop(dest_control_rx);
+    drop(channels.source_control_rx);
+    drop(channels.dest_control_rx);
     let teardown_result = teardown.finish(operation_result.is_ok()).await;
     let (source_result, dest_result) = match operation_result {
         Ok(results) => results,
         Err(error) => return MasterSessionOutcome::err(error),
     };
-    tracing::debug!("Received RcpdResult from both source and destination rcpds");
-    // check for failures and collect error details + runtime stats
-    let mut errors = Vec::new();
-    let (source_summary, source_runtime_stats) = match source_result {
-        remote::protocol::RcpdResult::Success {
-            message,
-            summary,
-            runtime_stats,
-        } => {
-            tracing::info!("Source rcpd completed successfully: {message}");
-            (summary, runtime_stats)
-        }
-        remote::protocol::RcpdResult::Failure {
-            error,
-            summary,
-            runtime_stats,
-            ..
-        } => {
-            // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
-            tracing::error!("Source rcpd failed: {error}");
-            errors.push(format!("Source: {error}"));
-            (summary, runtime_stats)
-        }
-    };
-    let (dest_summary, dest_runtime_stats) = match dest_result {
-        remote::protocol::RcpdResult::Success {
-            message,
-            summary,
-            runtime_stats,
-        } => {
-            tracing::info!("Destination rcpd completed successfully: {message}");
-            (summary, runtime_stats)
-        }
-        remote::protocol::RcpdResult::Failure {
-            error,
-            summary,
-            runtime_stats,
-            ..
-        } => {
-            // rcp-error-log-allow: RcpdResult::Failure.error is a String off the wire, not a chain
-            tracing::error!("Destination rcpd failed: {error}");
-            errors.push(format!("Destination: {error}"));
-            (summary, runtime_stats)
-        }
-    };
-    let runtime_stats = common::RemoteRuntimeStats {
-        source_host: src_host,
-        source_stats: source_runtime_stats,
-        dest_host: dst_host,
-        dest_stats: dest_runtime_stats,
-    };
-    // merge source and destination summaries:
-    // - in dry-run mode the source does all the counting (destination is idle)
-    // - in normal mode the destination is authoritative for copy/create/unchanged/remove
-    //   counts and the source is authoritative for skip counts
-    let summary = merge_summaries(source_summary, dest_summary, dry_run.is_some());
-    // preserve copy failures ahead of daemon shutdown failures
-    if !errors.is_empty() {
-        let combined_error = errors.join("; ");
-        // rcp-error-log-allow: already-rendered messages joined into a String, not a chain
-        tracing::error!("rcpd operation(s) failed: {combined_error}");
-        return MasterSessionOutcome {
-            result: Err(common::copy::Error::new(
-                anyhow::anyhow!("rcpd operation(s) failed: {combined_error}"),
-                summary,
-            )
-            .into()),
-            runtime_stats: Some(runtime_stats),
-        };
-    }
-    let result = match teardown_result {
-        Ok(()) => Ok(summary),
-        Err(error) => Err(common::copy::Error::new(error, summary).into()),
-    };
-    MasterSessionOutcome {
-        result,
-        runtime_stats: Some(runtime_stats),
-    }
+    finalize_master_outcome(
+        source_result,
+        dest_result,
+        src_host,
+        dst_host,
+        dry_run.is_some(),
+        teardown_result,
+    )
 }
 
 #[cfg(test)]

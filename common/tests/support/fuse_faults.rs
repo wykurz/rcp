@@ -160,6 +160,10 @@ pub(crate) struct FaultHit {
 }
 
 /// Builder for a disposable per-test fault-injecting FUSE mount.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "builder mirrors independent FUSE mount option flags"
+)]
 pub(crate) struct FaultFuseBuilder {
     rules: Vec<FaultRule>,
     direct_io: bool,

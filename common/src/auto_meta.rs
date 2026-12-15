@@ -157,6 +157,11 @@ pub(crate) fn apply_decision(
                 // gate after the initial drain. the tradeoff: a rate-aware controller that asks for
                 // less than 10 ops/sec gets the 10-ops/sec floor instead of a pause. static
                 // `--ops-throttle` values below the floor are rejected at config-validation time
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "rate > 0.0 and REPLENISH_INTERVAL_SECS > 0.0 ensure non-negative value; fractional truncation with .max(1) floor and saturation is intentional"
+                )]
                 let replenish = if rate > 0.0 {
                     ((rate * REPLENISH_INTERVAL_SECS) as usize).max(1)
                 } else {

@@ -242,6 +242,10 @@ async fn remote_buffer_retention_overrides_copy_multiple_files_in_both_direction
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end timing verification across coarse/detailed and hardened/dereference remote copy runs"
+)]
 async fn remote_scoped_timings_cover_single_pass_discovery_and_all_process_roles() {
     static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
         std::sync::LazyLock::new(common::progress::Progress::new);
@@ -1523,17 +1527,9 @@ fn test_remote_copy_overwrite_filter_newer_skips_when_dest_is_newer() {
     // create destination file with different content
     create_test_file(&dst_file, "newer dest", 0o644);
     // make dest strictly newer than source
-    let future_time = filetime::FileTime::from_unix_time(
-        std::fs::metadata(&src_file)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-            + 10,
-        0,
-    );
+    let src_mtime =
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&src_file).unwrap());
+    let future_time = filetime::FileTime::from_unix_time(src_mtime.unix_seconds() + 10, 0);
     filetime::set_file_mtime(&dst_file, future_time).unwrap();
     let src_remote = format!("localhost:{}", src_file.to_str().unwrap());
     let dst_remote = format!("localhost:{}", dst_file.to_str().unwrap());
@@ -1723,20 +1719,13 @@ fn test_remote_symlink_chain_dereference() {
     let dst_remote = format!("localhost:{}", dst_subdir.to_str().unwrap());
     // Test with dereference - should copy 3 files with same content
     run_rcp_and_expect_success(&["-L", &src_remote, &dst_remote]);
-    // Verify all three are now regular files with the same content
-    let foo_content = get_file_content(&dst_subdir.join("foo"));
-    let bar_content = get_file_content(&dst_subdir.join("bar"));
-    let baz_content = get_file_content(&dst_subdir.join("baz"));
-    assert_eq!(foo_content, "final content");
-    assert_eq!(bar_content, "final content");
-    assert_eq!(baz_content, "final content");
-    // Verify they are all regular files, not symlinks
-    assert!(dst_subdir.join("foo").is_file());
-    assert!(dst_subdir.join("bar").is_file());
-    assert!(dst_subdir.join("baz").is_file());
-    assert!(!dst_subdir.join("foo").is_symlink());
-    assert!(!dst_subdir.join("bar").is_symlink());
-    assert!(!dst_subdir.join("baz").is_symlink());
+    // verify all three are now regular files with the same content, not symlinks
+    for name in ["foo", "bar", "baz"] {
+        let path = dst_subdir.join(name);
+        assert_eq!(get_file_content(&path), "final content");
+        assert!(path.is_file());
+        assert!(!path.is_symlink());
+    }
 }
 
 #[test]
@@ -2135,22 +2124,23 @@ fn test_remote_mismatched_readiness_encryption_fails_cleanly() {
     assert!(!destination_marker.exists());
 }
 
+fn rcpd_line_for_role(output: &std::process::Output, role: &str) -> String {
+    let log = String::from_utf8_lossy(&output.stdout);
+    let role_field = format!("role={role}");
+    log.lines()
+        .find(|line| line.contains("Will run remote rcpd") && line.contains(&role_field))
+        .unwrap_or_else(|| {
+            panic!("missing Will run remote rcpd log for {role_field}:\n{log}");
+        })
+        .to_owned()
+}
+
 #[test]
 fn test_remote_source_bind_ip_honors_explicit_flag_and_operand_fallback() {
     require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
     let src_file = src_dir.path().join("bind_ip.txt");
     create_test_file(&src_file, "bind ip payload", 0o644);
-    let rcpd_line_for_role = |output: &std::process::Output, role: &str| -> String {
-        let log = String::from_utf8_lossy(&output.stdout);
-        let role_field = format!("role={role}");
-        log.lines()
-            .find(|line| line.contains("Will run remote rcpd") && line.contains(&role_field))
-            .unwrap_or_else(|| {
-                panic!("missing Will run remote rcpd log for {role_field}:\n{log}");
-            })
-            .to_owned()
-    };
     // 1. explicit --bind-ip with a hostname source reaches the source rcpd and binds that address
     let dst_explicit_host = dst_dir.path().join("explicit_host.txt");
     let src_host_remote = format!("localhost:{}", src_file.to_str().unwrap());
@@ -3481,8 +3471,9 @@ impl ProcessHandle {
         if pidfd < 0 {
             return None;
         }
+        let pidfd = std::os::fd::RawFd::try_from(pidfd).expect("valid pidfd fits in RawFd");
         // SAFETY: the successful syscall returned a new owned descriptor.
-        let pidfd = unsafe { std::fs::File::from_raw_fd(pidfd as std::os::fd::RawFd) };
+        let pidfd = unsafe { std::fs::File::from_raw_fd(pidfd) };
         let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
         let argv = read_proc_argv(&proc_dir)?;
         if !argv.iter().any(|arg| arg == marker_arg)
@@ -3613,6 +3604,10 @@ fn create_large_test_file(path: &std::path::Path, size_mb: usize) {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end process lifecycle test spawning throttled remote copy, killing master, and verifying rcpd exit"
+)]
 fn test_remote_rcpd_exits_when_master_killed() {
     // each rcpd reserves 50 one-MiB DATA tokens at five tokens/sec, keeping the copy alive long
     // enough to observe both marked roles without relying on loopback throughput or metadata ops.
@@ -3735,6 +3730,10 @@ fn test_remote_rcpd_exits_when_master_killed() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end process lifecycle test killing destination rcpd mid-transfer and asserting clean error reporting"
+)]
 fn test_remote_destination_rcpd_killed_reports_error_not_abort() {
     // `--iops-throttle` is the lever that bites, because it gates the DATA path: rcpd takes
     // `((size - 1) / chunk_size) + 1` tokens per file before it writes any of it (see
@@ -4106,6 +4105,10 @@ fn test_remote_overwrite_recovers_when_destination_appears_after_classification(
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end process lifecycle test checking zombie reaping across master and rcpd processes"
+)]
 fn test_remote_rcpd_no_zombie_processes() {
     const IOPS_THROTTLE: usize = 5;
     const FILE_SIZE_MIB: usize = 10;
@@ -8971,16 +8974,8 @@ fn test_remote_source_counted_child_open_failure_does_not_hang() {
     );
 }
 
-/// A source-only syscall tracer replaces an admitted name immediately before its data/directory
-/// open. O_PATH classification is left intact, and a marker proves the intended open occurred.
-/// This works with static musl daemons and avoids entry order, log delivery, and timing windows.
 #[cfg(target_os = "linux")]
-fn source_open_mutation_tracer() -> tempfile::TempDir {
-    let fixture = tempfile::tempdir().unwrap();
-    let source = fixture.path().join("mutate.c");
-    std::fs::write(
-            &source,
-            r#"
+const SOURCE_OPEN_MUTATION_TRACER_C: &str = r#"
 #define _GNU_SOURCE
 #include <sys/ptrace.h>
 #include <linux/ptrace.h>
@@ -9095,9 +9090,16 @@ int main(int argc, char **argv) {
     }
     return result;
 }
-"#,
-        )
-        .unwrap();
+"#;
+
+/// A source-only syscall tracer replaces an admitted name immediately before its data/directory
+/// open. O_PATH classification is left intact, and a marker proves the intended open occurred.
+/// This works with static musl daemons and avoids entry order, log delivery, and timing windows.
+#[cfg(target_os = "linux")]
+fn source_open_mutation_tracer() -> tempfile::TempDir {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("mutate.c");
+    std::fs::write(&source, SOURCE_OPEN_MUTATION_TRACER_C).unwrap();
     let output = std::process::Command::new("cc")
         .args(["-std=c11", "-O2", "-o"])
         .arg(fixture.path().join("mutate"))
@@ -10870,6 +10872,10 @@ fn test_remote_strict_reused_dir_restores_its_own_acls() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SSH transport suite covering download, upload, three-host, and same-host topologies"
+)]
 fn test_remote_ssh_transport_download_upload_three_host_and_same_host() {
     require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
@@ -11358,6 +11364,100 @@ impl TestPrivateSshd {
         Self::start_with_options(bind_ip, &TestPrivateSshdOptions::default())
     }
 
+    fn generate_ed25519_key(path: &std::path::Path) {
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(path)
+            .status()
+            .expect("failed to run ssh-keygen");
+        assert!(status.success(), "ssh-keygen failed for {}", path.display());
+    }
+
+    fn setup_alt_fake_hostname_key(
+        dir: &std::path::Path,
+        fake_hostname: &str,
+        auth_keys_contents: &mut String,
+    ) -> std::path::PathBuf {
+        let alt_key = dir.join("alt_client_key");
+        Self::generate_ed25519_key(&alt_key);
+        let shim_dir = dir.join("alt-shim-bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let real_uname = find_test_program("uname", &["/usr/bin/uname", "/bin/uname"]);
+        let fake_uname = shim_dir.join("uname");
+        std::fs::write(
+            &fake_uname,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then printf '%s\\n' {}; else exec {} \"$@\"; fi\n",
+                shell_quote_for_test(std::path::Path::new(fake_hostname)),
+                shell_quote_for_test(&real_uname),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_uname, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let forced_cmd = dir.join("alt-force-cmd.sh");
+        std::fs::write(
+            &forced_cmd,
+            format!(
+                "#!/bin/sh\nexport PATH={}:\"$PATH\"\nexec /bin/sh -c \"${{SSH_ORIGINAL_COMMAND:-exec /bin/sh}}\"\n",
+                shell_quote_for_test(&shim_dir)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&forced_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let alt_pub = std::fs::read_to_string(alt_key.with_extension("pub")).unwrap();
+        let _ = write!(
+            auth_keys_contents,
+            "command=\"{}\" {}",
+            forced_cmd.display(),
+            alt_pub
+        );
+        alt_key
+    }
+
+    fn wait_for_sshd_ready(
+        addr: std::net::SocketAddr,
+        child: &mut std::process::Child,
+        sshd_log: &std::path::Path,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+                .is_ok()
+            {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                let log = std::fs::read_to_string(sshd_log).unwrap_or_default();
+                panic!("private sshd exited prematurely with {status}: {log}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for private sshd on {addr}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn write_force_home_line(
+        dir: &std::path::Path,
+        force_home: Option<&std::path::Path>,
+    ) -> String {
+        let Some(force_home) = force_home else {
+            return String::new();
+        };
+        let forced_cmd = dir.join("force-home-cmd.sh");
+        std::fs::write(
+            &forced_cmd,
+            format!(
+                "#!/bin/sh\nexport HOME={}\nexec /bin/sh -c \"${{SSH_ORIGINAL_COMMAND:-exec /bin/sh}}\"\n",
+                shell_quote_for_test(force_home)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&forced_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!("ForceCommand {}\n", forced_cmd.display())
+    }
+
     fn start_with_options(bind_ip: std::net::IpAddr, options: &TestPrivateSshdOptions<'_>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let host_key = match options.host_key_path {
@@ -11368,68 +11468,19 @@ impl TestPrivateSshd {
         let auth_keys = dir.path().join("authorized_keys");
         let sshd_config = dir.path().join("sshd_config");
         let pid_file = dir.path().join("sshd.pid");
-        let keys_to_generate: Vec<&std::path::PathBuf> = if options.host_key_path.is_some() {
-            vec![&client_key]
-        } else {
-            vec![&host_key, &client_key]
-        };
-        for key in keys_to_generate {
-            let status = std::process::Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(key)
-                .status()
-                .expect("failed to run ssh-keygen");
-            assert!(status.success(), "ssh-keygen failed for {}", key.display());
+        if options.host_key_path.is_none() {
+            Self::generate_ed25519_key(&host_key);
         }
+        Self::generate_ed25519_key(&client_key);
         let host_key_pub = std::fs::read_to_string(host_key.with_extension("pub"))
             .unwrap()
             .trim()
             .to_owned();
         let mut auth_keys_contents =
             std::fs::read_to_string(client_key.with_extension("pub")).unwrap();
-        let alt_client_key = if let Some(fake_hostname) = options.alt_key_fake_hostname {
-            let alt_key = dir.path().join("alt_client_key");
-            let status = std::process::Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(&alt_key)
-                .status()
-                .expect("failed to run ssh-keygen for alt key");
-            assert!(status.success(), "ssh-keygen failed for alt key");
-            let shim_dir = dir.path().join("alt-shim-bin");
-            std::fs::create_dir_all(&shim_dir).unwrap();
-            let real_uname = find_test_program("uname", &["/usr/bin/uname", "/bin/uname"]);
-            let fake_uname = shim_dir.join("uname");
-            std::fs::write(
-                &fake_uname,
-                format!(
-                    "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then printf '%s\\n' {}; else exec {} \"$@\"; fi\n",
-                    shell_quote_for_test(std::path::Path::new(fake_hostname)),
-                    shell_quote_for_test(&real_uname),
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_uname, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let forced_cmd = dir.path().join("alt-force-cmd.sh");
-            std::fs::write(
-                &forced_cmd,
-                format!(
-                    "#!/bin/sh\nexport PATH={}:\"$PATH\"\nexec /bin/sh -c \"${{SSH_ORIGINAL_COMMAND:-exec /bin/sh}}\"\n",
-                    shell_quote_for_test(&shim_dir)
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&forced_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let alt_pub = std::fs::read_to_string(alt_key.with_extension("pub")).unwrap();
-            let _ = write!(
-                auth_keys_contents,
-                "command=\"{}\" {}",
-                forced_cmd.display(),
-                alt_pub
-            );
-            Some(alt_key)
-        } else {
-            None
-        };
+        let alt_client_key = options.alt_key_fake_hostname.map(|fake_hostname| {
+            Self::setup_alt_fake_hostname_key(dir.path(), fake_hostname, &mut auth_keys_contents)
+        });
         std::fs::write(&auth_keys, auth_keys_contents).unwrap();
         std::fs::set_permissions(&auth_keys, std::fs::Permissions::from_mode(0o600)).unwrap();
         let probe = std::net::TcpListener::bind((bind_ip, 0)).unwrap();
@@ -11448,21 +11499,7 @@ impl TestPrivateSshd {
             .permit_listen
             .map(|pl| format!("PermitListen {pl}\n"))
             .unwrap_or_default();
-        let force_command_line = if let Some(force_home) = options.force_home {
-            let forced_cmd = dir.path().join("force-home-cmd.sh");
-            std::fs::write(
-                &forced_cmd,
-                format!(
-                    "#!/bin/sh\nexport HOME={}\nexec /bin/sh -c \"${{SSH_ORIGINAL_COMMAND:-exec /bin/sh}}\"\n",
-                    shell_quote_for_test(force_home)
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&forced_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
-            format!("ForceCommand {}\n", forced_cmd.display())
-        } else {
-            String::new()
-        };
+        let force_command_line = Self::write_force_home_line(dir.path(), options.force_home);
         std::fs::write(
             &sshd_config,
             format!(
@@ -11501,23 +11538,7 @@ impl TestPrivateSshd {
             .spawn()
             .unwrap_or_else(|e| panic!("failed to start {}: {e:#}", sshd.display()));
         let addr = std::net::SocketAddr::new(bind_ip, port);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
-                .is_ok()
-            {
-                break;
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                let log = std::fs::read_to_string(&sshd_log).unwrap_or_default();
-                panic!("private sshd exited prematurely with {status}: {log}");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for private sshd on {addr}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        Self::wait_for_sshd_ready(addr, &mut child, &sshd_log);
         Self {
             _dir: dir,
             child,
@@ -11540,6 +11561,10 @@ impl Drop for TestPrivateSshd {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end IPv6 SSH transport suite covering download, upload, and three-host topologies"
+)]
 fn test_remote_ssh_transport_ipv6_address_family_download_upload_and_three_host() {
     if let Err(err) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
         if matches!(
@@ -11612,7 +11637,7 @@ fn test_remote_ssh_transport_ipv6_address_family_download_upload_and_three_host(
     let src_path = src_tree.to_str().unwrap();
     let env = [("PATH", path_env.as_str()), ("SSH_AUTH_SOCK", "")];
     // 1. Download (-L [::1] -> [::1])
-    let dst_dl = dst_dir.path().join("v6_download");
+    let dst_download = dst_dir.path().join("v6_download");
     let src_v6 = format!("v6src:{src_path}");
     let out = run_rcp_with_args_home_and_env(
         &[
@@ -11620,7 +11645,7 @@ fn test_remote_ssh_transport_ipv6_address_family_download_upload_and_three_host(
             "--ssh-tunnels=2",
             &rcpd_flag,
             &src_v6,
-            dst_dl.to_str().unwrap(),
+            dst_download.to_str().unwrap(),
         ],
         home.path(),
         &env,
@@ -11631,18 +11656,18 @@ fn test_remote_ssh_transport_ipv6_address_family_download_upload_and_three_host(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(get_file_content(&dst_dl.join("a.txt")), "ipv6 alpha");
-    assert_eq!(get_file_content(&dst_dl.join("b.txt")), "ipv6 beta");
+    assert_eq!(get_file_content(&dst_download.join("a.txt")), "ipv6 alpha");
+    assert_eq!(get_file_content(&dst_download.join("b.txt")), "ipv6 beta");
     // 2. Upload (-R [::1]:0 -> [::1])
-    let dst_ul = dst_dir.path().join("v6_upload");
-    let dst_ul_remote = format!("v6dst:{}", dst_ul.to_str().unwrap());
+    let dst_upload = dst_dir.path().join("v6_upload");
+    let dst_upload_remote = format!("v6dst:{}", dst_upload.to_str().unwrap());
     let out = run_rcp_with_args_home_and_env(
         &[
             "--remote-transport=ssh",
             "--ssh-tunnels=2",
             &rcpd_flag,
             src_path,
-            &dst_ul_remote,
+            &dst_upload_remote,
         ],
         home.path(),
         &env,
@@ -11653,8 +11678,8 @@ fn test_remote_ssh_transport_ipv6_address_family_download_upload_and_three_host(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(get_file_content(&dst_ul.join("a.txt")), "ipv6 alpha");
-    assert_eq!(get_file_content(&dst_ul.join("b.txt")), "ipv6 beta");
+    assert_eq!(get_file_content(&dst_upload.join("a.txt")), "ipv6 alpha");
+    assert_eq!(get_file_content(&dst_upload.join("b.txt")), "ipv6 beta");
     // 3. 3-Host (v6src -> v6dst, distinct ports -> direct destination -L [::1] -> [::1])
     let dst_3h = dst_dir.path().join("v6_three_host");
     let dst_3h_remote = format!("v6dst:{}", dst_3h.to_str().unwrap());
@@ -11705,6 +11730,10 @@ fn test_remote_ssh_transport_ipv6_address_family_download_upload_and_three_host(
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 3-host SSH test verifying tunnel capping under low RLIMIT_NOFILE"
+)]
 fn test_remote_three_host_ssh_low_nofile_caps_tunnels_without_emfile() {
     let home = tempfile::tempdir().unwrap();
     let sshd_src = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -11832,6 +11861,10 @@ fn test_remote_three_host_ssh_low_nofile_caps_tunnels_without_emfile() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SSH config alias resolution test across different user spellings"
+)]
 fn test_remote_shared_alias_different_user_spellings_follow_resolved_endpoint() {
     let home = tempfile::tempdir().unwrap();
     let sshd_a = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -12080,6 +12113,10 @@ fn test_remote_shared_endpoint_mismatched_peers_uses_three_host_not_same_host() 
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 3-host SSH test verifying StrictHostKeyChecking before agent forwarding on tilde destination"
+)]
 fn test_remote_three_host_tilde_destination_honors_strict_host_key_checking_before_agent_forward() {
     let home = tempfile::tempdir().unwrap();
     let remote_home = tempfile::tempdir().unwrap();
@@ -12311,6 +12348,10 @@ fn test_remote_three_host_tilde_destination_honors_strict_host_key_checking_befo
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mixed AddressFamily SSH transport suite covering download, upload, and three-host"
+)]
 fn test_remote_ssh_transport_mixed_client_any_server_inet6() {
     if let Err(err) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
         if matches!(
@@ -12396,7 +12437,7 @@ fn test_remote_ssh_transport_mixed_client_any_server_inet6() {
     let src_path = src_tree.to_str().unwrap();
     let env = [("PATH", path_env.as_str()), ("SSH_AUTH_SOCK", "")];
     // 1. Download (-L: client listener on any, remote source sshd inet6 dialing ::1)
-    let dst_dl = dst_dir.path().join("mixed_dl");
+    let dst_download = dst_dir.path().join("mixed_dl");
     let src_v6 = format!("v6src:{src_path}");
     let out = run_rcp_with_args_home_and_env(
         &[
@@ -12404,7 +12445,7 @@ fn test_remote_ssh_transport_mixed_client_any_server_inet6() {
             "--ssh-tunnels=2",
             &rcpd_flag,
             &src_v6,
-            dst_dl.to_str().unwrap(),
+            dst_download.to_str().unwrap(),
         ],
         home.path(),
         &env,
@@ -12415,18 +12456,24 @@ fn test_remote_ssh_transport_mixed_client_any_server_inet6() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(get_file_content(&dst_dl.join("a.txt")), "mixed v6 alpha");
-    assert_eq!(get_file_content(&dst_dl.join("b.txt")), "mixed v6 beta");
+    assert_eq!(
+        get_file_content(&dst_download.join("a.txt")),
+        "mixed v6 alpha"
+    );
+    assert_eq!(
+        get_file_content(&dst_download.join("b.txt")),
+        "mixed v6 beta"
+    );
     // 2. Upload (-R: remote destination sshd inet6 falls back 127.0.0.1 -> ::1, local ssh dials 127.0.0.1)
-    let dst_ul = dst_dir.path().join("mixed_ul");
-    let dst_ul_remote = format!("v6dst:{}", dst_ul.to_str().unwrap());
+    let dst_upload = dst_dir.path().join("mixed_ul");
+    let dst_upload_remote = format!("v6dst:{}", dst_upload.to_str().unwrap());
     let out = run_rcp_with_args_home_and_env(
         &[
             "--remote-transport=ssh",
             "--ssh-tunnels=2",
             &rcpd_flag,
             src_path,
-            &dst_ul_remote,
+            &dst_upload_remote,
         ],
         home.path(),
         &env,
@@ -12437,8 +12484,11 @@ fn test_remote_ssh_transport_mixed_client_any_server_inet6() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(get_file_content(&dst_ul.join("a.txt")), "mixed v6 alpha");
-    assert_eq!(get_file_content(&dst_ul.join("b.txt")), "mixed v6 beta");
+    assert_eq!(
+        get_file_content(&dst_upload.join("a.txt")),
+        "mixed v6 alpha"
+    );
+    assert_eq!(get_file_content(&dst_upload.join("b.txt")), "mixed v6 beta");
     // 3. 3-Host (v6src -> v6dst)
     let dst_3h = dst_dir.path().join("mixed_3h");
     let dst_3h_remote = format!("v6dst:{}", dst_3h.to_str().unwrap());
@@ -12572,6 +12622,10 @@ fn test_remote_ssh_plaintext_denied_forward_fails_promptly() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SSH dry-run test verifying prompt abort when tunnel drops mid-preview"
+)]
 fn test_remote_dry_run_stops_promptly_when_tunnel_drops_mid_preview() {
     let home = tempfile::tempdir().unwrap();
     let sshd_src = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -12714,6 +12768,10 @@ fn test_remote_dry_run_stops_promptly_when_tunnel_drops_mid_preview() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end cross-family ProxyCommand SSH and auto transport suite covering download and upload"
+)]
 fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
     if let Err(err) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
         if matches!(
@@ -12888,14 +12946,14 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
     let src_proxy = format!("proxy-v4-src:{src_path}");
     let env = [("PATH", path_env.as_str()), ("SSH_AUTH_SOCK", "")];
     // 1. download (-L: client [::1] listener -> IPv4-only source sshd dialing 127.0.0.1)
-    let dst_dl = dst_dir.path().join("proxy_dl");
+    let dst_download = dst_dir.path().join("proxy_dl");
     let out = run_rcp_with_args_home_and_env(
         &[
             "--remote-transport=ssh",
             "--ssh-tunnels=2",
             &rcpd_flag,
             &src_proxy,
-            dst_dl.to_str().unwrap(),
+            dst_download.to_str().unwrap(),
         ],
         home.path(),
         &env,
@@ -12914,20 +12972,23 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
         "expected 2 parallel tunnels on cross-family proxy download:\n{combined}"
     );
     assert_eq!(
-        get_file_content(&dst_dl.join("a.txt")),
+        get_file_content(&dst_download.join("a.txt")),
         "cross-family alpha"
     );
-    assert_eq!(get_file_content(&dst_dl.join("b.txt")), "cross-family beta");
+    assert_eq!(
+        get_file_content(&dst_download.join("b.txt")),
+        "cross-family beta"
+    );
     // 2. upload (-R: IPv4-only dest sshd listening on 127.0.0.1 -> client inet6 dialing ::1)
-    let dst_ul = dst_dir.path().join("proxy_ul");
-    let dst_ul_remote = format!("proxy-v4-dst:{}", dst_ul.to_str().unwrap());
+    let dst_upload = dst_dir.path().join("proxy_ul");
+    let dst_upload_remote = format!("proxy-v4-dst:{}", dst_upload.to_str().unwrap());
     let out = run_rcp_with_args_home_and_env(
         &[
             "--remote-transport=ssh",
             "--ssh-tunnels=2",
             &rcpd_flag,
             src_path,
-            &dst_ul_remote,
+            &dst_upload_remote,
         ],
         home.path(),
         &env,
@@ -12946,19 +13007,22 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
         "expected 2 parallel tunnels on cross-family proxy upload:\n{combined}"
     );
     assert_eq!(
-        get_file_content(&dst_ul.join("a.txt")),
+        get_file_content(&dst_upload.join("a.txt")),
         "cross-family alpha"
     );
-    assert_eq!(get_file_content(&dst_ul.join("b.txt")), "cross-family beta");
+    assert_eq!(
+        get_file_content(&dst_upload.join("b.txt")),
+        "cross-family beta"
+    );
     // 3. auto download & upload through the same cross-family proxy
-    let dst_auto_dl = dst_dir.path().join("proxy_auto_dl");
+    let dst_auto_download = dst_dir.path().join("proxy_auto_dl");
     let out = run_rcp_with_args_home_and_env(
         &[
             "--remote-transport=auto",
             "--ssh-tunnels=2",
             &rcpd_flag,
             &src_proxy,
-            dst_auto_dl.to_str().unwrap(),
+            dst_auto_download.to_str().unwrap(),
         ],
         home.path(),
         &env,
@@ -12970,22 +13034,22 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        get_file_content(&dst_auto_dl.join("a.txt")),
+        get_file_content(&dst_auto_download.join("a.txt")),
         "cross-family alpha"
     );
     assert_eq!(
-        get_file_content(&dst_auto_dl.join("b.txt")),
+        get_file_content(&dst_auto_download.join("b.txt")),
         "cross-family beta"
     );
-    let dst_auto_ul = dst_dir.path().join("proxy_auto_ul");
-    let dst_auto_ul_remote = format!("proxy-v4-dst:{}", dst_auto_ul.to_str().unwrap());
+    let dst_auto_upload = dst_dir.path().join("proxy_auto_ul");
+    let dst_auto_upload_remote = format!("proxy-v4-dst:{}", dst_auto_upload.to_str().unwrap());
     let out = run_rcp_with_args_home_and_env(
         &[
             "--remote-transport=auto",
             "--ssh-tunnels=2",
             &rcpd_flag,
             src_path,
-            &dst_auto_ul_remote,
+            &dst_auto_upload_remote,
         ],
         home.path(),
         &env,
@@ -12997,11 +13061,11 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        get_file_content(&dst_auto_ul.join("a.txt")),
+        get_file_content(&dst_auto_upload.join("a.txt")),
         "cross-family alpha"
     );
     assert_eq!(
-        get_file_content(&dst_auto_ul.join("b.txt")),
+        get_file_content(&dst_auto_upload.join("b.txt")),
         "cross-family beta"
     );
     drop(sshd_local);
@@ -13011,6 +13075,10 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential end-to-end SSH HostKeyAlias and ForwardAgent pre-authentication scenarios sharing one fixture"
+)]
 fn test_remote_agent_forward_preauthenticates_before_source_across_host_key_alias() {
     let home = tempfile::tempdir().unwrap();
     let remote_home = tempfile::tempdir().unwrap();
@@ -13258,6 +13326,10 @@ fn test_remote_agent_forward_preauthenticates_before_source_across_host_key_alia
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end plaintext dry-run tunnel drop and denied-forward regression test with inline rcpd wrapper"
+)]
 fn test_remote_plaintext_dry_run_retains_partial_counts_and_fails_promptly_on_denied_forward() {
     let home = tempfile::tempdir().unwrap();
     let sshd_local = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -13542,6 +13614,10 @@ fn test_remote_plaintext_dry_run_retains_partial_counts_and_fails_promptly_on_de
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end IPv6 SSH upload test covering AddressFamily any and inet6 against IPv4 PermitListen"
+)]
 fn test_remote_ssh_transport_upload_ipv6_session_with_ipv4_permit_listen() {
     if let Err(err) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
         if matches!(
@@ -13770,6 +13846,10 @@ fn test_remote_ssh_auth_avoids_double_encryption_and_defaults_tunnels_to_streams
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential end-to-end SSH host-key TOFU, changed-key rejection, strict mode, and 3-host tunnel checks"
+)]
 fn test_remote_host_key_tofu_and_changed_key_rejection() {
     let home = tempfile::tempdir().unwrap();
     let remote_home = tempfile::tempdir().unwrap();
@@ -14030,6 +14110,10 @@ fn test_remote_host_key_tofu_and_changed_key_rejection() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential multi-batch remote copy, dereference, dry-run, and overwrite checks on one fixture"
+)]
 fn test_remote_filesystem_multi_batch_cursor_and_dereference() {
     require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
@@ -14171,6 +14255,10 @@ fn test_remote_filesystem_multi_batch_cursor_and_dereference() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential end-to-end remote sparse policy, zero-block-size, drain, and root-file checks on one fixture"
+)]
 fn test_remote_sparse_files_auto_always_never_and_drain() {
     use std::io::Write as _;
     use std::os::unix::fs::{FileExt as _, MetadataExt as _};
@@ -14204,7 +14292,7 @@ fn test_remote_sparse_files_auto_always_never_and_drain() {
     }
     // 3. dense zero-filled file (allocated zeros on disk)
     let dense_zeros = src_tree.join("dense_zeros.bin");
-    let mut zeros_buf = vec![0u8; logical as usize];
+    let mut zeros_buf = vec![0u8; usize::try_from(logical).unwrap()];
     zeros_buf[..8].copy_from_slice(b"HEADZERO");
     zeros_buf[4 * 1024 * 1024..4 * 1024 * 1024 + 8].copy_from_slice(b"MIDDZERO");
     {
@@ -14467,7 +14555,7 @@ fn test_remote_sparse_compressed_dense_and_min_size() {
     std::fs::create_dir_all(&src_tree).unwrap();
     // 4 MiB dense compressible non-zero payload: written as compressed extents on btrfs-compress
     let dense_len: u64 = 4 * 1024 * 1024;
-    let dense_data = vec![b'A'; dense_len as usize];
+    let dense_data = vec![b'A'; usize::try_from(dense_len).unwrap()];
     let dense_src = src_tree.join("compressed_dense.bin");
     {
         let mut file = std::fs::File::create(&dense_src).unwrap();
@@ -14564,7 +14652,7 @@ fn test_remote_bandwidth_limit_paces_multi_connection_transfer() {
     let mut expected_contents = Vec::new();
     for idx in 0..4usize {
         let data: Vec<u8> = (0..file_size)
-            .map(|b| ((b + idx * 31) % 251) as u8)
+            .map(|b| u8::try_from((b + idx * 31) % 251).unwrap())
             .collect();
         std::fs::write(src_dir.path().join(format!("file_{idx}.bin")), &data).unwrap();
         expected_contents.push(data);
@@ -14684,14 +14772,15 @@ fn test_remote_bandwidth_limit_does_not_charge_sparse_holes() {
         common::copy_data::InitialSparseProbe::Sparse(_)
     ));
     let copied = std::fs::read(&dst_file).unwrap();
+    let data_offset_usize = usize::try_from(data_offset).unwrap();
     assert_eq!(copied.len() as u64, logical_size);
-    assert!(copied[..data_offset as usize].iter().all(|&b| b == 0));
+    assert!(copied[..data_offset_usize].iter().all(|&b| b == 0));
     assert_eq!(
-        &copied[data_offset as usize..data_offset as usize + data.len()],
+        &copied[data_offset_usize..data_offset_usize + data.len()],
         data.as_slice()
     );
     assert!(
-        copied[data_offset as usize + data.len()..]
+        copied[data_offset_usize + data.len()..]
             .iter()
             .all(|&b| b == 0)
     );
@@ -14901,7 +14990,7 @@ fn test_remote_overwrite_compare_content_directory_and_root_file() {
     let dst_tree = dst_dir.path().join("tree");
     std::fs::create_dir(&src_tree).unwrap();
     std::fs::create_dir(&dst_tree).unwrap();
-    let payload: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0u8..251).cycle().take(140 * 1024).collect();
     let mut modified = payload.clone();
     modified[80 * 1024] ^= 0x33;
     std::fs::write(src_tree.join("same.bin"), &payload).unwrap();

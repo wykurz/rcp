@@ -23,6 +23,10 @@ impl Trace {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "loopback teardown trace test coordinating source, destination, control relay, and short-data relay"
+)]
 #[tokio::test]
 async fn remote_teardown_trace() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -264,12 +268,12 @@ async fn remote_teardown_trace() -> anyhow::Result<()> {
         // Keep the source data socket healthy until the real source has exited.
         Ok::<_, anyhow::Error>(from_source)
     };
-    let (_source, _destination, _control, _data) = tokio::time::timeout(
+    let (_source, _destination, _control, _data) = Box::pin(tokio::time::timeout(
         HANG,
         common::task_scope::scope_tasks(async {
             tokio::try_join!(source, destination, control_relay, data_relay)
         }),
-    )
+    ))
     .await
     .context("fatal teardown did not finish")??;
     let events = trace.0.lock().unwrap();
@@ -441,6 +445,10 @@ impl remote::transport::Transport for TurmoilTraceTransport {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "turmoil teardown trace test coordinating source, destination, control relay, and short-data relay"
+)]
 #[test]
 fn remote_teardown_trace_over_turmoil() -> turmoil::Result {
     let temp = tempfile::tempdir()?;

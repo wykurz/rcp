@@ -751,10 +751,8 @@ where
     let OutputConfig {
         quiet,
         verbose,
-        print_summary,
-        format,
         startup_error_prefix,
-        result_output,
+        ..
     } = output;
     if let Err(error) = throttle_config.validate() {
         print_startup_configuration_error(startup_error_prefix, &error);
@@ -821,49 +819,7 @@ where
         // one object: the counters, and the statistics that text prints below. It is built
         // here, where text is printed, and written as the last thing this function does, so
         // that nothing logged while the run winds down can follow it on stdout.
-        let mut json_summary = None;
-        match result_output {
-            ResultOutput::Stdout => {
-                match &res {
-                    Ok(summary) => {
-                        if print_summary || verbose > 0 {
-                            match format {
-                                OutputFormat::Text => println!("{summary}"),
-                                OutputFormat::Json => {
-                                    json_summary = Some(runtime_setup::json_summary(summary));
-                                }
-                            }
-                        }
-                    }
-                    Err(failure) => {
-                        // --quiet hides the error and nothing else: a summary that was asked
-                        // for follows it, or stands alone
-                        if !quiet {
-                            println!("{:?}", failure.error);
-                        }
-                        if let Some(summary) = &failure.summary {
-                            if !quiet {
-                                println!();
-                            }
-                            println!("{summary}");
-                        }
-                    }
-                }
-                // a run that failed reports in text, statistics included, whatever the format
-                if (print_summary || verbose > 0) && json_summary.is_none() {
-                    runtime_setup::print_runtime_stats();
-                }
-            }
-            ResultOutput::StderrErrorsOnly => {
-                if let Err(failure) = &res
-                    && !quiet
-                {
-                    // ignore broken pipe if the parent SSH channel already closed stderr during teardown
-                    use std::io::Write;
-                    let _ = writeln!(std::io::stderr(), "{:?}", failure.error);
-                }
-            }
-        }
+        let json_summary = report_run_result(&res, output);
         // Signal the histogram logger to exit cleanly so its final
         // snapshot is written before the runtime drops and aborts it.
         // No-op when histograms are disabled.
@@ -903,6 +859,69 @@ where
         println!("{json_summary}");
     }
     res.ok()
+}
+
+/// Formats and prints the final run outcome according to `output`, returning any JSON summary to
+/// emit on stdout after teardown finishes.
+fn report_run_result<Summary>(
+    res: &Result<Summary, RunError<Summary>>,
+    output: OutputConfig,
+) -> Option<serde_json::Value>
+where
+    Summary: std::fmt::Display + serde::Serialize,
+{
+    let OutputConfig {
+        quiet,
+        verbose,
+        print_summary,
+        format,
+        result_output,
+        ..
+    } = output;
+    let mut json_summary = None;
+    match result_output {
+        ResultOutput::Stdout => {
+            match res {
+                Ok(summary) => {
+                    if print_summary || verbose > 0 {
+                        match format {
+                            OutputFormat::Text => println!("{summary}"),
+                            OutputFormat::Json => {
+                                json_summary = Some(runtime_setup::json_summary(summary));
+                            }
+                        }
+                    }
+                }
+                Err(failure) => {
+                    // --quiet hides the error and nothing else: a summary that was asked
+                    // for follows it, or stands alone
+                    if !quiet {
+                        println!("{:?}", failure.error);
+                    }
+                    if let Some(summary) = &failure.summary {
+                        if !quiet {
+                            println!();
+                        }
+                        println!("{summary}");
+                    }
+                }
+            }
+            // a run that failed reports in text, statistics included, whatever the format
+            if (print_summary || verbose > 0) && json_summary.is_none() {
+                runtime_setup::print_runtime_stats();
+            }
+        }
+        ResultOutput::StderrErrorsOnly => {
+            if let Err(failure) = res
+                && !quiet
+            {
+                // ignore broken pipe if the parent SSH channel already closed stderr during teardown
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{:?}", failure.error);
+            }
+        }
+    }
+    json_summary
 }
 
 /// Reset process-wide throttle + congestion state to its pre-`run()`

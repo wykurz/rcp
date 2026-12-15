@@ -286,7 +286,8 @@ impl SparseZeroBlockSize {
                 "sparse zero block size ({raw} bytes) exceeds this platform's addressable size (max {host_max})"
             ));
         }
-        Self::new(raw as usize)
+        let size = usize::try_from(raw).expect("validated <= host_max <= usize::MAX");
+        Self::new(size)
             .ok_or_else(|| "sparse zero block size must be greater than zero".to_string())
     }
 }
@@ -847,7 +848,8 @@ fn copy_sparse_fallback_with_seek(
         };
         // allocate only for data, cap small extents, and reuse the buffer across the walk and,
         // through this thread, across files.
-        let capacity = (extent.end - extent.start).min(FALLBACK_BUF_SIZE as u64) as usize;
+        let capacity = usize::try_from((extent.end - extent.start).min(FALLBACK_BUF_SIZE as u64))
+            .expect("clamped to FALLBACK_BUF_SIZE");
         let outcome = copy_data_extent(
             src,
             dst,
@@ -940,7 +942,7 @@ fn copy_data_extent(
     let mut pos = from;
     let mut written_end = None;
     while pos < to {
-        let want = (to - pos).min(buf.len() as u64) as usize;
+        let want = usize::try_from((to - pos).min(buf.len() as u64)).expect("clamped to buf.len()");
         let n = read_at_retry(src, &mut buf[..want], pos)?;
         if n == 0 {
             break;
@@ -1018,7 +1020,8 @@ mod tests {
         let mut src = make_file(tmp.path(), "src");
         src.write_all(contents).unwrap();
         let mut dst = make_file(tmp.path(), "dst");
-        dst.write_all(&contents[..start as usize]).unwrap();
+        dst.write_all(&contents[..usize::try_from(start).unwrap()])
+            .unwrap();
         let mut probes = probes.iter();
         let copied = copy_sparse_fallback_with_seek(
             &src,
@@ -1071,10 +1074,13 @@ mod tests {
                 match result {
                     Ok(n) if n <= remaining => {
                         let mut bytes = vec![0; n];
-                        src.read_exact_at(&mut bytes, *src_offset as u64).unwrap();
-                        dst.write_all_at(&bytes, *dst_offset as u64).unwrap();
-                        *src_offset += n as i64;
-                        *dst_offset += n as i64;
+                        src.read_exact_at(&mut bytes, u64::try_from(*src_offset).unwrap())
+                            .unwrap();
+                        dst.write_all_at(&bytes, u64::try_from(*dst_offset).unwrap())
+                            .unwrap();
+                        let delta = i64::try_from(n).unwrap();
+                        *src_offset += delta;
+                        *dst_offset += delta;
                     }
                     _ => {}
                 }
@@ -1088,7 +1094,9 @@ mod tests {
     /// A source file of `len` bytes that are not all the same.
     fn source_of(dir: &std::path::Path, name: &str, len: usize) -> File {
         let mut file = make_file(dir, name);
-        let contents: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+        let contents: Vec<u8> = (0..len)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
         file.write_all(&contents).unwrap();
         file
     }
@@ -1362,16 +1370,17 @@ mod tests {
                 nix::unistd::lseek(src.as_fd(), 3, nix::unistd::Whence::SeekSet).unwrap();
                 nix::unistd::lseek(dst.as_fd(), 11, nix::unistd::Whence::SeekSet).unwrap();
                 let mut steps = Vec::new();
+                let len_usize = usize::try_from(len).unwrap();
                 if interrupted {
-                    steps.push((0, len as usize, Err(nix::errno::Errno::EINTR)));
+                    steps.push((0, len_usize, Err(nix::errno::Errno::EINTR)));
                 }
-                steps.push((0, len as usize, Err(nix::errno::Errno::EPERM)));
+                steps.push((0, len_usize, Err(nix::errno::Errno::EPERM)));
                 let copied = copies_with_kernel_results(&src, &dst, len, &steps, |_| {}).unwrap();
                 let expected_len = len.min(contents.len() as u64);
                 assert_eq!(copied, expected_len);
                 assert_eq!(
                     std::fs::read(tmp.path().join("dst")).unwrap(),
-                    &contents[..expected_len as usize]
+                    &contents[..usize::try_from(expected_len).unwrap()]
                 );
             }
         }
@@ -1432,7 +1441,7 @@ mod tests {
                 if prefix != 0 {
                     steps.push((0, 16, Ok(prefix)));
                 }
-                steps.push((prefix as i64, remaining, Ok(reported)));
+                steps.push((i64::try_from(prefix).unwrap(), remaining, Ok(reported)));
                 let error = copies_with_kernel_results(&src, &dst, 16, &steps, |_| {}).unwrap_err();
                 assert_eq!(error.raw_os_error(), Some(libc::EIO));
                 assert_eq!(
@@ -1494,7 +1503,7 @@ mod tests {
             assert_eq!(dst.metadata().unwrap().len(), final_len);
             assert_eq!(
                 std::fs::read(tmp.path().join("dst")).unwrap(),
-                &contents[..final_len as usize]
+                &contents[..usize::try_from(final_len).unwrap()]
             );
         }
     }
@@ -1607,7 +1616,8 @@ mod tests {
                 let mut src = make_file(tmp.path(), "src");
                 src.write_all(contents).unwrap();
                 let mut dst = make_file(tmp.path(), "dst");
-                dst.write_all(&contents[..start as usize]).unwrap();
+                dst.write_all(&contents[..usize::try_from(start).unwrap()])
+                    .unwrap();
                 // model regular virtual files whose advertised extents exceed readable data.
                 let copied = copy_sparse_fallback_with_seek(
                     &src,
@@ -1617,7 +1627,9 @@ mod tests {
                     0,
                     SparsePolicy::Auto(SparseMinSize::new(0)),
                     |_, whence| match whence {
-                        nix::unistd::Whence::SeekData if sparse => Ok(start as libc::off_t),
+                        nix::unistd::Whence::SeekData if sparse => {
+                            Ok(libc::off_t::try_from(start).unwrap())
+                        }
                         nix::unistd::Whence::SeekData => Err(nix::errno::Errno::EOPNOTSUPP),
                         nix::unistd::Whence::SeekHole | nix::unistd::Whence::SeekEnd => Ok(16),
                         _ => unreachable!(),
@@ -1638,7 +1650,8 @@ mod tests {
             let mut src = make_file(tmp.path(), "src");
             src.write_all(contents).unwrap();
             let mut dst = make_file(tmp.path(), "dst");
-            dst.write_all(&contents[..start as usize]).unwrap();
+            dst.write_all(&contents[..usize::try_from(start).unwrap()])
+                .unwrap();
             let copied = copy_sparse_fallback_with_seek(
                 &src,
                 &dst,
@@ -1647,8 +1660,10 @@ mod tests {
                 0,
                 SparsePolicy::Auto(SparseMinSize::new(0)),
                 |offset, whence| match whence {
-                    nix::unistd::Whence::SeekData => Ok(start as libc::off_t),
-                    nix::unistd::Whence::SeekHole => Ok(contents.len() as libc::off_t),
+                    nix::unistd::Whence::SeekData => Ok(libc::off_t::try_from(start).unwrap()),
+                    nix::unistd::Whence::SeekHole => {
+                        Ok(libc::off_t::try_from(contents.len()).unwrap())
+                    }
                     nix::unistd::Whence::SeekEnd => {
                         src.set_len(3).unwrap();
                         nix::unistd::lseek(src.as_fd(), offset, whence)
@@ -1708,7 +1723,7 @@ mod tests {
             assert_eq!(copied, expected_len);
             assert_eq!(
                 std::fs::read(tmp.path().join("never")).unwrap(),
-                &contents[..expected_len as usize]
+                &contents[..usize::try_from(expected_len).unwrap()]
             );
             assert_eq!(crate::testutils::copy_file_range_calls(), calls_before);
         }
@@ -1758,7 +1773,7 @@ mod tests {
             assert_eq!(copied, expected_len);
             assert_eq!(
                 std::fs::read(tmp.path().join("dst")).unwrap(),
-                &contents[..expected_len as usize]
+                &contents[..usize::try_from(expected_len).unwrap()]
             );
         }
     }
@@ -1774,13 +1789,14 @@ mod tests {
         src.write_all_at(b"tail", 4 * 1024 * 1024).unwrap();
         src.sync_all().unwrap();
         let dst = make_file(tmp.path(), "dst");
+        let logical_usize = usize::try_from(logical).unwrap();
         let copied = copies_with_kernel_results(
             &src,
             &dst,
             logical,
             &[
-                (0, logical as usize, Ok(4096)),
-                (4096, logical as usize - 4096, Err(nix::errno::Errno::EXDEV)),
+                (0, logical_usize, Ok(4096)),
+                (4096, logical_usize - 4096, Err(nix::errno::Errno::EXDEV)),
             ],
             |_| {},
         )
@@ -1838,7 +1854,7 @@ mod tests {
         let len: usize = 8 * 1024 * 1024;
         // varied bytes so a truncated/short copy would be detectable.
         let data: Vec<u8> = (0..len)
-            .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+            .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 7)) & 0xff).unwrap())
             .collect();
         let mut src = make_file(tmp.path(), "src");
         src.write_all(&data).unwrap();
@@ -1889,7 +1905,7 @@ mod tests {
         assert_eq!(got, expected, "destination content differs from source");
         // spot-check the data regions explicitly.
         assert_eq!(&got[..head.len()], head);
-        assert_eq!(&got[tail_off as usize..], tail);
+        assert_eq!(&got[usize::try_from(tail_off).unwrap()..], tail);
         // (b) dst size == logical.
         let dst_meta = std::fs::metadata(tmp.path().join("dst")).unwrap();
         assert_eq!(dst_meta.len(), logical);
@@ -1971,8 +1987,9 @@ mod tests {
             copy_file_range_all(&src, &dst_cfr, len, src_blocks, SparsePolicy::default()).unwrap();
         assert_eq!(copied_cfr, len);
         let got_cfr = std::fs::read(tmp.path().join("dst_cfr")).unwrap();
+        let len_usize = usize::try_from(len).unwrap();
         assert_eq!(got_cfr.len() as u64, len);
-        assert_eq!(got_cfr, &full[..len as usize]);
+        assert_eq!(got_cfr, &full[..len_usize]);
         // fallback path called directly.
         let dst_fb = make_file(tmp.path(), "dst_fb");
         let copied_fb =
@@ -1981,7 +1998,7 @@ mod tests {
         assert_eq!(copied_fb, len);
         let got_fb = std::fs::read(tmp.path().join("dst_fb")).unwrap();
         assert_eq!(got_fb.len() as u64, len);
-        assert_eq!(got_fb, &full[..len as usize]);
+        assert_eq!(got_fb, &full[..len_usize]);
     }
 
     #[test]
@@ -2117,7 +2134,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let len: usize = 3 * FALLBACK_BUF_SIZE + 777; // multiple buffers + a tail.
         let mut data: Vec<u8> = (0..len)
-            .map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8)
+            .map(|i| u8::try_from((i.wrapping_mul(37) ^ (i >> 5)) & 0xff).unwrap())
             .collect();
         // carve out a couple of embedded zero regions (crossing a buffer edge).
         for b in data.iter_mut().take(FALLBACK_BUF_SIZE + 4096).skip(100) {
@@ -2156,7 +2173,7 @@ mod tests {
         assert_eq!(copied, len);
         let got = std::fs::read(tmp.path().join("dst")).unwrap();
         assert_eq!(got.len() as u64, len);
-        assert_eq!(got, &full[..len as usize]);
+        assert_eq!(got, &full[..usize::try_from(len).unwrap()]);
     }
 
     #[test]
@@ -2450,7 +2467,7 @@ mod tests {
         impl FileExt for RecordingFile {
             fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
                 let bytes = self.bytes.borrow();
-                let start = (offset as usize).min(bytes.len());
+                let start = usize::try_from(offset).unwrap().min(bytes.len());
                 let n = (bytes.len() - start).min(buf.len());
                 buf[..n].copy_from_slice(&bytes[start..start + n]);
                 Ok(n)
@@ -2458,11 +2475,12 @@ mod tests {
             fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
                 self.writes.borrow_mut().push((offset, buf.len()));
                 let mut bytes = self.bytes.borrow_mut();
-                let end = offset as usize + buf.len();
+                let start = usize::try_from(offset).unwrap();
+                let end = start + buf.len();
                 if bytes.len() < end {
                     bytes.resize(end, 0);
                 }
-                bytes[offset as usize..end].copy_from_slice(buf);
+                bytes[start..end].copy_from_slice(buf);
                 Ok(buf.len())
             }
         }
@@ -2590,12 +2608,16 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "six-case sequential sparse-policy matrix test covering Auto, Always, Never, and partial fallback"
+    )]
     fn auto_sparse_fallback_skips_seek_probes_for_dense_and_small_files() {
         let tmp = tempfile::tempdir().unwrap();
         let small_len: u64 = 64 * 1024;
         let large_len: u64 = 256 * 1024;
-        let small_src = source_of(tmp.path(), "small", small_len as usize);
-        let large_src = source_of(tmp.path(), "large", large_len as usize);
+        let small_src = source_of(tmp.path(), "small", usize::try_from(small_len).unwrap());
+        let large_src = source_of(tmp.path(), "large", usize::try_from(large_len).unwrap());
         let small_expected = std::fs::read(tmp.path().join("small")).unwrap();
         let large_expected = std::fs::read(tmp.path().join("large")).unwrap();
         let default_auto = SparsePolicy::Auto(SparseMinSize::default());
@@ -2727,7 +2749,7 @@ mod tests {
         let start = large_len - 32 * 1024;
         let mut dst_partial = make_file(tmp.path(), "dst_partial");
         dst_partial
-            .write_all(&large_expected[..start as usize])
+            .write_all(&large_expected[..usize::try_from(start).unwrap()])
             .unwrap();
         let mut partial_probed = false;
         let copied = copy_sparse_fallback_with_seek(

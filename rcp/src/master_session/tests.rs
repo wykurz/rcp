@@ -289,6 +289,10 @@ fn resolve_requested_ssh_tunnels_matches_streams_with_overridable_default_cap() 
     assert_eq!(resolve_requested_ssh_tunnels(Some(nz(24)), nz(32), true), 1);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive matrix test covering every transport and topology combination"
+)]
 #[test]
 fn plan_peer_auth_selects_expected_policy_for_every_transport_and_topology() {
     let src_fp = [0x11; 32];
@@ -1016,10 +1020,7 @@ async fn await_daemon_results_preserves_destination_partial_summary_on_establish
     }
 }
 
-#[tokio::test]
-async fn await_daemon_results_handles_established_and_pre_connect_destination_failures() {
-    // 1. destination failure after connection establishment (peer_connected: true) must wait
-    // past peer_failure_grace so source can report its skip counts
+async fn verify_established_destination_failure_waits_for_source(grace: std::time::Duration) {
     let (src_tx, mut src_rx, src_stdin, _src_in_r, src_stop, src_w, _src_d) =
         spawn_test_daemon_channels();
     let (dst_tx, mut dst_rx, dst_stdin, _dst_in_r, dst_stop, dst_w, dst_d) =
@@ -1043,7 +1044,6 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
     dst_stop.cancel();
     dst_w.await.unwrap().unwrap();
     dst_d.join().await.unwrap();
-    let grace = std::time::Duration::from_millis(60);
     let delayed_src = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         src_tx
@@ -1097,15 +1097,16 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
             panic!("expected destination Failure with partial counts, got {other:?}")
         }
     }
-    // 2. destination failure before connecting (peer_connected: false) must cancel source
-    // stdin after peer_failure_grace instead of stalling on source's accept timeout
-    let (_src_tx2, mut src_rx2, src_stdin2, mut src_in_r2, _src_stop2, _src_w2, _src_d2) =
+}
+
+async fn verify_pre_connect_destination_failure_cancels_source(grace: std::time::Duration) {
+    let (_src_tx, mut src_rx, src_stdin, mut src_in_r, _src_stop, _src_w, _src_d) =
         spawn_test_daemon_channels();
-    let (dst_tx2, mut dst_rx2, dst_stdin2, _dst_in_r2, dst_stop2, dst_w2, dst_d2) =
+    let (dst_tx, mut dst_rx, dst_stdin, _dst_in_r, dst_stop, dst_w, dst_d) =
         spawn_test_daemon_channels();
-    let mut src_stdin2 = Some(src_stdin2);
-    let mut dst_stdin2 = Some(dst_stdin2);
-    dst_tx2
+    let mut src_stdin = Some(src_stdin);
+    let mut dst_stdin = Some(dst_stdin);
+    dst_tx
         .send_result(remote::protocol::RcpdResult::Failure {
             error: "could not establish 3-host SSH tunnel".to_owned(),
             summary: common::copy::Summary::default(),
@@ -1114,18 +1115,18 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
         })
         .await
         .unwrap();
-    drop(dst_tx2);
-    dst_stop2.cancel();
-    dst_w2.await.unwrap().unwrap();
-    dst_d2.join().await.unwrap();
+    drop(dst_tx);
+    dst_stop.cancel();
+    dst_w.await.unwrap().unwrap();
+    dst_d.join().await.unwrap();
     let opener: Option<TestFallbackOpener> = None;
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         await_daemon_results_with_fallback(
-            &mut src_rx2,
-            &mut dst_rx2,
-            &mut src_stdin2,
-            &mut dst_stdin2,
+            &mut src_rx,
+            &mut dst_rx,
+            &mut src_stdin,
+            &mut dst_stdin,
             opener,
             "src-host",
             "dst-host",
@@ -1137,13 +1138,13 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
     .expect_err("pre-connection destination failure must return destination error");
     assert!(format!("{err:#}").contains("could not establish 3-host SSH tunnel"));
     assert!(
-        src_stdin2.is_none(),
+        src_stdin.is_none(),
         "source stdin must be closed on grace timeout"
     );
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            src_in_r2.recv_object::<remote::protocol::MasterToRcpd>(),
+            src_in_r.recv_object::<remote::protocol::MasterToRcpd>(),
         )
         .await
         .unwrap()
@@ -1151,6 +1152,17 @@ async fn await_daemon_results_handles_established_and_pre_connect_destination_fa
         .is_none(),
         "closing source stdin must deliver EOF to source rcpd"
     );
+}
+
+#[tokio::test]
+async fn await_daemon_results_handles_established_and_pre_connect_destination_failures() {
+    let grace = std::time::Duration::from_millis(60);
+    // 1. destination failure after connection establishment (peer_connected: true) must wait
+    // past peer_failure_grace so source can report its skip counts
+    verify_established_destination_failure_waits_for_source(grace).await;
+    // 2. destination failure before connecting (peer_connected: false) must cancel source
+    // stdin after peer_failure_grace instead of stalling on source's accept timeout
+    verify_pre_connect_destination_failure_cancels_source(grace).await;
 }
 
 #[tokio::test]

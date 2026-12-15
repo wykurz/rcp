@@ -121,6 +121,10 @@ impl std::fmt::Display for Dial9Scope {
 }
 
 /// Resolved set of `dial9` telemetry scopes to record.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat telemetry scope flags matching --dial9-trace-scope CLI options"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dial9Scopes {
     /// Record Tokio runtime polls, parks, task spawns/terminations, and schedule latency.
@@ -310,14 +314,14 @@ pub(crate) struct Dial9RuntimeSession {
 }
 
 impl Dial9RuntimeSession {
-    /// Initialize the rotating [`dial9::DiskBuffer`], start requested sources,
-    /// install the process-global handle, and emit a startup notice.
-    pub(crate) fn start(config: &Dial9Config, trace_identifier: &str) -> anyhow::Result<Self> {
-        let slot = SessionSlotGuard::try_claim()?;
-        let trace_dir = generate_dial9_trace_dir(&config.prefix, trace_identifier);
+    fn build_disk_buffer(
+        trace_dir: &std::path::Path,
+        config: &Dial9Config,
+        trace_identifier: &str,
+    ) -> anyhow::Result<dial9::DiskBuffer> {
         let segment_size = config.effective_segment_size();
-        let writer = dial9::DiskBuffer::builder()
-            .base_path(&trace_dir)
+        dial9::DiskBuffer::builder()
+            .base_path(trace_dir)
             .max_file_size(segment_size)
             .max_total_size(config.max_total_size)
             .segment_metadata(vec![
@@ -333,7 +337,45 @@ impl Dial9RuntimeSession {
                     "failed to initialize dial9 trace directory '{}'",
                     trace_dir.display()
                 )
-            })?;
+            })
+    }
+
+    fn emit_startup_notices(
+        trace_dir: &std::path::Path,
+        scopes: Dial9Scopes,
+        cpu_backend: Option<&'static str>,
+        startup_warnings: Vec<String>,
+    ) {
+        match cpu_backend {
+            Some(backend) => {
+                tracing::warn!(
+                    target: crate::runtime_setup::NOTICE_TARGET,
+                    "Dial9 trace will be written to: {} (scopes: {}, cpu backend: {})",
+                    trace_dir.display(),
+                    scopes,
+                    backend,
+                );
+            }
+            None => {
+                tracing::warn!(
+                    target: crate::runtime_setup::NOTICE_TARGET,
+                    "Dial9 trace will be written to: {} (scopes: {})",
+                    trace_dir.display(),
+                    scopes,
+                );
+            }
+        }
+        for warning in startup_warnings {
+            tracing::warn!(target: crate::runtime_setup::NOTICE_TARGET, "{warning}");
+        }
+    }
+
+    /// Initialize the rotating [`dial9::DiskBuffer`], start requested sources,
+    /// install the process-global handle, and emit a startup notice.
+    pub(crate) fn start(config: &Dial9Config, trace_identifier: &str) -> anyhow::Result<Self> {
+        let slot = SessionSlotGuard::try_claim()?;
+        let trace_dir = generate_dial9_trace_dir(&config.prefix, trace_identifier);
+        let writer = Self::build_disk_buffer(&trace_dir, config, trace_identifier)?;
         let mut builder = dial9::recorder(writer);
         let mut cpu_backend: Option<&'static str> = None;
         let mut sched_started = false;
@@ -408,28 +450,7 @@ impl Dial9RuntimeSession {
         if let Err(error) = recorder.install_global_handle() {
             tracing::debug!("dial9 global handle already installed: {error:#}");
         }
-        match cpu_backend {
-            Some(backend) => {
-                tracing::warn!(
-                    target: crate::runtime_setup::NOTICE_TARGET,
-                    "Dial9 trace will be written to: {} (scopes: {}, cpu backend: {})",
-                    trace_dir.display(),
-                    config.scopes,
-                    backend,
-                );
-            }
-            None => {
-                tracing::warn!(
-                    target: crate::runtime_setup::NOTICE_TARGET,
-                    "Dial9 trace will be written to: {} (scopes: {})",
-                    trace_dir.display(),
-                    config.scopes,
-                );
-            }
-        }
-        for warning in startup_warnings {
-            tracing::warn!(target: crate::runtime_setup::NOTICE_TARGET, "{warning}");
-        }
+        Self::emit_startup_notices(&trace_dir, config.scopes, cpu_backend, startup_warnings);
         Ok(Self {
             recorder: Some(recorder),
             scopes: config.scopes,

@@ -15,6 +15,10 @@ EXAMPLE:
 
 Note: Like `rm -rf`, this is a destructive operation. Use with caution."
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to independent boolean options"
+)]
 struct Args {
     // Removal options
     /// Exit on first error

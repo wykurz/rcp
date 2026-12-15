@@ -430,6 +430,10 @@ fn receiver_finalization_applies_metadata_to_the_created_inode_through_its_descr
     crate::test_process::completed(TEST_NAME);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "isolated subprocess test verifying RLIMIT_FSIZE write failure and stream continuation"
+)]
 #[test]
 fn receiver_write_failure_keeps_the_file_private_and_uncounted() {
     const TEST_NAME: &str =
@@ -899,7 +903,7 @@ async fn small_prefetched_sparse_file_bypasses_buffered_file_fast_path() {
     .await
     .map_err(|err| err.source)
     .unwrap();
-    let mut expected = vec![0u8; logical_size as usize];
+    let mut expected = vec![0u8; usize::try_from(logical_size).unwrap()];
     expected[32..36].copy_from_slice(b"ABCD");
     assert_eq!(std::fs::read(&dst_path).unwrap(), expected);
     assert_eq!(recv.recv_object::<Vec<u8>>().await.unwrap(), Some(sentinel));

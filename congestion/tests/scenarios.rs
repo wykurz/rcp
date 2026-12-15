@@ -178,7 +178,7 @@ fn ratio_grows_from_cold_start() {
     let result = run_scenario(&mut controller, &bottleneck, &config);
     let final_cwnd = controller.cwnd();
     assert!(
-        final_cwnd >= u32::try_from(bottleneck.bdp() as u64).unwrap(),
+        f64::from(final_cwnd) >= bottleneck.bdp().floor(),
         "expected cwnd to reach at least BDP={}, got {}",
         bottleneck.bdp(),
         final_cwnd,

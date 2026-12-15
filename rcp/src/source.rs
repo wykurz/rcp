@@ -168,6 +168,176 @@ async fn report_source_file_read_error(
 /// Drops its open descriptor and `open_file_permit` before returning so any subsequent
 /// [`send_file_tcp`] preserves the canonical `stream_pool.borrow()` -> `open_file_permit()`
 /// acquisition order.
+async fn close_admitted_file(file: std::fs::File) {
+    let _ = common::safedir::run_fd_admitted_blocking(move || {
+        drop(file);
+        Ok(())
+    })
+    .await;
+}
+
+async fn open_source_for_content_hash(
+    file_read: &FileRead,
+    src: &std::path::Path,
+) -> std::io::Result<(std::fs::File, u64, remote::protocol::Metadata)> {
+    match file_read {
+        FileRead::Hardened(dir, name) => dir
+            .open_file_read(name)
+            .instrument(tracing::trace_span!("file_open"))
+            .await
+            .map(|(file, meta)| {
+                let size = meta.size();
+                (file, size, remote::protocol::Metadata::from(&meta))
+            }),
+        FileRead::Path => {
+            let src = src.to_owned();
+            common::safedir::run_metadata_probed_blocking(
+                common::Side::Source,
+                common::MetadataOp::Stat,
+                move || {
+                    let file = std::fs::File::open(src)?; // rcp-toctou-allow: -L path (dereference, documented not hardened)
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(std::io::Error::other(
+                            "source data descriptor is not a regular file",
+                        ));
+                    }
+                    let size = metadata.len();
+                    Ok((file, size, remote::protocol::Metadata::from(&metadata)))
+                },
+            )
+            .instrument(tracing::trace_span!("file_open"))
+            .await
+        }
+    }
+}
+
+fn recheck_opened_file_against_manifest(
+    settings: &common::copy::Settings,
+    existing: &remote::protocol::ExistingEntry,
+    actual_metadata: &remote::protocol::Metadata,
+    actual_size: u64,
+) -> common::copy::OverwriteSkipDecision {
+    let source_meta = remote::protocol::FileMetadata {
+        metadata: actual_metadata,
+        size: actual_size,
+    };
+    let dst_meta = remote::protocol::FileMetadata {
+        metadata: &existing.metadata,
+        size: existing.size,
+    };
+    common::copy::classify_overwrite_skip(
+        &settings.overwrite_compare,
+        settings.overwrite_filter,
+        settings.ignore_existing,
+        &source_meta,
+        Some(common::copy::ExistingDst {
+            meta: &dst_meta,
+            is_file: existing.is_file,
+        }),
+    )
+}
+
+async fn wait_content_hash_iops(
+    chunk_size: u64,
+    actual_size: u64,
+    resp_rx: &mut tokio::sync::oneshot::Receiver<remote::protocol::ContentHashOutcome>,
+    remote_outcome: &mut Option<remote::protocol::ContentHashOutcome>,
+    fatal: &discovery::Fatal,
+) -> anyhow::Result<bool> {
+    if chunk_size == 0 {
+        return Ok(false);
+    }
+    let mut iops_fut = std::pin::pin!(
+        common::timing_scope!(trace, "source.file.wait_iops").measure(
+            throttle::get_file_iops_tokens(chunk_size, actual_size)
+                .instrument(tracing::trace_span!("iops_throttle", size = actual_size)),
+        )
+    );
+    loop {
+        tokio::select! {
+            biased;
+            () = fatal.cancelled() => anyhow::bail!("content hash check cancelled"),
+            () = &mut iops_fut => return Ok(false),
+            resp = &mut *resp_rx, if remote_outcome.is_none() => {
+                let outcome = resp.context("content hash response channel closed")?;
+                let needs_digest = matches!(
+                    outcome,
+                    remote::protocol::ContentHashOutcome::Digest(_)
+                );
+                *remote_outcome = Some(outcome);
+                if !needs_digest {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+type LocalHashFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Option<[u8; 32]>>> + Send>>;
+
+async fn await_content_hash_pair(
+    mut local_hash_fut: Option<LocalHashFuture>,
+    mut local_result: Option<std::io::Result<Option<[u8; 32]>>>,
+    mut remote_outcome: Option<remote::protocol::ContentHashOutcome>,
+    resp_rx: &mut tokio::sync::oneshot::Receiver<remote::protocol::ContentHashOutcome>,
+    open_file_guard: &mut Option<throttle::OpenFileGuard>,
+    cancel_hash: &Arc<std::sync::atomic::AtomicBool>,
+    fatal: &discovery::Fatal,
+) -> anyhow::Result<(
+    std::io::Result<Option<[u8; 32]>>,
+    remote::protocol::ContentHashOutcome,
+)> {
+    // always await BOTH the local blocking hash (so `file` closes before `open_file_guard`
+    // drops) AND the remote response (so `req_id` stays registered until `ContentHashResponse`
+    // arrives), unless fatal teardown cancels the session.
+    while local_result.is_none() || remote_outcome.is_none() {
+        tokio::select! {
+            biased;
+            () = fatal.cancelled() => {
+                cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(fut) = local_hash_fut.as_mut() {
+                    let _ = fut.await;
+                }
+                drop(open_file_guard.take());
+                anyhow::bail!("content hash check cancelled");
+            }
+            res = async { local_hash_fut.as_mut().expect("local hash active").await },
+                if local_result.is_none() =>
+            {
+                local_hash_fut = None;
+                // file is already closed on the blocking thread; release OpenFile immediately
+                // so waiting siblings are not stalled behind a slow destination hash.
+                drop(open_file_guard.take());
+                local_result = Some(res);
+            }
+            resp = &mut *resp_rx, if remote_outcome.is_none() => {
+                let outcome = match resp {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(fut) = local_hash_fut.as_mut() {
+                            let _ = fut.await;
+                        }
+                        drop(open_file_guard.take());
+                        return Err(err).context("content hash response channel closed");
+                    }
+                };
+                if !matches!(outcome, remote::protocol::ContentHashOutcome::Digest(_)) {
+                    // destination already decided Skip or Mismatch — stop local hashing early
+                    cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                remote_outcome = Some(outcome);
+            }
+        }
+    }
+    Ok((
+        local_result.expect("loop exits only when local hash finishes"),
+        remote_outcome.expect("loop exits only when remote response arrives"),
+    ))
+}
+
 #[instrument(skip(
     settings,
     file_read,
@@ -180,6 +350,10 @@ async fn report_source_file_read_error(
 #[expect(
     clippy::too_many_arguments,
     reason = "coordinates source read handle, manifest entry, control stream, hash registry, and cancellation state"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear protocol flow coordinating open, manifest recheck, request send, parallel hash, and outcome"
 )]
 async fn check_remote_content(
     settings: &common::copy::Settings,
@@ -202,89 +376,40 @@ async fn check_remote_content(
     let admission = open_file_guard.admission();
     let mut open_file_guard = Some(open_file_guard);
     common::safedir::with_fd_admission(admission, async {
-        let open_result = match file_read {
-            FileRead::Hardened(dir, name) => dir
-                .open_file_read(name)
-                .instrument(tracing::trace_span!("file_open"))
-                .await
-                .map(|(file, meta)| {
-                    let size = meta.size();
-                    (file, size, remote::protocol::Metadata::from(&meta))
-                }),
-            FileRead::Path => {
-                let src = src.to_owned();
-                common::safedir::run_metadata_probed_blocking(
-                    common::Side::Source,
-                    common::MetadataOp::Stat,
-                    move || {
-                        let file = std::fs::File::open(src)?; // rcp-toctou-allow: -L path (dereference, documented not hardened)
-                        let metadata = file.metadata()?;
-                        if !metadata.is_file() {
-                            return Err(std::io::Error::other(
-                                "source data descriptor is not a regular file",
-                            ));
-                        }
-                        let size = metadata.len();
-                        Ok((file, size, remote::protocol::Metadata::from(&metadata)))
-                    },
-                )
-                .instrument(tracing::trace_span!("file_open"))
-                .await
-            }
-        };
-        let (file, actual_size, actual_metadata) = match open_result {
-            Ok(opened) => opened,
-            Err(err) => {
-                drop(open_file_guard.take());
-                report_source_file_read_error(
-                    settings,
-                    src,
-                    dst,
-                    is_root,
-                    err,
-                    error_collector,
-                    control_send_stream,
-                )
-                .await?;
-                return Ok(RemoteContentOutcome::SourceFailedAndSkipped);
-            }
-        };
+        let (file, actual_size, actual_metadata) =
+            match open_source_for_content_hash(file_read, src).await {
+                Ok(opened) => opened,
+                Err(err) => {
+                    drop(open_file_guard.take());
+                    report_source_file_read_error(
+                        settings,
+                        src,
+                        dst,
+                        is_root,
+                        err,
+                        error_collector,
+                        control_send_stream,
+                    )
+                    .await?;
+                    return Ok(RemoteContentOutcome::SourceFailedAndSkipped);
+                }
+            };
         // re-check the opened descriptor's paired metadata against the manifest before spending
         // a control round-trip or hashing bytes in case the source changed since classification.
         if let Some(existing) = manifest_entry {
-            let source_meta = remote::protocol::FileMetadata {
-                metadata: &actual_metadata,
-                size: actual_size,
-            };
-            let dst_meta = remote::protocol::FileMetadata {
-                metadata: &existing.metadata,
-                size: existing.size,
-            };
-            match common::copy::classify_overwrite_skip(
-                &settings.overwrite_compare,
-                settings.overwrite_filter,
-                settings.ignore_existing,
-                &source_meta,
-                Some(common::copy::ExistingDst {
-                    meta: &dst_meta,
-                    is_file: existing.is_file,
-                }),
+            match recheck_opened_file_against_manifest(
+                settings,
+                existing,
+                &actual_metadata,
+                actual_size,
             ) {
                 common::copy::OverwriteSkipDecision::Skip => {
-                    let _ = common::safedir::run_fd_admitted_blocking(move || {
-                        drop(file);
-                        Ok(())
-                    })
-                    .await;
+                    close_admitted_file(file).await;
                     drop(open_file_guard.take());
                     return Ok(RemoteContentOutcome::Unchanged);
                 }
                 common::copy::OverwriteSkipDecision::Transfer => {
-                    let _ = common::safedir::run_fd_admitted_blocking(move || {
-                        drop(file);
-                        Ok(())
-                    })
-                    .await;
+                    close_admitted_file(file).await;
                     drop(open_file_guard.take());
                     return Ok(RemoteContentOutcome::Transfer);
                 }
@@ -305,93 +430,46 @@ async fn check_remote_content(
             .send_control_message(&req_msg)
             .await
         {
-            let _ = common::safedir::run_fd_admitted_blocking(move || {
-                drop(file);
-                Ok(())
-            })
-            .await;
+            close_admitted_file(file).await;
             drop(open_file_guard.take());
             return Err(err.context(format!("failed sending ContentHashRequest for {dst:?}")));
         }
         let cancel_hash = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel_hash.clone());
         let mut remote_outcome: Option<remote::protocol::ContentHashOutcome> = None;
-        let mut local_result: Option<std::io::Result<Option<[u8; 32]>>>;
-        let mut local_hash_fut = if actual_size == 0 {
+        let (local_hash_fut, local_result) = if actual_size == 0 {
             // empty files have a constant digest (and destination replies Skip or Mismatch);
             // close the descriptor and release OpenFile before awaiting the remote response.
-            let _ = common::safedir::run_fd_admitted_blocking(move || {
-                drop(file);
-                Ok(())
-            })
-            .await;
+            close_admitted_file(file).await;
             drop(open_file_guard.take());
-            local_result = Some(Ok(Some(common::filecmp::blake3_empty_digest())));
-            None
+            (None, Some(Ok(Some(common::filecmp::blake3_empty_digest()))))
         } else {
             // reserve IOPS tokens before hashing locally while still watching for cancellation or
             // an early Skip/Mismatch reply from the destination so we never waste tokens or reads.
-            let mut skip_local_hash = false;
-            if settings.chunk_size > 0 {
-                let mut iops_fut = std::pin::pin!(
-                    common::timing_scope!(trace, "source.file.wait_iops").measure(
-                        throttle::get_file_iops_tokens(settings.chunk_size, actual_size)
-                            .instrument(tracing::trace_span!("iops_throttle", size = actual_size)),
-                    )
-                );
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = fatal.cancelled() => {
-                            let _ = common::safedir::run_fd_admitted_blocking(move || {
-                                drop(file);
-                                Ok(())
-                            })
-                            .await;
-                            drop(open_file_guard.take());
-                            anyhow::bail!("content hash check cancelled");
-                        }
-                        () = &mut iops_fut => break,
-                        resp = &mut resp_rx, if remote_outcome.is_none() => {
-                            let outcome = match resp {
-                                Ok(outcome) => outcome,
-                                Err(err) => {
-                                    let _ = common::safedir::run_fd_admitted_blocking(move || {
-                                        drop(file);
-                                        Ok(())
-                                    })
-                                    .await;
-                                    drop(open_file_guard.take());
-                                    return Err(err).context("content hash response channel closed");
-                                }
-                            };
-                            let needs_digest = matches!(
-                                outcome,
-                                remote::protocol::ContentHashOutcome::Digest(_)
-                            );
-                            remote_outcome = Some(outcome);
-                            if !needs_digest {
-                                skip_local_hash = true;
-                                break;
-                            }
-                        }
-                    }
+            let skip_local_hash = match wait_content_hash_iops(
+                settings.chunk_size,
+                actual_size,
+                &mut resp_rx,
+                &mut remote_outcome,
+                fatal,
+            )
+            .await
+            {
+                Ok(skip) => skip,
+                Err(err) => {
+                    close_admitted_file(file).await;
+                    drop(open_file_guard.take());
+                    return Err(err);
                 }
-            }
+            };
             if skip_local_hash {
-                let _ = common::safedir::run_fd_admitted_blocking(move || {
-                    drop(file);
-                    Ok(())
-                })
-                .await;
+                close_admitted_file(file).await;
                 drop(open_file_guard.take());
-                local_result = Some(Ok(None));
-                None
+                (None, Some(Ok(None)))
             } else {
                 let cancel_clone = cancel_hash.clone();
-                local_result = None;
-                Some(Box::pin(common::safedir::run_fd_admitted_blocking(
-                    move || {
+                let fut: LocalHashFuture =
+                    Box::pin(common::safedir::run_fd_admitted_blocking(move || {
                         let mut file = file;
                         let res = common::filecmp::blake3_file_sync(
                             &mut file,
@@ -400,95 +478,204 @@ async fn check_remote_content(
                         );
                         drop(file);
                         res
-                    },
-                )))
+                    }));
+                (Some(fut), None)
             }
         };
-        // always await BOTH the local blocking hash (so `file` closes before `open_file_guard`
-        // drops) AND the remote response (so `req_id` stays registered until `ContentHashResponse`
-        // arrives), unless fatal teardown cancels the session.
-        while local_result.is_none() || remote_outcome.is_none() {
-            tokio::select! {
-                biased;
-                () = fatal.cancelled() => {
-                    cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(fut) = local_hash_fut.as_mut() {
-                        let _ = fut.await;
-                    }
-                    drop(open_file_guard.take());
-                    anyhow::bail!("content hash check cancelled");
-                }
-                res = async { local_hash_fut.as_mut().expect("local hash active").await },
-                    if local_result.is_none() =>
-                {
-                    local_hash_fut = None;
-                    // file is already closed on the blocking thread; release OpenFile immediately
-                    // so waiting siblings are not stalled behind a slow destination hash.
-                    drop(open_file_guard.take());
-                    local_result = Some(res);
-                }
-                resp = &mut resp_rx, if remote_outcome.is_none() => {
-                    let outcome = match resp {
-                        Ok(outcome) => outcome,
-                        Err(err) => {
-                            cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(fut) = local_hash_fut.as_mut() {
-                                let _ = fut.await;
-                            }
-                            drop(open_file_guard.take());
-                            return Err(err).context("content hash response channel closed");
-                        }
-                    };
-                    if !matches!(outcome, remote::protocol::ContentHashOutcome::Digest(_)) {
-                        // destination already decided Skip or Mismatch — stop local hashing early
-                        cancel_hash.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    remote_outcome = Some(outcome);
-                }
+        let (local_result, remote_outcome) = await_content_hash_pair(
+            local_hash_fut,
+            local_result,
+            remote_outcome,
+            &mut resp_rx,
+            &mut open_file_guard,
+            &cancel_hash,
+            fatal,
+        )
+        .await?;
+        match (remote_outcome, local_result) {
+            (remote::protocol::ContentHashOutcome::Skip, _) => Ok(RemoteContentOutcome::Unchanged),
+            (remote::protocol::ContentHashOutcome::Digest(dst_digest), Ok(Some(src_digest)))
+                if src_digest == dst_digest =>
+            {
+                Ok(RemoteContentOutcome::Unchanged)
             }
-        }
-        let local_result = local_result.expect("loop exits only when local hash finishes");
-        let remote_outcome = remote_outcome.expect("loop exits only when remote response arrives");
-        match remote_outcome {
-            remote::protocol::ContentHashOutcome::Skip => Ok(RemoteContentOutcome::Unchanged),
-            remote::protocol::ContentHashOutcome::Mismatch => match local_result {
-                Err(err) => {
-                    report_source_file_read_error(
-                        settings,
-                        src,
-                        dst,
-                        is_root,
-                        err,
-                        error_collector,
-                        control_send_stream,
-                    )
-                    .await?;
-                    Ok(RemoteContentOutcome::SourceFailedAndSkipped)
-                }
-                Ok(_) => Ok(RemoteContentOutcome::Transfer),
-            },
-            remote::protocol::ContentHashOutcome::Digest(dst_digest) => match local_result {
-                Ok(Some(src_digest)) if src_digest == dst_digest => {
-                    Ok(RemoteContentOutcome::Unchanged)
-                }
-                Ok(_) => Ok(RemoteContentOutcome::Transfer),
-                Err(err) => {
-                    report_source_file_read_error(
-                        settings,
-                        src,
-                        dst,
-                        is_root,
-                        err,
-                        error_collector,
-                        control_send_stream,
-                    )
-                    .await?;
-                    Ok(RemoteContentOutcome::SourceFailedAndSkipped)
-                }
-            },
+            (
+                remote::protocol::ContentHashOutcome::Mismatch
+                | remote::protocol::ContentHashOutcome::Digest(_),
+                Ok(_),
+            ) => Ok(RemoteContentOutcome::Transfer),
+            (
+                remote::protocol::ContentHashOutcome::Mismatch
+                | remote::protocol::ContentHashOutcome::Digest(_),
+                Err(err),
+            ) => {
+                report_source_file_read_error(
+                    settings,
+                    src,
+                    dst,
+                    is_root,
+                    err,
+                    error_collector,
+                    control_send_stream,
+                )
+                .await?;
+                Ok(RemoteContentOutcome::SourceFailedAndSkipped)
+            }
         }
     })
     .await
+}
+
+async fn open_source_file_for_send(
+    file_read: &FileRead,
+    src: &std::path::Path,
+    sparse: common::copy_data::SparsePolicy,
+    capture: ExtendedMetadataCapture,
+) -> std::io::Result<(
+    std::fs::File,
+    u64,
+    remote::protocol::Metadata,
+    Option<common::safedir::Acls>,
+    SourcePayloadPlan,
+)> {
+    // open the file AFTER borrowing a stream for backpressure. on the hardened path
+    // open fd-relative (O_NOFOLLOW + S_ISREG, no path re-resolution) so a concurrent
+    // symlink swap can't redirect the read; the path-based open is only for the
+    // `-L`/`--dereference` walk (which follows symlinks by design).
+    // initial sparse probing runs as an inline continuation on the SAME blocking thread
+    // immediately after the `Stat` congestion probe finishes, eliminating an extra
+    // blocking-pool handoff on compressed or sparse files while keeping `Stat` latency
+    // statistics clean and keeping pre-header `SEEK_DATA`/`SEEK_HOLE` I/O errors on the
+    // accounted `FileSkipped` path.
+    let file_open = common::timing_scope!(trace, "source.file.open");
+    let open_result = match file_read {
+        FileRead::Hardened(dir, name) => {
+            dir.open_file_read_and_then(name, move |file, meta| {
+                let size = meta.size();
+                let blocks = meta.blocks();
+                let plan = probe_source_payload_plan(&file, size, blocks, sparse)?;
+                Ok((file, size, remote::protocol::Metadata::from(&meta), plan))
+            })
+            .instrument(tracing::trace_span!("file_open"))
+            .await
+        }
+        FileRead::Path => {
+            let src = src.to_owned();
+            common::safedir::run_metadata_probed_blocking_and_then(
+                common::Side::Source,
+                common::MetadataOp::Stat,
+                move || {
+                    let file = std::fs::File::open(src)?; // rcp-toctou-allow: -L path (dereference, documented not hardened)
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(std::io::Error::other(
+                            "source data descriptor is not a regular file",
+                        ));
+                    }
+                    Ok((file, metadata))
+                },
+                move |(file, meta)| {
+                    let size = meta.len();
+                    let blocks = std::os::unix::fs::MetadataExt::blocks(&meta);
+                    let plan = probe_source_payload_plan(&file, size, blocks, sparse)?;
+                    Ok((file, size, remote::protocol::Metadata::from(&meta), plan))
+                },
+            )
+            .instrument(tracing::trace_span!("file_open"))
+            .await
+        }
+    };
+    file_open.finish();
+    // read the source ACL from the SAME fd whose bytes are about to be sent (read-side fidelity,
+    // docs/tocttou.md): a probe by path could be answered by a different inode than the one being
+    // transferred, pairing one file's permissions with another's contents. Files have no default
+    // ACL, so only the access one is asked for. Only when the master asked at all — with `f:acl`
+    // off this issues no xattr syscall, which is the whole reason the capture field is on the wire.
+    // Folded into `open_result` so a failure takes the same accounted path as a failed open: the
+    // header has not been sent, so the destination is still owed exactly one entry for this file.
+    match open_result {
+        Ok((file, size, meta, payload_plan)) if capture.file_acl => {
+            common::safedir::read_acls_fd(file.as_fd(), common::Side::Source, false)
+                .await
+                .map(|acls| (file, size, meta, Some(acls), payload_plan))
+        }
+        Ok((file, size, meta, payload_plan)) => Ok((file, size, meta, None, payload_plan)),
+        Err(e) => Err(e),
+    }
+}
+
+async fn send_opened_file_payload(
+    pooled_stream: &mut PooledAcceptedSendStream,
+    file_header: &remote::protocol::File,
+    file: std::fs::File,
+    payload_plan: SourcePayloadPlan,
+    remote_copy_buffer_size: usize,
+    file_guard: &throttle::OpenFileGuard,
+) -> anyhow::Result<()> {
+    let size = file_header.size;
+    let payload_mode = file_header.payload_mode;
+    let buffer_size = remote::streams::file_buffer_size(size, remote_copy_buffer_size);
+    let send = common::timing_scope!(trace, "source.file.send");
+    let send_result = async {
+        match payload_plan {
+            SourcePayloadPlan::Raw => {
+                let bytes_sent = pooled_stream
+                    .stream_mut()
+                    .send_message_with_file(
+                        file_header,
+                        file,
+                        size,
+                        remote_copy_buffer_size,
+                        file_guard,
+                    )
+                    .await?;
+                if bytes_sent != size {
+                    let error = std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "source payload ended after {bytes_sent} bytes; header promised {size}"
+                        ),
+                    );
+                    return Err(error.into());
+                }
+            }
+            SourcePayloadPlan::Sparse { plan, zero_scan } => {
+                pooled_stream
+                    .stream_mut()
+                    .send_message_with_sparse_file(
+                        file_header,
+                        file,
+                        size,
+                        remote_copy_buffer_size,
+                        plan,
+                        zero_scan,
+                        file_guard,
+                    )
+                    .await?;
+            }
+        }
+        anyhow::Ok(())
+    }
+    .instrument(tracing::trace_span!(
+        "send_data",
+        size,
+        buffer_size,
+        payload_mode = ?payload_mode
+    ))
+    .map_err(|error| {
+        let error = error.context(format!(
+            "failed to send source file {:?} to {:?}",
+            file_header.src, file_header.dst
+        ));
+        tracing::error!(
+            "Failed to send file content for {:?}: {error:#}",
+            file_header.src
+        );
+        error
+    })
+    .await;
+    send.finish();
+    send_result
 }
 
 #[instrument(skip(error_collector, control_send_stream, stream_pool, file_read, fatal))]
@@ -537,88 +724,24 @@ async fn send_file_tcp(
                     .instrument(tracing::trace_span!("iops_throttle", size)),
             )
             .await;
-        // open the file AFTER borrowing a stream for backpressure. on the hardened path
-        // open fd-relative (O_NOFOLLOW + S_ISREG, no path re-resolution) so a concurrent
-        // symlink swap can't redirect the read; the path-based open is only for the
-        // `-L`/`--dereference` walk (which follows symlinks by design).
-        // initial sparse probing runs as an inline continuation on the SAME blocking thread
-        // immediately after the `Stat` congestion probe finishes, eliminating an extra
-        // blocking-pool handoff on compressed or sparse files while keeping `Stat` latency
-        // statistics clean and keeping pre-header `SEEK_DATA`/`SEEK_HOLE` I/O errors on the
-        // accounted `FileSkipped` path.
-        let sparse = settings.sparse;
-        let file_open = common::timing_scope!(trace, "source.file.open");
-        let open_result = match &file_read {
-            FileRead::Hardened(dir, name) => {
-                dir.open_file_read_and_then(name, move |file, meta| {
-                    let size = meta.size();
-                    let blocks = meta.blocks();
-                    let plan = probe_source_payload_plan(&file, size, blocks, sparse)?;
-                    Ok((file, size, remote::protocol::Metadata::from(&meta), plan))
-                })
-                .instrument(tracing::trace_span!("file_open"))
-                .await
-            }
-            FileRead::Path => {
-                let src = src.to_owned();
-                common::safedir::run_metadata_probed_blocking_and_then(
-                    common::Side::Source,
-                    common::MetadataOp::Stat,
-                    move || {
-                        let file = std::fs::File::open(src)?; // rcp-toctou-allow: -L path (dereference, documented not hardened)
-                        let metadata = file.metadata()?;
-                        if !metadata.is_file() {
-                            return Err(std::io::Error::other(
-                                "source data descriptor is not a regular file",
-                            ));
-                        }
-                        Ok((file, metadata))
-                    },
-                    move |(file, meta)| {
-                        let size = meta.len();
-                        let blocks = std::os::unix::fs::MetadataExt::blocks(&meta);
-                        let plan = probe_source_payload_plan(&file, size, blocks, sparse)?;
-                        Ok((file, size, remote::protocol::Metadata::from(&meta), plan))
-                    },
-                )
-                .instrument(tracing::trace_span!("file_open"))
-                .await
-            }
-        };
-        file_open.finish();
-        // read the source ACL from the SAME fd whose bytes are about to be sent (read-side fidelity,
-        // docs/tocttou.md): a probe by path could be answered by a different inode than the one being
-        // transferred, pairing one file's permissions with another's contents. Files have no default
-        // ACL, so only the access one is asked for. Only when the master asked at all — with `f:acl`
-        // off this issues no xattr syscall, which is the whole reason the capture field is on the wire.
-        // Folded into `open_result` so a failure takes the same accounted path as a failed open: the
-        // header has not been sent, so the destination is still owed exactly one entry for this file.
-        let open_result = match open_result {
-            Ok((file, size, meta, payload_plan)) if capture.file_acl => {
-                common::safedir::read_acls_fd(file.as_fd(), common::Side::Source, false)
-                    .await
-                    .map(|acls| (file, size, meta, Some(acls), payload_plan))
-            }
-            Ok((file, size, meta, payload_plan)) => Ok((file, size, meta, None, payload_plan)),
-            Err(e) => Err(e),
-        };
-        let (file, size, metadata, src_acls, payload_plan) = match open_result {
-            Ok(f) => f,
-            Err(e) => {
-                // stream is returned to pool via Drop when pooled_stream goes out of scope
-                report_source_file_read_error(
-                    settings,
-                    src,
-                    dst,
-                    is_root,
-                    e,
-                    error_collector,
-                    &control_send_stream,
-                )
-                .await?;
-                return Ok(());
-            }
-        };
+        let (file, size, metadata, src_acls, payload_plan) =
+            match open_source_file_for_send(&file_read, src, settings.sparse, capture).await {
+                Ok(f) => f,
+                Err(e) => {
+                    // stream is returned to pool via Drop when pooled_stream goes out of scope
+                    report_source_file_read_error(
+                        settings,
+                        src,
+                        dst,
+                        is_root,
+                        e,
+                        error_collector,
+                        &control_send_stream,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
         // both adapters derive the header from the opened data descriptor, so a compatible
         // replacement contributes its own size, permissions, ownership, and timestamps
         // attach the ACLs read above (both branches: they came from the data fd either way).
@@ -630,7 +753,6 @@ async fn send_file_tcp(
             SourcePayloadPlan::Raw => remote::protocol::FilePayloadMode::Raw,
             SourcePayloadPlan::Sparse { .. } => remote::protocol::FilePayloadMode::SparseExtents,
         };
-        let buffer_size = remote::streams::file_buffer_size(size, settings.remote_copy_buffer_size);
         let file_header = remote::protocol::File {
             src: src.to_path_buf(),
             dst: dst.to_path_buf(),
@@ -639,61 +761,15 @@ async fn send_file_tcp(
             is_root,
             payload_mode,
         };
-        let send = common::timing_scope!(trace, "source.file.send");
-        let send_result = async {
-            match payload_plan {
-                SourcePayloadPlan::Raw => {
-                    let bytes_sent = pooled_stream
-                        .stream_mut()
-                        .send_message_with_file(
-                            &file_header,
-                            file,
-                            size,
-                            settings.remote_copy_buffer_size,
-                            &file_guard,
-                        )
-                        .await?;
-                    if bytes_sent != size {
-                        let error = std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "source payload ended after {bytes_sent} bytes; header promised {size}"
-                            ),
-                        );
-                        return Err(error.into());
-                    }
-                }
-                SourcePayloadPlan::Sparse { plan, zero_scan } => {
-                    pooled_stream
-                        .stream_mut()
-                        .send_message_with_sparse_file(
-                            &file_header,
-                            file,
-                            size,
-                            settings.remote_copy_buffer_size,
-                            plan,
-                            zero_scan,
-                            &file_guard,
-                        )
-                        .await?;
-                }
-            }
-            anyhow::Ok(())
-        }
-        .instrument(tracing::trace_span!(
-            "send_data",
-            size,
-            buffer_size,
-            payload_mode = ?payload_mode
-        ))
-        .map_err(|error| {
-            let error = error.context(format!("failed to send source file {src:?} to {dst:?}"));
-            tracing::error!("Failed to send file content for {src:?}: {error:#}");
-            error
-        })
-        .await;
-        send.finish();
-        send_result?;
+        send_opened_file_payload(
+            &mut pooled_stream,
+            &file_header,
+            file,
+            payload_plan,
+            settings.remote_copy_buffer_size,
+            &file_guard,
+        )
+        .await?;
         pooled_stream.finish_message();
         // stream is returned to pool when pooled_stream is dropped
         prog.files_copied.inc();
@@ -729,6 +805,10 @@ impl AcceptingSendStreamPool {
     ///
     /// Every accepted stream keeps its payload buffer between files, up to the configured
     /// retention limit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat select loop multiplexes data accepts, TLS handshakes, backpressure sends, and stream returns"
+    )]
     fn new(
         data_listener: Box<dyn remote::transport::TransportListener>,
         pool_size: usize,
@@ -1081,6 +1161,124 @@ async fn handle_connection(
     result
 }
 
+struct DryRunFilterDecision {
+    result: common::filter::FilterResult,
+    should_process: bool,
+    should_report: bool,
+    status: String,
+}
+
+fn evaluate_dry_run_filter(
+    settings: &common::copy::Settings,
+    src: &std::path::Path,
+    source_root: &std::path::Path,
+    is_root: bool,
+    is_dir: bool,
+    dry_run_mode: common::config::DryRunMode,
+) -> DryRunFilterDecision {
+    // apply filter - use should_include_root_item for root items
+    // (anchored patterns match paths inside the source, not the source itself)
+    let result = if let Some(ref filter) = settings.filter {
+        if is_root {
+            let file_name = src.file_name().map_or(src, std::path::Path::new);
+            filter.should_include_root_item(file_name, is_dir)
+        } else {
+            let relative_path = src.strip_prefix(source_root).unwrap_or(src);
+            filter.should_include(relative_path, is_dir)
+        }
+    } else {
+        common::filter::FilterResult::Included
+    };
+    let should_process = matches!(result, common::filter::FilterResult::Included);
+    let skip_reason = common::dry_run::format_skip_reason(&result);
+    let should_report = match dry_run_mode {
+        common::config::DryRunMode::Brief => should_process,
+        common::config::DryRunMode::All | common::config::DryRunMode::Explain => true,
+    };
+    let status = if should_process {
+        "would copy".to_string()
+    } else if matches!(dry_run_mode, common::config::DryRunMode::Explain) {
+        format!("skip ({})", skip_reason.as_deref().unwrap_or("filtered"))
+    } else {
+        "skip".to_string()
+    };
+    DryRunFilterDecision {
+        result,
+        should_process,
+        should_report,
+        status,
+    }
+}
+
+fn should_traverse_filtered_dir(
+    settings: &common::copy::Settings,
+    filter_result: &common::filter::FilterResult,
+    src: &std::path::Path,
+    source_root: &std::path::Path,
+    is_root: bool,
+) -> bool {
+    match filter_result {
+        // explicitly excluded by pattern - never traverse (excludes are absolute)
+        common::filter::FilterResult::ExcludedByPattern(_) => false,
+        // no include pattern matched - traverse only if could contain matches
+        common::filter::FilterResult::ExcludedByDefault => {
+            let Some(ref filter) = settings.filter else {
+                return false;
+            };
+            let relative_path = if is_root {
+                src.file_name().map_or(src, std::path::Path::new)
+            } else {
+                src.strip_prefix(source_root).unwrap_or(src)
+            };
+            filter
+                .includes
+                .iter()
+                .any(|pattern| filter.could_contain_matches(relative_path, pattern))
+        }
+        // included - will be processed, continue to recurse
+        common::filter::FilterResult::Included => true,
+    }
+}
+
+fn finalize_dry_run_dir_counts(
+    settings: &common::copy::Settings,
+    src: &std::path::Path,
+    source_root: &std::path::Path,
+    is_root: bool,
+    should_process: bool,
+    before: (usize, usize, usize),
+    summary: &mut common::copy::Summary,
+) {
+    // after recursing, check if anything was added inside this directory.
+    // if nothing was added AND this directory doesn't directly match an include pattern,
+    // we should not count it (it was only traversed to look for potential matches).
+    // the root directory is never uncounted — it's the user-specified source.
+    if is_root {
+        return;
+    }
+    let (before_files, before_symlinks, before_dirs) = before;
+    let child_content_added = summary.files_copied > before_files
+        || summary.symlinks_created > before_symlinks
+        || summary.directories_created > before_dirs + usize::from(should_process);
+    if should_process {
+        // directly matched directory: un-count if nothing was added and not
+        // directly matched by an include pattern
+        if !child_content_added && let Some(filter) = &settings.filter {
+            let relative_path = src.strip_prefix(source_root).unwrap_or(src);
+            if !filter.directly_matches_include(relative_path, true) {
+                summary.directories_created -= 1;
+            }
+        }
+    } else if child_content_added {
+        // traversed-only directory: promote to created if descendants matched,
+        // otherwise count as skipped
+        summary.directories_created += 1;
+    } else {
+        summary.directories_skipped += 1;
+        progress().directories_skipped.inc();
+    }
+}
+
 /// Traverse filesystem and report dry-run entries via tracing — `-L`/`--dereference` ONLY.
 /// This path-based reporter follows symlinks by request (documented not hardened); the
 /// default path uses the fd-relative [`dry_run_traverse_fd`].
@@ -1088,6 +1286,10 @@ async fn handle_connection(
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive dry-run traversal threads path context, settings, summary, and error collector"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles file, symlink, special, and directory dry-run reporting in one recursive walker"
 )]
 async fn dry_run_traverse(
     settings: &common::copy::Settings,
@@ -1118,50 +1320,27 @@ async fn dry_run_traverse(
             return Err(e.into());
         }
     };
-    let is_dir = src_metadata.is_dir();
-    // apply filter - use should_include_root_item for root items
-    // (anchored patterns match paths inside the source, not the source itself)
-    let filter_result = if let Some(ref filter) = settings.filter {
-        if is_root {
-            let file_name = src.file_name().map_or(src, std::path::Path::new);
-            filter.should_include_root_item(file_name, is_dir)
-        } else {
-            let relative_path = src.strip_prefix(source_root).unwrap_or(src);
-            filter.should_include(relative_path, is_dir)
-        }
-    } else {
-        common::filter::FilterResult::Included
-    };
-    let should_process = matches!(filter_result, common::filter::FilterResult::Included);
-    let skip_reason = common::dry_run::format_skip_reason(&filter_result);
-    // determine if we should report this entry based on dry-run mode
-    let should_report = match dry_run_mode {
-        common::config::DryRunMode::Brief => should_process,
-        common::config::DryRunMode::All | common::config::DryRunMode::Explain => true,
-    };
-    // helper to format status for output
-    let format_status = |process: bool, reason: &Option<String>| -> String {
-        if process {
-            "would copy".to_string()
-        } else if matches!(dry_run_mode, common::config::DryRunMode::Explain) {
-            format!("skip ({})", reason.as_deref().unwrap_or("filtered"))
-        } else {
-            "skip".to_string()
-        }
-    };
+    let decision = evaluate_dry_run_filter(
+        settings,
+        src,
+        source_root,
+        is_root,
+        src_metadata.is_dir(),
+        dry_run_mode,
+    );
     if src_metadata.is_file() {
-        if should_report {
+        if decision.should_report {
             let size = src_metadata.len();
             tracing::info!(
                 target: common::DRY_RUN_TARGET,
                 "{}: {:?} -> {:?} [file ({})]",
-                format_status(should_process, &skip_reason),
+                decision.status,
                 src,
                 dst,
                 bytesize::ByteSize(size)
             );
         }
-        if should_process {
+        if decision.should_process {
             summary.files_copied += 1;
             summary.bytes_copied += src_metadata.len();
         } else {
@@ -1186,17 +1365,17 @@ async fn dry_run_traverse(
                 return Err(e.into());
             }
         };
-        if should_report {
+        if decision.should_report {
             tracing::info!(
                 target: common::DRY_RUN_TARGET,
                 "{}: {:?} -> {:?} [symlink -> {:?}]",
-                format_status(should_process, &skip_reason),
+                decision.status,
                 src,
                 dst,
                 target
             );
         }
-        if should_process {
+        if decision.should_process {
             summary.symlinks_created += 1;
         } else {
             summary.symlinks_skipped += 1;
@@ -1206,12 +1385,12 @@ async fn dry_run_traverse(
     }
     if !src_metadata.is_dir() {
         // special file (socket, FIFO, device)
-        if !should_process {
+        if !decision.should_process {
             // filtered out by include/exclude - count as files_skipped (matching local copy)
             summary.files_skipped += 1;
             progress().files_skipped.inc();
         } else if settings.skip_specials {
-            if should_report {
+            if decision.should_report {
                 tracing::info!(
                     target: common::DRY_RUN_TARGET,
                     "skip (special file): {:?} -> {:?} [type: {:?}]",
@@ -1236,60 +1415,29 @@ async fn dry_run_traverse(
         return Ok(());
     }
     // directory
-    if should_report {
+    if decision.should_report {
         tracing::info!(
             target: common::DRY_RUN_TARGET,
             "{}: {:?} -> {:?} [dir]",
-            format_status(should_process, &skip_reason),
+            decision.status,
             src,
             dst
         );
     }
     // if filtered out, check whether to stop or still traverse
-    if !should_process {
-        match &filter_result {
-            // explicitly excluded by pattern - never traverse (excludes are absolute)
-            common::filter::FilterResult::ExcludedByPattern(_) => {
-                summary.directories_skipped += 1;
-                progress().directories_skipped.inc();
-                return Ok(());
-            }
-            // no include pattern matched - traverse only if could contain matches
-            common::filter::FilterResult::ExcludedByDefault => {
-                if let Some(ref filter) = settings.filter {
-                    let relative_path = if is_root {
-                        src.file_name().map_or(src, std::path::Path::new)
-                    } else {
-                        src.strip_prefix(source_root).unwrap_or(src)
-                    };
-                    let mut should_traverse = false;
-                    for pattern in &filter.includes {
-                        if filter.could_contain_matches(relative_path, pattern) {
-                            should_traverse = true;
-                            break;
-                        }
-                    }
-                    if !should_traverse {
-                        summary.directories_skipped += 1;
-                        progress().directories_skipped.inc();
-                        return Ok(());
-                    }
-                    // will traverse looking for matches - defer created/skipped decision
-                } else {
-                    summary.directories_skipped += 1;
-                    progress().directories_skipped.inc();
-                    return Ok(());
-                }
-            }
-            // included - will be processed, continue to recurse
-            common::filter::FilterResult::Included => {}
-        }
+    if !decision.should_process
+        && !should_traverse_filtered_dir(settings, &decision.result, src, source_root, is_root)
+    {
+        summary.directories_skipped += 1;
+        progress().directories_skipped.inc();
+        return Ok(());
     }
-    // save current counts before recursing to detect if anything was added
-    let before_files = summary.files_copied;
-    let before_symlinks = summary.symlinks_created;
-    let before_dirs = summary.directories_created;
-    if should_process {
+    let before = (
+        summary.files_copied,
+        summary.symlinks_created,
+        summary.directories_created,
+    );
+    if decision.should_process {
         summary.directories_created += 1;
     }
     // recurse into children
@@ -1336,34 +1484,15 @@ async fn dry_run_traverse(
             }
         }
     }
-    // after recursing, check if anything was added inside this directory.
-    // if nothing was added AND this directory doesn't directly match an include pattern,
-    // we should not count it (it was only traversed to look for potential matches).
-    // the root directory is never uncounted — it's the user-specified source.
-    if !is_root {
-        let child_content_added = summary.files_copied > before_files
-            || summary.symlinks_created > before_symlinks
-            || summary.directories_created > before_dirs + usize::from(should_process);
-        if should_process {
-            // directly matched directory: un-count if nothing was added and not
-            // directly matched by an include pattern
-            if !child_content_added && let Some(filter) = &settings.filter {
-                let relative_path = src.strip_prefix(source_root).unwrap_or(src);
-                if !filter.directly_matches_include(relative_path, true) {
-                    summary.directories_created -= 1;
-                }
-            }
-        } else {
-            // traversed-only directory: promote to created if descendants matched,
-            // otherwise count as skipped
-            if child_content_added {
-                summary.directories_created += 1;
-            } else {
-                summary.directories_skipped += 1;
-                progress().directories_skipped.inc();
-            }
-        }
-    }
+    finalize_dry_run_dir_counts(
+        settings,
+        src,
+        source_root,
+        is_root,
+        decision.should_process,
+        before,
+        summary,
+    );
     Ok(())
 }
 
@@ -1388,6 +1517,37 @@ enum DryRunDirSource {
 #[error("failed sending dry-run delete message to destination")]
 struct DryRunControlSendError;
 
+async fn flush_dry_run_delete_dir_end(
+    stream: &remote::streams::BoxedSharedSendStream,
+    dst: &std::path::Path,
+    dir_keep_names: Vec<std::path::PathBuf>,
+    dir_had_error: bool,
+) -> anyhow::Result<()> {
+    let mut guard = stream.lock().await;
+    if !dir_had_error && !dir_keep_names.is_empty() {
+        for chunk in remote::protocol::chunk_keep_names(
+            dir_keep_names,
+            remote::protocol::MANIFEST_CHUNK_BYTE_BUDGET,
+        ) {
+            guard
+                .send_batch_message(&remote::protocol::SourceMessage::DryRunDeleteKeepNames {
+                    dst: dst.to_path_buf(),
+                    names: chunk,
+                })
+                .await
+                .context(DryRunControlSendError)?;
+        }
+    }
+    guard
+        .send_control_message(&remote::protocol::SourceMessage::DryRunDeleteDirEnd {
+            dst: dst.to_path_buf(),
+            delete_authorized: !dir_had_error,
+        })
+        .await
+        .context(DryRunControlSendError)?;
+    Ok(())
+}
+
 /// Traverse and report dry-run entries via tracing, fd-relative — the default (non-`-L`) path.
 ///
 /// The hardened twin of [`dry_run_traverse`]: the entry is classified via its parent's held fd
@@ -1407,6 +1567,10 @@ struct DryRunControlSendError;
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive fd-relative dry-run traversal threads parent handle, path context, delete stream, and accumulators"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles file, symlink, special, and directory fd-relative dry-run reporting with delete framing"
 )]
 async fn dry_run_traverse_fd(
     settings: &common::copy::Settings,
@@ -1449,37 +1613,14 @@ async fn dry_run_traverse_fd(
             }
         }
     };
-    let is_dir = kind == common::walk::EntryKind::Dir;
-    // apply filter - use should_include_root_item for root items
-    // (anchored patterns match paths inside the source, not the source itself)
-    let filter_result = if let Some(ref filter) = settings.filter {
-        if is_root {
-            let file_name = src.file_name().map_or(src, std::path::Path::new);
-            filter.should_include_root_item(file_name, is_dir)
-        } else {
-            let relative_path = src.strip_prefix(source_root).unwrap_or(src);
-            filter.should_include(relative_path, is_dir)
-        }
-    } else {
-        common::filter::FilterResult::Included
-    };
-    let should_process = matches!(filter_result, common::filter::FilterResult::Included);
-    let skip_reason = common::dry_run::format_skip_reason(&filter_result);
-    // determine if we should report this entry based on dry-run mode
-    let should_report = match dry_run_mode {
-        common::config::DryRunMode::Brief => should_process,
-        common::config::DryRunMode::All | common::config::DryRunMode::Explain => true,
-    };
-    // helper to format status for output
-    let format_status = |process: bool, reason: &Option<String>| -> String {
-        if process {
-            "would copy".to_string()
-        } else if matches!(dry_run_mode, common::config::DryRunMode::Explain) {
-            format!("skip ({})", reason.as_deref().unwrap_or("filtered"))
-        } else {
-            "skip".to_string()
-        }
-    };
+    let decision = evaluate_dry_run_filter(
+        settings,
+        src,
+        source_root,
+        is_root,
+        kind == common::walk::EntryKind::Dir,
+        dry_run_mode,
+    );
     // A default-path Lazy ROOT that will be COPIED (INCLUDED) opens its parent HERE — for every
     // kind (file/symlink/special/dir) — matching the real remote copy, which opens the source
     // parent to read the root. So an execute-only (0111) parent, or a nonexistent one, fails the
@@ -1488,7 +1629,7 @@ async fn dry_run_traverse_fd(
     // and the strict-mode root are already Opened. Held for the Dir arm's enumeration below.
     let opened_parent: Option<Arc<Dir>> = match parent {
         DryRunDirSource::Opened(dir) => Some(dir.clone()),
-        DryRunDirSource::Lazy(parent_path) if should_process => Some(Arc::new(
+        DryRunDirSource::Lazy(parent_path) if decision.should_process => Some(Arc::new(
             Dir::open_parent_dir(parent_path, common::Side::Source)
                 .await
                 .with_context(|| {
@@ -1500,17 +1641,17 @@ async fn dry_run_traverse_fd(
     };
     match kind {
         common::walk::EntryKind::File => {
-            if should_report {
+            if decision.should_report {
                 tracing::info!(
                     target: common::DRY_RUN_TARGET,
                     "{}: {:?} -> {:?} [file ({})]",
-                    format_status(should_process, &skip_reason),
+                    decision.status,
                     src,
                     dst,
                     bytesize::ByteSize(size)
                 );
             }
-            if should_process {
+            if decision.should_process {
                 if let Some(keep) = parent_keep_names.as_mut() {
                     keep.push(std::path::PathBuf::from(name));
                 }
@@ -1550,17 +1691,17 @@ async fn dry_run_traverse_fd(
                     return Err(e.into());
                 }
             };
-            if should_report {
+            if decision.should_report {
                 tracing::info!(
                     target: common::DRY_RUN_TARGET,
                     "{}: {:?} -> {:?} [symlink -> {:?}]",
-                    format_status(should_process, &skip_reason),
+                    decision.status,
                     src,
                     dst,
                     target
                 );
             }
-            if should_process {
+            if decision.should_process {
                 if let Some(keep) = parent_keep_names.as_mut() {
                     keep.push(std::path::PathBuf::from(name));
                 }
@@ -1572,7 +1713,7 @@ async fn dry_run_traverse_fd(
             Ok(false)
         }
         common::walk::EntryKind::Special => {
-            if !should_process {
+            if !decision.should_process {
                 // filtered out by include/exclude - count as files_skipped (matching local copy)
                 summary.files_skipped += 1;
                 progress().files_skipped.inc();
@@ -1580,7 +1721,7 @@ async fn dry_run_traverse_fd(
                 if let Some(keep) = parent_keep_names.as_mut() {
                     keep.push(std::path::PathBuf::from(name));
                 }
-                if should_report {
+                if decision.should_report {
                     tracing::info!(
                         target: common::DRY_RUN_TARGET,
                         "skip (special file): {:?} -> {:?}",
@@ -1603,65 +1744,40 @@ async fn dry_run_traverse_fd(
         common::walk::EntryKind::Dir => {
             // only symlink target reads need the classification handle after dispatch
             drop(handle);
-            if should_report {
+            if decision.should_report {
                 tracing::info!(
                     target: common::DRY_RUN_TARGET,
                     "{}: {:?} -> {:?} [dir]",
-                    format_status(should_process, &skip_reason),
+                    decision.status,
                     src,
                     dst
                 );
             }
             // if filtered out, check whether to stop or still traverse
-            if !should_process {
-                match &filter_result {
-                    // explicitly excluded by pattern - never traverse (excludes are absolute)
-                    common::filter::FilterResult::ExcludedByPattern(_) => {
-                        summary.directories_skipped += 1;
-                        progress().directories_skipped.inc();
-                        return Ok(false);
-                    }
-                    // no include pattern matched - traverse only if could contain matches
-                    common::filter::FilterResult::ExcludedByDefault => {
-                        if let Some(ref filter) = settings.filter {
-                            let relative_path = if is_root {
-                                src.file_name().map_or(src, std::path::Path::new)
-                            } else {
-                                src.strip_prefix(source_root).unwrap_or(src)
-                            };
-                            let mut should_traverse = false;
-                            for pattern in &filter.includes {
-                                if filter.could_contain_matches(relative_path, pattern) {
-                                    should_traverse = true;
-                                    break;
-                                }
-                            }
-                            if !should_traverse {
-                                summary.directories_skipped += 1;
-                                progress().directories_skipped.inc();
-                                return Ok(false);
-                            }
-                            // will traverse looking for matches - defer created/skipped decision
-                        } else {
-                            summary.directories_skipped += 1;
-                            progress().directories_skipped.inc();
-                            return Ok(false);
-                        }
-                    }
-                    // included - will be processed, continue to recurse
-                    common::filter::FilterResult::Included => {}
-                }
+            if !decision.should_process
+                && !should_traverse_filtered_dir(
+                    settings,
+                    &decision.result,
+                    src,
+                    source_root,
+                    is_root,
+                )
+            {
+                summary.directories_skipped += 1;
+                progress().directories_skipped.inc();
+                return Ok(false);
             }
             // traversed directories (included or searched for include matches) belong in the
             // parent's keep-set, matching normal mode and local copy.
             if !is_root && let Some(keep) = parent_keep_names.as_mut() {
                 keep.push(std::path::PathBuf::from(name));
             }
-            // save current counts before recursing to detect if anything was added
-            let before_files = summary.files_copied;
-            let before_symlinks = summary.symlinks_created;
-            let before_dirs = summary.directories_created;
-            if should_process {
+            let before = (
+                summary.files_copied,
+                summary.symlinks_created,
+                summary.directories_created,
+            );
+            if decision.should_process {
                 summary.directories_created += 1;
             }
             // open the directory through the held parent fd (O_NOFOLLOW) and enumerate it
@@ -1778,59 +1894,17 @@ async fn dry_run_traverse_fd(
             drop(cursor);
             drop(dir_source);
             if let Some(stream) = delete_stream {
-                let mut guard = stream.lock().await;
-                if !dir_had_error && !dir_keep_names.is_empty() {
-                    for chunk in remote::protocol::chunk_keep_names(
-                        dir_keep_names,
-                        remote::protocol::MANIFEST_CHUNK_BYTE_BUDGET,
-                    ) {
-                        guard
-                            .send_batch_message(
-                                &remote::protocol::SourceMessage::DryRunDeleteKeepNames {
-                                    dst: dst.to_path_buf(),
-                                    names: chunk,
-                                },
-                            )
-                            .await
-                            .context(DryRunControlSendError)?;
-                    }
-                }
-                guard
-                    .send_control_message(&remote::protocol::SourceMessage::DryRunDeleteDirEnd {
-                        dst: dst.to_path_buf(),
-                        delete_authorized: !dir_had_error,
-                    })
-                    .await
-                    .context(DryRunControlSendError)?;
+                flush_dry_run_delete_dir_end(stream, dst, dir_keep_names, dir_had_error).await?;
             }
-            // after recursing, check if anything was added inside this directory.
-            // if nothing was added AND this directory doesn't directly match an include pattern,
-            // we should not count it (it was only traversed to look for potential matches).
-            // the root directory is never uncounted — it's the user-specified source.
-            if !is_root {
-                let child_content_added = summary.files_copied > before_files
-                    || summary.symlinks_created > before_symlinks
-                    || summary.directories_created > before_dirs + usize::from(should_process);
-                if should_process {
-                    // directly matched directory: un-count if nothing was added and not
-                    // directly matched by an include pattern
-                    if !child_content_added && let Some(filter) = &settings.filter {
-                        let relative_path = src.strip_prefix(source_root).unwrap_or(src);
-                        if !filter.directly_matches_include(relative_path, true) {
-                            summary.directories_created -= 1;
-                        }
-                    }
-                } else {
-                    // traversed-only directory: promote to created if descendants matched,
-                    // otherwise count as skipped
-                    if child_content_added {
-                        summary.directories_created += 1;
-                    } else {
-                        summary.directories_skipped += 1;
-                        progress().directories_skipped.inc();
-                    }
-                }
-            }
+            finalize_dry_run_dir_counts(
+                settings,
+                src,
+                source_root,
+                is_root,
+                decision.should_process,
+                before,
+                summary,
+            );
             Ok(dir_had_error)
         }
     }
@@ -1850,6 +1924,106 @@ async fn maybe_run_dry_run_progress_hook() {
     let fut = DRY_RUN_PROGRESS_HOOK.try_with(|hook| hook()).ok();
     if let Some(fut) = fut {
         fut.await;
+    }
+}
+
+async fn run_dry_run_traversal(
+    settings: &common::copy::Settings,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    dry_run_mode: common::config::DryRunMode,
+    control_send_stream: &remote::streams::BoxedSharedSendStream,
+    summary: &mut common::copy::Summary,
+    errors: &common::error_collector::ErrorCollector,
+) -> anyhow::Result<()> {
+    if settings.dereference {
+        anyhow::ensure!(
+            settings.delete.is_none(),
+            "--delete cannot be combined with --dereference"
+        );
+        dry_run_traverse(settings, src, dst, src, true, dry_run_mode, summary, errors).await?;
+    } else {
+        let operand = common::walk::split_root_operand(src).await?;
+        let display = operand.display.clone();
+        // strict operand resolution: open the parent EAGERLY (openat2 RESOLVE_NO_SYMLINKS)
+        // so a symlinked operand prefix fails closed before anything is reported. On the
+        // default path the parent is opened lazily — only if the walk proceeds past the
+        // root filter — so an excluded root under an execute-only (0111) parent skips
+        // cleanly, matching the local copy's root-filter behavior (see DryRunDirSource).
+        let parent = if common::safedir::strict_operand_resolution() {
+            let parent = Dir::open_parent_dir(&operand.parent, common::Side::Source)
+                .await
+                .with_context(|| format!("cannot open parent directory of dry-run source {src:?}"))?
+                .into_tree();
+            DryRunDirSource::Opened(Arc::new(parent))
+        } else {
+            DryRunDirSource::Lazy(operand.parent.clone())
+        };
+        let delete_stream = settings.delete.is_some().then_some(control_send_stream);
+        let _had_error = dry_run_traverse_fd(
+            settings,
+            &parent,
+            &operand.name,
+            &display,
+            dst,
+            &display,
+            true,
+            dry_run_mode,
+            summary,
+            errors,
+            delete_stream,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn watch_dry_run_peer(
+    control_recv_stream: &mut remote::streams::BoxedRecvStream,
+) -> anyhow::Error {
+    loop {
+        match control_recv_stream
+            .recv_object::<remote::protocol::DestinationMessage>()
+            .await
+        {
+            Ok(None) => {
+                return anyhow::anyhow!("destination closed control connection during dry run");
+            }
+            Err(error) => {
+                return error.context("control connection to destination failed during dry run");
+            }
+            Ok(Some(remote::protocol::DestinationMessage::DestinationDone)) => {
+                return anyhow::anyhow!(
+                    "destination ended dry run prematurely before DiscoveryComplete"
+                );
+            }
+            Ok(Some(other)) => {
+                tracing::debug!("Ignoring message during dry-run traversal: {:?}", other);
+            }
+        }
+    }
+}
+
+async fn await_dry_run_destination_done(
+    control_recv_stream: &mut remote::streams::BoxedRecvStream,
+) -> anyhow::Result<()> {
+    loop {
+        match control_recv_stream
+            .recv_object::<remote::protocol::DestinationMessage>()
+            .await?
+        {
+            Some(remote::protocol::DestinationMessage::DestinationDone) => {
+                tracing::info!("Received DestinationDone");
+                return Ok(());
+            }
+            Some(other) => {
+                tracing::debug!("Ignoring message during dry-run: {:?}", other);
+            }
+            None => {
+                anyhow::bail!("destination closed control before DestinationDone during dry run");
+            }
+        }
     }
 }
 
@@ -1910,93 +2084,20 @@ async fn handle_dry_run_connection(
     // a slow dry-run preview promptly instead of walking the entire tree first.
     let mut summary = common::copy::Summary::default();
     let errors = common::error_collector::ErrorCollector::default();
-    let outcome = {
-        let traversal = async {
-            if settings.dereference {
-                anyhow::ensure!(
-                    settings.delete.is_none(),
-                    "--delete cannot be combined with --dereference"
-                );
-                dry_run_traverse(
-                    settings,
-                    src,
-                    dst,
-                    src,
-                    true,
-                    dry_run_mode,
-                    &mut summary,
-                    &errors,
-                )
-                .await?;
-            } else {
-                let operand = common::walk::split_root_operand(src).await?;
-                let display = operand.display.clone();
-                // strict operand resolution: open the parent EAGERLY (openat2 RESOLVE_NO_SYMLINKS)
-                // so a symlinked operand prefix fails closed before anything is reported. On the
-                // default path the parent is opened lazily — only if the walk proceeds past the
-                // root filter — so an excluded root under an execute-only (0111) parent skips
-                // cleanly, matching the local copy's root-filter behavior (see DryRunDirSource).
-                let parent = if common::safedir::strict_operand_resolution() {
-                    let parent = Dir::open_parent_dir(&operand.parent, common::Side::Source)
-                        .await
-                        .with_context(|| {
-                            format!("cannot open parent directory of dry-run source {src:?}")
-                        })?
-                        .into_tree();
-                    DryRunDirSource::Opened(Arc::new(parent))
-                } else {
-                    DryRunDirSource::Lazy(operand.parent.clone())
-                };
-                let delete_stream = settings.delete.is_some().then_some(&control_send_stream);
-                let _had_error = dry_run_traverse_fd(
-                    settings,
-                    &parent,
-                    &operand.name,
-                    &display,
-                    dst,
-                    &display,
-                    true,
-                    dry_run_mode,
-                    &mut summary,
-                    &errors,
-                    delete_stream,
-                    None,
-                )
-                .await?;
-            }
-            anyhow::Ok(())
-        };
-        let peer_watch = async {
-            loop {
-                match control_recv_stream
-                    .recv_object::<remote::protocol::DestinationMessage>()
-                    .await
-                {
-                    Ok(None) => {
-                        return anyhow::anyhow!(
-                            "destination closed control connection during dry run"
-                        );
-                    }
-                    Err(error) => {
-                        return error
-                            .context("control connection to destination failed during dry run");
-                    }
-                    Ok(Some(remote::protocol::DestinationMessage::DestinationDone)) => {
-                        return anyhow::anyhow!(
-                            "destination ended dry run prematurely before DiscoveryComplete"
-                        );
-                    }
-                    Ok(Some(other)) => {
-                        tracing::debug!("Ignoring message during dry-run traversal: {:?}", other);
-                    }
-                }
-            }
-        };
-        tokio::select! {
-            biased;
-            peer_err = peer_watch => DryRunTraversalOutcome::PeerLost(peer_err),
-            result = traversal => DryRunTraversalOutcome::Completed(result),
+    let outcome = tokio::select! {
+        biased;
+        peer_err = watch_dry_run_peer(&mut control_recv_stream) => {
+            DryRunTraversalOutcome::PeerLost(peer_err)
         }
+        result = run_dry_run_traversal(
+            settings,
+            src,
+            dst,
+            dry_run_mode,
+            &control_send_stream,
+            &mut summary,
+            &errors,
+        ) => DryRunTraversalOutcome::Completed(result),
     };
     match outcome {
         DryRunTraversalOutcome::PeerLost(source) => {
@@ -2026,23 +2127,7 @@ async fn handle_dry_run_connection(
     }
     tracing::info!("Sent DiscoveryComplete, waiting for DestinationDone");
     // wait for destination to acknowledge it's done
-    loop {
-        match control_recv_stream
-            .recv_object::<remote::protocol::DestinationMessage>()
-            .await?
-        {
-            Some(remote::protocol::DestinationMessage::DestinationDone) => {
-                tracing::info!("Received DestinationDone");
-                break;
-            }
-            Some(other) => {
-                tracing::debug!("Ignoring message during dry-run: {:?}", other);
-            }
-            None => {
-                anyhow::bail!("destination closed control before DestinationDone during dry run");
-            }
-        }
-    }
+    await_dry_run_destination_done(&mut control_recv_stream).await?;
     // close streams
     let _ = control_send_stream.lock().await.close().await;
     tracing::info!("Dry-run complete");
@@ -2217,11 +2302,12 @@ pub async fn run_source_with_transport(
     // destination is authoritative for copy/unchanged/removed counts, but
     // skip counts are source-side only (destination never encounters skipped items)
     let prog = progress();
+    let count_to_usize = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
     let summary = common::copy::Summary {
-        files_skipped: prog.files_skipped.get() as usize,
-        symlinks_skipped: prog.symlinks_skipped.get() as usize,
-        directories_skipped: prog.directories_skipped.get() as usize,
-        specials_skipped: prog.specials_skipped.get() as usize,
+        files_skipped: count_to_usize(prog.files_skipped.get()),
+        symlinks_skipped: count_to_usize(prog.symlinks_skipped.get()),
+        directories_skipped: count_to_usize(prog.directories_skipped.get()),
+        specials_skipped: count_to_usize(prog.specials_skipped.get()),
         ..Default::default()
     };
     match error_collector.take_error() {

@@ -369,6 +369,18 @@ where
 /// peer that closes `stdin` while leaving `stdout` open and unread.
 const STDIN_EOF_RESULT_ACK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn delivery_failure(message: String) -> OperationOutcome {
+    OperationOutcome {
+        result: remote::protocol::RcpdResult::Failure {
+            error: message,
+            summary: common::copy::Summary::default(),
+            runtime_stats: common::collect_runtime_stats(),
+            peer_connected: false,
+        },
+        drain_stdout: false,
+    }
+}
+
 /// Deliver the authoritative `RcpdResult` while monitoring `master_stdin` under the configured
 /// liveness policy instead of capping delivery to [`TRACING_DRAIN_GRACE`].
 ///
@@ -399,15 +411,7 @@ where
                     },
                     Err(error) => {
                         tracing::error!("failed to send result to master: {error:#}");
-                        OperationOutcome {
-                            result: remote::protocol::RcpdResult::Failure {
-                                error: format!("failed to send result to master: {error:#}"),
-                                summary: common::copy::Summary::default(),
-                                runtime_stats: common::collect_runtime_stats(),
-                                peer_connected: false,
-                            },
-                            drain_stdout: false,
-                        }
+                        delivery_failure(format!("failed to send result to master: {error:#}"))
                     }
                 };
             }
@@ -434,30 +438,18 @@ where
                             },
                             Ok(Err(error)) => {
                                 tracing::error!("failed to send result to master: {error:#}");
-                                OperationOutcome {
-                                    result: remote::protocol::RcpdResult::Failure {
-                                        error: format!("failed to send result to master: {error:#}"),
-                                        summary: common::copy::Summary::default(),
-                                        runtime_stats: common::collect_runtime_stats(),
-                                        peer_connected: false,
-                                    },
-                                    drain_stdout: false,
-                                }
+                                delivery_failure(format!(
+                                    "failed to send result to master: {error:#}"
+                                ))
                             }
                             Err(_) => {
                                 tracing::error!(
                                     "master closed stdin before result delivery completed"
                                 );
-                                OperationOutcome {
-                                    result: remote::protocol::RcpdResult::Failure {
-                                        error: "master closed stdin before result delivery completed"
-                                            .to_string(),
-                                        summary: common::copy::Summary::default(),
-                                        runtime_stats: common::collect_runtime_stats(),
-                                        peer_connected: false,
-                                    },
-                                    drain_stdout: false,
-                                }
+                                delivery_failure(
+                                    "master closed stdin before result delivery completed"
+                                        .to_string(),
+                                )
                             }
                         };
                     }
@@ -466,34 +458,18 @@ where
                             "master control channel timed out after {}s while sending result",
                             budget.as_secs()
                         );
-                        return OperationOutcome {
-                            result: remote::protocol::RcpdResult::Failure {
-                                error: format!(
-                                    "master control channel timed out after {}s while sending result",
-                                    budget.as_secs()
-                                ),
-                                summary: common::copy::Summary::default(),
-                                runtime_stats: common::collect_runtime_stats(),
-                                peer_connected: false,
-                            },
-                            drain_stdout: false,
-                        };
+                        return delivery_failure(format!(
+                            "master control channel timed out after {}s while sending result",
+                            budget.as_secs()
+                        ));
                     }
                     MasterReadOutcome::Error(error) => {
                         tracing::error!(
                             "master control channel failed while sending result: {error:#}"
                         );
-                        return OperationOutcome {
-                            result: remote::protocol::RcpdResult::Failure {
-                                error: format!(
-                                    "master control channel failed while sending result: {error:#}"
-                                ),
-                                summary: common::copy::Summary::default(),
-                                runtime_stats: common::collect_runtime_stats(),
-                                peer_connected: false,
-                            },
-                            drain_stdout: false,
-                        };
+                        return delivery_failure(format!(
+                            "master control channel failed while sending result: {error:#}"
+                        ));
                     }
                 }
             }
@@ -605,6 +581,91 @@ impl std::fmt::Debug for DaemonSessionConfig {
     }
 }
 
+async fn dispatch_master_hello(
+    config: DaemonSessionConfig,
+    master_hello: remote::protocol::MasterHello,
+    master_control: remote::stdio::DaemonControlSender,
+    fallback_rx: Option<tokio::sync::oneshot::Receiver<destination::SshFallbackEndpoints>>,
+    remote_cleanup: Option<remote::RemoteCleanup>,
+    peer_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    transport: std::sync::Arc<dyn remote::transport::Transport>,
+) -> anyhow::Result<(String, common::copy::Summary)> {
+    validate_preview_mode(config.preview_only, &master_hello)?;
+    match master_hello {
+        remote::protocol::MasterHello::Source {
+            src,
+            dst,
+            peer_auth,
+            filter,
+            dry_run,
+            capture,
+            accept_timeout_sec,
+        } => {
+            let mut settings = config.copy_settings_base;
+            settings.filter = filter;
+            settings.dry_run = dry_run;
+            let accept_timeout = std::time::Duration::from_secs(accept_timeout_sec.max(1));
+            tracing::info!("Starting source");
+            source::run_source_with_transport(
+                &master_control,
+                &src,
+                &dst,
+                &settings,
+                capture,
+                &config.tcp_config,
+                config.concurrency,
+                config.admission,
+                config.files_source,
+                config.bind_ip.as_deref(),
+                accept_timeout,
+                config.cert_key.as_ref(),
+                &peer_auth,
+                &peer_connected,
+                transport,
+            )
+            .await
+        }
+        remote::protocol::MasterHello::Destination {
+            source_control_addr,
+            source_data_addrs,
+            server_name,
+            preserve,
+            peer_auth,
+            dry_run,
+            filter,
+            transport: dest_transport,
+        } => {
+            let cleanup = remote_cleanup.as_ref().context(
+                "destination rcpd was invoked without a RemoteCleanup supervisor (check --role)",
+            )?;
+            let mut settings = config.copy_settings_base;
+            settings.filter = filter;
+            settings.dry_run = dry_run;
+            tracing::info!("Starting destination");
+            destination::run_destination_with_transport(
+                &source_control_addr,
+                &source_data_addrs,
+                &server_name,
+                &settings,
+                config.overwrite_manifest_max_entries,
+                &preserve,
+                &config.tcp_config,
+                config.concurrency,
+                config.admission,
+                config.cert_key.as_ref(),
+                &peer_auth,
+                &dest_transport,
+                &master_control,
+                fallback_rx,
+                cleanup,
+                &peer_connected,
+                transport,
+            )
+            .await
+        }
+    }
+}
+
 async fn run_operation<R>(
     config: DaemonSessionConfig,
     master_control: remote::stdio::DaemonControlSender,
@@ -632,87 +693,18 @@ where
         }
         _ => (None, None),
     };
-    let control_for_op = master_control.clone();
     let peer_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let peer_connected_for_op = peer_connected.clone();
     // box the operation future so debug callers do not stack-nest both role state machines inside
     // run_with_master_watchdog
-    let operation = Box::pin(async move {
-        validate_preview_mode(config.preview_only, &master_hello)?;
-        match master_hello {
-            remote::protocol::MasterHello::Source {
-                src,
-                dst,
-                peer_auth,
-                filter,
-                dry_run,
-                capture,
-                accept_timeout_sec,
-            } => {
-                let mut settings = config.copy_settings_base;
-                settings.filter = filter;
-                settings.dry_run = dry_run;
-                let accept_timeout = std::time::Duration::from_secs(accept_timeout_sec.max(1));
-                tracing::info!("Starting source");
-                source::run_source_with_transport(
-                    &control_for_op,
-                    &src,
-                    &dst,
-                    &settings,
-                    capture,
-                    &config.tcp_config,
-                    config.concurrency,
-                    config.admission,
-                    config.files_source,
-                    config.bind_ip.as_deref(),
-                    accept_timeout,
-                    config.cert_key.as_ref(),
-                    &peer_auth,
-                    &peer_connected_for_op,
-                    transport,
-                )
-                .await
-            }
-            remote::protocol::MasterHello::Destination {
-                source_control_addr,
-                source_data_addrs,
-                server_name,
-                preserve,
-                peer_auth,
-                dry_run,
-                filter,
-                transport: dest_transport,
-            } => {
-                let cleanup = remote_cleanup.as_ref().context(
-                    "destination rcpd was invoked without a RemoteCleanup supervisor (check --role)",
-                )?;
-                let mut settings = config.copy_settings_base;
-                settings.filter = filter;
-                settings.dry_run = dry_run;
-                tracing::info!("Starting destination");
-                destination::run_destination_with_transport(
-                    &source_control_addr,
-                    &source_data_addrs,
-                    &server_name,
-                    &settings,
-                    config.overwrite_manifest_max_entries,
-                    &preserve,
-                    &config.tcp_config,
-                    config.concurrency,
-                    config.admission,
-                    config.cert_key.as_ref(),
-                    &peer_auth,
-                    &dest_transport,
-                    &control_for_op,
-                    fallback_rx,
-                    cleanup,
-                    &peer_connected_for_op,
-                    transport,
-                )
-                .await
-            }
-        }
-    });
+    let operation = Box::pin(dispatch_master_hello(
+        config,
+        master_hello,
+        master_control.clone(),
+        fallback_rx,
+        remote_cleanup,
+        peer_connected.clone(),
+        transport,
+    ));
     run_guarded_operation_and_send_result(
         operation,
         &mut master_stdin,

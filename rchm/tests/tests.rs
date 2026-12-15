@@ -37,8 +37,8 @@ fn preserves_mtime_and_moves_ctime() {
     std::fs::write(&f, b"x").unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
     let before = std::fs::symlink_metadata(&f).unwrap();
-    let (mtime_ns_before, ctime_ns_before) = (before.mtime_nsec(), before.ctime_nsec());
-    let (mtime_s_before, ctime_s_before) = (before.mtime(), before.ctime());
+    let mtime_before = (before.mtime(), before.mtime_nsec());
+    let ctime_before = (before.ctime(), before.ctime_nsec());
     std::thread::sleep(std::time::Duration::from_millis(1100));
     // apply a mode change (g+w); chmod/chgrp/chown move only ctime, never mtime
     rchm()
@@ -49,12 +49,12 @@ fn preserves_mtime_and_moves_ctime() {
     let after = std::fs::symlink_metadata(&f).unwrap();
     assert_eq!(
         (after.mtime(), after.mtime_nsec()),
-        (mtime_s_before, mtime_ns_before),
+        mtime_before,
         "mtime must be preserved"
     );
     assert_ne!(
         (after.ctime(), after.ctime_nsec()),
-        (ctime_s_before, ctime_ns_before),
+        ctime_before,
         "ctime is expected to move"
     );
 }

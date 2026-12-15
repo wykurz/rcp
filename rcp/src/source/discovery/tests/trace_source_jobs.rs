@@ -217,6 +217,10 @@ enum ExpectedCopy {
     DisconnectAfterSibling,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "turmoil simulation harness wiring source/destination endpoints and transfer trace checks"
+)]
 fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     files: &[(&str, &[u8])],
     settings: common::copy::Settings,
@@ -414,6 +418,10 @@ fn run_copy<F: Future<Output = anyhow::Result<()>>>(
     Ok(trace)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "turmoil trace scenario driving held-flush drain, failure, and sibling cancellation cases"
+)]
 fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
     let files: &[(&str, &[u8])] = match case {
         Case::FailRoot => &[(".", b"root payload")],
@@ -510,10 +518,10 @@ fn run_held_flush(scenario: &str, case: Case) -> turmoil::Result {
                 result?;
             } else {
                 let error = result.expect_err("source lost its late file error");
-                let cause = error
+                let io_error = error
                     .downcast_ref::<io::Error>()
                     .context("source lost its original I/O error")?;
-                assert_eq!(cause.to_string(), FLUSH_FAILURE);
+                assert_eq!(io_error.to_string(), FLUSH_FAILURE);
             }
             Ok(())
         },

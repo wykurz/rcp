@@ -17,6 +17,10 @@ EXAMPLES:
 
 In the second example, files from /foo are hard-linked to /baz if they match files in /bar. Using --update-exclusive means files present in /foo but not in /bar are ignored."
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to independent boolean options"
+)]
 struct Args {
     // Linking options
     /// Overwrite existing files/directories

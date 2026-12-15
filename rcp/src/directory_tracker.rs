@@ -156,6 +156,27 @@ pub(super) struct DirectoryAdmission {
     claim: FinalizationClaim,
 }
 
+/// Lifecycle of the transfer's root item.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootState {
+    /// No root item has been observed and discovery has not declared an empty root.
+    Unobserved,
+    /// A root item was admitted/observed and has not yet completed.
+    Observed,
+    /// An observed root item completed.
+    Complete,
+    /// Discovery finished with `has_root_item = false` (dry run or filtered root).
+    Empty,
+}
+impl RootState {
+    fn is_observed(self) -> bool {
+        matches!(self, Self::Observed | Self::Complete)
+    }
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Complete | Self::Empty)
+    }
+}
+
 /// Tracks directory entry counts and completion state for remote copy operations.
 pub(super) struct DirectoryTracker {
     /// Accepted directories preparing, awaiting completion, or owned by a finalization job.
@@ -173,7 +194,6 @@ pub(super) struct DirectoryTracker {
     tla_trace: Option<tla_trace::Trace>,
     #[cfg(test)]
     delete_trace: Option<delete_trace::SharedDeleteTrace>,
-    root_observed: bool,
     /// Independent of rejected history, which DiscoveryComplete compacts before replies may flush.
     pending_acknowledgements: std::collections::HashSet<std::path::PathBuf>,
     /// open `Dir` fd for the root directory's PARENT (the trusted user-specified
@@ -183,8 +203,8 @@ pub(super) struct DirectoryTracker {
     root_parent_dir: Option<Arc<Dir>>,
     /// have we received DiscoveryComplete?
     structure_complete: bool,
-    /// is the root item complete?
-    root_complete: bool,
+    /// root item observation/completion state
+    root_state: RootState,
     /// path of the root directory (if root is a directory)
     root_directory: Option<std::path::PathBuf>,
     /// have we already sent DestinationDone?
@@ -225,11 +245,10 @@ impl DirectoryTracker {
             tla_trace: None,
             #[cfg(test)]
             delete_trace: None,
-            root_observed: false,
             pending_acknowledgements: std::collections::HashSet::new(),
             root_parent_dir: None,
             structure_complete: false,
-            root_complete: false,
+            root_state: RootState::Unobserved,
             root_directory: None,
             done_phase: DonePhase::Open,
             shutdown: ReceiverShutdown::default(),
@@ -447,17 +466,17 @@ impl DirectoryTracker {
     }
     /// Record a root header before starting its filesystem work.
     pub(crate) fn observe_root(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.root_observed, "duplicate root item");
+        anyhow::ensure!(!self.root_state.is_observed(), "duplicate root item");
         anyhow::ensure!(
-            !(self.structure_complete && self.root_complete),
+            !(self.structure_complete && self.root_state.is_complete()),
             "root item after DiscoveryComplete(false)"
         );
-        self.root_observed = true;
+        self.root_state = RootState::Observed;
         Ok(())
     }
     /// Whether the root item has already been observed or completed.
     pub(crate) fn is_root_observed_or_complete(&self) -> bool {
-        self.root_observed || self.root_complete
+        self.root_state != RootState::Unobserved
     }
     fn in_rejected_subtree(&self, dst: &std::path::Path) -> bool {
         self.failed_subtrees.contains(dst) || self.has_failed_ancestor(dst)
@@ -706,6 +725,39 @@ impl DirectoryTracker {
         }
         Ok(None)
     }
+    #[cfg(test)]
+    fn build_finalization_test_hooks(
+        &self,
+        dst: &std::path::Path,
+        had_error: bool,
+        was_created: bool,
+    ) -> FinalizationTestHooks {
+        let delete_shadow = delete_trace::DirShadow {
+            has_error: had_error,
+            ..Default::default()
+        };
+        let delete_cancel_hook =
+            self.delete_trace
+                .clone()
+                .map(|trace| delete_trace::FinalizerCancelHook {
+                    trace,
+                    shutdown: self.shutdown.clone(),
+                    dst: dst.to_path_buf(),
+                    shadow: delete_shadow,
+                    had_error,
+                    was_created,
+                    armed: true,
+                });
+        FinalizationTestHooks {
+            delete_cancel_hook,
+            gate: self.finalization_gate.clone(),
+            fail_prune_for: self.fail_prune_for.clone(),
+            collected_metadata_error: false,
+            delete_trace: self.delete_trace.clone(),
+            delete_shadow,
+            pending_fail_early_op: None,
+        }
+    }
     /// Reserve finalization without advancing the parent obligation.
     fn claim_finalization(
         &mut self,
@@ -770,42 +822,15 @@ impl DirectoryTracker {
             );
         }
         #[cfg(test)]
-        let delete_shadow = delete_trace::DirShadow {
-            has_error: state.has_error,
-            ..Default::default()
-        };
-        #[cfg(test)]
-        let delete_cancel_hook =
-            self.delete_trace
-                .clone()
-                .map(|trace| delete_trace::FinalizerCancelHook {
-                    trace,
-                    shutdown: self.shutdown.clone(),
-                    dst: dst.to_path_buf(),
-                    shadow: delete_shadow,
-                    had_error: state.has_error,
-                    was_created: registration.was_created,
-                    armed: true,
-                });
+        let test_hooks =
+            self.build_finalization_test_hooks(dst, state.has_error, registration.was_created);
         Ok(Some(DirectoryFinalization {
-            #[cfg(test)]
-            gate: self.finalization_gate.clone(),
-            #[cfg(test)]
-            fail_prune_for: self.fail_prune_for.clone(),
-            #[cfg(test)]
-            collected_metadata_error: false,
-            #[cfg(test)]
-            delete_trace: self.delete_trace.clone(),
-            #[cfg(test)]
-            delete_shadow,
-            #[cfg(test)]
-            pending_fail_early_op: None,
             claim: FinalizationClaim {
                 shutdown: self.shutdown.clone(),
                 armed: true,
             },
             #[cfg(test)]
-            delete_cancel_hook,
+            test_hooks,
             dst: dst.to_path_buf(),
             relative_dir,
             registration,
@@ -853,8 +878,7 @@ impl DirectoryTracker {
     }
     /// Mark the root item as complete.
     pub(crate) fn set_root_complete(&mut self) {
-        self.root_observed = true;
-        self.root_complete = true;
+        self.root_state = RootState::Complete;
         #[cfg(test)]
         {
             self.trace_settled();
@@ -865,7 +889,7 @@ impl DirectoryTracker {
     pub(crate) fn finish_discovery(&mut self, has_root_item: bool) -> anyhow::Result<()> {
         self.ensure_discovering()?;
         anyhow::ensure!(
-            has_root_item || !self.root_observed,
+            has_root_item || !self.root_state.is_observed(),
             "DiscoveryComplete(false) after an observed root"
         );
         anyhow::ensure!(
@@ -891,7 +915,7 @@ impl DirectoryTracker {
             state.completed_directories = std::collections::HashSet::new();
         }
         if !has_root_item {
-            self.root_complete = true;
+            self.root_state = RootState::Empty;
         }
         #[cfg(test)]
         if let Some(root) = self.root_directory.clone() {
@@ -904,7 +928,7 @@ impl DirectoryTracker {
     pub(crate) fn is_done(&self) -> bool {
         self.structure_complete
             && self.directories.is_empty()
-            && self.root_complete
+            && self.root_state.is_complete()
             && self.pending_acknowledgements.is_empty()
     }
     /// Whether teardown has been latched, independently of completed stream I/O.
@@ -965,25 +989,25 @@ impl Drop for FinalizationClaim {
     }
 }
 
+#[cfg(test)]
+struct FinalizationTestHooks {
+    // dropped right after `FinalizationClaim` so Drop observes real shutdown.is_cancelled()
+    delete_cancel_hook: Option<delete_trace::FinalizerCancelHook>,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    fail_prune_for: Option<std::path::PathBuf>,
+    collected_metadata_error: bool,
+    delete_trace: Option<delete_trace::SharedDeleteTrace>,
+    delete_shadow: delete_trace::DirShadow,
+    pending_fail_early_op: Option<&'static str>,
+}
+
 /// Owns every filesystem resource until execution and bookkeeping have committed.
 struct DirectoryFinalization {
     // drop the cancellation latch before any filesystem/ACL recovery resources (and before the
     // test cancel hook so Drop observes real shutdown.is_cancelled())
     claim: FinalizationClaim,
     #[cfg(test)]
-    delete_cancel_hook: Option<delete_trace::FinalizerCancelHook>,
-    #[cfg(test)]
-    gate: Option<Arc<tokio::sync::Semaphore>>,
-    #[cfg(test)]
-    fail_prune_for: Option<std::path::PathBuf>,
-    #[cfg(test)]
-    collected_metadata_error: bool,
-    #[cfg(test)]
-    delete_trace: Option<delete_trace::SharedDeleteTrace>,
-    #[cfg(test)]
-    delete_shadow: delete_trace::DirShadow,
-    #[cfg(test)]
-    pending_fail_early_op: Option<&'static str>,
+    test_hooks: FinalizationTestHooks,
     dst: std::path::PathBuf,
     relative_dir: std::path::PathBuf,
     registration: DirectoryRegistration,
@@ -998,220 +1022,161 @@ struct DirectoryFinalization {
     error_collector: Arc<common::error_collector::ErrorCollector>,
 }
 impl DirectoryFinalization {
-    async fn execute(&mut self) -> anyhow::Result<()> {
-        #[cfg(test)]
-        if let Some(gate) = &self.gate {
-            gate.acquire().await?.forget();
+    #[cfg(test)]
+    fn record_delete_step(&mut self, op: &'static str, ok: Option<bool>) {
+        if let Some(hook) = self.test_hooks.delete_cancel_hook.as_mut() {
+            hook.shadow = self.test_hooks.delete_shadow;
+            hook.had_error = self.had_error;
         }
-        let dst = self.dst.as_path();
-        let dir = &self.registration.dir;
-        let metadata = &self.registration.metadata;
-        let parent_dir = &self.parent_dir;
-        let entry_name = dst.file_name();
-        let was_created = self.registration.was_created;
-        let keep_if_empty = self.registration.keep_if_empty;
-        // handle empty directory cleanup for directories we created
-        if was_created && !keep_if_empty {
-            // try to remove if empty (best effort - may fail if not empty due to races).
-            // fd-relative rmdir_at on the parent fd: never re-resolves dst by path, so a
-            // swapped intermediate dir cannot redirect the removal. ENOTEMPTY (the common
-            // "directory has content" case) is handled by keeping the directory below.
-            match (parent_dir.as_ref(), entry_name) {
-                (Some(parent), Some(name)) => {
-                    match common::timing_scope!(trace, "destination.directory.finalize.prune")
-                        .measure(parent.rmdir_at(name))
-                        .await
-                    {
-                        Ok(()) => {
-                            tracing::info!("Removed empty directory: {:?}", dst);
-                            #[cfg(test)]
-                            {
-                                self.delete_shadow.metadata_state = "removed";
-                                if let Some(hook) = self.delete_cancel_hook.as_mut() {
-                                    hook.shadow = self.delete_shadow;
-                                    hook.had_error = self.had_error;
-                                }
-                                if let Some(handle) = &self.delete_trace {
-                                    handle
-                                        .lock()
-                                        .expect("delete trace mutex poisoned")
-                                        .record_finalizer_step(
-                                            "EmptyRemove",
-                                            dst,
-                                            None,
-                                            self.delete_shadow,
-                                            self.had_error,
-                                            was_created,
-                                            self.keep_names.as_ref(),
-                                            self.claim.shutdown.is_cancelled(),
-                                        );
-                                }
-                            }
-                            // don't apply metadata or increment counter for removed directories
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            // not empty or other error - keep it and proceed normally
-                            tracing::debug!(
-                                "Could not remove empty directory {:?} (keeping): {:#}",
-                                dst,
-                                e
-                            );
-                        }
+        if let Some(handle) = &self.test_hooks.delete_trace {
+            handle
+                .lock()
+                .expect("delete trace mutex poisoned")
+                .record_finalizer_step(
+                    op,
+                    &self.dst,
+                    ok,
+                    self.test_hooks.delete_shadow,
+                    self.had_error,
+                    self.registration.was_created,
+                    self.keep_names.as_ref(),
+                    self.claim.shutdown.is_cancelled(),
+                );
+        }
+    }
+    /// Attempt best-effort fd-relative removal of an empty directory we created; returns `true`
+    /// when the directory was removed and requires no further metadata or accounting work.
+    async fn try_remove_empty_dir(&self) -> bool {
+        if !self.registration.was_created || self.registration.keep_if_empty {
+            return false;
+        }
+        // try to remove if empty (best effort - may fail if not empty due to races).
+        // fd-relative rmdir_at on the parent fd: never re-resolves dst by path, so a
+        // swapped intermediate dir cannot redirect the removal. ENOTEMPTY (the common
+        // "directory has content" case) is handled by keeping the directory below.
+        match (self.parent_dir.as_ref(), self.dst.file_name()) {
+            (Some(parent), Some(name)) => {
+                match common::timing_scope!(trace, "destination.directory.finalize.prune")
+                    .measure(parent.rmdir_at(name))
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!("Removed empty directory: {:?}", self.dst);
+                        return true;
                     }
-                }
-                _ => {
-                    // parent fd missing (shouldn't happen: parent is tracked until the
-                    // child completes) — keep the directory rather than fall back to a
-                    // path-based removal that could be redirected.
-                    tracing::warn!(
-                        "No parent fd for empty-directory cleanup of {:?}; keeping it",
-                        dst
-                    );
+                    Err(e) => {
+                        // not empty or other error - keep it and proceed normally
+                        tracing::debug!(
+                            "Could not remove empty directory {:?} (keeping): {:#}",
+                            self.dst,
+                            e
+                        );
+                    }
                 }
             }
-        }
-        // increment counter now (if we created it)
-        if was_created {
-            common::current_progress().directories_created.inc();
-        }
-        // rsync-style --delete pruning on reused directories: runs fd-relative on the held
-        // descriptor BEFORE set_reused_dir_metadata_fd so strict-mode lockdown stays active
-        // during removals and final mtime/mode/ACL restoration is not clobbered by unlinks.
-        if let Some(delete_settings) = self.delete
-            && !was_created
-        {
-            if self.source_delete_authorized && !self.had_error {
-                let keep_names = self
-                    .keep_names
-                    .as_ref()
-                    .expect("reused directory with --delete retains keep_names until finalization");
-                // box the recursive rm/walk future so DirectoryFinalization does not bloat every
-                // caller's async state machine on debug stacks (matches common::copy::dir_post)
-                #[cfg(test)]
-                let injected_prune_err = self.fail_prune_for.as_deref() == Some(dst);
-                #[cfg(not(test))]
-                let injected_prune_err = false;
-                let prune_result = if injected_prune_err {
-                    Err(common::rm::Error::new(
-                        anyhow::anyhow!("injected prune failure for {dst:?}"),
-                        common::rm::Summary::default(),
-                    ))
-                } else {
-                    common::timing_scope!(trace, "destination.directory.finalize.delete")
-                        .measure(Box::pin(common::task_scope::scope_tasks(
-                            common::delete::prune_remote_directory(
-                                common::current_progress(),
-                                dir,
-                                &self.relative_dir,
-                                keep_names,
-                                delete_settings,
-                                self.filter.as_ref(),
-                                self.fail_early,
-                                None,
-                            ),
-                        )))
-                        .await
-                };
-                match prune_result {
-                    Ok(_) => {
-                        #[cfg(test)]
-                        {
-                            self.delete_shadow.prune_state = "pruned_ok";
-                            if let Some(hook) = self.delete_cancel_hook.as_mut() {
-                                hook.shadow = self.delete_shadow;
-                                hook.had_error = self.had_error;
-                            }
-                            if let Some(handle) = &self.delete_trace {
-                                handle
-                                    .lock()
-                                    .expect("delete trace mutex poisoned")
-                                    .record_finalizer_step(
-                                        "Prune",
-                                        dst,
-                                        Some(true),
-                                        self.delete_shadow,
-                                        self.had_error,
-                                        was_created,
-                                        self.keep_names.as_ref(),
-                                        self.claim.shutdown.is_cancelled(),
-                                    );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let err = err
-                            .source
-                            .context(format!("failed pruning extraneous entries in {dst:?}"));
-                        tracing::error!("{:#}", err);
-                        if self.fail_early {
-                            #[cfg(test)]
-                            {
-                                self.delete_shadow.prune_state = "pruned_err";
-                                // finish_finalization records the event AFTER drop(job) so closing
-                                // is sampled after FinalizationClaim::drop cancels shutdown.
-                                self.pending_fail_early_op = Some("Prune");
-                            }
-                            return Err(err);
-                        }
-                        self.error_collector.push(err);
-                        self.had_error = true;
-                        #[cfg(test)]
-                        {
-                            self.delete_shadow.prune_state = "pruned_err";
-                            self.delete_shadow.has_error = self.had_error;
-                            if let Some(hook) = self.delete_cancel_hook.as_mut() {
-                                hook.shadow = self.delete_shadow;
-                                hook.had_error = self.had_error;
-                            }
-                            if let Some(handle) = &self.delete_trace {
-                                handle
-                                    .lock()
-                                    .expect("delete trace mutex poisoned")
-                                    .record_finalizer_step(
-                                        "Prune",
-                                        dst,
-                                        Some(false),
-                                        self.delete_shadow,
-                                        self.had_error,
-                                        was_created,
-                                        self.keep_names.as_ref(),
-                                        self.claim.shutdown.is_cancelled(),
-                                    );
-                            }
-                        }
-                    }
-                }
-            } else {
+            _ => {
+                // parent fd missing (shouldn't happen: parent is tracked until the
+                // child completes) — keep the directory rather than fall back to a
+                // path-based removal that could be redirected.
                 tracing::warn!(
-                    "skipping --delete pruning of {:?} because entry processing failed or did not provide complete exact names",
-                    dst
+                    "No parent fd for empty-directory cleanup of {:?}; keeping it",
+                    self.dst
                 );
+            }
+        }
+        false
+    }
+    /// Prune extraneous entries in a reused directory when `--delete` is active, authorized, and
+    /// no prior error occurred in this directory or any descendant.
+    async fn prune_reused_dir(&mut self) -> anyhow::Result<()> {
+        let Some(delete_settings) = self.delete else {
+            return Ok(());
+        };
+        if self.registration.was_created {
+            return Ok(());
+        }
+        if !self.source_delete_authorized || self.had_error {
+            tracing::warn!(
+                "skipping --delete pruning of {:?} because entry processing failed or did not provide complete exact names",
+                self.dst
+            );
+            #[cfg(test)]
+            {
+                self.test_hooks.delete_shadow.prune_state = "skipped";
+                self.record_delete_step("SkipPrune", None);
+            }
+            return Ok(());
+        }
+        let keep_names = self
+            .keep_names
+            .as_ref()
+            .expect("reused directory with --delete retains keep_names until finalization");
+        // box the recursive rm/walk future so DirectoryFinalization does not bloat every
+        // caller's async state machine on debug stacks (matches common::copy::dir_post)
+        #[cfg(test)]
+        let injected_prune_err = self.test_hooks.fail_prune_for.as_deref() == Some(&self.dst);
+        #[cfg(not(test))]
+        let injected_prune_err = false;
+        let prune_result = if injected_prune_err {
+            Err(common::rm::Error::new(
+                anyhow::anyhow!("injected prune failure for {:?}", self.dst),
+                common::rm::Summary::default(),
+            ))
+        } else {
+            common::timing_scope!(trace, "destination.directory.finalize.delete")
+                .measure(Box::pin(common::task_scope::scope_tasks(
+                    common::delete::prune_remote_directory(
+                        common::current_progress(),
+                        &self.registration.dir,
+                        &self.relative_dir,
+                        keep_names,
+                        delete_settings,
+                        self.filter.as_ref(),
+                        self.fail_early,
+                        None,
+                    ),
+                )))
+                .await
+        };
+        match prune_result {
+            Ok(_) => {
                 #[cfg(test)]
                 {
-                    self.delete_shadow.prune_state = "skipped";
-                    if let Some(hook) = self.delete_cancel_hook.as_mut() {
-                        hook.shadow = self.delete_shadow;
-                        hook.had_error = self.had_error;
+                    self.test_hooks.delete_shadow.prune_state = "pruned_ok";
+                    self.record_delete_step("Prune", Some(true));
+                }
+            }
+            Err(err) => {
+                let err = err.source.context(format!(
+                    "failed pruning extraneous entries in {:?}",
+                    self.dst
+                ));
+                tracing::error!("{:#}", err);
+                if self.fail_early {
+                    #[cfg(test)]
+                    {
+                        self.test_hooks.delete_shadow.prune_state = "pruned_err";
+                        // finish_finalization records the event AFTER drop(job) so closing
+                        // is sampled after FinalizationClaim::drop cancels shutdown.
+                        self.test_hooks.pending_fail_early_op = Some("Prune");
                     }
-                    if let Some(handle) = &self.delete_trace {
-                        handle
-                            .lock()
-                            .expect("delete trace mutex poisoned")
-                            .record_finalizer_step(
-                                "SkipPrune",
-                                dst,
-                                None,
-                                self.delete_shadow,
-                                self.had_error,
-                                was_created,
-                                self.keep_names.as_ref(),
-                                self.claim.shutdown.is_cancelled(),
-                            );
-                    }
+                    return Err(err);
+                }
+                self.error_collector.push(err);
+                self.had_error = true;
+                #[cfg(test)]
+                {
+                    self.test_hooks.delete_shadow.prune_state = "pruned_err";
+                    self.test_hooks.delete_shadow.has_error = self.had_error;
+                    self.record_delete_step("Prune", Some(false));
                 }
             }
         }
+        Ok(())
+    }
+    /// Apply stored source metadata (and restore any strict-mode reused-directory lockdown)
+    /// through the directory's held fd.
+    async fn apply_final_metadata(&mut self) -> anyhow::Result<()> {
         // apply stored metadata through the directory's OWN held fd (fd-relative).
         // for a reused directory locked down under strict mode, put back the ACLs the
         // lockdown stripped and restore the original owner component-wise, then apply
@@ -1225,6 +1190,7 @@ impl DirectoryFinalization {
         // preservation is disabled for the one call, so the destination's ACLs are left
         // alone and a locked reused directory gets its ORIGINAL default ACL back
         // instead of an authoritative clear of state the source never observed.
+        let metadata = &self.registration.metadata;
         let acls = metadata.captured_acls();
         let preserve_for_entry = if acls.is_none() {
             let mut p = self.preserve;
@@ -1239,47 +1205,31 @@ impl DirectoryFinalization {
                 metadata,
                 acls.as_ref(),
                 self.registration.reused_lock.take(),
-                dir,
+                &self.registration.dir,
             ))
             .await;
         match apply_result {
             Ok(()) => {
-                tracing::info!("Directory complete, metadata applied: {:?}", dst);
+                tracing::info!("Directory complete, metadata applied: {:?}", self.dst);
                 #[cfg(test)]
                 {
-                    self.delete_shadow.metadata_state = "ok";
-                    if let Some(hook) = self.delete_cancel_hook.as_mut() {
-                        hook.shadow = self.delete_shadow;
-                        hook.had_error = self.had_error;
-                    }
-                    if let Some(handle) = &self.delete_trace {
-                        handle
-                            .lock()
-                            .expect("delete trace mutex poisoned")
-                            .record_finalizer_step(
-                                "Metadata",
-                                dst,
-                                Some(true),
-                                self.delete_shadow,
-                                self.had_error,
-                                was_created,
-                                self.keep_names.as_ref(),
-                                self.claim.shutdown.is_cancelled(),
-                            );
-                    }
+                    self.test_hooks.delete_shadow.metadata_state = "ok";
+                    self.record_delete_step("Metadata", Some(true));
                 }
             }
             Err(e) => {
-                let err = anyhow::Error::new(e)
-                    .context(format!("failed to set metadata on directory {dst:?}"));
+                let err = anyhow::Error::new(e).context(format!(
+                    "failed to set metadata on directory {:?}",
+                    self.dst
+                ));
                 tracing::error!("{:#}", err);
                 if self.fail_early {
                     #[cfg(test)]
                     {
-                        self.delete_shadow.metadata_state = "err";
+                        self.test_hooks.delete_shadow.metadata_state = "err";
                         // finish_finalization records the event AFTER drop(job) so closing is
                         // sampled after FinalizationClaim::drop cancels shutdown.
-                        self.pending_fail_early_op = Some("Metadata");
+                        self.test_hooks.pending_fail_early_op = Some("Metadata");
                     }
                     return Err(err);
                 }
@@ -1287,32 +1237,39 @@ impl DirectoryFinalization {
                 self.had_error = true;
                 #[cfg(test)]
                 {
-                    self.collected_metadata_error = true;
-                    self.delete_shadow.metadata_state = "err";
-                    self.delete_shadow.has_error = self.had_error;
-                    if let Some(hook) = self.delete_cancel_hook.as_mut() {
-                        hook.shadow = self.delete_shadow;
-                        hook.had_error = self.had_error;
-                    }
-                    if let Some(handle) = &self.delete_trace {
-                        handle
-                            .lock()
-                            .expect("delete trace mutex poisoned")
-                            .record_finalizer_step(
-                                "Metadata",
-                                dst,
-                                Some(false),
-                                self.delete_shadow,
-                                self.had_error,
-                                was_created,
-                                self.keep_names.as_ref(),
-                                self.claim.shutdown.is_cancelled(),
-                            );
-                    }
+                    self.test_hooks.collected_metadata_error = true;
+                    self.test_hooks.delete_shadow.metadata_state = "err";
+                    self.test_hooks.delete_shadow.has_error = self.had_error;
+                    self.record_delete_step("Metadata", Some(false));
                 }
             }
         }
         Ok(())
+    }
+    async fn execute(&mut self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(gate) = &self.test_hooks.gate {
+            gate.acquire().await?.forget();
+        }
+        // handle empty directory cleanup for directories we created; skip metadata and counter
+        // increments when the empty directory is removed
+        if self.try_remove_empty_dir().await {
+            #[cfg(test)]
+            {
+                self.test_hooks.delete_shadow.metadata_state = "removed";
+                self.record_delete_step("EmptyRemove", None);
+            }
+            return Ok(());
+        }
+        // increment counter now (if we created it)
+        if self.registration.was_created {
+            common::current_progress().directories_created.inc();
+        }
+        // rsync-style --delete pruning on reused directories: runs fd-relative on the held
+        // descriptor BEFORE set_reused_dir_metadata_fd so strict-mode lockdown stays active
+        // during removals and final mtime/mode/ACL restoration is not clobbered by unlinks.
+        self.prune_reused_dir().await?;
+        self.apply_final_metadata().await
     }
 }
 
@@ -1430,14 +1387,14 @@ impl SharedDirectoryTracker {
                         #[cfg(test)]
                         let fail_info = {
                             // fail-early records its own Prune/Metadata failure below, not Cancel
-                            if let Some(hook) = job.delete_cancel_hook.as_mut() {
+                            if let Some(hook) = job.test_hooks.delete_cancel_hook.as_mut() {
                                 hook.armed = false;
                             }
-                            job.pending_fail_early_op.map(|op| {
+                            job.test_hooks.pending_fail_early_op.map(|op| {
                                 (
                                     op,
                                     job.dst.clone(),
-                                    job.delete_shadow,
+                                    job.test_hooks.delete_shadow,
                                     job.had_error,
                                     job.registration.was_created,
                                     job.keep_names.clone(),
@@ -1465,7 +1422,7 @@ impl SharedDirectoryTracker {
                     }
                     work = self.with_state(|state| {
                         #[cfg(test)]
-                        if job.collected_metadata_error {
+                        if job.test_hooks.collected_metadata_error {
                             state.record_trace(Operation::Collect, &job.dst);
                         }
                         state.complete_finalization(
@@ -1474,13 +1431,13 @@ impl SharedDirectoryTracker {
                             #[cfg(test)]
                             delete_trace::DirShadow {
                                 has_error: job.had_error,
-                                ..job.delete_shadow
+                                ..job.test_hooks.delete_shadow
                             },
                         )
                     })?;
                     job.claim.armed = false;
                     #[cfg(test)]
-                    if let Some(hook) = job.delete_cancel_hook.as_mut() {
+                    if let Some(hook) = job.test_hooks.delete_cancel_hook.as_mut() {
                         hook.armed = false;
                     }
                 }
@@ -1907,13 +1864,51 @@ mod tests {
                         "timing recorded while state is locked"
                     );
                 }
-                self.scopes.lock().unwrap()[id.into_u64() as usize - 1].finished = Some(finished);
+                let idx = usize::try_from(id.into_u64()).expect("span id fits in usize") - 1;
+                self.scopes.lock().unwrap()[idx].finished = Some(finished);
             }
         }
         fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
         fn event(&self, _: &tracing::Event<'_>) {}
         fn enter(&self, _: &tracing::Id) {}
         fn exit(&self, _: &tracing::Id) {}
+    }
+
+    fn sample_default_acl() -> Vec<u8> {
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permission) in [(1u16, 7u16), (4, 5), (32, 0)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permission.to_le_bytes());
+            acl.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        acl
+    }
+
+    async fn lockdown_child_dir(
+        parent: &Dir,
+        dir: &Dir,
+        name: &str,
+    ) -> Option<common::safedir::ReusedDirLock> {
+        let handle = parent.child(std::ffi::OsStr::new(name)).await.unwrap();
+        common::safedir::lockdown_reused_dir(dir, &handle)
+            .await
+            .unwrap()
+    }
+
+    async fn admit_and_announce(
+        tracker: &SharedDirectoryTracker,
+        path: &std::path::Path,
+        dir: Arc<Dir>,
+        metadata: remote::protocol::Metadata,
+        lock: Option<common::safedir::ReusedDirLock>,
+    ) {
+        let admission = tracker
+            .with_state(|state| state.admit_directory(path, true))
+            .unwrap();
+        tracker
+            .register_directory(admission, dir, metadata, false, true, lock)
+            .unwrap();
+        tracker.mark_announced(path).await.unwrap();
     }
 
     #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox cannot write POSIX ACL xattrs")]
@@ -1932,12 +1927,7 @@ mod tests {
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let path = root.join("reused");
         std::fs::create_dir(&path).unwrap();
-        let mut default_acl = 2u32.to_le_bytes().to_vec();
-        for (tag, permission) in [(1u16, 7u16), (4, 5), (32, 0)] {
-            default_acl.extend_from_slice(&tag.to_le_bytes());
-            default_acl.extend_from_slice(&permission.to_le_bytes());
-            default_acl.extend_from_slice(&u32::MAX.to_le_bytes());
-        }
+        let default_acl = sample_default_acl();
         let fd = std::fs::File::open(&path).unwrap();
         common::safedir::apply_acls_fd(
             fd.as_fd(),
@@ -1952,20 +1942,11 @@ mod tests {
         .unwrap();
         let parent = open_dir(&root).await;
         let dir = open_dir(&path).await;
-        let handle = parent.child(std::ffi::OsStr::new("reused")).await.unwrap();
-        let lock = common::safedir::lockdown_reused_dir(&dir, &handle)
-            .await
-            .unwrap();
+        let lock = lockdown_child_dir(&parent, &dir, "reused").await;
         assert!(lock.is_some());
         assert_eq!(dir.read_acls().await.unwrap().default, None);
         let tracker = shared_tracker();
-        let admission = tracker
-            .with_state(|state| state.admit_directory(&path, true))
-            .unwrap();
-        tracker
-            .register_directory(admission, dir.clone(), meta(), false, true, lock)
-            .unwrap();
-        tracker.mark_announced(&path).await.unwrap();
+        admit_and_announce(&tracker, &path, dir.clone(), meta(), lock).await;
         tracker.with_state(|state| {
             state.finalization_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)));
         });
@@ -1986,27 +1967,15 @@ mod tests {
         assert!(!tracker.with_state(|state| state.is_done()));
         // a later strict finalization error also returns the original ACL through the held inode
         let held_path = root.join("held-inode");
-        let handle = parent
-            .child(std::ffi::OsStr::new("held-inode"))
-            .await
-            .unwrap();
-        let lock = common::safedir::lockdown_reused_dir(&dir, &handle)
-            .await
-            .unwrap();
+        let lock = lockdown_child_dir(&parent, &dir, "held-inode").await;
         let tracker = shared_tracker();
         tracker.with_state(|state| {
             state.fail_early = true;
             state.preserve.dir.user_and_time.time = true;
         });
-        let admission = tracker
-            .with_state(|state| state.admit_directory(&held_path, true))
-            .unwrap();
         let mut invalid = meta();
         invalid.mtime_nsec = 1_000_000_000;
-        tracker
-            .register_directory(admission, dir.clone(), invalid, false, true, lock)
-            .unwrap();
-        tracker.mark_announced(&held_path).await.unwrap();
+        admit_and_announce(&tracker, &held_path, dir.clone(), invalid, lock).await;
         let error = tracker.seal_directory(&held_path, 0).await.unwrap_err();
         assert!(format!("{error:#}").contains("Invalid argument"));
         assert_eq!(
@@ -2016,13 +1985,7 @@ mod tests {
         assert!(tracker.with_state(|state| state.is_closing()));
         assert!(!tracker.with_state(|state| state.is_done()));
         // validation failure keeps ownership outside state access, including ACL rollback
-        let handle = parent
-            .child(std::ffi::OsStr::new("held-inode"))
-            .await
-            .unwrap();
-        let lock = common::safedir::lockdown_reused_dir(&dir, &handle)
-            .await
-            .unwrap();
+        let lock = lockdown_child_dir(&parent, &dir, "held-inode").await;
         let tracker = shared_tracker();
         let admission = tracker
             .with_state(|state| state.admit_directory(&held_path, true))
@@ -2491,7 +2454,7 @@ mod tests {
             tracker.with_state(DirectoryTracker::observe_root).unwrap();
         });
         assert_eq!(observed.counts("destination.tracker.access"), (1, 1, 0));
-        assert!(tracker.with_state(|state| state.root_observed));
+        assert!(tracker.with_state(|state| state.root_state.is_observed()));
     }
 
     #[tokio::test]

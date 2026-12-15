@@ -16,6 +16,10 @@ use ssh_plan::{
     RemoteCopyOperands, ResolvedMasterSshPlan, collect_local_operand_roots, remote_copy_operands,
 };
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to rcp command-line options"
+)]
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "rcp",
@@ -630,27 +634,14 @@ fn remote_buffer_size_for_host(size: u64, host_max: usize) -> anyhow::Result<usi
         "remote copy buffer size exceeds this platform's addressable size ({host_max} bytes)"
     );
     // the supplied host limit is a usize, so the accepted value can be narrowed losslessly
-    Ok(size as usize)
+    usize::try_from(size)
+        .context("remote copy buffer size exceeds this platform's addressable size")
 }
 
-fn build_master_remote_request(
+fn resolve_master_concurrency_policy(
     args: &Args,
     files_in_flight: common::ResolvedFilesInFlight,
-) -> anyhow::Result<MasterRemoteRequest> {
-    let filter = common::filter::FilterSettings::from_args(
-        args.filter_file.as_deref(),
-        &args.include,
-        &args.exclude,
-    )
-    .context("invalid filter configuration")?;
-    // rcpd still receives the version-sensitive CLI spelling, but syntax owned entirely by the
-    // initiating host must fail before remote HOME expansion, SSH, discovery, or deployment.
-    common::parse_metadata_cmp_settings(&args.overwrite_compare)
-        .context("invalid --overwrite-compare configuration")?;
-    if let Some(ranges) = args.port_ranges.as_deref() {
-        remote::port_ranges::PortRanges::parse(ranges)
-            .context("invalid --port-ranges configuration")?;
-    }
+) -> anyhow::Result<(ConnectionCeiling, RemoteConcurrencyPolicy)> {
     let connection_ceiling = ConnectionCeiling::from_arg(args.max_connections);
     let configured_connections = connection_ceiling.value();
     let concurrency_policy = match files_in_flight.source() {
@@ -684,33 +675,18 @@ fn build_master_remote_request(
             }
         }
     };
-    let buffer_size = args
-        .remote_copy_buffer_size
-        .map(|size| remote_buffer_size_for_host(size.0, usize::MAX))
-        .transpose()?;
-    let buffer_retention_limit = args
-        .remote_copy_buffer_retention_limit
-        .map(|size| usize::try_from(size.0))
-        .transpose()
-        .context("remote copy buffer retention limit exceeds this platform's addressable size")?;
-    let effective_port_ranges = if args.remote_transport == RemoteTransport::Ssh {
-        None
-    } else {
-        args.port_ranges.clone()
-    };
-    let bandwidth_limit = args
-        .remote_bandwidth_limit
-        .and_then(remote::BandwidthLimit::bytes_per_sec);
-    let tcp = remote::TcpConfig {
-        port_ranges: effective_port_ranges.clone(),
-        conn_timeout_sec: args.remote_copy_conn_timeout_sec,
-        network_profile: args.network_profile,
-        buffer_size,
-        buffer_retention_limit,
-        keepalive_sec: args.remote_keepalive_sec,
-        bandwidth_limit,
-    };
-    let rcpd = remote::protocol::RcpdConfig {
+    Ok((connection_ceiling, concurrency_policy))
+}
+
+fn build_rcpd_config(
+    args: &Args,
+    files_in_flight: common::ResolvedFilesInFlight,
+    tcp: &remote::TcpConfig,
+    configured_connections: std::num::NonZeroUsize,
+) -> anyhow::Result<remote::protocol::RcpdConfig> {
+    let chunk_size = usize::try_from(args.chunk_size.0)
+        .context("chunk size exceeds this platform's addressable size")?;
+    Ok(remote::protocol::RcpdConfig {
         verbose: args.common.verbose,
         fail_early: args.fail_early,
         preview_only: args.dry_run.is_some(),
@@ -719,8 +695,8 @@ fn build_master_remote_request(
         files_in_flight: remote::protocol::RcpdFilesInFlight::Automatic,
         ops_throttle: args.common.ops_throttle,
         iops_throttle: args.common.iops_throttle,
-        chunk_size: args.chunk_size.0 as usize,
-        // Gate rcpd's auto_meta on explicit throttle or log path.
+        chunk_size,
+        // gate rcpd's auto_meta on explicit throttle or log path.
         //
         // `throttle_config()` always enables auto_meta when any histogram flag
         // is set (including the panel-only `--auto-meta-histogram`), which is
@@ -764,19 +740,19 @@ fn build_master_remote_request(
         delete_excluded: args.delete_excluded,
         skip_specials: args.skip_specials,
         debug_log_prefix: args.rcpd_debug_log_prefix.clone(),
-        port_ranges: effective_port_ranges,
+        port_ranges: tcp.port_ranges.clone(),
         progress: args.common.progress
             || matches!(
                 args.common.progress_type,
                 Some(common::ProgressType::JsonLines)
             ),
         progress_delay: args.common.progress_delay.clone(),
-        remote_copy_conn_timeout_sec: args.remote_copy_conn_timeout_sec,
-        remote_keepalive_sec: args.remote_keepalive_sec,
-        network_profile: args.network_profile,
-        buffer_size,
-        buffer_retention_limit,
-        bandwidth_limit,
+        remote_copy_conn_timeout_sec: tcp.conn_timeout_sec,
+        remote_keepalive_sec: tcp.keepalive_sec,
+        network_profile: tcp.network_profile,
+        buffer_size: tcp.buffer_size,
+        buffer_retention_limit: tcp.buffer_retention_limit,
+        bandwidth_limit: tcp.bandwidth_limit,
         max_connections: configured_connections.get(),
         pending_writes_multiplier: args.pending_writes_multiplier.get(),
         chrome_trace_prefix: args.chrome_trace.clone(),
@@ -789,7 +765,57 @@ fn build_master_remote_request(
         dial9: args.common.dial9_config(),
         encryption: daemons_need_tls_certs(args.no_encryption, args.remote_transport),
         ssh_tunnels: 0,
+    })
+}
+
+fn build_master_remote_request(
+    args: &Args,
+    files_in_flight: common::ResolvedFilesInFlight,
+) -> anyhow::Result<MasterRemoteRequest> {
+    let filter = common::filter::FilterSettings::from_args(
+        args.filter_file.as_deref(),
+        &args.include,
+        &args.exclude,
+    )
+    .context("invalid filter configuration")?;
+    // rcpd still receives the version-sensitive CLI spelling, but syntax owned entirely by the
+    // initiating host must fail before remote HOME expansion, SSH, discovery, or deployment.
+    common::parse_metadata_cmp_settings(&args.overwrite_compare)
+        .context("invalid --overwrite-compare configuration")?;
+    if let Some(ranges) = args.port_ranges.as_deref() {
+        remote::port_ranges::PortRanges::parse(ranges)
+            .context("invalid --port-ranges configuration")?;
+    }
+    let (connection_ceiling, concurrency_policy) =
+        resolve_master_concurrency_policy(args, files_in_flight)?;
+    let configured_connections = connection_ceiling.value();
+    let buffer_size = args
+        .remote_copy_buffer_size
+        .map(|size| remote_buffer_size_for_host(size.0, usize::MAX))
+        .transpose()?;
+    let buffer_retention_limit = args
+        .remote_copy_buffer_retention_limit
+        .map(|size| usize::try_from(size.0))
+        .transpose()
+        .context("remote copy buffer retention limit exceeds this platform's addressable size")?;
+    let effective_port_ranges = if args.remote_transport == RemoteTransport::Ssh {
+        None
+    } else {
+        args.port_ranges.clone()
     };
+    let bandwidth_limit = args
+        .remote_bandwidth_limit
+        .and_then(remote::BandwidthLimit::bytes_per_sec);
+    let tcp = remote::TcpConfig {
+        port_ranges: effective_port_ranges,
+        conn_timeout_sec: args.remote_copy_conn_timeout_sec,
+        network_profile: args.network_profile,
+        buffer_size,
+        buffer_retention_limit,
+        keepalive_sec: args.remote_keepalive_sec,
+        bandwidth_limit,
+    };
+    let rcpd = build_rcpd_config(args, files_in_flight, &tcp, configured_connections)?;
     Ok(MasterRemoteRequest {
         tcp,
         rcpd,
@@ -855,7 +881,7 @@ impl master_session::RemoteBackend for SshRemoteBackend<'_> {
             remote::protocol::RcpdRole::Destination => &self.prepared_destination,
         };
         Box::pin(async move {
-            let mut process = endpoint.spawn(config, bind_ip, role).await?;
+            let mut process = Box::pin(endpoint.spawn(config, bind_ip, role)).await?;
             let readiness = process.readiness.clone();
             let (stdin, stdout) = match process.take_stdio() {
                 Ok(stdio) => stdio,
@@ -882,21 +908,20 @@ impl master_session::RemoteBackend for SshRemoteBackend<'_> {
             remote::ssh_tunnel::ForwardDirection::Remote => &self.prepared_destination,
         };
         Box::pin(async move {
-            let tunnels = endpoint
-                .open_ssh_tunnels(
-                    request.direction,
-                    request.target_control,
-                    request.target_data,
-                    request.requested_tunnels,
-                    request.listen_address_family,
-                    request.expected_peer.as_ref(),
-                    request.node_endpoint,
-                    self.keepalive_sec,
-                    request.timeout,
-                    self.cleanup,
-                    self.local_operand_roots,
-                )
-                .await?;
+            let tunnels = Box::pin(endpoint.open_ssh_tunnels(
+                request.direction,
+                request.target_control,
+                request.target_data,
+                request.requested_tunnels,
+                request.listen_address_family,
+                request.expected_peer.as_ref(),
+                request.node_endpoint,
+                self.keepalive_sec,
+                request.timeout,
+                self.cleanup,
+                self.local_operand_roots,
+            ))
+            .await?;
             let control_addr = tunnels.control_addr();
             let data_addrs = tunnels.data_addrs().to_vec();
             let summary = tunnels.format_tunnel_summary();
@@ -929,19 +954,20 @@ async fn run_rcpd_master(
     } = ssh_plan;
     let initial_topology =
         operands.initial_topology(resolved_src_ssh.as_ref(), resolved_dst_ssh.as_ref());
-    let (prepared_source, prepared_destination) = remote::prepare_rcpd_endpoints_with_timeout(
-        operands.source.session(),
-        operands.destination.session(),
-        args.rcpd_path.as_deref(),
-        args.auto_deploy_rcpd,
-        cleanup,
-        bootstrap_timeout,
-        keepalive_sec,
-        &operands.local_operand_roots,
-        dest_agent_forward_mode,
-        preauthenticated_destination,
-    )
-    .await?;
+    let (prepared_source, prepared_destination) =
+        Box::pin(remote::prepare_rcpd_endpoints_with_timeout(
+            operands.source.session(),
+            operands.destination.session(),
+            args.rcpd_path.as_deref(),
+            args.auto_deploy_rcpd,
+            cleanup,
+            bootstrap_timeout,
+            keepalive_sec,
+            &operands.local_operand_roots,
+            dest_agent_forward_mode,
+            preauthenticated_destination,
+        ))
+        .await?;
     let mut backend = SshRemoteBackend {
         prepared_source,
         prepared_destination,
@@ -973,6 +999,273 @@ async fn run_rcpd_master(
         common::set_remote_runtime_stats(stats);
     }
     outcome.result
+}
+
+async fn run_remote_copy(
+    args: &Args,
+    preserve: &common::preserve::Settings,
+    mut operands: RemoteCopyOperands,
+    files_in_flight: common::ResolvedFilesInFlight,
+    cleanup: Option<remote::RemoteCleanup>,
+) -> Result<common::copy::Summary, common::RunError<common::copy::Summary>> {
+    let cleanup = cleanup
+        .as_ref()
+        .expect("remote operations start with a cleanup supervisor");
+    // explicit limits can be validated entirely by the master, so reject invalid capacities
+    // before a `~` operand can trigger a remote HOME lookup. Automatic selection remains
+    // source-owned and is resolved only after source readiness.
+    let request = build_master_remote_request(args, files_in_flight)?;
+    let remote_home_timeout = std::time::Duration::from_secs(request.tcp.conn_timeout_sec);
+    let keepalive_sec = request.tcp.keepalive_sec;
+    let ssh_plan = ResolvedMasterSshPlan::prepare(
+        &mut operands,
+        args.remote_transport,
+        args.ssh_forward_agent,
+        remote_home_timeout,
+        keepalive_sec,
+        cleanup,
+    )
+    .await?;
+    match run_rcpd_master(args, preserve, &operands, request, ssh_plan, cleanup).await {
+        Ok(summary) => Ok(summary),
+        Err(error) => {
+            if let Some(copy_error) = error.downcast_ref::<common::copy::Error>()
+                && args.summary
+            {
+                return Err(common::RunError::new(
+                    anyhow!("{copy_error}"),
+                    Some(copy_error.summary),
+                ));
+            }
+            Err(error.into())
+        }
+    }
+}
+
+async fn resolve_local_copy_pairs(
+    args: &Args,
+    src_strings: &[String],
+    parsed_srcs: &[path::PathType],
+    dst_string: &str,
+    dst_parsed: &path::PathType,
+) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>, common::RunError<common::copy::Summary>>
+{
+    if args
+        .remote_bandwidth_limit
+        .and_then(remote::BandwidthLimit::bytes_per_sec)
+        .is_some()
+    {
+        tracing::debug!("--remote-bandwidth-limit is ignored for local copies");
+    }
+    // warn if paths had localhost: prefix but we're doing a local copy
+    // (only check when not using --force-remote, since that's the opt-in for remote behavior)
+    if !args.force_remote {
+        let any_localhost_prefix = src_strings.iter().any(|s| path::has_localhost_prefix(s))
+            || path::has_localhost_prefix(dst_string);
+        if any_localhost_prefix {
+            tracing::warn!(
+                "Paths with 'localhost:' prefix are treated as local. \
+                Use --force-remote to force remote copy via SSH."
+            );
+        }
+    }
+    // handle multiple sources only when destination ends with '/'
+    if src_strings.len() > 1 && !dst_string.ends_with('/') {
+        return Err(anyhow!(
+            "Multiple sources can only be copied INTO a directory; if this is your intent - follow the \
+            destination path with a trailing slash"
+        )
+        .into());
+    }
+    let mut src_dst: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        Vec::with_capacity(parsed_srcs.len());
+    for parsed_src in parsed_srcs {
+        // the resolver preserves the destination's variant and this branch only runs when
+        // the destination parsed as local, so a remote result is an internal error
+        let dst_path = match path::resolve_destination(parsed_src, dst_parsed, dst_string)? {
+            path::PathType::Local(p) => p,
+            path::PathType::Remote(_) => {
+                return Err(
+                    anyhow!("Internal error: unexpected remote path in local copy branch").into(),
+                );
+            }
+        };
+        let src_path = match parsed_src {
+            path::PathType::Local(p) => p.clone(),
+            path::PathType::Remote(_) => {
+                return Err(
+                    anyhow!("Internal error: unexpected remote path in local copy branch").into(),
+                );
+            }
+        };
+        // previews report attempted work; only real copies need this existing-destination preflight
+        if args.dry_run.is_none()
+            && src_strings.len() == 1
+            && !dst_string.ends_with('/')
+            && !(args.overwrite || args.delete)
+        {
+            // under strict operand resolution, probe the destination fd-relative (parent opened
+            // openat2 RESOLVE_NO_SYMLINKS) so a symlinked destination prefix fails closed instead
+            // of being followed by a path-based `exists()`. The engine also validates the prefix
+            // up front, so this is only the friendly pre-flight message; keeping it fd-relative
+            // avoids a pre-engine symlink-following existence probe.
+            let dst_exists = if common::safedir::strict_operand_resolution() {
+                common::safedir::strict_probe_dst_kind(&dst_path, common::Side::Destination)
+                    .await
+                    .with_context(|| format!("cannot probe destination {dst_path:?}"))?
+                    .is_some()
+            } else {
+                dst_path.exists()
+            };
+            if dst_exists {
+                return Err(anyhow!(
+                    "Destination path {dst_path:?} already exists! \n\
+                    If you want to copy INTO it, then follow the destination path with a trailing slash (/). Use \
+                    --overwrite if you want to overwrite it"
+                )
+                .into());
+            }
+        }
+        src_dst.push((src_path, dst_path));
+    }
+    // under --require-toctou-safe, refuse byte-equal duplicate resolved destinations up front — a
+    // clear error for the obvious `rcp /a/foo /b/foo /dst/` mistake. This is only the fast, EXACT
+    // check: two sources can ALSO alias to the same destination directory via the filesystem (a
+    // case-insensitive/casefold or Unicode-normalizing destination, or a bind mount), which a lexical
+    // comparison cannot see. The dispatch below therefore ALSO serializes strict multi-source copies,
+    // removing the concurrent reused-directory-lockdown race for every such alias without having to
+    // detect it. (Outside strict mode, concurrent merge-into-the-same-subtree is a pre-existing race
+    // and is left as-is.)
+    if common::safedir::strict_operand_resolution() {
+        let mut seen = std::collections::HashSet::new();
+        for (_, dst) in &src_dst {
+            if !seen.insert(dst.as_path()) {
+                return Err(anyhow!(
+                    "multiple sources resolve to the same destination {dst:?} under \
+                     --require-toctou-safe; run them as separate copies (concurrent copies sharing a \
+                     destination directory would race the reused-directory lockdown)"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(src_dst)
+}
+
+fn build_local_copy_settings(args: &Args) -> anyhow::Result<common::copy::Settings> {
+    let filter = common::filter::FilterSettings::from_args(
+        args.filter_file.as_deref(),
+        &args.include,
+        &args.exclude,
+    )?;
+    let delete = args.delete.then_some(common::copy::DeleteSettings {
+        delete_excluded: args.delete_excluded,
+    });
+    Ok(common::copy::Settings {
+        reflink: args.reflink,
+        sparse: args
+            .sparse
+            .resolve(args.sparse_min_size, args.sparse_zero_block_size),
+        local_copy_handoff: args.local_copy_handoff,
+        local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
+        dereference: args.dereference,
+        fail_early: args.fail_early,
+        overwrite: args.overwrite || args.delete,
+        overwrite_compare: common::parse_metadata_cmp_settings(&args.overwrite_compare)?,
+        overwrite_filter: args.overwrite_filter,
+        ignore_existing: args.ignore_existing,
+        chunk_size: args.chunk_size.0,
+        skip_specials: args.skip_specials,
+        // local copy buffers are managed by copy_data, independently of remote buffering
+        remote_copy_buffer_size: 0,
+        filter,
+        dry_run: args.dry_run,
+        delete,
+    })
+}
+
+async fn run_local_copy(
+    args: &Args,
+    preserve: common::preserve::Settings,
+    src_dst: &[(std::path::PathBuf, std::path::PathBuf)],
+    settings: &common::copy::Settings,
+) -> Result<common::copy::Summary, common::RunError<common::copy::Summary>> {
+    let fail_early = settings.fail_early;
+    let error_collector = common::error_collector::ErrorCollector::default();
+    let mut copy_summary = common::copy::Summary::default();
+    let session = common::copy::CopySession::default();
+    // only explicit roots are inspected here: no directory listing or recursive input inventory
+    // retain each tentative claim until that operand finishes admission or fails
+    let mut prepared = Vec::with_capacity(src_dst.len());
+    for (src, dst) in src_dst {
+        prepared.push(session.prepare(src, dst, settings).await);
+    }
+    // under --require-toctou-safe, run multi-source copies SEQUENTIALLY instead of concurrently, so
+    // two sources that alias to the same destination directory (see the duplicate check above)
+    // cannot run overlapping reused-directory lockdown/restore lifecycles against it. Strict
+    // multi-source is the paranoid, uncommon path, so the sequential cost is acceptable.
+    if common::safedir::strict_operand_resolution() && src_dst.len() > 1 {
+        for operand in prepared {
+            let result = match operand {
+                Ok(operand) => common::copy_prepared(operand, &preserve).await,
+                Err(error) => Err(error),
+            };
+            if let Some(err) = fold_copy_result(
+                result,
+                &mut copy_summary,
+                &error_collector,
+                fail_early,
+                args.summary,
+            ) {
+                return Err(err);
+            }
+        }
+    } else {
+        let mut join_set = tokio::task::JoinSet::new();
+        for operand in prepared {
+            join_set.spawn(async move {
+                match operand {
+                    Ok(operand) => common::copy_prepared(operand, &preserve).await,
+                    Err(error) => Err(error),
+                }
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(result) => {
+                    if let Some(err) = fold_copy_result(
+                        result,
+                        &mut copy_summary,
+                        &error_collector,
+                        fail_early,
+                        args.summary,
+                    ) {
+                        return Err(err);
+                    }
+                }
+                Err(error) => {
+                    if fail_early {
+                        return Err(common::RunError::new(
+                            anyhow!("{error}"),
+                            args.summary.then_some(copy_summary),
+                        ));
+                    }
+                    error_collector.push(error.into());
+                }
+            }
+        }
+    }
+    if let Some(err) = error_collector.into_error() {
+        if args.summary {
+            // beside a summary the error is its chain on one line, as it always was
+            return Err(common::RunError::new(
+                anyhow!("{err:#}"),
+                Some(copy_summary),
+            ));
+        }
+        return Err(err.into());
+    }
+    Ok(copy_summary)
 }
 
 #[instrument]
@@ -1044,11 +1337,7 @@ async fn async_main(
         let local_operand_roots = collect_local_operand_roots(&parsed_srcs, &dst_parsed)?;
         // resolve the destination with trailing-slash logic on the already-parsed paths
         let resolved_dst = path::resolve_destination(&parsed_srcs[0], &dst_parsed, dst_string)?;
-        remote_copy_operands(
-            first_src_path_type.clone(),
-            resolved_dst,
-            local_operand_roots,
-        )?
+        remote_copy_operands(first_src_path_type, resolved_dst, local_operand_roots)?
     } else {
         None
     };
@@ -1065,250 +1354,22 @@ async fn async_main(
         common::preserve::preserve_none()
     };
     tracing::debug!("preserve settings: {:?}", &preserve);
-    if let Some(mut operands) = remote_src_dst {
-        let cleanup = cleanup
-            .as_ref()
-            .expect("remote operations start with a cleanup supervisor");
-        // explicit limits can be validated entirely by the master, so reject invalid capacities
-        // before a `~` operand can trigger a remote HOME lookup. Automatic selection remains
-        // source-owned and is resolved only after source readiness.
-        let request = build_master_remote_request(&args, files_in_flight)?;
-        let remote_home_timeout = std::time::Duration::from_secs(request.tcp.conn_timeout_sec);
-        let keepalive_sec = request.tcp.keepalive_sec;
-        let ssh_plan = ResolvedMasterSshPlan::prepare(
-            &mut operands,
-            args.remote_transport,
-            args.ssh_forward_agent,
-            remote_home_timeout,
-            keepalive_sec,
+    if let Some(operands) = remote_src_dst {
+        return Box::pin(run_remote_copy(
+            &args,
+            &preserve,
+            operands,
+            files_in_flight,
             cleanup,
-        )
-        .await?;
-        return match run_rcpd_master(&args, &preserve, &operands, request, ssh_plan, cleanup).await
-        {
-            Ok(summary) => Ok(summary),
-            Err(error) => {
-                if let Some(copy_error) = error.downcast_ref::<common::copy::Error>()
-                    && args.summary
-                {
-                    return Err(common::RunError::new(
-                        anyhow!("{copy_error}"),
-                        Some(copy_error.summary),
-                    ));
-                }
-                Err(error.into())
-            }
-        };
+        ))
+        .await;
     }
-    if args
-        .remote_bandwidth_limit
-        .and_then(remote::BandwidthLimit::bytes_per_sec)
-        .is_some()
-    {
-        tracing::debug!("--remote-bandwidth-limit is ignored for local copies");
-    }
-    // warn if paths had localhost: prefix but we're doing a local copy
-    // (only check when not using --force-remote, since that's the opt-in for remote behavior)
-    if !args.force_remote {
-        let any_localhost_prefix = src_strings.iter().any(|s| path::has_localhost_prefix(s))
-            || path::has_localhost_prefix(dst_string);
-        if any_localhost_prefix {
-            tracing::warn!(
-                "Paths with 'localhost:' prefix are treated as local. \
-                Use --force-remote to force remote copy via SSH."
-            );
-        }
-    }
-    // handle multiple sources only when destination ends with '/'
-    if src_strings.len() > 1 && !dst_string.ends_with('/') {
-        return Err(anyhow!(
-            "Multiple sources can only be copied INTO a directory; if this is your intent - follow the \
-            destination path with a trailing slash"
-        )
-        .into());
-    }
-    let mut src_dst: Vec<(std::path::PathBuf, std::path::PathBuf)> =
-        Vec::with_capacity(parsed_srcs.len());
-    for parsed_src in &parsed_srcs {
-        // the resolver preserves the destination's variant and this branch only runs when
-        // the destination parsed as local, so a remote result is an internal error
-        let dst_path = match path::resolve_destination(parsed_src, &dst_parsed, dst_string)? {
-            path::PathType::Local(p) => p,
-            path::PathType::Remote(_) => {
-                return Err(
-                    anyhow!("Internal error: unexpected remote path in local copy branch").into(),
-                );
-            }
-        };
-        let src_path = match parsed_src {
-            path::PathType::Local(p) => p.clone(),
-            path::PathType::Remote(_) => {
-                return Err(
-                    anyhow!("Internal error: unexpected remote path in local copy branch").into(),
-                );
-            }
-        };
-        // previews report attempted work; only real copies need this existing-destination preflight
-        if args.dry_run.is_none()
-            && src_strings.len() == 1
-            && !dst_string.ends_with('/')
-            && !(args.overwrite || args.delete)
-        {
-            // under strict operand resolution, probe the destination fd-relative (parent opened
-            // openat2 RESOLVE_NO_SYMLINKS) so a symlinked destination prefix fails closed instead
-            // of being followed by a path-based `exists()`. The engine also validates the prefix
-            // up front, so this is only the friendly pre-flight message; keeping it fd-relative
-            // avoids a pre-engine symlink-following existence probe.
-            let dst_exists = if common::safedir::strict_operand_resolution() {
-                common::safedir::strict_probe_dst_kind(&dst_path, common::Side::Destination)
-                    .await
-                    .with_context(|| format!("cannot probe destination {dst_path:?}"))?
-                    .is_some()
-            } else {
-                dst_path.exists()
-            };
-            if dst_exists {
-                return Err(anyhow!(
-                    "Destination path {dst_path:?} already exists! \n\
-                    If you want to copy INTO it, then follow the destination path with a trailing slash (/). Use \
-                    --overwrite if you want to overwrite it"
-                )
-                .into());
-            }
-        }
-        src_dst.push((src_path, dst_path));
-    }
-    // under --require-toctou-safe, refuse byte-equal duplicate resolved destinations up front — a
-    // clear error for the obvious `rcp /a/foo /b/foo /dst/` mistake. This is only the fast, EXACT
-    // check: two sources can ALSO alias to the same destination directory via the filesystem (a
-    // case-insensitive/casefold or Unicode-normalizing destination, or a bind mount), which a lexical
-    // comparison cannot see. The dispatch below therefore ALSO serializes strict multi-source copies,
-    // removing the concurrent reused-directory-lockdown race for every such alias without having to
-    // detect it. (Outside strict mode, concurrent merge-into-the-same-subtree is a pre-existing race
-    // and is left as-is.)
-    if common::safedir::strict_operand_resolution() {
-        let mut seen = std::collections::HashSet::new();
-        for (_, dst) in &src_dst {
-            if !seen.insert(dst.as_path()) {
-                return Err(anyhow!(
-                    "multiple sources resolve to the same destination {dst:?} under \
-                     --require-toctou-safe; run them as separate copies (concurrent copies sharing a \
-                     destination directory would race the reused-directory lockdown)"
-                )
-                .into());
-            }
-        }
-    }
-    // build filter settings from CLI arguments
-    let filter = common::filter::FilterSettings::from_args(
-        args.filter_file.as_deref(),
-        &args.include,
-        &args.exclude,
-    )
-    .map_err(|err| common::copy::Error::new(err, common::copy::Summary::default()))?;
-    let delete = args.delete.then_some(common::copy::DeleteSettings {
-        delete_excluded: args.delete_excluded,
-    });
-    let settings = common::copy::Settings {
-        reflink: args.reflink,
-        sparse: args
-            .sparse
-            .resolve(args.sparse_min_size, args.sparse_zero_block_size),
-        local_copy_handoff: args.local_copy_handoff,
-        local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
-        dereference: args.dereference,
-        fail_early: args.fail_early,
-        overwrite: args.overwrite || args.delete,
-        overwrite_compare: common::parse_metadata_cmp_settings(&args.overwrite_compare)
-            .map_err(|err| common::copy::Error::new(err, common::copy::Summary::default()))?,
-        overwrite_filter: args.overwrite_filter,
-        ignore_existing: args.ignore_existing,
-        chunk_size: args.chunk_size.0,
-        skip_specials: args.skip_specials,
-        // local copy buffers are managed by copy_data, independently of remote buffering
-        remote_copy_buffer_size: 0,
-        filter,
-        dry_run: args.dry_run,
-        delete,
-    };
+    let src_dst =
+        resolve_local_copy_pairs(&args, src_strings, &parsed_srcs, dst_string, &dst_parsed).await?;
+    let settings = build_local_copy_settings(&args)
+        .map_err(|err| common::copy::Error::new(err, common::copy::Summary::default()))?;
     tracing::debug!("copy settings: {:?}", &settings);
-    let fail_early = settings.fail_early;
-    let error_collector = common::error_collector::ErrorCollector::default();
-    let mut copy_summary = common::copy::Summary::default();
-    let session = common::copy::CopySession::default();
-    // only explicit roots are inspected here: no directory listing or recursive input inventory
-    // retain each tentative claim until that operand finishes admission or fails
-    let mut prepared = Vec::with_capacity(src_dst.len());
-    for (src, dst) in &src_dst {
-        prepared.push(session.prepare(src, dst, &settings).await);
-    }
-
-    // under --require-toctou-safe, run multi-source copies SEQUENTIALLY instead of concurrently, so
-    // two sources that alias to the same destination directory (see the duplicate check above)
-    // cannot run overlapping reused-directory lockdown/restore lifecycles against it. Strict
-    // multi-source is the paranoid, uncommon path, so the sequential cost is acceptable.
-    if common::safedir::strict_operand_resolution() && src_dst.len() > 1 {
-        for operand in prepared {
-            let result = match operand {
-                Ok(operand) => common::copy_prepared(operand, &preserve).await,
-                Err(error) => Err(error),
-            };
-            if let Some(err) = fold_copy_result(
-                result,
-                &mut copy_summary,
-                &error_collector,
-                fail_early,
-                args.summary,
-            ) {
-                return Err(err);
-            }
-        }
-    } else {
-        let mut join_set = tokio::task::JoinSet::new();
-        for operand in prepared {
-            join_set.spawn(async move {
-                match operand {
-                    Ok(operand) => common::copy_prepared(operand, &preserve).await,
-                    Err(error) => Err(error),
-                }
-            });
-        }
-        while let Some(res) = join_set.join_next().await {
-            match res {
-                Ok(result) => {
-                    if let Some(err) = fold_copy_result(
-                        result,
-                        &mut copy_summary,
-                        &error_collector,
-                        fail_early,
-                        args.summary,
-                    ) {
-                        return Err(err);
-                    }
-                }
-                Err(error) => {
-                    if fail_early {
-                        return Err(common::RunError::new(
-                            anyhow!("{error}"),
-                            args.summary.then_some(copy_summary),
-                        ));
-                    }
-                    error_collector.push(error.into());
-                }
-            }
-        }
-    }
-    if let Some(err) = error_collector.into_error() {
-        if args.summary {
-            // beside a summary the error is its chain on one line, as it always was
-            return Err(common::RunError::new(
-                anyhow!("{err:#}"),
-                Some(copy_summary),
-            ));
-        }
-        return Err(err.into());
-    }
-    Ok(copy_summary)
+    Box::pin(run_local_copy(&args, preserve, &src_dst, &settings)).await
 }
 
 /// Fold one source→destination copy result into the running summary, applying the shared error
@@ -1641,7 +1702,7 @@ mod tests {
         for size in [0, 1, host_max as u64 - 1, host_max as u64] {
             assert_eq!(
                 remote_buffer_size_for_host(size, host_max).unwrap(),
-                size as usize
+                usize::try_from(size).unwrap()
             );
         }
         for size in [host_max as u64 + 1, u64::MAX] {

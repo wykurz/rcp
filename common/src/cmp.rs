@@ -26,6 +26,10 @@ pub enum ObjType {
 
 pub type ObjSettings = EnumMap<ObjType, filecmp::MetadataCmpSettings>;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat comparison CLI settings struct"
+)]
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub compare: ObjSettings,
@@ -428,6 +432,63 @@ pub async fn cmp(
     cmp_internal(prog_track, src, dst, src, dst, log, settings, None).await
 }
 
+fn filter_excludes_entry(
+    filter: &crate::filter::FilterSettings,
+    relative_path: &std::path::Path,
+    entry_file_type: Option<std::fs::FileType>,
+    summary: &mut Summary,
+) -> bool {
+    let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
+    if matches!(
+        filter.should_include(relative_path, is_dir),
+        crate::filter::FilterResult::Included
+    ) {
+        return false;
+    }
+    let entry_obj_type = if is_dir {
+        ObjType::Dir
+    } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
+        ObjType::Symlink
+    } else {
+        ObjType::File
+    };
+    summary.skipped[entry_obj_type] += 1;
+    true
+}
+
+async fn log_missing_entry(
+    log: &LogWriter,
+    result: CompareResult,
+    existing_obj_type: ObjType,
+    existing_path: &std::path::Path,
+    mirror_path: &std::path::Path,
+) -> Result<()> {
+    match result {
+        CompareResult::DstMissing => {
+            log.log_mismatch(
+                result,
+                Some(existing_obj_type),
+                existing_path,
+                None,
+                mirror_path,
+            )
+            .await?;
+        }
+        CompareResult::SrcMissing => {
+            log.log_mismatch(
+                result,
+                None,
+                mirror_path,
+                Some(existing_obj_type),
+                existing_path,
+            )
+            .await?;
+        }
+        CompareResult::Same | CompareResult::Different => {}
+    }
+    Ok(())
+}
+
 /// Recursively walks a directory tree on the existing side and records every entry as missing
 /// on the other side.
 #[instrument(skip(prog_track))]
@@ -471,33 +532,8 @@ async fn expand_missing_tree(
             _ => {}
         }
     }
-    match result {
-        CompareResult::DstMissing => {
-            log.log_mismatch(
-                result,
-                Some(existing_obj_type),
-                existing_path,
-                None,
-                mirror_path,
-            )
-            .await?;
-        }
-        CompareResult::SrcMissing => {
-            log.log_mismatch(
-                result,
-                None,
-                mirror_path,
-                Some(existing_obj_type),
-                existing_path,
-            )
-            .await?;
-        }
-        _ => {}
-    }
-    if settings.exit_early {
-        return Ok(summary);
-    }
-    if !metadata.is_dir() {
+    log_missing_entry(log, result, existing_obj_type, existing_path, mirror_path).await?;
+    if settings.exit_early || !metadata.is_dir() {
         return Ok(summary);
     }
     let mut entries = tokio::fs::read_dir(existing_path)
@@ -526,20 +562,7 @@ async fn expand_missing_tree(
             let relative_path = entry_path
                 .strip_prefix(existing_root)
                 .unwrap_or(&entry_path);
-            let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
-            if !matches!(
-                filter.should_include(relative_path, is_dir),
-                crate::filter::FilterResult::Included
-            ) {
-                // increment skipped counter based on entry type
-                let entry_obj_type = if is_dir {
-                    ObjType::Dir
-                } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
-                    ObjType::Symlink
-                } else {
-                    ObjType::File
-                };
-                summary.skipped[entry_obj_type] += 1;
+            if filter_excludes_entry(filter, relative_path, entry_file_type, &mut summary) {
                 continue;
             }
         }
@@ -712,164 +735,119 @@ async fn compare_symlink_targets(src: &std::path::Path, dst: &std::path::Path) -
     Ok(src_target.as_os_str() == dst_target.as_os_str())
 }
 
-#[instrument(skip(prog_track, leaf_guard))]
-#[async_recursion]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive comparison threads traversal roots, log, settings, and leaf admission"
-)]
-async fn cmp_internal(
+struct CmpCtx<'a> {
     prog_track: &'static progress::Progress,
+    source_root: &'a std::path::Path,
+    dest_root: &'a std::path::Path,
+    log: &'a LogWriter,
+    settings: &'a Settings,
+}
+
+async fn fetch_dst_metadata(
+    ctx: &CmpCtx<'_>,
+    src: &std::path::Path,
+    src_metadata: &std::fs::Metadata,
+    src_obj_type: ObjType,
+    dst: &std::path::Path,
+    cmp_summary: &mut Summary,
+) -> Result<Option<std::fs::Metadata>> {
+    let probed = crate::walk::run_metadata_probed(
+        congestion::Side::Destination,
+        congestion::MetadataOp::Stat,
+        tokio::fs::symlink_metadata(dst),
+    )
+    .await;
+    match probed {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if ctx.settings.expand_missing && src_metadata.is_dir() {
+                let expanded = expand_missing_tree(
+                    ctx.prog_track,
+                    src,
+                    dst,
+                    ctx.source_root,
+                    CompareResult::DstMissing,
+                    ctx.log,
+                    ctx.settings,
+                )
+                .await?;
+                *cmp_summary += expanded;
+            } else {
+                cmp_summary.mismatch[src_obj_type][CompareResult::DstMissing] += 1;
+                ctx.log
+                    .log_mismatch(
+                        CompareResult::DstMissing,
+                        Some(src_obj_type),
+                        src,
+                        None,
+                        dst,
+                    )
+                    .await?;
+            }
+            Ok(None)
+        }
+        Err(err) => Err(err).context(format!("failed reading metadata from {:?}", &dst)),
+    }
+}
+
+async fn compare_entries_equal(
+    src: &std::path::Path,
+    src_metadata: &std::fs::Metadata,
+    src_obj_type: ObjType,
+    dst: &std::path::Path,
+    dst_metadata: &std::fs::Metadata,
+    settings: &Settings,
+    leaf_guard: Option<LeafGuard>,
+) -> Result<bool> {
+    let obj_compare = &settings.compare[src_obj_type];
+    let metadata_matches = is_file_type_same(src_metadata, dst_metadata)
+        && if src_obj_type == ObjType::File {
+            filecmp::regular_file_metadata_equal(obj_compare, src_metadata, dst_metadata)
+        } else {
+            filecmp::metadata_equal(obj_compare, src_metadata, dst_metadata)
+        };
+    if !metadata_matches {
+        return Ok(false);
+    }
+    if !obj_compare.content {
+        return Ok(true);
+    }
+    match src_obj_type {
+        ObjType::File => {
+            compare_file_contents(
+                src,
+                src_metadata,
+                dst,
+                dst_metadata,
+                settings.chunk_size,
+                leaf_guard,
+            )
+            .await
+        }
+        ObjType::Symlink => compare_symlink_targets(src, dst).await,
+        ObjType::Dir | ObjType::Other => Ok(true),
+    }
+}
+
+async fn scan_src_entries<F: Fn(&anyhow::Error)>(
+    ctx: &CmpCtx<'_>,
     src: &std::path::Path,
     dst: &std::path::Path,
-    source_root: &std::path::Path,
-    dest_root: &std::path::Path,
-    log: &LogWriter,
-    settings: &Settings,
-    mut leaf_guard: Option<LeafGuard>,
-) -> Result<Summary> {
-    let _prog_guard = prog_track.ops.guard();
-    tracing::debug!("reading source metadata");
-    // it is impossible for src not exist other than user passing invalid path (which is an error)
-    let src_metadata = crate::walk::run_metadata_probed(
-        congestion::Side::Source,
-        congestion::MetadataOp::Stat,
-        tokio::fs::symlink_metadata(src),
-    )
-    .await
-    .with_context(|| format!("failed reading metadata from {:?}", &src))?;
-    // apply filter to root item (when src == source_root, this is the initial call)
-    if src == source_root
-        && let Some(filter) = &settings.filter
-        && let Some(name) = src.file_name()
-    {
-        let is_dir = src_metadata.is_dir();
-        if !matches!(
-            filter.should_include_root_item(name.as_ref(), is_dir),
-            crate::filter::FilterResult::Included
-        ) {
-            // root item filtered out, return summary with skipped count
-            let src_obj_type = obj_type(&src_metadata);
-            let mut summary = Summary::default();
-            summary.skipped[src_obj_type] += 1;
-            return Ok(summary);
-        }
-    }
-    let mut cmp_summary = Summary::default();
-    let src_obj_type = obj_type(&src_metadata);
-    // track file sizes for the summary
-    if src_metadata.is_file() {
-        cmp_summary.src_bytes += src_metadata.len();
-    }
-    let dst_metadata = {
-        let probed = crate::walk::run_metadata_probed(
-            congestion::Side::Destination,
-            congestion::MetadataOp::Stat,
-            tokio::fs::symlink_metadata(dst),
-        )
-        .await;
-        match probed {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    if settings.expand_missing && src_metadata.is_dir() {
-                        let expanded = expand_missing_tree(
-                            prog_track,
-                            src,
-                            dst,
-                            source_root,
-                            CompareResult::DstMissing,
-                            log,
-                            settings,
-                        )
-                        .await?;
-                        cmp_summary += expanded;
-                    } else {
-                        cmp_summary.mismatch[src_obj_type][CompareResult::DstMissing] += 1;
-                        log.log_mismatch(
-                            CompareResult::DstMissing,
-                            Some(src_obj_type),
-                            src,
-                            None,
-                            dst,
-                        )
-                        .await?;
-                    }
-                    return Ok(cmp_summary);
-                }
-                return Err(err).context(format!("failed reading metadata from {:?}", &dst));
-            }
-        }
-    };
-    if dst_metadata.is_file() {
-        cmp_summary.dst_bytes += dst_metadata.len();
-    }
-    let obj_compare = &settings.compare[src_obj_type];
-    let metadata_matches = is_file_type_same(&src_metadata, &dst_metadata)
-        && if src_obj_type == ObjType::File {
-            filecmp::regular_file_metadata_equal(obj_compare, &src_metadata, &dst_metadata)
-        } else {
-            filecmp::metadata_equal(obj_compare, &src_metadata, &dst_metadata)
-        };
-    let is_same = if !metadata_matches {
-        false
-    } else if !obj_compare.content {
-        true
-    } else {
-        match src_obj_type {
-            ObjType::File => {
-                compare_file_contents(
-                    src,
-                    &src_metadata,
-                    dst,
-                    &dst_metadata,
-                    settings.chunk_size,
-                    leaf_guard.take(),
-                )
-                .await?
-            }
-            ObjType::Symlink => compare_symlink_targets(src, dst).await?,
-            ObjType::Dir | ObjType::Other => true,
-        }
-    };
-    if is_same {
-        cmp_summary.mismatch[src_obj_type][CompareResult::Same] += 1;
-    } else {
-        // we use the src type for the summary attribution
-        cmp_summary.mismatch[src_obj_type][CompareResult::Different] += 1;
-        let dst_obj_type = obj_type(&dst_metadata);
-        log.log_mismatch(
-            CompareResult::Different,
-            Some(src_obj_type),
-            src,
-            Some(dst_obj_type),
-            dst,
-        )
-        .await?;
-        if settings.exit_early {
-            return Ok(cmp_summary);
-        }
-    }
-    if !src_metadata.is_dir() || !dst_metadata.is_dir() {
-        // nothing more to do
-        return Ok(cmp_summary);
-    }
+    children: &mut ChildComparisons<F>,
+    cmp_summary: &mut Summary,
+    mut processed_files: Option<&mut std::collections::HashSet<std::ffi::OsString>>,
+) -> Result<bool> {
     tracing::debug!("process contents of 'src' directory");
     let mut src_entries = tokio::fs::read_dir(src)
         .await
         .with_context(|| format!("cannot open directory {src:?} for reading"))?;
-    let mut children = ChildComparisons::new(settings.fail_early, |error| {
-        tracing::error!("cmp: {src:?} vs {dst:?} failed with: {error:#}");
-    });
-    // track processed names only when we will also scan dst for destination-only entries
-    let mut processed_files = (!settings.is_subset).then(std::collections::HashSet::new);
     // iterate through src entries and recursively call "cmp" on each one
     loop {
-        children.drain_ready(&mut cmp_summary)?;
-        if settings.exit_early && cmp_summary.has_differences() {
+        children.drain_ready(cmp_summary)?;
+        if ctx.settings.exit_early && cmp_summary.has_differences() {
             // unvisited source names cannot be classified as destination-only
             drop(src_entries);
-            return children.finish(cmp_summary).await;
+            return Ok(true);
         }
         let Some((src_entry, entry_file_type)) =
             crate::walk::next_entry_probed(&mut src_entries, congestion::Side::Source, || {
@@ -882,34 +860,22 @@ async fn cmp_internal(
         let entry_path = src_entry.path();
         let entry_name = entry_path.file_name().unwrap();
         // apply filter if configured
-        if let Some(ref filter) = settings.filter {
+        if let Some(ref filter) = ctx.settings.filter {
             // compute relative path from source_root for filter matching
-            let relative_path = crate::walk::relative_to_root(&entry_path, source_root);
-            let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
-            if !matches!(
-                filter.should_include(relative_path, is_dir),
-                crate::filter::FilterResult::Included
-            ) {
-                // increment skipped counter based on entry type
-                let entry_obj_type = if is_dir {
-                    ObjType::Dir
-                } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
-                    ObjType::Symlink
-                } else {
-                    ObjType::File
-                };
-                cmp_summary.skipped[entry_obj_type] += 1;
+            let relative_path = crate::walk::relative_to_root(&entry_path, ctx.source_root);
+            if filter_excludes_entry(filter, relative_path, entry_file_type, cmp_summary) {
                 continue;
             }
         }
-        if let Some(processed) = &mut processed_files {
+        if let Some(processed) = processed_files.as_mut() {
             processed.insert(entry_name.to_owned());
         }
         let dst_path = dst.join(entry_name);
-        let log = log.clone();
-        let settings = settings.clone();
-        let source_root = source_root.to_owned();
-        let dest_root = dest_root.to_owned();
+        let prog_track = ctx.prog_track;
+        let log = ctx.log.clone();
+        let settings = ctx.settings.clone();
+        let source_root = ctx.source_root.to_owned();
+        let dest_root = ctx.dest_root.to_owned();
         // for positively-known leaf entries (file/symlink/special), acquire a leaf permit BEFORE
         // spawning so we don't create unbounded tasks. We deliberately skip pre-acquire when
         // `entry_file_type` is None: the entry could actually be a directory, and chained
@@ -947,84 +913,81 @@ async fn cmp_internal(
     // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
     // one thing we CAN do however is to drop it as soon as we're done with it
     drop(src_entries);
-    if let Some(processed_files) = processed_files {
-        tracing::debug!("process contents of 'dst' directory");
-        let mut dst_entries = tokio::fs::read_dir(dst)
-            .await
-            .with_context(|| format!("cannot open directory {:?} for reading", &dst))?;
-        // iterate through dst entries and log each one that's not present in src
-        loop {
-            children.drain_ready(&mut cmp_summary)?;
-            if settings.exit_early && cmp_summary.has_differences() {
-                break;
-            }
-            let Some((dst_entry, entry_file_type)) = crate::walk::next_entry_probed(
-                &mut dst_entries,
-                congestion::Side::Destination,
-                || format!("failed traversing directory {:?}", &dst),
-            )
+    Ok(false)
+}
+
+async fn scan_dst_only_entries<F: Fn(&anyhow::Error)>(
+    ctx: &CmpCtx<'_>,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    processed_files: &std::collections::HashSet<std::ffi::OsString>,
+    children: &mut ChildComparisons<F>,
+    cmp_summary: &mut Summary,
+) -> Result<()> {
+    tracing::debug!("process contents of 'dst' directory");
+    let mut dst_entries = tokio::fs::read_dir(dst)
+        .await
+        .with_context(|| format!("cannot open directory {:?} for reading", &dst))?;
+    // iterate through dst entries and log each one that's not present in src
+    loop {
+        children.drain_ready(cmp_summary)?;
+        if ctx.settings.exit_early && cmp_summary.has_differences() {
+            break;
+        }
+        let Some((dst_entry, entry_file_type)) =
+            crate::walk::next_entry_probed(&mut dst_entries, congestion::Side::Destination, || {
+                format!("failed traversing directory {:?}", &dst)
+            })
             .await?
-            else {
-                break;
-            };
-            let entry_path = dst_entry.path();
-            let entry_name = entry_path.file_name().unwrap();
-            if processed_files.contains(entry_name) {
-                // we already must have considered this file, skip it
+        else {
+            break;
+        };
+        let entry_path = dst_entry.path();
+        let entry_name = entry_path.file_name().unwrap();
+        if processed_files.contains(entry_name) {
+            // we already must have considered this file, skip it
+            continue;
+        }
+        // apply filter if configured - if this entry would be filtered, don't report as missing
+        if let Some(ref filter) = ctx.settings.filter {
+            // compute relative path from dest_root for filter matching
+            let relative_path = crate::walk::relative_to_root(&entry_path, ctx.dest_root);
+            if filter_excludes_entry(filter, relative_path, entry_file_type, cmp_summary) {
                 continue;
             }
-            // apply filter if configured - if this entry would be filtered, don't report as missing
-            if let Some(ref filter) = settings.filter {
-                // compute relative path from dest_root for filter matching
-                let relative_path = crate::walk::relative_to_root(&entry_path, dest_root);
-                let is_dir = entry_file_type.is_some_and(|ft| ft.is_dir());
-                if !matches!(
-                    filter.should_include(relative_path, is_dir),
-                    crate::filter::FilterResult::Included
-                ) {
-                    // increment skipped counter based on entry type
-                    let entry_obj_type = if is_dir {
-                        ObjType::Dir
-                    } else if entry_file_type.is_some_and(|ft| ft.is_symlink()) {
-                        ObjType::Symlink
-                    } else {
-                        ObjType::File
-                    };
-                    cmp_summary.skipped[entry_obj_type] += 1;
-                    continue;
-                }
-            }
-            tracing::debug!("found a new entry in the 'dst' directory");
-            let dst_path = dst.join(entry_name);
-            let dst_entry_metadata = crate::walk::run_metadata_probed(
-                congestion::Side::Destination,
-                congestion::MetadataOp::Stat,
-                tokio::fs::symlink_metadata(&dst_path),
+        }
+        tracing::debug!("found a new entry in the 'dst' directory");
+        let dst_path = dst.join(entry_name);
+        let dst_entry_metadata = crate::walk::run_metadata_probed(
+            congestion::Side::Destination,
+            congestion::MetadataOp::Stat,
+            tokio::fs::symlink_metadata(&dst_path),
+        )
+        .await
+        .with_context(|| format!("failed reading metadata from {:?}", &dst_path))?;
+        let dst_obj_type = obj_type(&dst_entry_metadata);
+        if ctx.settings.expand_missing && dst_entry_metadata.is_dir() {
+            let expanded = expand_missing_tree(
+                ctx.prog_track,
+                &dst_path,
+                &src.join(entry_name),
+                ctx.dest_root,
+                CompareResult::SrcMissing,
+                ctx.log,
+                ctx.settings,
             )
             .await
-            .with_context(|| format!("failed reading metadata from {:?}", &dst_path))?;
-            let dst_obj_type = obj_type(&dst_entry_metadata);
-            if settings.expand_missing && dst_entry_metadata.is_dir() {
-                let expanded = expand_missing_tree(
-                    prog_track,
-                    &dst_path,
-                    &src.join(entry_name),
-                    dest_root,
-                    CompareResult::SrcMissing,
-                    log,
-                    settings,
-                )
-                .await
-                .inspect_err(|error| {
-                    tracing::error!("expand_missing_tree: {dst_path:?} failed with: {error:#}");
-                });
-                children.add_result(&mut cmp_summary, expanded)?;
-            } else {
-                if dst_entry_metadata.is_file() {
-                    cmp_summary.dst_bytes += dst_entry_metadata.len();
-                }
-                cmp_summary.mismatch[dst_obj_type][CompareResult::SrcMissing] += 1;
-                log.log_mismatch(
+            .inspect_err(|error| {
+                tracing::error!("expand_missing_tree: {dst_path:?} failed with: {error:#}");
+            });
+            children.add_result(cmp_summary, expanded)?;
+        } else {
+            if dst_entry_metadata.is_file() {
+                cmp_summary.dst_bytes += dst_entry_metadata.len();
+            }
+            cmp_summary.mismatch[dst_obj_type][CompareResult::SrcMissing] += 1;
+            ctx.log
+                .log_mismatch(
                     CompareResult::SrcMissing,
                     None,
                     &src.join(entry_name),
@@ -1032,11 +995,150 @@ async fn cmp_internal(
                     &dst_path,
                 )
                 .await?;
-            }
         }
-        // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
-        // one thing we CAN do however is to drop it as soon as we're done with it
-        drop(dst_entries);
+    }
+    // unfortunately ReadDir is opening file-descriptors and there's not a good way to limit this,
+    // one thing we CAN do however is to drop it as soon as we're done with it
+    drop(dst_entries);
+    Ok(())
+}
+
+fn filter_excluded_root_summary(
+    src: &std::path::Path,
+    source_root: &std::path::Path,
+    src_metadata: &std::fs::Metadata,
+    settings: &Settings,
+) -> Option<Summary> {
+    if src == source_root
+        && let Some(filter) = &settings.filter
+        && let Some(name) = src.file_name()
+        && !matches!(
+            filter.should_include_root_item(name.as_ref(), src_metadata.is_dir()),
+            crate::filter::FilterResult::Included
+        )
+    {
+        // root item filtered out, return summary with skipped count
+        let mut summary = Summary::default();
+        summary.skipped[obj_type(src_metadata)] += 1;
+        return Some(summary);
+    }
+    None
+}
+
+#[instrument(skip(prog_track, leaf_guard))]
+#[async_recursion]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive comparison threads traversal roots, log, settings, and leaf admission"
+)]
+async fn cmp_internal(
+    prog_track: &'static progress::Progress,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    source_root: &std::path::Path,
+    dest_root: &std::path::Path,
+    log: &LogWriter,
+    settings: &Settings,
+    mut leaf_guard: Option<LeafGuard>,
+) -> Result<Summary> {
+    let _prog_guard = prog_track.ops.guard();
+    tracing::debug!("reading source metadata");
+    // it is impossible for src not exist other than user passing invalid path (which is an error)
+    let src_metadata = crate::walk::run_metadata_probed(
+        congestion::Side::Source,
+        congestion::MetadataOp::Stat,
+        tokio::fs::symlink_metadata(src),
+    )
+    .await
+    .with_context(|| format!("failed reading metadata from {:?}", &src))?;
+    // apply filter to root item (when src == source_root, this is the initial call)
+    if let Some(summary) = filter_excluded_root_summary(src, source_root, &src_metadata, settings) {
+        return Ok(summary);
+    }
+    let ctx = CmpCtx {
+        prog_track,
+        source_root,
+        dest_root,
+        log,
+        settings,
+    };
+    let mut cmp_summary = Summary::default();
+    let src_obj_type = obj_type(&src_metadata);
+    // track file sizes for the summary
+    if src_metadata.is_file() {
+        cmp_summary.src_bytes += src_metadata.len();
+    }
+    let Some(dst_metadata) = fetch_dst_metadata(
+        &ctx,
+        src,
+        &src_metadata,
+        src_obj_type,
+        dst,
+        &mut cmp_summary,
+    )
+    .await?
+    else {
+        return Ok(cmp_summary);
+    };
+    if dst_metadata.is_file() {
+        cmp_summary.dst_bytes += dst_metadata.len();
+    }
+    let is_same = compare_entries_equal(
+        src,
+        &src_metadata,
+        src_obj_type,
+        dst,
+        &dst_metadata,
+        settings,
+        leaf_guard.take(),
+    )
+    .await?;
+    if is_same {
+        cmp_summary.mismatch[src_obj_type][CompareResult::Same] += 1;
+    } else {
+        // we use the src type for the summary attribution
+        cmp_summary.mismatch[src_obj_type][CompareResult::Different] += 1;
+        let dst_obj_type = obj_type(&dst_metadata);
+        log.log_mismatch(
+            CompareResult::Different,
+            Some(src_obj_type),
+            src,
+            Some(dst_obj_type),
+            dst,
+        )
+        .await?;
+        if settings.exit_early {
+            return Ok(cmp_summary);
+        }
+    }
+    if !src_metadata.is_dir() || !dst_metadata.is_dir() {
+        // nothing more to do
+        return Ok(cmp_summary);
+    }
+    let mut children = ChildComparisons::new(settings.fail_early, |error| {
+        tracing::error!("cmp: {src:?} vs {dst:?} failed with: {error:#}");
+    });
+    // track processed names only when we will also scan dst for destination-only entries
+    let mut processed_files = (!settings.is_subset).then(std::collections::HashSet::new);
+    let exited_early = scan_src_entries(
+        &ctx,
+        src,
+        dst,
+        &mut children,
+        &mut cmp_summary,
+        processed_files.as_mut(),
+    )
+    .await?;
+    if !exited_early && let Some(processed_files) = processed_files {
+        scan_dst_only_entries(
+            &ctx,
+            src,
+            dst,
+            &processed_files,
+            &mut children,
+            &mut cmp_summary,
+        )
+        .await?;
     }
     children.finish(cmp_summary).await
 }

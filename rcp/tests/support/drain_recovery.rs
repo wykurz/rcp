@@ -176,13 +176,194 @@ impl DrainProbe {
     }
 }
 
+fn run_drain_recovery_scenario(
+    src: &std::path::Path,
+    dst: PathBuf,
+    interrupted: bool,
+) -> (Arc<DrainProbe>, super::ThreeHostRun) {
+    let mut plan = PlanBuilder::new(src.to_path_buf(), dst.clone());
+    plan.max_connections = 1;
+    plan.no_encryption = true;
+    let mut cfg = ThreeHostConfig::new(plan.build());
+    let probe = Arc::new(DrainProbe {
+        trace: tla_trace::TransferTraceRecorder::new(dst.clone(), false, false, false),
+        dst,
+        rejected: OnceLock::new(),
+        span: OnceLock::new(),
+        in_drain: AtomicBool::new(false),
+        cut_eof_reads: AtomicUsize::new(0),
+        release: CancellationToken::new(),
+        interrupt: interrupted,
+    });
+    cfg.source_faults.drain = Some(probe.clone());
+    cfg.dest_faults.drain = Some(probe.clone());
+    probe
+        .trace
+        .register_input_files(&FILES.map(|(name, _, _)| name));
+    let run = run_three_host_sim(cfg, |_, _, _| {
+        if probe.trace.saw_op("DestDrainProgress")
+            && probe.trace.saw_op("DestRecvDiscoveryComplete")
+        {
+            probe.release.cancel();
+        }
+    });
+    (probe, run)
+}
+
+fn assert_drain_trace_and_emit(
+    scenario: &str,
+    interrupted: bool,
+    probe: &DrainProbe,
+    drain_file: &str,
+    sibling: &str,
+    (drain_size, sibling_size): (u64, u64),
+    (ok, summary, sibling_exists, sibling_matches, rejected_unchanged): (
+        bool,
+        &common::copy::Summary,
+        bool,
+        bool,
+        bool,
+    ),
+) {
+    let trace = &probe.trace;
+    assert_eq!(trace.data_streams_opened(), 1);
+    assert_eq!(trace.file_payload_mode(sibling).is_some(), !interrupted);
+    assert_eq!(trace.saw_op("DestSendDone"), !interrupted);
+    assert_eq!(trace.saw_op("ControlDestEOF"), interrupted);
+    assert_eq!(trace.saw_op("DestShortData"), interrupted);
+    if interrupted {
+        assert!(trace.received_payloads().is_empty());
+    } else {
+        assert_eq!(trace.received_payloads(), [drain_file, sibling]);
+    }
+    let terminal = if interrupted {
+        "DestShortData"
+    } else {
+        "DestRecvFilePayload"
+    };
+    let terminal = trace.event_position(&json!({"op":terminal, "file":drain_file}));
+    if interrupted {
+        assert_eq!(
+            probe.cut_eof_reads.load(Ordering::Relaxed),
+            1,
+            "receiver must abandon this stream after the interrupted discard returns EOF"
+        );
+        let closed = trace.event_position(&json!({"op":"ControlDestEOF"}));
+        let source_failed = trace.event_position(&json!({"op":"SourceOutcome", "ok":false}));
+        assert!(
+            terminal < closed && closed < source_failed,
+            "short data must close destination control before the source reports failure"
+        );
+    }
+    assert!(trace.event_position(&json!({"op":"DestRecvEnd", "dir":".", "count":2})) < terminal);
+    assert!(
+        trace.event_position(&json!({"op":"DestRecvDiscoveryComplete", "has_root":true}))
+            < terminal
+    );
+    let mut snapshot = trace.snapshot(scenario);
+    let config = &mut snapshot["config"];
+    config["drain_file"] = json!(drain_file);
+    config["sibling_file"] = json!(sibling);
+    config["drain_size"] = json!(drain_size);
+    config["sibling_size"] = json!(sibling_size);
+    config["data_streams"] = json!(trace.data_streams_opened());
+    snapshot["events"].as_array_mut().unwrap().push(json!({
+        "op": "DrainCopyResult", "ok": ok,
+        "files_copied": summary.files_copied, "bytes_copied": summary.bytes_copied,
+        "sibling_exists": sibling_exists, "sibling_matches": sibling_matches,
+        "rejected_unchanged": rejected_unchanged,
+    }));
+    tla_trace::output::write_trace_if_enabled("transfer", scenario, &snapshot);
+}
+
+fn verify_drain_recovery_scenario(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    scenario: &str,
+    interrupted: bool,
+    probe: &DrainProbe,
+    run: super::ThreeHostRun,
+) {
+    assert!(
+        probe.release.is_cancelled(),
+        "never reached the drain and discovery barrier"
+    );
+    assert_eq!(run.active_daemons, 0);
+    assert_eq!(run.daemon_outcomes.len(), 2);
+    for (role, result) in &run.daemon_outcomes {
+        assert_eq!(
+            matches!(result, RcpdResult::Success { .. }),
+            *role == RcpdRole::Source && !interrupted,
+            "{role:?}: {result:?}"
+        );
+    }
+    let rejected = probe.rejected.get().unwrap();
+    let (sibling, _, _) = FILES
+        .iter()
+        .find(|(name, _, _)| !rejected.ends_with(name))
+        .unwrap();
+    let sibling_path = dst.join(sibling);
+    let sibling_payload = std::fs::read(src.join(sibling)).unwrap();
+    let sibling_size = sibling_payload.len() as u64;
+    let sibling_exists = match std::fs::symlink_metadata(&sibling_path) {
+        Ok(metadata) => {
+            assert!(metadata.is_file(), "sibling must be a regular file");
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => panic!("checking sibling: {err:#}"),
+    };
+    let sibling_matches = sibling_exists && std::fs::read(sibling_path).unwrap() == sibling_payload;
+    let rejected_unchanged = std::fs::read(rejected).unwrap() == ORIGINAL;
+    let drain_file = rejected.strip_prefix(dst).unwrap().to_str().unwrap();
+    let drain_size = std::fs::metadata(src.join(drain_file)).unwrap().len();
+    let result = run.master_outcome.unwrap().result;
+    let ok = result.is_ok();
+    let error = result.expect_err(scenario);
+    let summary = &error.downcast_ref::<common::copy::Error>().unwrap().summary;
+    assert!(rejected_unchanged);
+    assert_eq!(sibling_exists, !interrupted);
+    assert_eq!(sibling_matches, !interrupted);
+    assert_eq!(summary.files_copied, usize::from(!interrupted));
+    assert_eq!(
+        summary.bytes_copied,
+        if interrupted { 0 } else { sibling_size }
+    );
+    if !interrupted {
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(drain_file) && message.contains("already exists"),
+            "{message}"
+        );
+    }
+    assert_drain_trace_and_emit(
+        scenario,
+        interrupted,
+        probe,
+        drain_file,
+        sibling,
+        (drain_size, sibling_size),
+        (
+            ok,
+            summary,
+            sibling_exists,
+            sibling_matches,
+            rejected_unchanged,
+        ),
+    );
+}
+
 #[test]
 fn rejected_file_drain_recovers_the_sibling_only_if_the_stream_stays_aligned() {
     let temp = tempfile::tempdir().unwrap();
     let src = temp.path().join("src");
     std::fs::create_dir(&src).unwrap();
     for (name, len, seed) in FILES {
-        let payload: Vec<_> = (0..len).map(|i| seed.wrapping_add(i as u8)).collect();
+        let payload: Vec<_> = (0u8..=u8::MAX)
+            .cycle()
+            .take(len)
+            .map(|i| seed.wrapping_add(i))
+            .collect();
         std::fs::write(src.join(name), payload).unwrap();
     }
     for (scenario, interrupted) in [
@@ -190,130 +371,7 @@ fn rejected_file_drain_recovers_the_sibling_only_if_the_stream_stays_aligned() {
         ("rejected_file_drain_interrupted", true),
     ] {
         let dst = temp.path().join(scenario);
-        let mut plan = PlanBuilder::new(src.clone(), dst.clone());
-        plan.max_connections = 1;
-        plan.no_encryption = true;
-        let mut cfg = ThreeHostConfig::new(plan.build());
-        let probe = Arc::new(DrainProbe {
-            trace: tla_trace::TransferTraceRecorder::new(dst.clone(), false, false, false),
-            dst: dst.clone(),
-            rejected: OnceLock::new(),
-            span: OnceLock::new(),
-            in_drain: AtomicBool::new(false),
-            cut_eof_reads: AtomicUsize::new(0),
-            release: CancellationToken::new(),
-            interrupt: interrupted,
-        });
-        cfg.source_faults.drain = Some(probe.clone());
-        cfg.dest_faults.drain = Some(probe.clone());
-        let trace = &probe.trace;
-        trace.register_input_files(&FILES.map(|(name, _, _)| name));
-        let run = run_three_host_sim(cfg, |_, _, _| {
-            if trace.saw_op("DestDrainProgress") && trace.saw_op("DestRecvDiscoveryComplete") {
-                probe.release.cancel();
-            }
-        });
-        assert!(
-            probe.release.is_cancelled(),
-            "never reached the drain and discovery barrier"
-        );
-        assert_eq!(run.active_daemons, 0);
-        assert_eq!(run.daemon_outcomes.len(), 2);
-        for (role, result) in &run.daemon_outcomes {
-            assert_eq!(
-                matches!(result, RcpdResult::Success { .. }),
-                *role == RcpdRole::Source && !interrupted,
-                "{role:?}: {result:?}"
-            );
-        }
-        let rejected = probe.rejected.get().unwrap();
-        let (sibling, _, _) = FILES
-            .iter()
-            .find(|(name, _, _)| !rejected.ends_with(name))
-            .unwrap();
-        let sibling_path = dst.join(sibling);
-        let sibling_payload = std::fs::read(src.join(sibling)).unwrap();
-        let sibling_size = sibling_payload.len() as u64;
-        let sibling_exists = match std::fs::symlink_metadata(&sibling_path) {
-            Ok(metadata) => {
-                assert!(metadata.is_file(), "sibling must be a regular file");
-                true
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => panic!("checking sibling: {err:#}"),
-        };
-        let sibling_matches =
-            sibling_exists && std::fs::read(sibling_path).unwrap() == sibling_payload;
-        let rejected_unchanged = std::fs::read(rejected).unwrap() == ORIGINAL;
-        let drain_file = rejected.strip_prefix(&dst).unwrap().to_str().unwrap();
-        let drain_size = std::fs::metadata(src.join(drain_file)).unwrap().len();
-        let result = run.master_outcome.unwrap().result;
-        let ok = result.is_ok();
-        let error = result.expect_err(scenario);
-        let summary = &error.downcast_ref::<common::copy::Error>().unwrap().summary;
-        assert!(rejected_unchanged);
-        assert_eq!(sibling_exists, !interrupted);
-        assert_eq!(sibling_matches, !interrupted);
-        assert_eq!(summary.files_copied, usize::from(!interrupted));
-        assert_eq!(
-            summary.bytes_copied,
-            if interrupted { 0 } else { sibling_size }
-        );
-        assert_eq!(trace.data_streams_opened(), 1);
-        assert_eq!(trace.file_payload_mode(sibling).is_some(), !interrupted);
-        assert_eq!(trace.saw_op("DestSendDone"), !interrupted);
-        assert_eq!(trace.saw_op("ControlDestEOF"), interrupted);
-        assert_eq!(trace.saw_op("DestShortData"), interrupted);
-        if interrupted {
-            assert!(trace.received_payloads().is_empty());
-        } else {
-            let message = format!("{error:#}");
-            assert!(
-                message.contains(drain_file) && message.contains("already exists"),
-                "{message}"
-            );
-            assert_eq!(trace.received_payloads(), [drain_file, sibling]);
-        }
-        let terminal = if interrupted {
-            "DestShortData"
-        } else {
-            "DestRecvFilePayload"
-        };
-        let terminal = trace.event_position(&json!({"op":terminal, "file":drain_file}));
-        if interrupted {
-            assert_eq!(
-                probe.cut_eof_reads.load(Ordering::Relaxed),
-                1,
-                "receiver must abandon this stream after the interrupted discard returns EOF"
-            );
-            let closed = trace.event_position(&json!({"op":"ControlDestEOF"}));
-            let source_failed = trace.event_position(&json!({"op":"SourceOutcome", "ok":false}));
-            assert!(
-                terminal < closed && closed < source_failed,
-                "short data must close destination control before the source reports failure"
-            );
-        }
-        assert!(
-            trace.event_position(&json!({"op":"DestRecvEnd", "dir":".", "count":2})) < terminal
-        );
-        assert!(
-            trace.event_position(&json!({"op":"DestRecvDiscoveryComplete", "has_root":true}))
-                < terminal
-        );
-
-        let mut snapshot = trace.snapshot(scenario);
-        let config = &mut snapshot["config"];
-        config["drain_file"] = json!(drain_file);
-        config["sibling_file"] = json!(sibling);
-        config["drain_size"] = json!(drain_size);
-        config["sibling_size"] = json!(sibling_size);
-        config["data_streams"] = json!(trace.data_streams_opened());
-        snapshot["events"].as_array_mut().unwrap().push(json!({
-            "op": "DrainCopyResult", "ok": ok,
-            "files_copied": summary.files_copied, "bytes_copied": summary.bytes_copied,
-            "sibling_exists": sibling_exists, "sibling_matches": sibling_matches,
-            "rejected_unchanged": rejected_unchanged,
-        }));
-        tla_trace::output::write_trace_if_enabled("transfer", scenario, &snapshot);
+        let (probe, run) = run_drain_recovery_scenario(&src, dst.clone(), interrupted);
+        verify_drain_recovery_scenario(&src, &dst, scenario, interrupted, &probe, run);
     }
 }

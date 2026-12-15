@@ -21,6 +21,14 @@ static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
     std::sync::LazyLock::new(common::progress::Progress::new);
 
 // <linux/fiemap.h> UAPI layout and ioctl code (`_IOWR('f', 11, struct fiemap)`).
+#[expect(
+    clippy::allow_attributes,
+    reason = "libc::Ioctl is signed on musl and unsigned on glibc"
+)]
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "ioctl request code intentionally preserves its 32-bit bit pattern when libc::Ioctl is signed"
+)]
 const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
 const FIEMAP_FLAG_SYNC: u32 = 0x0000_0001;
 const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
@@ -157,7 +165,7 @@ fn read_fiemap_extents(path: &Path) -> Vec<FiemapExtent> {
             fm_length: u64::MAX,
             fm_flags: FIEMAP_FLAG_SYNC,
             fm_mapped_extents: 0,
-            fm_extent_count: FIEMAP_MAX_EXTENTS as u32,
+            fm_extent_count: u32::try_from(FIEMAP_MAX_EXTENTS).unwrap(),
             fm_reserved: 0,
         },
         extents: [FiemapExtent::default(); FIEMAP_MAX_EXTENTS],
@@ -208,8 +216,16 @@ fn set_symlink_mtime(path: &Path, secs: i64, nsecs: i64) {
 fn write_sparse_pattern(path: &Path) -> Vec<u8> {
     use std::io::{Seek as _, SeekFrom, Write as _};
     let mib = 1024 * 1024;
-    let first: Vec<u8> = (0..mib).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-    let second: Vec<u8> = (0..mib).map(|i| ((i * 17 + 53) & 0xff) as u8).collect();
+    let first: Vec<u8> = (0u8..=u8::MAX)
+        .cycle()
+        .take(mib)
+        .map(|i| i.wrapping_mul(31).wrapping_add(7))
+        .collect();
+    let second: Vec<u8> = (0u8..=u8::MAX)
+        .cycle()
+        .take(mib)
+        .map(|i| i.wrapping_mul(17).wrapping_add(53))
+        .collect();
     let mut file = std::fs::File::create(path).expect("creating sparse file failed");
     file.write_all(&first).expect("writing first extent failed");
     // leave a full 2 MiB-aligned interior hole ([2..4 MiB)) and a 2 MiB-aligned trailing hole
@@ -337,6 +353,10 @@ fn verify_tree_equal_with_rcmp(src: &Path, dst: &Path) {
     });
 }
 
+fn mode_bits(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().mode() & 0o7777
+}
+
 #[cfg_attr(
     rcp_nix_sandbox,
     ignore = "Nix sandbox cannot set special permission bits"
@@ -349,27 +369,27 @@ fn preserves_metadata_ordering_special_bits_and_symlinks() {
     let dst_preserved = tmp.path().join("dst-preserved");
     let dst_default = tmp.path().join("dst-default");
     std::fs::create_dir(&src).expect("creating src dir failed");
-    let suid_file = src.join("suid.bin");
-    let sgid_file = src.join("sgid.bin");
+    let owner_suid_file = src.join("suid.bin");
+    let group_sgid_file = src.join("sgid.bin");
     let sticky_dir = src.join("sticky-dir");
     let target_file = src.join("target.txt");
     let link_path = src.join("link.txt");
-    std::fs::write(&suid_file, b"setuid payload").expect("writing suid file failed");
-    std::fs::write(&sgid_file, b"setgid payload").expect("writing sgid file failed");
+    std::fs::write(&owner_suid_file, b"setuid payload").expect("writing suid file failed");
+    std::fs::write(&group_sgid_file, b"setgid payload").expect("writing sgid file failed");
     std::fs::write(&target_file, b"symlink target").expect("writing target failed");
     std::fs::create_dir(&sticky_dir).expect("creating sticky dir failed");
     std::fs::write(sticky_dir.join("inner.txt"), b"inside sticky").expect("writing inner failed");
     std::os::unix::fs::symlink("target.txt", &link_path).expect("creating symlink failed");
     // apply special bits and explicit sub-second timestamps
-    std::fs::set_permissions(&suid_file, std::fs::Permissions::from_mode(0o4755))
+    std::fs::set_permissions(&owner_suid_file, std::fs::Permissions::from_mode(0o4755))
         .expect("setting setuid failed");
-    std::fs::set_permissions(&sgid_file, std::fs::Permissions::from_mode(0o2755))
+    std::fs::set_permissions(&group_sgid_file, std::fs::Permissions::from_mode(0o2755))
         .expect("setting setgid failed");
     std::fs::set_permissions(&sticky_dir, std::fs::Permissions::from_mode(0o3755))
         .expect("setting setgid+sticky on dir failed");
     let file_ts = filetime::FileTime::from_unix_time(1_700_000_123, 456_789_000);
     let target_ts = filetime::FileTime::from_unix_time(1_700_000_200, 111_222_000);
-    filetime::set_file_mtime(&suid_file, file_ts).expect("setting suid mtime failed");
+    filetime::set_file_mtime(&owner_suid_file, file_ts).expect("setting suid mtime failed");
     filetime::set_file_mtime(&target_file, target_ts).expect("setting target mtime failed");
     set_symlink_mtime(&link_path, 1_700_000_333, 654_321_000);
     // --preserve-settings=all must run fchown BEFORE fchmod so setuid/setgid survive on every FS
@@ -379,26 +399,17 @@ fn preserves_metadata_ordering_special_bits_and_symlinks() {
         dst_preserved.to_str().unwrap(),
     ]);
     assert_eq!(
-        std::fs::metadata(dst_preserved.join("suid.bin"))
-            .unwrap()
-            .mode()
-            & 0o7777,
+        mode_bits(&dst_preserved.join("suid.bin")),
         0o4755,
         "setuid lost under --preserve-settings=all on {profile:?}"
     );
     assert_eq!(
-        std::fs::metadata(dst_preserved.join("sgid.bin"))
-            .unwrap()
-            .mode()
-            & 0o7777,
+        mode_bits(&dst_preserved.join("sgid.bin")),
         0o2755,
         "setgid lost under --preserve-settings=all on {profile:?}"
     );
     assert_eq!(
-        std::fs::metadata(dst_preserved.join("sticky-dir"))
-            .unwrap()
-            .mode()
-            & 0o7777,
+        mode_bits(&dst_preserved.join("sticky-dir")),
         0o3755,
         "setgid+sticky lost on directory under --preserve-settings=all on {profile:?}"
     );
@@ -416,18 +427,12 @@ fn preserves_metadata_ordering_special_bits_and_symlinks() {
     // default copy (no preserve) strips special bits
     run_rcp_ok(&[src.to_str().unwrap(), dst_default.to_str().unwrap()]);
     assert_eq!(
-        std::fs::metadata(dst_default.join("suid.bin"))
-            .unwrap()
-            .mode()
-            & 0o7000,
+        mode_bits(&dst_default.join("suid.bin")) & 0o7000,
         0,
         "default copy must strip setuid on {profile:?}"
     );
     assert_eq!(
-        std::fs::metadata(dst_default.join("sticky-dir"))
-            .unwrap()
-            .mode()
-            & 0o7000,
+        mode_bits(&dst_default.join("sticky-dir")) & 0o7000,
         0,
         "default copy must strip special bits on directory on {profile:?}"
     );
@@ -452,27 +457,154 @@ fn preserves_metadata_ordering_special_bits_and_symlinks() {
             .await
             .expect("rchm --no-setid failed");
     });
-    assert_eq!(
-        std::fs::metadata(dst_preserved.join("suid.bin"))
-            .unwrap()
-            .mode()
-            & 0o7777,
-        0o0755
-    );
-    assert_eq!(
-        std::fs::metadata(dst_preserved.join("sgid.bin"))
-            .unwrap()
-            .mode()
-            & 0o7777,
-        0o0755
-    );
+    assert_eq!(mode_bits(&dst_preserved.join("suid.bin")), 0o0755);
+    assert_eq!(mode_bits(&dst_preserved.join("sgid.bin")), 0o0755);
     // sticky bit is not setuid/setgid and must remain on the directory
+    assert_eq!(mode_bits(&dst_preserved.join("sticky-dir")), 0o1755);
+}
+
+fn verify_posix_acl_preservation(profile: FsProfile, tmp: &Path) {
+    let src_dir = tmp.join("acl-src");
+    std::fs::create_dir(&src_dir).expect("creating acl-src failed");
+    let guarded = src_dir.join("guarded.bin");
+    let plain = src_dir.join("plain.txt");
+    std::fs::write(&guarded, b"guarded").expect("writing guarded file failed");
+    std::fs::write(&plain, b"plain").expect("writing plain file failed");
+    // combine setgid with a denying access ACL: fsetxattr must preserve 0o2000 while setting MASK
+    std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o2755))
+        .expect("setting setgid failed");
+    let deny = acl::denying_acl();
+    let grant = acl::granting_acl();
+    acl::set_acl(&guarded, acl::ACL_ACCESS, &deny);
+    acl::set_acl(&src_dir, acl::ACL_ACCESS, &deny);
+    acl::set_acl(&src_dir, acl::ACL_DEFAULT, &grant);
+    // pre-create destination parent with a granting default ACL to verify clearing on `plain`
+    let dst_parent = tmp.join("inheriting-parent");
+    std::fs::create_dir(&dst_parent).expect("creating inheriting-parent failed");
+    acl::set_acl(&dst_parent, acl::ACL_DEFAULT, &grant);
+    let dst_under_default = dst_parent.join("copied");
+    run_rcp_ok(&[
+        "--preserve-settings=all+acl",
+        src_dir.to_str().unwrap(),
+        dst_under_default.to_str().unwrap(),
+    ]);
     assert_eq!(
-        std::fs::metadata(dst_preserved.join("sticky-dir"))
-            .unwrap()
-            .mode()
-            & 0o7777,
-        0o1755
+        acl::get_acl(&dst_under_default.join("guarded.bin"), acl::ACL_ACCESS).as_deref(),
+        Some(deny.as_slice()),
+        "file access ACL not preserved on {profile:?}"
+    );
+    assert_eq!(
+        mode_bits(&dst_under_default.join("guarded.bin")),
+        0o2755,
+        "setgid bit + ACL mask must survive together on {profile:?}"
+    );
+    assert_eq!(
+        acl::get_acl(&dst_under_default.join("plain.txt"), acl::ACL_ACCESS),
+        None,
+        "inherited default ACL was not cleared on ACL-less file on {profile:?}"
+    );
+    assert_eq!(
+        acl::get_acl(&dst_under_default, acl::ACL_ACCESS).as_deref(),
+        Some(deny.as_slice())
+    );
+    assert_eq!(
+        acl::get_acl(&dst_under_default, acl::ACL_DEFAULT).as_deref(),
+        Some(grant.as_slice())
+    );
+    // --require-toctou-safe without all+acl must still contain destination default-ACL inheritance
+    let plain_src = tmp.join("plain-tree");
+    std::fs::create_dir(&plain_src).expect("creating plain-tree failed");
+    std::fs::write(plain_src.join("child.txt"), b"contained").expect("writing child failed");
+    let strict_dst = dst_parent.join("strict-dst");
+    run_rcp_ok(&[
+        "--require-toctou-safe",
+        plain_src.to_str().unwrap(),
+        strict_dst.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        acl::get_acl(&strict_dst, acl::ACL_DEFAULT),
+        None,
+        "--require-toctou-safe must strip inherited default ACL on {profile:?}"
+    );
+    assert_eq!(
+        acl::get_acl(&strict_dst.join("child.txt"), acl::ACL_ACCESS),
+        None,
+        "--require-toctou-safe child must not inherit parent default ACL on {profile:?}"
+    );
+}
+
+fn verify_posix_acl_fail_closed(profile: FsProfile, tmp: &Path) {
+    // verify the mount truly rejects POSIX ACL writes with EOPNOTSUPP
+    let probe = tmp.join("acl-probe");
+    std::fs::write(&probe, b"probe").expect("writing probe failed");
+    let cpath = CString::new(probe.as_os_str().as_bytes()).unwrap();
+    let deny = acl::denying_acl();
+    // SAFETY: `cpath` and `ACL_ACCESS` are NUL-terminated; `deny` has `deny.len()` bytes.
+    let rc = unsafe {
+        libc::setxattr(
+            cpath.as_ptr(),
+            acl::ACL_ACCESS.as_ptr(),
+            deny.as_ptr().cast(),
+            deny.len(),
+            0,
+        )
+    };
+    assert_eq!(rc, -1, "expected setxattr to fail on non-ACL {profile:?}");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EOPNOTSUPP),
+        "expected EOPNOTSUPP on non-ACL {profile:?}"
+    );
+    // copying an ACL-less tree with --preserve-settings=all+acl or --require-toctou-safe must
+    // succeed because fremovexattr returning EOPNOTSUPP proves nothing could have widened
+    let plain_src = tmp.join("plain-src");
+    let plain_dst = tmp.join("plain-dst");
+    std::fs::create_dir(&plain_src).expect("creating plain-src failed");
+    std::fs::write(plain_src.join("ok.txt"), b"no acl").expect("writing ok.txt failed");
+    run_rcp_ok(&[
+        "--preserve-settings=all+acl",
+        "--require-toctou-safe",
+        plain_src.to_str().unwrap(),
+        plain_dst.to_str().unwrap(),
+    ]);
+    assert_eq!(std::fs::read(plain_dst.join("ok.txt")).unwrap(), b"no acl");
+    // copying a source file carrying a denying ACL (staged on host /tmp) onto a non-ACL
+    // filesystem with all+acl MUST fail closed and keep the destination at 0o600
+    let host_tmp = tempfile::tempdir_in("/tmp").expect("creating host /tmp dir failed");
+    let acl_src_file = host_tmp.path().join("secret.txt");
+    std::fs::write(&acl_src_file, b"restricted").expect("writing secret.txt failed");
+    std::fs::set_permissions(&acl_src_file, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod secret.txt failed");
+    acl::set_acl(&acl_src_file, acl::ACL_ACCESS, &deny);
+    let acl_dst_file = tmp.join("secret-dst.txt");
+    let output = run_rcp(&[
+        "--preserve-settings=all+acl",
+        acl_src_file.to_str().unwrap(),
+        acl_dst_file.to_str().unwrap(),
+    ]);
+    // drop host `/tmp` staging dir before asserting so panic=abort cannot leak it
+    drop(host_tmp);
+    assert!(
+        !output.status.success(),
+        "copying an ACL-bearing file to non-ACL {profile:?} with all+acl must fail closed"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected_os_err = std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).to_string();
+    assert!(
+        combined.contains(&expected_os_err)
+            || combined.to_ascii_lowercase().contains("not supported"),
+        "expected EOPNOTSUPP diagnostic ({expected_os_err:?}) on {profile:?}, got:\n{combined}"
+    );
+    // destination must never widen to 0o755 when fsetxattr failed
+    let dst_mode = mode_bits(&acl_dst_file);
+    assert_eq!(
+        dst_mode,
+        common::safedir::DST_FILE_CREATE_MODE,
+        "failed ACL write on {profile:?} widened destination mode to {dst_mode:#o}"
     );
 }
 
@@ -482,160 +614,172 @@ fn preserves_or_fails_closed_on_posix_acls_per_filesystem() {
     let profile = FsProfile::from_env();
     let tmp = tempfile::tempdir().expect("creating tempdir failed");
     if profile.supports_posix_acl() {
-        let src_dir = tmp.path().join("acl-src");
-        std::fs::create_dir(&src_dir).expect("creating acl-src failed");
-        let guarded = src_dir.join("guarded.bin");
-        let plain = src_dir.join("plain.txt");
-        std::fs::write(&guarded, b"guarded").expect("writing guarded file failed");
-        std::fs::write(&plain, b"plain").expect("writing plain file failed");
-        // combine setgid with a denying access ACL: fsetxattr must preserve 0o2000 while setting MASK
-        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o2755))
-            .expect("setting setgid failed");
-        let deny = acl::denying_acl();
-        let grant = acl::granting_acl();
-        acl::set_acl(&guarded, acl::ACL_ACCESS, &deny);
-        acl::set_acl(&src_dir, acl::ACL_ACCESS, &deny);
-        acl::set_acl(&src_dir, acl::ACL_DEFAULT, &grant);
-        // pre-create destination parent with a granting default ACL to verify clearing on `plain`
-        let dst_parent = tmp.path().join("inheriting-parent");
-        std::fs::create_dir(&dst_parent).expect("creating inheriting-parent failed");
-        acl::set_acl(&dst_parent, acl::ACL_DEFAULT, &grant);
-        let dst_under_default = dst_parent.join("copied");
-        run_rcp_ok(&[
-            "--preserve-settings=all+acl",
-            src_dir.to_str().unwrap(),
-            dst_under_default.to_str().unwrap(),
-        ]);
-        assert_eq!(
-            acl::get_acl(&dst_under_default.join("guarded.bin"), acl::ACL_ACCESS).as_deref(),
-            Some(deny.as_slice()),
-            "file access ACL not preserved on {profile:?}"
-        );
-        assert_eq!(
-            std::fs::metadata(dst_under_default.join("guarded.bin"))
-                .unwrap()
-                .mode()
-                & 0o7777,
-            0o2755,
-            "setgid bit + ACL mask must survive together on {profile:?}"
-        );
-        assert_eq!(
-            acl::get_acl(&dst_under_default.join("plain.txt"), acl::ACL_ACCESS),
-            None,
-            "inherited default ACL was not cleared on ACL-less file on {profile:?}"
-        );
-        assert_eq!(
-            acl::get_acl(&dst_under_default, acl::ACL_ACCESS).as_deref(),
-            Some(deny.as_slice())
-        );
-        assert_eq!(
-            acl::get_acl(&dst_under_default, acl::ACL_DEFAULT).as_deref(),
-            Some(grant.as_slice())
-        );
-        // --require-toctou-safe without all+acl must still contain destination default-ACL inheritance
-        let plain_src = tmp.path().join("plain-tree");
-        std::fs::create_dir(&plain_src).expect("creating plain-tree failed");
-        std::fs::write(plain_src.join("child.txt"), b"contained").expect("writing child failed");
-        let strict_dst = dst_parent.join("strict-dst");
-        run_rcp_ok(&[
-            "--require-toctou-safe",
-            plain_src.to_str().unwrap(),
-            strict_dst.to_str().unwrap(),
-        ]);
-        assert_eq!(
-            acl::get_acl(&strict_dst, acl::ACL_DEFAULT),
-            None,
-            "--require-toctou-safe must strip inherited default ACL on {profile:?}"
-        );
-        assert_eq!(
-            acl::get_acl(&strict_dst.join("child.txt"), acl::ACL_ACCESS),
-            None,
-            "--require-toctou-safe child must not inherit parent default ACL on {profile:?}"
-        );
+        verify_posix_acl_preservation(profile, tmp.path());
     } else {
-        // verify the mount truly rejects POSIX ACL writes with EOPNOTSUPP
-        let probe = tmp.path().join("acl-probe");
-        std::fs::write(&probe, b"probe").expect("writing probe failed");
-        let cpath = CString::new(probe.as_os_str().as_bytes()).unwrap();
-        let deny = acl::denying_acl();
-        // SAFETY: `cpath` and `ACL_ACCESS` are NUL-terminated; `deny` has `deny.len()` bytes.
-        let rc = unsafe {
-            libc::setxattr(
-                cpath.as_ptr(),
-                acl::ACL_ACCESS.as_ptr(),
-                deny.as_ptr().cast(),
-                deny.len(),
-                0,
+        verify_posix_acl_fail_closed(profile, tmp.path());
+    }
+}
+
+fn verify_compressed_dense_probe(profile: FsProfile, dense_src: &Path, dense_data: &[u8]) {
+    use std::io::Read as _;
+    // prove the Btrfs mount actually wrote zstd-compressed (FIEMAP_EXTENT_ENCODED) extents,
+    // and verify probe_initial_sparse_extent classifies compressed dense data as Dense and
+    // rewinds the cursor back to 0 (note: Btrfs reports uncompressed logical bytes in
+    // st_blocks, unlike ZFS; reduced-st_blocks probing is covered by fuse_fault_injection)
+    let dense_len = dense_data.len() as u64;
+    let encoded_extents = read_fiemap_extents(dense_src);
+    assert!(
+        encoded_extents
+            .iter()
+            .any(|e| (e.fe_flags & FIEMAP_EXTENT_ENCODED) != 0),
+        "expected FIEMAP_EXTENT_ENCODED compressed extents on {profile:?}, got {} extents",
+        encoded_extents.len()
+    );
+    let mut f = std::fs::File::open(dense_src).expect("opening compressed dense file failed");
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(&f, dense_len).unwrap(),
+        common::copy_data::InitialSparseProbe::Dense,
+        "compressed dense file on {profile:?} must probe as Dense"
+    );
+    let mut read_back = Vec::new();
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "must read from the already-open file handle to verify cursor rewind to offset 0"
+    )]
+    f.read_to_end(&mut read_back)
+        .expect("reading compressed dense file after probe failed");
+    assert_eq!(
+        read_back, dense_data,
+        "probe_initial_sparse_extent returning Dense must rewind cursor to 0 on {profile:?}"
+    );
+}
+
+fn verify_reflink_extents(
+    profile: FsProfile,
+    dense_src: &Path,
+    dense_auto: &Path,
+    dense_never: &Path,
+) {
+    let src_extents = read_fiemap_extents(dense_src);
+    let auto_extents = read_fiemap_extents(dense_auto);
+    let never_extents = read_fiemap_extents(dense_never);
+    assert!(!src_extents.is_empty(), "source must have mapped extents");
+    assert!(
+        !auto_extents.is_empty(),
+        "reflink=auto destination must have mapped extents"
+    );
+    let src_physical: BTreeSet<u64> = src_extents
+        .iter()
+        .filter(|e| (e.fe_flags & FIEMAP_EXTENT_UNKNOWN) == 0)
+        .map(|e| e.fe_physical)
+        .collect();
+    assert!(
+        !src_physical.is_empty(),
+        "source must have resolved physical extents on {profile:?}"
+    );
+    let auto_shared = auto_extents.iter().any(|e| {
+        (e.fe_flags & FIEMAP_EXTENT_UNKNOWN) == 0
+            && (e.fe_flags & FIEMAP_EXTENT_SHARED) != 0
+            && src_physical.contains(&e.fe_physical)
+    });
+    assert!(
+        auto_shared,
+        "expected shared physical extents via reflink on {profile:?}"
+    );
+    let never_shared = never_extents.iter().any(|e| {
+        (e.fe_flags & FIEMAP_EXTENT_UNKNOWN) == 0 && src_physical.contains(&e.fe_physical)
+    });
+    assert!(
+        !never_shared,
+        "--reflink=never unexpectedly shared physical extents on {profile:?}"
+    );
+}
+
+fn verify_sparse_block_preservation(
+    profile: FsProfile,
+    tmp: &Path,
+    (sparse_src, sparse_auto, sparse_never): (&Path, &Path, &Path),
+    dense_never: &Path,
+    dense_len: u64,
+    sparse_expected: &[u8],
+) {
+    let sparse_len = sparse_expected.len() as u64;
+    let src_blocks = std::fs::metadata(sparse_src).unwrap().blocks();
+    let never_meta = std::fs::metadata(sparse_never).unwrap();
+    // logical size is 8 MiB with 2 MiB of data and two 2 MiB-aligned holes; even under 2 MiB
+    // hugepage tmpfs or XFS speculative preallocation, allocated space stays well below 6 MiB
+    let sparse_ceiling = 6 * 1024 * 1024;
+    assert!(
+        src_blocks * 512 < sparse_ceiling,
+        "sparse fixture was not sparse on {profile:?} ({} bytes allocated)",
+        src_blocks * 512
+    );
+    assert!(
+        never_meta.blocks() * 512 < sparse_ceiling,
+        "--reflink=never did not preserve sparse holes on {profile:?} ({} bytes allocated)",
+        never_meta.blocks() * 512
+    );
+    assert!(
+        matches!(
+            common::copy_data::probe_initial_sparse_extent(
+                &std::fs::File::open(sparse_never).unwrap(),
+                sparse_len
             )
-        };
-        assert_eq!(rc, -1, "expected setxattr to fail on non-ACL {profile:?}");
+            .unwrap(),
+            common::copy_data::InitialSparseProbe::Sparse(_)
+        ),
+        "--reflink=never destination has no kernel holes on {profile:?}"
+    );
+    if profile.is_compressed() {
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EOPNOTSUPP),
-            "expected EOPNOTSUPP on non-ACL {profile:?}"
+            common::copy_data::probe_initial_sparse_extent(
+                &std::fs::File::open(dense_never).unwrap(),
+                dense_len
+            )
+            .unwrap(),
+            common::copy_data::InitialSparseProbe::Dense,
+            "--reflink=never copy of compressed dense file must stay Dense on {profile:?}"
         );
-        // copying an ACL-less tree with --preserve-settings=all+acl or --require-toctou-safe must
-        // succeed because fremovexattr returning EOPNOTSUPP proves nothing could have widened
-        let plain_src = tmp.path().join("plain-src");
-        let plain_dst = tmp.path().join("plain-dst");
-        std::fs::create_dir(&plain_src).expect("creating plain-src failed");
-        std::fs::write(plain_src.join("ok.txt"), b"no acl").expect("writing ok.txt failed");
-        run_rcp_ok(&[
-            "--preserve-settings=all+acl",
-            "--require-toctou-safe",
-            plain_src.to_str().unwrap(),
-            plain_dst.to_str().unwrap(),
-        ]);
-        assert_eq!(std::fs::read(plain_dst.join("ok.txt")).unwrap(), b"no acl");
-        // copying a source file carrying a denying ACL (staged on host /tmp) onto a non-ACL
-        // filesystem with all+acl MUST fail closed and keep the destination at 0o600
-        let host_tmp = tempfile::tempdir_in("/tmp").expect("creating host /tmp dir failed");
-        let acl_src_file = host_tmp.path().join("secret.txt");
-        std::fs::write(&acl_src_file, b"restricted").expect("writing secret.txt failed");
-        std::fs::set_permissions(&acl_src_file, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod secret.txt failed");
-        acl::set_acl(&acl_src_file, acl::ACL_ACCESS, &deny);
-        let acl_dst_file = tmp.path().join("secret-dst.txt");
-        let output = run_rcp(&[
-            "--preserve-settings=all+acl",
-            acl_src_file.to_str().unwrap(),
-            acl_dst_file.to_str().unwrap(),
-        ]);
-        // drop host `/tmp` staging dir before asserting so panic=abort cannot leak it
-        drop(host_tmp);
+    }
+    // --sparse-min-size above the file size skips SEEK_DATA/SEEK_HOLE and copies densely
+    let sparse_min_size = tmp.join("sparse-min-size.bin");
+    run_rcp_ok(&[
+        "--reflink=never",
+        "--sparse=auto",
+        "--sparse-min-size=16MiB",
+        sparse_src.to_str().unwrap(),
+        sparse_min_size.to_str().unwrap(),
+    ]);
+    assert_eq!(std::fs::read(&sparse_min_size).unwrap(), sparse_expected);
+    assert_eq!(
+        common::copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(&sparse_min_size).unwrap(),
+            sparse_len
+        )
+        .unwrap(),
+        common::copy_data::InitialSparseProbe::Dense,
+        "--sparse-min-size=16MiB should copy 8 MiB sparse file densely on {profile:?}"
+    );
+    if profile.supports_reflink() {
+        let auto_meta = std::fs::metadata(sparse_auto).unwrap();
         assert!(
-            !output.status.success(),
-            "copying an ACL-bearing file to non-ACL {profile:?} with all+acl must fail closed"
-        );
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected_os_err = std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).to_string();
-        assert!(
-            combined.contains(&expected_os_err)
-                || combined.to_ascii_lowercase().contains("not supported"),
-            "expected EOPNOTSUPP diagnostic ({expected_os_err:?}) on {profile:?}, got:\n{combined}"
-        );
-        // destination must never widen to 0o755 when fsetxattr failed
-        let dst_mode = std::fs::metadata(&acl_dst_file).unwrap().mode() & 0o7777;
-        assert_eq!(
-            dst_mode,
-            common::safedir::DST_FILE_CREATE_MODE,
-            "failed ACL write on {profile:?} widened destination mode to {dst_mode:#o}"
+            auto_meta.blocks() * 512 < sparse_ceiling,
+            "--reflink=auto did not preserve sparse holes on {profile:?} ({} bytes allocated)",
+            auto_meta.blocks() * 512
         );
     }
 }
 
 #[test]
 fn reflink_and_sparse_copy_match_filesystem_capabilities() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     let profile = FsProfile::from_env();
     let tmp = tempfile::tempdir().expect("creating tempdir failed");
     let dense_src = tmp.path().join("dense.bin");
-    let dense_data: Vec<u8> = (0..(2 * 1024 * 1024))
-        .map(|i| ((i * 29 + 11) & 0xff) as u8)
+    let dense_data: Vec<u8> = (0u8..=u8::MAX)
+        .cycle()
+        .take(2 * 1024 * 1024)
+        .map(|i| i.wrapping_mul(29).wrapping_add(11))
         .collect();
     {
         let mut f = std::fs::File::create(&dense_src).expect("creating dense file failed");
@@ -643,36 +787,7 @@ fn reflink_and_sparse_copy_match_filesystem_capabilities() {
         f.sync_all().expect("syncing dense file failed");
     }
     if profile.is_compressed() {
-        // prove the Btrfs mount actually wrote zstd-compressed (FIEMAP_EXTENT_ENCODED) extents,
-        // and verify probe_initial_sparse_extent classifies compressed dense data as Dense and
-        // rewinds the cursor back to 0 (note: Btrfs reports uncompressed logical bytes in
-        // st_blocks, unlike ZFS; reduced-st_blocks probing is covered by fuse_fault_injection)
-        let dense_len = dense_data.len() as u64;
-        let encoded_extents = read_fiemap_extents(&dense_src);
-        assert!(
-            encoded_extents
-                .iter()
-                .any(|e| (e.fe_flags & FIEMAP_EXTENT_ENCODED) != 0),
-            "expected FIEMAP_EXTENT_ENCODED compressed extents on {profile:?}, got {} extents",
-            encoded_extents.len()
-        );
-        let mut f = std::fs::File::open(&dense_src).expect("opening compressed dense file failed");
-        assert_eq!(
-            common::copy_data::probe_initial_sparse_extent(&f, dense_len).unwrap(),
-            common::copy_data::InitialSparseProbe::Dense,
-            "compressed dense file on {profile:?} must probe as Dense"
-        );
-        let mut read_back = Vec::new();
-        #[expect(
-            clippy::verbose_file_reads,
-            reason = "must read from the already-open file handle to verify cursor rewind to offset 0"
-        )]
-        f.read_to_end(&mut read_back)
-            .expect("reading compressed dense file after probe failed");
-        assert_eq!(
-            read_back, dense_data,
-            "probe_initial_sparse_extent returning Dense must rewind cursor to 0 on {profile:?}"
-        );
+        verify_compressed_dense_probe(profile, &dense_src, &dense_data);
     }
     let sparse_src = tmp.path().join("sparse.bin");
     let sparse_expected = write_sparse_pattern(&sparse_src);
@@ -694,7 +809,7 @@ fn reflink_and_sparse_copy_match_filesystem_capabilities() {
         let hole_off = unsafe { libc::lseek(f.as_raw_fd(), 0, libc::SEEK_HOLE) };
         assert_eq!(
             hole_off,
-            sparse_expected.len() as libc::off_t,
+            libc::off_t::try_from(sparse_expected.len()).unwrap(),
             "expected NFSv3 SEEK_HOLE(0) to report EOF"
         );
     }
@@ -727,107 +842,142 @@ fn reflink_and_sparse_copy_match_filesystem_capabilities() {
     assert_eq!(std::fs::read(&sparse_auto).unwrap(), sparse_expected);
     assert_eq!(std::fs::read(&sparse_never).unwrap(), sparse_expected);
     if profile.supports_reflink() {
-        let src_extents = read_fiemap_extents(&dense_src);
-        let auto_extents = read_fiemap_extents(&dense_auto);
-        let never_extents = read_fiemap_extents(&dense_never);
-        assert!(!src_extents.is_empty(), "source must have mapped extents");
-        assert!(
-            !auto_extents.is_empty(),
-            "reflink=auto destination must have mapped extents"
-        );
-        let src_physical: BTreeSet<u64> = src_extents
-            .iter()
-            .filter(|e| (e.fe_flags & FIEMAP_EXTENT_UNKNOWN) == 0)
-            .map(|e| e.fe_physical)
-            .collect();
-        assert!(
-            !src_physical.is_empty(),
-            "source must have resolved physical extents on {profile:?}"
-        );
-        let auto_shared = auto_extents.iter().any(|e| {
-            (e.fe_flags & FIEMAP_EXTENT_UNKNOWN) == 0
-                && (e.fe_flags & FIEMAP_EXTENT_SHARED) != 0
-                && src_physical.contains(&e.fe_physical)
-        });
-        assert!(
-            auto_shared,
-            "expected shared physical extents via reflink on {profile:?}"
-        );
-        let never_shared = never_extents.iter().any(|e| {
-            (e.fe_flags & FIEMAP_EXTENT_UNKNOWN) == 0 && src_physical.contains(&e.fe_physical)
-        });
-        assert!(
-            !never_shared,
-            "--reflink=never unexpectedly shared physical extents on {profile:?}"
-        );
+        verify_reflink_extents(profile, &dense_src, &dense_auto, &dense_never);
     }
     if profile.supports_sparse_blocks() {
-        let sparse_len = sparse_expected.len() as u64;
-        let src_blocks = std::fs::metadata(&sparse_src).unwrap().blocks();
-        let never_meta = std::fs::metadata(&sparse_never).unwrap();
-        // logical size is 8 MiB with 2 MiB of data and two 2 MiB-aligned holes; even under 2 MiB
-        // hugepage tmpfs or XFS speculative preallocation, allocated space stays well below 6 MiB
-        let sparse_ceiling = 6 * 1024 * 1024;
-        assert!(
-            src_blocks * 512 < sparse_ceiling,
-            "sparse fixture was not sparse on {profile:?} ({} bytes allocated)",
-            src_blocks * 512
+        verify_sparse_block_preservation(
+            profile,
+            tmp.path(),
+            (&sparse_src, &sparse_auto, &sparse_never),
+            &dense_never,
+            dense_data.len() as u64,
+            &sparse_expected,
         );
-        assert!(
-            never_meta.blocks() * 512 < sparse_ceiling,
-            "--reflink=never did not preserve sparse holes on {profile:?} ({} bytes allocated)",
-            never_meta.blocks() * 512
-        );
-        assert!(
-            matches!(
-                common::copy_data::probe_initial_sparse_extent(
-                    &std::fs::File::open(&sparse_never).unwrap(),
-                    sparse_len
-                )
-                .unwrap(),
-                common::copy_data::InitialSparseProbe::Sparse(_)
-            ),
-            "--reflink=never destination has no kernel holes on {profile:?}"
-        );
-        if profile.is_compressed() {
+    }
+}
+
+fn verify_fuse_nonseekable_and_dt_unknown(many_dir: &Path) {
+    // verify kernel enforces FOPEN_NONSEEKABLE (ESPIPE) and DT_UNKNOWN (0) on raw syscalls
+    let dir_file = std::fs::File::open(many_dir).expect("opening many_dir failed");
+    // SAFETY: `dir_file` is a valid open directory fd.
+    let seek_rc = unsafe { libc::lseek(dir_file.as_raw_fd(), 0, libc::SEEK_SET) };
+    assert_eq!(seek_rc, -1, "expected ESPIPE on nonseekable FUSE dir");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESPIPE)
+    );
+    let cdir = CString::new(many_dir.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `cdir` is NUL-terminated.
+    let dirp = unsafe { libc::opendir(cdir.as_ptr()) };
+    assert!(!dirp.is_null(), "opendir failed on FUSE dir");
+    let mut saw_entry = false;
+    loop {
+        // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
+        let errno_ptr = unsafe { libc::__errno_location() };
+        // SAFETY: clearing thread-local errno before readdir per POSIX contract.
+        unsafe { *errno_ptr = 0 };
+        // SAFETY: `dirp` is a valid open DIR*.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
+            let errno_ptr = unsafe { libc::__errno_location() };
+            // SAFETY: reading thread-local errno immediately after readdir returned NULL.
+            let err = unsafe { *errno_ptr };
             assert_eq!(
-                common::copy_data::probe_initial_sparse_extent(
-                    &std::fs::File::open(&dense_never).unwrap(),
-                    dense_data.len() as u64
-                )
-                .unwrap(),
-                common::copy_data::InitialSparseProbe::Dense,
-                "--reflink=never copy of compressed dense file must stay Dense on {profile:?}"
+                err,
+                0,
+                "readdir failed on FUSE dir: {}",
+                std::io::Error::from_raw_os_error(err)
             );
+            break;
         }
-        // --sparse-min-size above the file size skips SEEK_DATA/SEEK_HOLE and copies densely
-        let sparse_min_size = tmp.path().join("sparse-min-size.bin");
-        run_rcp_ok(&[
-            "--reflink=never",
-            "--sparse=auto",
-            "--sparse-min-size=16MiB",
-            sparse_src.to_str().unwrap(),
-            sparse_min_size.to_str().unwrap(),
-        ]);
-        assert_eq!(std::fs::read(&sparse_min_size).unwrap(), sparse_expected);
-        assert_eq!(
-            common::copy_data::probe_initial_sparse_extent(
-                &std::fs::File::open(&sparse_min_size).unwrap(),
-                sparse_len
-            )
-            .unwrap(),
-            common::copy_data::InitialSparseProbe::Dense,
-            "--sparse-min-size=16MiB should copy 8 MiB sparse file densely on {profile:?}"
-        );
-        if profile.supports_reflink() {
-            let auto_meta = std::fs::metadata(&sparse_auto).unwrap();
-            assert!(
-                auto_meta.blocks() * 512 < sparse_ceiling,
-                "--reflink=auto did not preserve sparse holes on {profile:?} ({} bytes allocated)",
-                auto_meta.blocks() * 512
+        // SAFETY: `ent` is non-null and points to a valid `libc::dirent` for this iteration.
+        let name_ptr = unsafe { &raw const (*ent).d_name }.cast::<libc::c_char>();
+        // SAFETY: `d_name` is a NUL-terminated C string valid until the next `readdir`/`closedir`.
+        let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_bytes();
+        // SAFETY: `ent` is non-null and `d_type` is initialized in the `libc::dirent`.
+        let d_type = unsafe { (*ent).d_type };
+        if name != b"." && name != b".." {
+            saw_entry = true;
+            assert_eq!(
+                d_type,
+                libc::DT_UNKNOWN,
+                "expected DT_UNKNOWN on FUSE dir entry"
             );
         }
     }
+    // SAFETY: `dirp` is non-null and owned here.
+    unsafe { libc::closedir(dirp) };
+    assert!(saw_entry);
+}
+
+async fn verify_mode_0444_dir_reopen(tmp: &Path) {
+    // readable non-searchable (0444) directory must still be listable via /proc/self/fd reopen
+    let ro_dir = tmp.join("mode-0444");
+    std::fs::create_dir(&ro_dir).expect("creating mode-0444 dir failed");
+    std::fs::write(ro_dir.join("visible.txt"), b"ok").expect("writing visible.txt failed");
+    let ro_held = common::safedir::Dir::open_root_dir(&ro_dir, false, common::Side::Source)
+        .await
+        .expect("opening 0444 dir failed");
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 failed");
+    let ro_result = async {
+        let first = ro_held.read_entries().await?;
+        let second = ro_held.read_entries().await?;
+        Ok::<_, std::io::Error>((first, second))
+    }
+    .await;
+    // restore mode before asserting so tempdir cleanup always succeeds
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("restoring 0755 failed");
+    let (first, second) = ro_result.expect("listing 0444 dir failed");
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(first[0].0, OsString::from("visible.txt"));
+}
+
+async fn verify_large_dir_copy_delete_and_rm(
+    many_dir: &Path,
+    dst: &Path,
+    post_open_name: &str,
+    expected_names: &BTreeSet<OsString>,
+) {
+    // end-to-end rcp copy + --delete pruning + rrm removal across 400+ files
+    run_rcp_ok(&[many_dir.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read(dst.join("entry-0000.txt")).unwrap(),
+        b"replaced"
+    );
+    assert_eq!(
+        std::fs::read(dst.join(post_open_name)).unwrap(),
+        b"after-open"
+    );
+    // add extra destination-only entries and prune them via --overwrite --delete
+    for i in 0..40 {
+        std::fs::write(dst.join(format!("stale-{i:02}.txt")), b"prune me")
+            .expect("writing stale entry failed");
+    }
+    run_rcp_ok(&[
+        "--overwrite",
+        "--delete",
+        many_dir.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]);
+    let dst_names: BTreeSet<OsString> = std::fs::read_dir(dst)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(dst_names, *expected_names);
+    let rm_settings = common::rm::Settings {
+        fail_early: true,
+        filter: None,
+        time_filter: None,
+        dry_run: None,
+    };
+    common::rm::rm(&PROGRESS, dst, &rm_settings)
+        .await
+        .expect("rrm failed on 400-file directory");
+    assert!(!dst.exists());
 }
 
 #[tokio::test]
@@ -844,58 +994,7 @@ async fn directory_enumeration_cutoffs_nonseekable_and_delete_across_filesystems
         expected_names.insert(OsString::from(name));
     }
     if profile == FsProfile::Fuse {
-        // verify kernel enforces FOPEN_NONSEEKABLE (ESPIPE) and DT_UNKNOWN (0) on raw syscalls
-        let dir_file = std::fs::File::open(&many_dir).expect("opening many_dir failed");
-        // SAFETY: `dir_file` is a valid open directory fd.
-        let seek_rc = unsafe { libc::lseek(dir_file.as_raw_fd(), 0, libc::SEEK_SET) };
-        assert_eq!(seek_rc, -1, "expected ESPIPE on nonseekable FUSE dir");
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESPIPE)
-        );
-        let cdir = CString::new(many_dir.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `cdir` is NUL-terminated.
-        let dirp = unsafe { libc::opendir(cdir.as_ptr()) };
-        assert!(!dirp.is_null(), "opendir failed on FUSE dir");
-        let mut saw_entry = false;
-        loop {
-            // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
-            let errno_ptr = unsafe { libc::__errno_location() };
-            // SAFETY: clearing thread-local errno before readdir per POSIX contract.
-            unsafe { *errno_ptr = 0 };
-            // SAFETY: `dirp` is a valid open DIR*.
-            let ent = unsafe { libc::readdir(dirp) };
-            if ent.is_null() {
-                // SAFETY: `__errno_location` returns a valid pointer to this thread's `errno`.
-                let errno_ptr = unsafe { libc::__errno_location() };
-                // SAFETY: reading thread-local errno immediately after readdir returned NULL.
-                let err = unsafe { *errno_ptr };
-                assert_eq!(
-                    err,
-                    0,
-                    "readdir failed on FUSE dir: {}",
-                    std::io::Error::from_raw_os_error(err)
-                );
-                break;
-            }
-            // SAFETY: `ent` is non-null and points to a valid `libc::dirent` for this iteration.
-            let name_ptr = unsafe { &raw const (*ent).d_name }.cast::<libc::c_char>();
-            // SAFETY: `d_name` is a NUL-terminated C string valid until the next `readdir`/`closedir`.
-            let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_bytes();
-            // SAFETY: `ent` is non-null and `d_type` is initialized in the `libc::dirent`.
-            let d_type = unsafe { (*ent).d_type };
-            if name != b"." && name != b".." {
-                saw_entry = true;
-                assert_eq!(
-                    d_type,
-                    libc::DT_UNKNOWN,
-                    "expected DT_UNKNOWN on FUSE dir entry"
-                );
-            }
-        }
-        // SAFETY: `dirp` is non-null and owned here.
-        unsafe { libc::closedir(dirp) };
-        assert!(saw_entry);
+        verify_fuse_nonseekable_and_dt_unknown(&many_dir);
     }
     // open held Dir BEFORE creating additional entries and rename-replacing an existing entry
     let held = common::safedir::Dir::open_root_dir(&many_dir, false, common::Side::Source)
@@ -963,65 +1062,221 @@ async fn directory_enumeration_cutoffs_nonseekable_and_delete_across_filesystems
     );
     let cursor_set: BTreeSet<OsString> = cursor_names.into_iter().collect();
     assert_eq!(cursor_set, expected_names);
-    // readable non-searchable (0444) directory must still be listable via /proc/self/fd reopen
-    let ro_dir = tmp.path().join("mode-0444");
-    std::fs::create_dir(&ro_dir).expect("creating mode-0444 dir failed");
-    std::fs::write(ro_dir.join("visible.txt"), b"ok").expect("writing visible.txt failed");
-    let ro_held = common::safedir::Dir::open_root_dir(&ro_dir, false, common::Side::Source)
-        .await
-        .expect("opening 0444 dir failed");
-    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o444))
-        .expect("chmod 0444 failed");
-    let ro_result = async {
-        let first = ro_held.read_entries().await?;
-        let second = ro_held.read_entries().await?;
-        Ok::<_, std::io::Error>((first, second))
-    }
+    verify_mode_0444_dir_reopen(tmp.path()).await;
+    verify_large_dir_copy_delete_and_rm(
+        &many_dir,
+        &tmp.path().join("dst"),
+        post_open_name,
+        &expected_names,
+    )
     .await;
-    // restore mode before asserting so tempdir cleanup always succeeds
-    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755))
-        .expect("restoring 0755 failed");
-    let (first, second) = ro_result.expect("listing 0444 dir failed");
-    assert_eq!(first.len(), 1);
-    assert_eq!(second.len(), 1);
-    assert_eq!(first[0].0, OsString::from("visible.txt"));
-    // end-to-end rcp copy + --delete pruning + rrm removal across 400+ files
-    let dst = tmp.path().join("dst");
-    run_rcp_ok(&[many_dir.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert_eq!(
-        std::fs::read(dst.join("entry-0000.txt")).unwrap(),
-        b"replaced"
+}
+
+async fn verify_btrfs_cross_subvolume(tmp: &Path, link_settings: &common::link::Settings) {
+    let subvol_b = PathBuf::from(
+        std::env::var("RCP_TEST_FS_SUBVOL_B")
+            .expect("btrfs profile must export RCP_TEST_FS_SUBVOL_B"),
     );
-    assert_eq!(
-        std::fs::read(dst.join(post_open_name)).unwrap(),
-        b"after-open"
+    let dev_a = std::fs::metadata(tmp).unwrap().dev();
+    let dev_b = std::fs::metadata(&subvol_b).unwrap().dev();
+    assert_ne!(
+        dev_a, dev_b,
+        "Btrfs subvolumes must have distinct st_dev values"
     );
-    // add extra destination-only entries and prune them via --overwrite --delete
-    for i in 0..40 {
-        std::fs::write(dst.join(format!("stale-{i:02}.txt")), b"prune me")
-            .expect("writing stale entry failed");
-    }
+    let sub_dir = tempfile::tempdir_in(&subvol_b).expect("creating subvol-b tempdir failed");
+    let sub_src = tmp.join("cross-subvol.bin");
+    let payload: Vec<u8> = (0u8..251).cycle().take(1024 * 1024).collect();
+    std::fs::write(&sub_src, &payload).unwrap();
+    let sub_dst = sub_dir.path().join("cross-subvol-dst.bin");
     run_rcp_ok(&[
-        "--overwrite",
-        "--delete",
-        many_dir.to_str().unwrap(),
-        dst.to_str().unwrap(),
+        "--reflink=auto",
+        "--preserve-settings=all",
+        sub_src.to_str().unwrap(),
+        sub_dst.to_str().unwrap(),
     ]);
-    let dst_names: BTreeSet<OsString> = std::fs::read_dir(&dst)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(dst_names, expected_names);
+    assert_eq!(std::fs::read(&sub_dst).unwrap(), payload);
+    // rlink must fail cleanly on cross-subvolume hard link (EXDEV)
+    let sub_link_dst = sub_dir.path().join("cross-subvol-link.bin");
+    let link_err = common::link::link(
+        &PROGRESS,
+        tmp,
+        &sub_src,
+        &sub_link_dst,
+        &None,
+        link_settings,
+        true,
+    )
+    .await
+    .expect_err("cross-subvolume hard link must fail with EXDEV");
+    let has_exdev = link_err.source.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.raw_os_error() == Some(libc::EXDEV))
+    });
+    assert!(
+        has_exdev,
+        "expected EXDEV on Btrfs cross-subvolume hard link, got: {:#}",
+        link_err.source
+    );
+}
+
+async fn verify_overlayfs_copy_up_and_whiteout(tmp: &Path, link_settings: &common::link::Settings) {
+    let lower = PathBuf::from(
+        std::env::var("RCP_TEST_FS_LOWER_FIXTURE")
+            .expect("overlayfs profile must export RCP_TEST_FS_LOWER_FIXTURE"),
+    );
+    assert!(lower.is_dir(), "missing overlayfs lower fixture");
+    // copy from lower layer to upper layer
+    let upper_copy = tmp.join("from-lower");
+    run_rcp_ok(&[
+        "--preserve-settings=all",
+        lower.to_str().unwrap(),
+        upper_copy.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read(upper_copy.join("plain.txt")).unwrap(),
+        b"lower-file-content\n"
+    );
+    assert_eq!(
+        std::fs::metadata(upper_copy.join("readonly.txt"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    assert_eq!(
+        std::fs::read_link(upper_copy.join("link.txt")).unwrap(),
+        Path::new("plain.txt")
+    );
+    // rchm on a lower-layer read-only file forces kernel copy-up
+    let chmod_settings = common::chmod::Settings {
+        mode: common::chmod::ModeProgram {
+            file: Some(common::chmod::ModeSpec::Octal(0o644)),
+            dir: None,
+        },
+        owner: common::chmod::OwnerProgram::default(),
+        group: common::chmod::OwnerProgram::default(),
+        no_setid: false,
+        fail_early: true,
+        defer_dir_changes: false,
+        filter: None,
+        time_filter: None,
+        dry_run: None,
+    };
+    common::chmod::chmod(&PROGRESS, &lower.join("readonly.txt"), &chmod_settings)
+        .await
+        .expect("rchm copy-up on lower-layer file failed");
+    assert_eq!(
+        std::fs::metadata(lower.join("readonly.txt"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    // hard-linking a lower-layer file into upper dir triggers copy-up
+    let linked_lower = tmp.join("linked-lower.txt");
+    common::link::link(
+        &PROGRESS,
+        tmp,
+        &lower.join("plain.txt"),
+        &linked_lower,
+        &None,
+        link_settings,
+        true,
+    )
+    .await
+    .expect("rlink copy-up on lower-layer file failed");
+    assert_eq!(
+        std::fs::read(&linked_lower).unwrap(),
+        b"lower-file-content\n"
+    );
+    // deleting a lower-layer subdir creates kernel whiteouts; recreating it tests opaque dir
+    let lower_sub = lower.join("sub");
     let rm_settings = common::rm::Settings {
         fail_early: true,
         filter: None,
         time_filter: None,
         dry_run: None,
     };
-    common::rm::rm(&PROGRESS, &dst, &rm_settings)
+    common::rm::rm(&PROGRESS, &lower_sub, &rm_settings)
         .await
-        .expect("rrm failed on 400-file directory");
-    assert!(!dst.exists());
+        .expect("rrm whiteout removal of lower-layer dir failed");
+    assert!(!lower_sub.exists());
+    let replacement = tmp.join("new-sub");
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("fresh.txt"), b"opaque").unwrap();
+    run_rcp_ok(&[replacement.to_str().unwrap(), lower_sub.to_str().unwrap()]);
+    assert!(!lower_sub.join("nested.txt").exists());
+    assert_eq!(
+        std::fs::read(lower_sub.join("fresh.txt")).unwrap(),
+        b"opaque"
+    );
+}
+
+async fn verify_nfs_no_silly_rename(profile: FsProfile, tmp: &Path) {
+    let export_dir = PathBuf::from(
+        std::env::var("RCP_TEST_FS_EXPORT_DIR")
+            .expect("nfs profile must export RCP_TEST_FS_EXPORT_DIR"),
+    );
+    let nfs_work = tmp.join("nfs-unlink-check");
+    std::fs::create_dir(&nfs_work).unwrap();
+    for i in 0..350 {
+        let name = if i % 50 == 0 {
+            format!("keep-{i:04}.txt")
+        } else {
+            format!("drop-{i:04}.txt")
+        };
+        std::fs::write(nfs_work.join(name), b"nfs-entry").unwrap();
+    }
+    let mut filter = common::filter::FilterSettings::new();
+    filter.add_exclude("keep-*").unwrap();
+    let rm_settings = common::rm::Settings {
+        fail_early: true,
+        filter: Some(filter),
+        time_filter: None,
+        dry_run: None,
+    };
+    common::rm::rm(&PROGRESS, &nfs_work, &rm_settings)
+        .await
+        .expect("filtered rrm failed on NFS");
+    // also test rcp --delete pruning remaining entries
+    let empty_src = tmp.join("nfs-empty-src");
+    std::fs::create_dir(&empty_src).unwrap();
+    run_rcp_ok(&[
+        "--overwrite",
+        "--delete",
+        empty_src.to_str().unwrap(),
+        nfs_work.to_str().unwrap(),
+    ]);
+    assert_eq!(std::fs::read_dir(&nfs_work).unwrap().count(), 0);
+    // inspect only this test's backing subdir inside the export directory so sibling tests
+    // running in parallel under nextest cannot race with our scan
+    let tmp_name = tmp.file_name().expect("tempdir path must have a file name");
+    let backing_work = export_dir
+        .join("tmp")
+        .join(tmp_name)
+        .join("nfs-unlink-check");
+    assert!(
+        backing_work.is_dir(),
+        "expected backing NFS export work dir at {}",
+        backing_work.display()
+    );
+    let mut stack = vec![backing_work];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                !name_str.starts_with(".nfs"),
+                "found lingering NFS silly-rename artifact {} on {profile:?}",
+                entry.path().display()
+            );
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1079,213 +1334,15 @@ async fn hard_links_subvolumes_overlayfs_copy_up_and_nfs_silly_rename() {
     );
     // Btrfs cross-subvolume boundary (distinct st_dev inside one Btrfs mount)
     if profile == FsProfile::Btrfs {
-        let subvol_b = PathBuf::from(
-            std::env::var("RCP_TEST_FS_SUBVOL_B")
-                .expect("btrfs profile must export RCP_TEST_FS_SUBVOL_B"),
-        );
-        let dev_a = std::fs::metadata(tmp.path()).unwrap().dev();
-        let dev_b = std::fs::metadata(&subvol_b).unwrap().dev();
-        assert_ne!(
-            dev_a, dev_b,
-            "Btrfs subvolumes must have distinct st_dev values"
-        );
-        let sub_dir = tempfile::tempdir_in(&subvol_b).expect("creating subvol-b tempdir failed");
-        let sub_src = tmp.path().join("cross-subvol.bin");
-        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&sub_src, &payload).unwrap();
-        let sub_dst = sub_dir.path().join("cross-subvol-dst.bin");
-        run_rcp_ok(&[
-            "--reflink=auto",
-            "--preserve-settings=all",
-            sub_src.to_str().unwrap(),
-            sub_dst.to_str().unwrap(),
-        ]);
-        assert_eq!(std::fs::read(&sub_dst).unwrap(), payload);
-        // rlink must fail cleanly on cross-subvolume hard link (EXDEV)
-        let sub_link_dst = sub_dir.path().join("cross-subvol-link.bin");
-        let link_err = common::link::link(
-            &PROGRESS,
-            tmp.path(),
-            &sub_src,
-            &sub_link_dst,
-            &None,
-            &link_settings,
-            true,
-        )
-        .await
-        .expect_err("cross-subvolume hard link must fail with EXDEV");
-        let has_exdev = link_err.source.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.raw_os_error() == Some(libc::EXDEV))
-        });
-        assert!(
-            has_exdev,
-            "expected EXDEV on Btrfs cross-subvolume hard link, got: {:#}",
-            link_err.source
-        );
+        verify_btrfs_cross_subvolume(tmp.path(), &link_settings).await;
     }
     // OverlayFS lower-layer copy-up, hard-link, chmod, whiteout, and opaque directory recreation
     if profile == FsProfile::Overlayfs {
-        let lower = PathBuf::from(
-            std::env::var("RCP_TEST_FS_LOWER_FIXTURE")
-                .expect("overlayfs profile must export RCP_TEST_FS_LOWER_FIXTURE"),
-        );
-        assert!(lower.is_dir(), "missing overlayfs lower fixture");
-        // copy from lower layer to upper layer
-        let upper_copy = tmp.path().join("from-lower");
-        run_rcp_ok(&[
-            "--preserve-settings=all",
-            lower.to_str().unwrap(),
-            upper_copy.to_str().unwrap(),
-        ]);
-        assert_eq!(
-            std::fs::read(upper_copy.join("plain.txt")).unwrap(),
-            b"lower-file-content\n"
-        );
-        assert_eq!(
-            std::fs::metadata(upper_copy.join("readonly.txt"))
-                .unwrap()
-                .mode()
-                & 0o777,
-            0o444
-        );
-        assert_eq!(
-            std::fs::read_link(upper_copy.join("link.txt")).unwrap(),
-            Path::new("plain.txt")
-        );
-        // rchm on a lower-layer read-only file forces kernel copy-up
-        let chmod_settings = common::chmod::Settings {
-            mode: common::chmod::ModeProgram {
-                file: Some(common::chmod::ModeSpec::Octal(0o644)),
-                dir: None,
-            },
-            owner: common::chmod::OwnerProgram::default(),
-            group: common::chmod::OwnerProgram::default(),
-            no_setid: false,
-            fail_early: true,
-            defer_dir_changes: false,
-            filter: None,
-            time_filter: None,
-            dry_run: None,
-        };
-        common::chmod::chmod(&PROGRESS, &lower.join("readonly.txt"), &chmod_settings)
-            .await
-            .expect("rchm copy-up on lower-layer file failed");
-        assert_eq!(
-            std::fs::metadata(lower.join("readonly.txt"))
-                .unwrap()
-                .mode()
-                & 0o777,
-            0o644
-        );
-        // hard-linking a lower-layer file into upper dir triggers copy-up
-        let linked_lower = tmp.path().join("linked-lower.txt");
-        common::link::link(
-            &PROGRESS,
-            tmp.path(),
-            &lower.join("plain.txt"),
-            &linked_lower,
-            &None,
-            &link_settings,
-            true,
-        )
-        .await
-        .expect("rlink copy-up on lower-layer file failed");
-        assert_eq!(
-            std::fs::read(&linked_lower).unwrap(),
-            b"lower-file-content\n"
-        );
-        // deleting a lower-layer subdir creates kernel whiteouts; recreating it tests opaque dir
-        let lower_sub = lower.join("sub");
-        let rm_settings = common::rm::Settings {
-            fail_early: true,
-            filter: None,
-            time_filter: None,
-            dry_run: None,
-        };
-        common::rm::rm(&PROGRESS, &lower_sub, &rm_settings)
-            .await
-            .expect("rrm whiteout removal of lower-layer dir failed");
-        assert!(!lower_sub.exists());
-        let replacement = tmp.path().join("new-sub");
-        std::fs::create_dir(&replacement).unwrap();
-        std::fs::write(replacement.join("fresh.txt"), b"opaque").unwrap();
-        run_rcp_ok(&[replacement.to_str().unwrap(), lower_sub.to_str().unwrap()]);
-        assert!(!lower_sub.join("nested.txt").exists());
-        assert_eq!(
-            std::fs::read(lower_sub.join("fresh.txt")).unwrap(),
-            b"opaque"
-        );
+        verify_overlayfs_copy_up_and_whiteout(tmp.path(), &link_settings).await;
     }
     // NFSv3 & NFSv4.2 silly-rename regression: filtered rrm and rcp --delete must close classified
     // handles before unlinkat and leave zero .nfs* artifacts in the backing export directory
     if matches!(profile, FsProfile::Nfs3 | FsProfile::Nfs42) {
-        let export_dir = PathBuf::from(
-            std::env::var("RCP_TEST_FS_EXPORT_DIR")
-                .expect("nfs profile must export RCP_TEST_FS_EXPORT_DIR"),
-        );
-        let nfs_work = tmp.path().join("nfs-unlink-check");
-        std::fs::create_dir(&nfs_work).unwrap();
-        for i in 0..350 {
-            let name = if i % 50 == 0 {
-                format!("keep-{i:04}.txt")
-            } else {
-                format!("drop-{i:04}.txt")
-            };
-            std::fs::write(nfs_work.join(name), b"nfs-entry").unwrap();
-        }
-        let mut filter = common::filter::FilterSettings::new();
-        filter.add_exclude("keep-*").unwrap();
-        let rm_settings = common::rm::Settings {
-            fail_early: true,
-            filter: Some(filter),
-            time_filter: None,
-            dry_run: None,
-        };
-        common::rm::rm(&PROGRESS, &nfs_work, &rm_settings)
-            .await
-            .expect("filtered rrm failed on NFS");
-        // also test rcp --delete pruning remaining entries
-        let empty_src = tmp.path().join("nfs-empty-src");
-        std::fs::create_dir(&empty_src).unwrap();
-        run_rcp_ok(&[
-            "--overwrite",
-            "--delete",
-            empty_src.to_str().unwrap(),
-            nfs_work.to_str().unwrap(),
-        ]);
-        assert_eq!(std::fs::read_dir(&nfs_work).unwrap().count(), 0);
-        // inspect only this test's backing subdir inside the export directory so sibling tests
-        // running in parallel under nextest cannot race with our scan
-        let tmp_name = tmp
-            .path()
-            .file_name()
-            .expect("tempdir path must have a file name");
-        let backing_work = export_dir
-            .join("tmp")
-            .join(tmp_name)
-            .join("nfs-unlink-check");
-        assert!(
-            backing_work.is_dir(),
-            "expected backing NFS export work dir at {}",
-            backing_work.display()
-        );
-        let mut stack = vec![backing_work];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let entry = entry.unwrap();
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                assert!(
-                    !name_str.starts_with(".nfs"),
-                    "found lingering NFS silly-rename artifact {} on {profile:?}",
-                    entry.path().display()
-                );
-                if entry.file_type().unwrap().is_dir() {
-                    stack.push(entry.path());
-                }
-            }
-        }
+        verify_nfs_no_silly_rename(profile, tmp.path()).await;
     }
 }

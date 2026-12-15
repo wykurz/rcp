@@ -1113,16 +1113,16 @@ mod tests {
         #[test]
         fn is_empty_when_no_thresholds_set() {
             assert!(TimeFilter::default().is_empty());
-            let only_mtime = TimeFilter {
+            let only_modified = TimeFilter {
                 modified_before: Some(std::time::Duration::from_secs(1)),
                 created_before: None,
             };
-            assert!(!only_mtime.is_empty());
-            let only_btime = TimeFilter {
+            assert!(!only_modified.is_empty());
+            let only_created = TimeFilter {
                 modified_before: None,
                 created_before: Some(std::time::Duration::from_secs(1)),
             };
-            assert!(!only_btime.is_empty());
+            assert!(!only_created.is_empty());
         }
 
         #[tokio::test]

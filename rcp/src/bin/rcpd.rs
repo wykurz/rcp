@@ -7,6 +7,10 @@ use rcp_tools_rcp::daemon_session;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to daemon command-line options"
+)]
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "rcpd",
@@ -705,14 +709,15 @@ mod tests {
             ] {
                 let mut argv = vec!["rcpd", role];
                 argv.extend(extra);
-                let args = Args::try_parse_from(argv).unwrap();
-                let tcp = args.to_tcp_config();
+                let parsed = Args::try_parse_from(argv).unwrap();
+                let tcp = parsed.to_tcp_config();
                 assert_eq!(tcp.effective_buffer_size(), chunk);
                 assert_eq!(tcp.effective_buffer_retention_limit(), limit);
                 let overwrite_compare =
-                    common::parse_metadata_cmp_settings(&args.overwrite_compare).unwrap();
+                    common::parse_metadata_cmp_settings(&parsed.overwrite_compare).unwrap();
                 assert_eq!(
-                    args.to_copy_settings_base(overwrite_compare, &tcp)
+                    parsed
+                        .to_copy_settings_base(overwrite_compare, &tcp)
                         .remote_copy_buffer_size,
                     chunk
                 );
@@ -760,10 +765,10 @@ mod tests {
                 if preview {
                     argv.push("--preview-only");
                 }
-                let args = Args::try_parse_from(argv).unwrap();
-                let files = args.resolve_files_in_flight();
-                let concurrency = args.resolve_remote_concurrency(files).unwrap();
-                let throttle = args.throttle_config(files, concurrency);
+                let parsed = Args::try_parse_from(argv).unwrap();
+                let files = parsed.resolve_files_in_flight();
+                let concurrency = parsed.resolve_remote_concurrency(files).unwrap();
+                let throttle = parsed.throttle_config(files, concurrency);
                 assert_eq!(
                     throttle.admission_policy,
                     if preview {

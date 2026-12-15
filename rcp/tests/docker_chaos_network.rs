@@ -252,6 +252,14 @@ impl Drop for FirewallGuard<'_> {
     }
 }
 
+fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
 /// Verify that when a firewall drops all non-SSH TCP ports, default `--remote-transport=tcp`
 /// fails while `--remote-transport=auto` detects the block and automatically completes over SSH
 /// across download (-L), upload (-R), and 3-host (host-b -> host-a) topologies.
@@ -274,11 +282,7 @@ fn test_chaos_firewall_blocks_direct_tcp_auto_falls_back_to_ssh() -> Result<()> 
         "host-a:/tmp/chaos-fw-src.txt",
         "host-b:/tmp/chaos-fw-tcp.txt",
     ])?;
-    let tcp_combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&tcp_out.stdout),
-        String::from_utf8_lossy(&tcp_out.stderr)
-    );
+    let tcp_combined = combined_output(&tcp_out);
     support::docker_env::assert_clean_failure(
         tcp_out.status,
         &tcp_combined,
@@ -294,11 +298,7 @@ fn test_chaos_firewall_blocks_direct_tcp_auto_falls_back_to_ssh() -> Result<()> 
         "host-a:/tmp/chaos-fw-src.txt",
         "/tmp/chaos-fw-dl.txt",
     ])?;
-    let dl_combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&dl_out.stdout),
-        String::from_utf8_lossy(&dl_out.stderr)
-    );
+    let dl_combined = combined_output(&dl_out);
     assert!(
         dl_out.status.success(),
         "auto download fallback failed:\n{dl_combined}"
@@ -321,11 +321,7 @@ fn test_chaos_firewall_blocks_direct_tcp_auto_falls_back_to_ssh() -> Result<()> 
         "/tmp/chaos-fw-ul-src.txt",
         "host-b:/tmp/chaos-fw-ul.txt",
     ])?;
-    let ul_combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&ul_out.stdout),
-        String::from_utf8_lossy(&ul_out.stderr)
-    );
+    let ul_combined = combined_output(&ul_out);
     assert!(
         ul_out.status.success(),
         "auto upload fallback failed:\n{ul_combined}"
@@ -345,11 +341,7 @@ fn test_chaos_firewall_blocks_direct_tcp_auto_falls_back_to_ssh() -> Result<()> 
         "host-a:/tmp/chaos-fw-src.txt",
         "host-b:/tmp/chaos-fw-3h.txt",
     ])?;
-    let h3_combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&h3_out.stdout),
-        String::from_utf8_lossy(&h3_out.stderr)
-    );
+    let h3_combined = combined_output(&h3_out);
     assert!(
         h3_out.status.success(),
         "auto 3-host fallback failed:\n{h3_combined}"

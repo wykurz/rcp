@@ -119,6 +119,10 @@ fn runtime_stats() -> RuntimeStats {
     }
 }
 
+fn bytes_32(f: impl Fn(u8) -> u8) -> [u8; 32] {
+    std::array::from_fn(|i| f(u8::try_from(i).expect("32-byte array index fits in u8")))
+}
+
 fn check_messages(direction: Direction) {
     let mut fixtures = Fixtures::new(direction);
     let mut filter = common::filter::FilterSettings::new();
@@ -129,7 +133,7 @@ fn check_messages(direction: Direction) {
         (
             "master-source-brief",
             PeerAuth::Tls {
-                peer_fingerprint: std::array::from_fn(|i| i as u8),
+                peer_fingerprint: bytes_32(|i| i),
             },
             Some(common::config::DryRunMode::Brief),
             ExtendedMetadataCapture {
@@ -141,7 +145,7 @@ fn check_messages(direction: Direction) {
         (
             "master-source-all",
             PeerAuth::SshSharedSecret {
-                secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| 0x40 + i as u8)),
+                secret: SshAuthSecret::from_bytes(bytes_32(|i| 0x40 + i)),
             },
             Some(common::config::DryRunMode::All),
             ExtendedMetadataCapture {
@@ -153,8 +157,8 @@ fn check_messages(direction: Direction) {
         (
             "master-source-explain",
             PeerAuth::AutoTlsOrSshSecret {
-                peer_fingerprint: std::array::from_fn(|i| i as u8),
-                secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| 0x80 + i as u8)),
+                peer_fingerprint: bytes_32(|i| i),
+                secret: SshAuthSecret::from_bytes(bytes_32(|i| 0x80 + i)),
             },
             Some(common::config::DryRunMode::Explain),
             ExtendedMetadataCapture {
@@ -224,7 +228,7 @@ fn check_messages(direction: Direction) {
         (
             "master-destination-tls",
             PeerAuth::Tls {
-                peer_fingerprint: std::array::from_fn(|i| 255 - i as u8),
+                peer_fingerprint: bytes_32(|i| 255 - i),
             },
             None,
             Some(filter.clone()),
@@ -234,7 +238,7 @@ fn check_messages(direction: Direction) {
         (
             "master-destination-master-ssh",
             PeerAuth::SshSharedSecret {
-                secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| i as u8)),
+                secret: SshAuthSecret::from_bytes(bytes_32(|i| i)),
             },
             None,
             None,
@@ -257,7 +261,7 @@ fn check_messages(direction: Direction) {
         (
             "master-destination-direct-ssh",
             PeerAuth::SshSharedSecret {
-                secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| 128 ^ (i as u8))),
+                secret: SshAuthSecret::from_bytes(bytes_32(|i| 128 ^ i)),
             },
             None,
             None,
@@ -286,8 +290,8 @@ fn check_messages(direction: Direction) {
         (
             "master-destination-auto-direct-ssh",
             PeerAuth::AutoTlsOrSshSecret {
-                peer_fingerprint: std::array::from_fn(|i| 0x20 + i as u8),
-                secret: SshAuthSecret::from_bytes(std::array::from_fn(|i| 0xa0 + i as u8)),
+                peer_fingerprint: bytes_32(|i| 0x20 + i),
+                secret: SshAuthSecret::from_bytes(bytes_32(|i| 0xa0 + i)),
             },
             None,
             None,
@@ -561,7 +565,7 @@ fn check_messages(direction: Direction) {
         "content-hash-response-digest",
         DestinationMessage::ContentHashResponse {
             id: 8,
-            outcome: ContentHashOutcome::Digest(std::array::from_fn(|i| i as u8)),
+            outcome: ContentHashOutcome::Digest(bytes_32(|i| i)),
         },
     );
     fixtures.check(

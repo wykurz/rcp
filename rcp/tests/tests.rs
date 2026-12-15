@@ -628,20 +628,13 @@ fn test_symlink_chain_dereference_integration() {
     ])
     .assert()
     .success();
-    // Verify all three are now regular files with the same content
-    let foo_content = get_file_content(&dst_subdir.join("foo"));
-    let bar_content = get_file_content(&dst_subdir.join("bar"));
-    let baz_content = get_file_content(&dst_subdir.join("baz"));
-    assert_eq!(foo_content, "final content");
-    assert_eq!(bar_content, "final content");
-    assert_eq!(baz_content, "final content");
-    // Verify they are all regular files, not symlinks
-    assert!(dst_subdir.join("foo").is_file());
-    assert!(dst_subdir.join("bar").is_file());
-    assert!(dst_subdir.join("baz").is_file());
-    assert!(!dst_subdir.join("foo").is_symlink());
-    assert!(!dst_subdir.join("bar").is_symlink());
-    assert!(!dst_subdir.join("baz").is_symlink());
+    // verify all three are now regular files with the same content, not symlinks
+    for name in ["foo", "bar", "baz"] {
+        let path = dst_subdir.join(name);
+        assert_eq!(get_file_content(&path), "final content");
+        assert!(path.is_file());
+        assert!(!path.is_symlink());
+    }
 }
 
 #[test]

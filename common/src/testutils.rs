@@ -232,20 +232,22 @@ impl AdmissionLimit {
     }
 
     /// Runs admission-sensitive work with a timeout and quiesces it before reporting expiry.
-    pub(crate) async fn run_with_timeout<F>(
+    pub(crate) fn run_with_timeout<F>(
         &self,
         duration: std::time::Duration,
         future: F,
-    ) -> Result<F::Output, tokio::time::error::Elapsed>
+    ) -> impl std::future::Future<Output = Result<F::Output, tokio::time::error::Elapsed>>
     where
         F: std::future::Future,
     {
-        tokio::pin!(future);
-        match tokio::time::timeout(duration, future.as_mut()).await {
-            Ok(output) => Ok(output),
-            Err(error) => {
-                self.quiesce(future).await;
-                Err(error)
+        let mut future = Box::pin(future);
+        async move {
+            match tokio::time::timeout(duration, future.as_mut()).await {
+                Ok(output) => Ok(output),
+                Err(error) => {
+                    self.quiesce(future).await;
+                    Err(error)
+                }
             }
         }
     }
@@ -736,6 +738,10 @@ pub(crate) fn wait_on_blocking_path_gate(
 
 /// Observations from cancelling one production task at its exact-path blocking boundary.
 #[cfg(test)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test observation record capturing independent boolean assertions across cancellation phases"
+)]
 pub(crate) struct CancelledBlockingPathObservations {
     pub(crate) waiter_was_cancelled: bool,
     pub(crate) admission_was_retained_while_work_gated: bool,
@@ -807,6 +813,10 @@ fn record_fd_identity_probe_result(
 /// The supplied admission fixture must already have `max_files_in_flight` set to one; the pending
 /// second permit is the old-epoch witness that the gated task still owns the only slot.
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear multi-barrier cancellation harness keeping exact drop ordering of permit, gate, and admission visible in one function"
+)]
 pub(crate) async fn cancel_at_blocking_path<T, O, F>(
     admission: AdmissionLimit,
     mut gate: BlockingPathGate,

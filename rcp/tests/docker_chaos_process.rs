@@ -159,10 +159,12 @@ fn test_chaos_kill_rcpd_early() -> Result<()> {
     let (child, stdout_file, stderr_file) =
         env.spawn_rcp_capturing(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     // wait for rcpd to start on both hosts
-    let rcpd_a_started = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
-    let rcpd_b_started = wait_for_rcpd(&env, "host-b", Duration::from_secs(10))?;
-    assert!(rcpd_a_started, "rcpd should start on host-a");
-    assert!(rcpd_b_started, "rcpd should start on host-b");
+    for host in ["host-a", "host-b"] {
+        assert!(
+            wait_for_rcpd(&env, host, Duration::from_secs(10))?,
+            "rcpd should start on {host}"
+        );
+    }
     // kill rcpd immediately - before rcp establishes TCP connections
     env.kill_rcpd("host-a")?;
     env.kill_rcpd("host-b")?;
@@ -211,10 +213,12 @@ fn test_chaos_kill_rcpd_mid_transfer() -> Result<()> {
         &format!("host-b:{dst_path}"),
     ])?;
     // wait for rcpd to start on both hosts
-    let rcpd_a_started = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
-    let rcpd_b_started = wait_for_rcpd(&env, "host-b", Duration::from_secs(10))?;
-    assert!(rcpd_a_started, "rcpd should start on host-a");
-    assert!(rcpd_b_started, "rcpd should start on host-b");
+    for host in ["host-a", "host-b"] {
+        assert!(
+            wait_for_rcpd(&env, host, Duration::from_secs(10))?,
+            "rcpd should start on {host}"
+        );
+    }
     // wait for transfer to actually begin (connections established)
     std::thread::sleep(Duration::from_secs(2));
     // kill rcpd mid-transfer
@@ -264,10 +268,12 @@ fn test_chaos_post_start_source_blackhole_causes_timeout() -> Result<()> {
         &format!("host-b:{dst_path}"),
     ])?;
     // wait for both daemons before blackholing the already-established source side
-    let rcpd_a_started = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
-    let rcpd_b_started = wait_for_rcpd(&env, "host-b", Duration::from_secs(10))?;
-    assert!(rcpd_a_started, "rcpd should start on host-a");
-    assert!(rcpd_b_started, "rcpd should start on host-b");
+    for host in ["host-a", "host-b"] {
+        assert!(
+            wait_for_rcpd(&env, host, Duration::from_secs(10))?,
+            "rcpd should start on {host}"
+        );
+    }
     assert!(
         child.try_wait()?.is_none(),
         "transfer should still be in progress"
@@ -330,17 +336,12 @@ fn test_chaos_master_killed_rcpd_cleanup() -> Result<()> {
     eprintln!("killed master (rcp) process");
     // poll for rcpd to exit on both hosts (stdin watchdog should trigger)
     let watchdog_timeout = Duration::from_secs(10);
-    let rcpd_a_exited = wait_for_rcpd_exit(&env, "host-a", watchdog_timeout)?;
-    let rcpd_b_exited = wait_for_rcpd_exit(&env, "host-b", watchdog_timeout)?;
-    // assertions - guard will clean up even if these fail
-    assert!(
-        rcpd_a_exited,
-        "rcpd on host-a should exit after master is killed (stdin watchdog)"
-    );
-    assert!(
-        rcpd_b_exited,
-        "rcpd on host-b should exit after master is killed (stdin watchdog)"
-    );
+    for host in ["host-a", "host-b"] {
+        assert!(
+            wait_for_rcpd_exit(&env, host, watchdog_timeout)?,
+            "rcpd on {host} should exit after master is killed (stdin watchdog)"
+        );
+    }
     // cleanup handled by _guard
     eprintln!("✓ Master killed cleanup test passed");
     Ok(())

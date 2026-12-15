@@ -34,9 +34,12 @@ pub(crate) fn dispatch_message(
             let remote_target = format!("remote::{rcpd_type}::{target}");
             let timestamp_str = match timestamp.duration_since(std::time::UNIX_EPOCH) {
                 Ok(duration) => {
-                    let datetime = chrono::Local
-                        .timestamp_opt(duration.as_secs() as i64, duration.subsec_nanos());
-                    match datetime.single() {
+                    let datetime = i64::try_from(duration.as_secs()).ok().and_then(|secs| {
+                        chrono::Local
+                            .timestamp_opt(secs, duration.subsec_nanos())
+                            .single()
+                    });
+                    match datetime {
                         Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                         None => format!("{timestamp:?}"),
                     }

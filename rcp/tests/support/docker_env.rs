@@ -382,7 +382,7 @@ impl DockerEnv {
     ) -> Result<()> {
         let container_name = format!("rcp-test-{container}");
         // create wrapper script using a heredoc to avoid stdin issues
-        let delay_sec = delay_ms as f64 / 1000.0;
+        let delay_sec = format!("{}.{:03}", delay_ms / 1000, delay_ms % 1000);
         let create_script = format!(
             r#"cat > {wrapper_path} <<'WRAPPER_EOF'
 #!/bin/sh

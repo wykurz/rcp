@@ -44,6 +44,10 @@ EXAMPLES:
     # Compare silently (only exit code)
     rcmp /foo /bar --quiet"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to independent boolean options"
+)]
 struct Args {
     // Comparison options
     /// Attributes to compare when deciding if objects are "identical"

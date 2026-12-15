@@ -819,6 +819,86 @@ fn unique_temp_filename(filename: &str) -> String {
 ///
 /// Returns an error if spawning, transfer, permission setting, verification, or publication fails.
 /// The remote EXIT trap, rather than a separate local cleanup future, owns `temp_path` removal.
+struct ReadyDeployment<S> {
+    child: openssh::Child<S>,
+    stdin: openssh::ChildStdin,
+    stdout: tokio::io::BufReader<openssh::ChildStdout>,
+    stderr_drain: crate::AbortOnDropTask<crate::CapturedOutput>,
+    preamble: Vec<u8>,
+}
+
+async fn spawn_and_await_deployment_readiness<S: crate::SshSessionOwner>(
+    session: &S,
+    cmd: &str,
+    preparation: &crate::PreparationContext,
+    deadline: crate::BootstrapDeadline,
+) -> anyhow::Result<ReadyDeployment<S>> {
+    let mut command = openssh::Session::to_command(session.clone(), "sh");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .stdin(openssh::Stdio::piped())
+        .stdout(openssh::Stdio::piped())
+        .stderr(openssh::Stdio::piped());
+    let spawn = tokio::spawn(async move {
+        command
+            .spawn()
+            .await
+            .context("failed to spawn remote deployment transaction")
+    });
+    let mut child = preparation
+        .run_abortable_with_deadline(spawn, "remote staging child spawn", deadline)
+        .await?;
+    // take handles for all streams
+    let stdin = child
+        .stdin()
+        .take()
+        .context("failed to get stdin for remote command")?;
+    let stdout = child
+        .stdout()
+        .take()
+        .context("failed to get stdout for remote command")?;
+    let stderr = child
+        .stderr()
+        .take()
+        .context("failed to get stderr for remote command")?;
+    // collect stderr before waiting for readiness. Failures in mkdir, opening the staging file, or
+    // shell startup happen before the marker and must retain their remote diagnostic.
+    let stderr_drain = crate::AbortOnDropTask::new(tokio::spawn(crate::drain_bounded_output(
+        stderr,
+        crate::DIAGNOSTIC_CAPTURE_LIMIT,
+    )));
+    // spawning the local mux client does not prove that sshd has opened the exec channel. The
+    // remote shell announces readiness only after installing cleanup, creating the directory, and
+    // opening the staging file; deadline that record before a large write can fill the local pipe.
+    let readiness = tokio::spawn(async move {
+        let mut stdout = tokio::io::BufReader::new(stdout);
+        let preamble = read_deployment_readiness(&mut stdout).await?;
+        anyhow::Ok((child, stdin, stdout, preamble))
+    });
+    let readiness = preparation
+        .run_abortable_with_deadline(
+            readiness,
+            "waiting for remote deployment readiness",
+            deadline,
+        )
+        .await;
+    let (child, stdin, stdout, preamble) = match readiness {
+        Ok(ready) => ready,
+        Err(error) => {
+            let stderr_data = finish_deployment_stderr(stderr_drain).await;
+            return Err(attach_deployment_stderr(error, &stderr_data));
+        }
+    };
+    Ok(ReadyDeployment {
+        child,
+        stdin,
+        stdout,
+        stderr_drain,
+        preamble,
+    })
+}
+
 async fn transfer_binary_base64<S: crate::SshSessionOwner>(
     session: &S,
     binary: &[u8],
@@ -846,68 +926,13 @@ async fn transfer_binary_base64<S: crate::SshSessionOwner>(
 
     tracing::debug!("Running remote deployment transaction");
 
-    let mut command = openssh::Session::to_command(session.clone(), "sh");
-    command
-        .arg("-c")
-        .arg(&cmd)
-        .stdin(openssh::Stdio::piped())
-        .stdout(openssh::Stdio::piped())
-        .stderr(openssh::Stdio::piped());
-    let spawn = tokio::spawn(async move {
-        command
-            .spawn()
-            .await
-            .context("failed to spawn remote deployment transaction")
-    });
-    let mut child = preparation
-        .run_abortable_with_deadline(spawn, "remote staging child spawn", deadline)
-        .await?;
-
-    // take handles for all streams
-    let stdin = child
-        .stdin()
-        .take()
-        .context("failed to get stdin for remote command")?;
-
-    let stdout = child
-        .stdout()
-        .take()
-        .context("failed to get stdout for remote command")?;
-
-    let stderr = child
-        .stderr()
-        .take()
-        .context("failed to get stderr for remote command")?;
-
-    // collect stderr before waiting for readiness. Failures in mkdir, opening the staging file, or
-    // shell startup happen before the marker and must retain their remote diagnostic.
-    let stderr_drain = crate::AbortOnDropTask::new(tokio::spawn(crate::drain_bounded_output(
-        stderr,
-        crate::DIAGNOSTIC_CAPTURE_LIMIT,
-    )));
-
-    // spawning the local mux client does not prove that sshd has opened the exec channel. The
-    // remote shell announces readiness only after installing cleanup, creating the directory, and
-    // opening the staging file; deadline that record before a large write can fill the local pipe.
-    let readiness = tokio::spawn(async move {
-        let mut stdout = tokio::io::BufReader::new(stdout);
-        let preamble = read_deployment_readiness(&mut stdout).await?;
-        anyhow::Ok((child, stdin, stdout, preamble))
-    });
-    let readiness = preparation
-        .run_abortable_with_deadline(
-            readiness,
-            "waiting for remote deployment readiness",
-            deadline,
-        )
-        .await;
-    let (child, mut stdin, mut stdout, preamble) = match readiness {
-        Ok(ready) => ready,
-        Err(error) => {
-            let stderr_data = finish_deployment_stderr(stderr_drain).await;
-            return Err(attach_deployment_stderr(error, &stderr_data));
-        }
-    };
+    let ReadyDeployment {
+        child,
+        mut stdin,
+        mut stdout,
+        stderr_drain,
+        preamble,
+    } = spawn_and_await_deployment_readiness(session, &cmd, preparation, deadline).await?;
     if !preamble.is_empty() {
         tracing::debug!(
             "remote deployment stdout before readiness:\n{}",
@@ -1953,7 +1978,7 @@ mod tests {
     #[test]
     fn test_compute_sha256_binary() {
         // test with actual binary data (non-UTF8)
-        let data: Vec<u8> = (0..256).map(|i| i as u8).collect();
+        let data: Vec<u8> = (0..=u8::MAX).collect();
         let hash = compute_sha256(&data);
         // verify it produces a 32-byte hash
         assert_eq!(hash.len(), 32);

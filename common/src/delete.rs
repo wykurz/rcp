@@ -383,6 +383,10 @@ where
     clippy::too_many_arguments,
     reason = "internal helper taking pre-enumerated entries alongside prune policy arguments"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU exclude-protection and source-counterpart prune pipeline keeping admitted_entry transfer visible in one sequence"
+)]
 async fn prune_entries<K, S>(
     prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,

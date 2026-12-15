@@ -139,6 +139,10 @@ impl std::fmt::Display for LocalCopyHandoff {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat copy settings struct matching CLI flags"
+)]
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Reflink policy for local file data copies.
@@ -528,6 +532,10 @@ impl PreparedCopy {
 #[expect(
     clippy::too_many_arguments,
     reason = "root setup threads paths, settings, preservation, destination context, and transferable permit"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU root setup keeping strict pre-filter parent validation, root filtering, and fd-admission scope linear"
 )]
 async fn copy_root_admitted(
     prog_track: &'static progress::Progress,
@@ -980,6 +988,73 @@ impl CopyVisitor {
         .await
     }
 
+    /// Remove an empty newly-created directory fd-relatively through its held parent, returning
+    /// `Ok(true)` if removed or `Ok(false)` to fall through to metadata application.
+    async fn try_remove_empty_dir(
+        &self,
+        dst_parent: Option<&Arc<Dir>>,
+        dst_name: &OsStr,
+        dst_path: &std::path::Path,
+        copy_summary: Summary,
+    ) -> Result<bool, Error> {
+        if let Some(parent) = dst_parent {
+            self.destination
+                .protection()
+                .check_child(parent, dst_name, dst_path)
+                .await
+                .map_err(|error| Error::new(error.into(), copy_summary))?;
+        }
+        let rmdir_result = match dst_parent {
+            Some(dst_parent) => dst_parent.rmdir_at(dst_name).await,
+            None => {
+                crate::walk::run_metadata_probed(
+                    congestion::Side::Destination,
+                    congestion::MetadataOp::RmDir,
+                    tokio::fs::remove_dir(dst_path),
+                )
+                .await
+            }
+        };
+        match rmdir_result {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                tracing::debug!(
+                    "failed to remove empty directory {:?}: {:#}, keeping",
+                    dst_path,
+                    &err
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    fn handle_special_file(
+        &self,
+        src_path: &std::path::Path,
+        dst_path: &std::path::Path,
+    ) -> anyhow::Result<Summary> {
+        if self.settings.skip_specials {
+            tracing::debug!("skipping special file {:?}", src_path);
+            if let Some(mode) = self.settings.dry_run {
+                match mode {
+                    DryRunMode::Brief => {}
+                    DryRunMode::All => println!("skip special {src_path:?}"),
+                    DryRunMode::Explain => {
+                        println!("skip special {src_path:?} (unsupported file type)");
+                    }
+                }
+            }
+            self.prog_track.specials_skipped.inc();
+            return Ok(Summary {
+                specials_skipped: 1,
+                ..Default::default()
+            });
+        }
+        Err(anyhow!(
+            "copy: {src_path:?} -> {dst_path:?} failed, unsupported src file type"
+        ))
+    }
+
     /// Finish a directory after its children and `--delete` prune have run: when filtering left it
     /// empty, clean it up (or, in dry-run, suppress its would-be-created count); otherwise apply the
     /// source directory's metadata to the destination through its own held fd. A collected
@@ -1042,44 +1117,19 @@ impl CopyVisitor {
                 // cannot be redirected. our still-open fd to the directory itself simply detaches.
                 // `dst_parent` is always Some here: it is None only in dry-run, where this arm is
                 // unreachable (`check_empty_dir_cleanup` returns `DryRunSkip`, not `Remove`).
-                if let Some(parent) = &dst_parent {
-                    self.destination
-                        .protection()
-                        .check_child(parent, &dst_name, &dst_path)
-                        .await
-                        .map_err(|error| Error::new(error.into(), copy_summary))?;
-                }
-                let rmdir_result = match &dst_parent {
-                    Some(dst_parent) => dst_parent.rmdir_at(&dst_name).await,
-                    None => {
-                        crate::walk::run_metadata_probed(
-                            congestion::Side::Destination,
-                            congestion::MetadataOp::RmDir,
-                            tokio::fs::remove_dir(&dst_path),
-                        )
-                        .await
-                    }
-                };
-                match rmdir_result {
-                    Ok(()) => {
-                        copy_summary.directories_created = 0;
-                        // the empty directory is removed, but a child error collected during the
-                        // walk must still surface — otherwise a traversal-only directory whose only
-                        // child FAILED becomes "empty", is removed here, and the failed copy is
-                        // reported as success.
-                        return match child_error {
-                            Some(child_error) => Err(Error::new(child_error, copy_summary)),
-                            None => Ok(copy_summary),
-                        };
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            "failed to remove empty directory {:?}: {:#}, keeping",
-                            dst_path,
-                            &err
-                        );
-                        // fall through to apply metadata.
-                    }
+                if self
+                    .try_remove_empty_dir(dst_parent.as_ref(), &dst_name, &dst_path, copy_summary)
+                    .await?
+                {
+                    copy_summary.directories_created = 0;
+                    // the empty directory is removed, but a child error collected during the
+                    // walk must still surface — otherwise a traversal-only directory whose only
+                    // child FAILED becomes "empty", is removed here, and the failed copy is
+                    // reported as success.
+                    return match child_error {
+                        Some(child_error) => Err(Error::new(child_error, copy_summary)),
+                        None => Ok(copy_summary),
+                    };
                 }
             }
         }
@@ -1143,7 +1193,7 @@ struct FinalizeDir {
 async fn filter_and_process_admitted_root(
     visitor: Arc<CopyVisitor>,
     root_cx: EntryCx,
-    root_ctx: CopyDirContext,
+    root_dir_ctx: CopyDirContext,
     entry: AdmittedEntry,
     filter: &crate::filter::FilterSettings,
 ) -> Result<Summary, Error> {
@@ -1164,7 +1214,7 @@ async fn filter_and_process_admitted_root(
         kind.inc_skipped(visitor.prog_track);
         return Ok(skipped_summary_for(kind));
     }
-    process_admitted_entry(visitor, root_cx, root_ctx, entry).await
+    process_admitted_entry(visitor, root_cx, root_dir_ctx, entry).await
 }
 
 /// Build the [`CopyVisitor`] for one copy operation and process the root entry through the generic
@@ -1207,7 +1257,7 @@ async fn run_copy_root(
         src_root.to_path_buf(),
         prog_track,
     );
-    let root_ctx = visitor.root_dir_context();
+    let root_dir_ctx = visitor.root_dir_context();
     match admission {
         CopyEntryAdmission::Unclassified(admission) => {
             if let Some(filter) = visitor.filter().cloned() {
@@ -1225,27 +1275,35 @@ async fn run_copy_root(
                 .with_context(|| format!("failed reading metadata from {:?}", &root_cx.real_path))
                 .map_err(|err| Error::new(err, Summary::default()))?;
                 return filter_and_process_admitted_root(
-                    visitor, root_cx, root_ctx, entry, &filter,
+                    visitor,
+                    root_cx,
+                    root_dir_ctx,
+                    entry,
+                    &filter,
                 )
                 .await;
             }
-            process_entry(visitor, root_cx, root_ctx, admission).await
+            process_entry(visitor, root_cx, root_dir_ctx, admission).await
         }
         #[cfg(test)]
         CopyEntryAdmission::Admitted(entry) => {
             if let Some(filter) = visitor.filter().cloned() {
                 return filter_and_process_admitted_root(
-                    visitor, root_cx, root_ctx, entry, &filter,
+                    visitor,
+                    root_cx,
+                    root_dir_ctx,
+                    entry,
+                    &filter,
                 )
                 .await;
             }
-            process_admitted_entry(visitor, root_cx, root_ctx, entry).await
+            process_admitted_entry(visitor, root_cx, root_dir_ctx, entry).await
         }
         CopyEntryAdmission::Filtered { entry, filter_base } => {
             process_admitted_entry(
                 visitor,
                 root_cx.with_relative_path(filter_base),
-                root_ctx,
+                root_dir_ctx,
                 entry,
             )
             .await
@@ -1399,31 +1457,9 @@ impl WalkVisitor for CopyVisitor {
                     )
                     .await
                 }
-                EntryKind::Special => {
-                    if self.settings.skip_specials {
-                        tracing::debug!("skipping special file {:?}", src_path);
-                        if let Some(mode) = self.settings.dry_run {
-                            match mode {
-                                DryRunMode::Brief => {}
-                                DryRunMode::All => println!("skip special {src_path:?}"),
-                                DryRunMode::Explain => {
-                                    println!("skip special {src_path:?} (unsupported file type)");
-                                }
-                            }
-                        }
-                        self.prog_track.specials_skipped.inc();
-                        return Ok(Summary {
-                            specials_skipped: 1,
-                            ..Default::default()
-                        });
-                    }
-                    Err(Error::new(
-                        anyhow!(
-                            "copy: {src_path:?} -> {dst_path:?} failed, unsupported src file type"
-                        ),
-                        Summary::default(),
-                    ))
-                }
+                EntryKind::Special => self
+                    .handle_special_file(src_path, &dst_path)
+                    .map_err(|err| Error::new(err, Summary::default())),
                 // a directory never reaches `visit_leaf`: the driver dispatches it to dir_pre/dir_post.
                 EntryKind::Dir => unreachable!("directory entries are handled by dir_pre/dir_post"),
             }
@@ -1648,6 +1684,28 @@ async fn dry_run_dst_exists(dst_path: &std::path::Path) -> Result<bool, Error> {
     }
 }
 
+fn report_dry_run_ignore_existing_file(
+    prog_track: &'static progress::Progress,
+    dst_path: &std::path::Path,
+    dry_run: Option<DryRunMode>,
+) -> Summary {
+    if let Some(mode) = dry_run {
+        match mode {
+            DryRunMode::Brief => {}
+            DryRunMode::All => println!("skip file {dst_path:?}"),
+            DryRunMode::Explain => {
+                println!("skip file {dst_path:?} (destination exists)");
+            }
+        }
+    }
+    tracing::debug!("destination exists, skipping (--ignore-existing)");
+    prog_track.files_unchanged.inc();
+    Summary {
+        files_unchanged: 1,
+        ..Default::default()
+    }
+}
+
 /// Copy a regular file fd-relative: create (or overwrite) the destination via `dst_parent`,
 /// copy the bytes with `copy_file_data`, then apply metadata through the destination's own
 /// fd — the open is held from creation through metadata, closing the path-based re-open TOCTOU
@@ -1655,6 +1713,10 @@ async fn dry_run_dst_exists(dst_path: &std::path::Path) -> Result<bool, Error> {
 #[expect(
     clippy::too_many_arguments,
     reason = "fd-relative regular file copy threads parent handles, paths, settings, and destination context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fd-relative regular file copy coordinates preflight, same-inode check, content verification, and TOCTOU handle lifetime"
 )]
 async fn copy_file_fd(
     prog_track: &'static progress::Progress,
@@ -1684,21 +1746,11 @@ async fn copy_file_fd(
         && settings.ignore_existing
         && dry_run_dst_exists(dst_path).await?
     {
-        if let Some(mode) = settings.dry_run {
-            match mode {
-                DryRunMode::Brief => {}
-                DryRunMode::All => println!("skip file {dst_path:?}"),
-                DryRunMode::Explain => {
-                    println!("skip file {dst_path:?} (destination exists)");
-                }
-            }
-        }
-        tracing::debug!("destination exists, skipping (--ignore-existing)");
-        prog_track.files_unchanged.inc();
-        return Ok(Summary {
-            files_unchanged: 1,
-            ..Default::default()
-        });
+        return Ok(report_dry_run_ignore_existing_file(
+            prog_track,
+            dst_path,
+            settings.dry_run,
+        ));
     }
     if settings.dry_run.is_none() {
         // dst_parent is guaranteed Some here: it is None only in dry-run.
@@ -1871,6 +1923,10 @@ fn copy_file_payload(
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper executing copy from an already-open source after destination preflight"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU regular-file copy pipeline keeping source fd ownership, ACL capture, EEXIST recovery, payload copy, and metadata finalization linear"
 )]
 async fn copy_current_regular(
     prog_track: &'static progress::Progress,
@@ -2144,6 +2200,10 @@ async fn copy_current_regular(
     clippy::too_many_arguments,
     reason = "fd-relative symlink copy threads parent handles, paths, settings, and destination context"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU symlink copy and EEXIST overwrite recovery keeping pinned handle fidelity and metadata application linear"
+)]
 async fn copy_symlink_fd(
     prog_track: &'static progress::Progress,
     src_parent: &Arc<Dir>,
@@ -2412,6 +2472,16 @@ fn dst_content_open_falls_back_to_replace(err: &std::io::Error) -> bool {
 
 /// Compare an already-open source regular file against the current destination entry.
 ///
+/// Close fd-bearing values on the admitted blocking pool so NFS/FUSE `close(2)` stays off async
+/// worker threads.
+async fn close_blocking<T: Send + 'static>(value: T) {
+    let _ = safedir::run_fd_admitted_blocking(move || {
+        drop(value);
+        Ok(())
+    })
+    .await;
+}
+
 /// Short-circuits without reading bytes when both descriptors refer to the same `(dev, ino)` or
 /// when the destination's opened metadata no longer matches `overwrite_compare`. On mismatch,
 /// rewinds `src_file` to offset 0 on the blocking thread so the caller copies from the exact same
@@ -2436,11 +2506,7 @@ async fn check_local_overwrite_content(
     // same-inode shortcut: point-in-time snapshot shows identical (dev, ino), so bytes are
     // trivially equal and leaving dst untouched avoids both reading and unlinking it.
     if (src_meta.dev(), src_meta.ino()) == dst_identity {
-        let _ = safedir::run_fd_admitted_blocking(move || {
-            drop(src_file);
-            Ok(())
-        })
-        .await;
+        close_blocking(src_file).await;
         tracing::debug!("source and destination share the same inode, skipping");
         prog_track.files_unchanged.inc();
         return Ok(LocalContentCheckOutcome::Unchanged);
@@ -2454,11 +2520,7 @@ async fn check_local_overwrite_content(
             return Ok(LocalContentCheckOutcome::Replace(src_file));
         }
         Err(err) => {
-            let _ = safedir::run_fd_admitted_blocking(move || {
-                drop(src_file);
-                Ok(())
-            })
-            .await;
+            close_blocking(src_file).await;
             return Err(Error::new(
                 anyhow::Error::new(err).context(format!(
                     "failed opening destination {dst_path:?} for content comparison"
@@ -2468,12 +2530,7 @@ async fn check_local_overwrite_content(
         }
     };
     if (src_meta.dev(), src_meta.ino()) == (dst_open_meta.dev(), dst_open_meta.ino()) {
-        let _ = safedir::run_fd_admitted_blocking(move || {
-            drop(dst_file);
-            drop(src_file);
-            Ok(())
-        })
-        .await;
+        close_blocking((dst_file, src_file)).await;
         tracing::debug!("source and destination share the same inode, skipping");
         prog_track.files_unchanged.inc();
         return Ok(LocalContentCheckOutcome::Unchanged);
@@ -2489,22 +2546,13 @@ async fn check_local_overwrite_content(
         }),
     ) {
         OverwriteSkipDecision::Skip => {
-            let _ = safedir::run_fd_admitted_blocking(move || {
-                drop(dst_file);
-                drop(src_file);
-                Ok(())
-            })
-            .await;
+            close_blocking((dst_file, src_file)).await;
             tracing::debug!("destination matches after open, skipping");
             prog_track.files_unchanged.inc();
             return Ok(LocalContentCheckOutcome::Unchanged);
         }
         OverwriteSkipDecision::Transfer => {
-            let _ = safedir::run_fd_admitted_blocking(move || {
-                drop(dst_file);
-                Ok(())
-            })
-            .await;
+            close_blocking(dst_file).await;
             // src_file has not been read, so its offset is still 0
             return Ok(LocalContentCheckOutcome::Replace(src_file));
         }
@@ -2731,6 +2779,10 @@ pub(crate) enum DirResolution {
 /// populated) — the real source mode is applied later by [`CopyVisitor::dir_post`] after all
 /// children are copied, matching the path-based behavior of creating a writable directory and
 /// restricting it last.
+#[expect(
+    clippy::too_many_lines,
+    reason = "TOCTOU destination directory creation, strict reuse lockdown, and overwrite replacement sharing overlap reservation commits"
+)]
 pub(crate) async fn resolve_dst_dir(
     prog_track: &'static progress::Progress,
     dst_parent: &Arc<Dir>,
@@ -3552,26 +3604,29 @@ mod copy_tests {
     }
 
     /// Runs admission-sensitive work and proves its sole open-file permit is returned afterwards.
-    async fn run_with_open_file_cleanup<F>(
+    fn run_with_open_file_cleanup<F>(
         admission: &testutils::AdmissionLimit,
         operation: F,
-    ) -> Result<F::Output, anyhow::Error>
+    ) -> impl std::future::Future<Output = Result<F::Output, anyhow::Error>>
     where
         F: std::future::Future,
     {
-        let output = admission
-            .run_with_timeout(std::time::Duration::from_secs(20), operation)
-            .await
-            .context("copy operation did not finish at an open-file limit of one")?;
-        let returned = admission
-            .run_with_timeout(
-                std::time::Duration::from_secs(20),
-                throttle::open_file_permit(),
-            )
-            .await
-            .context("copy operation did not return open-file capacity")?;
-        drop(returned);
-        Ok(output)
+        let operation = Box::pin(operation);
+        async move {
+            let output = admission
+                .run_with_timeout(std::time::Duration::from_secs(20), operation)
+                .await
+                .context("copy operation did not finish at an open-file limit of one")?;
+            let returned = admission
+                .run_with_timeout(
+                    std::time::Duration::from_secs(20),
+                    throttle::open_file_permit(),
+                )
+                .await
+                .context("copy operation did not return open-file capacity")?;
+            drop(returned);
+            Ok(output)
+        }
     }
 
     // Regression: a source operand whose final component is `.`/`..` (e.g. `rcp tree/sub/.. dst`,
@@ -5752,19 +5807,12 @@ mod copy_tests {
         assert_eq!(summary.directories_created, 1);
         let dst_dir = test_path.join("dst_with_deref");
         // Verify all three are now regular files with the same content
-        let foo_content = tokio::fs::read_to_string(dst_dir.join("foo")).await?;
-        let bar_content = tokio::fs::read_to_string(dst_dir.join("bar")).await?;
-        let baz_content = tokio::fs::read_to_string(dst_dir.join("baz")).await?;
-        assert_eq!(foo_content, "final content");
-        assert_eq!(bar_content, "final content");
-        assert_eq!(baz_content, "final content");
-        // Verify they are all regular files, not symlinks
-        assert!(dst_dir.join("foo").is_file());
-        assert!(dst_dir.join("bar").is_file());
-        assert!(dst_dir.join("baz").is_file());
-        assert!(!dst_dir.join("foo").is_symlink());
-        assert!(!dst_dir.join("bar").is_symlink());
-        assert!(!dst_dir.join("baz").is_symlink());
+        for name in ["foo", "bar", "baz"] {
+            let content = tokio::fs::read_to_string(dst_dir.join(name)).await?;
+            assert_eq!(content, "final content");
+            assert!(dst_dir.join(name).is_file());
+            assert!(!dst_dir.join(name).is_symlink());
+        }
         Ok(())
     }
 
@@ -8153,6 +8201,10 @@ mod copy_tests {
         /// it before `canonicalize` lets a wide directory of symlinks spawn unbounded target walks
         /// which open parent/entry fds before reacquiring capacity.
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "multi-barrier test proving open-file permit transfer across dereferenced symlink canonicalization"
+        )]
         async fn dereferenced_symlink_transfers_open_file_capacity_to_target_copy()
         -> anyhow::Result<()> {
             let root = testutils::create_temp_dir().await?;
@@ -11309,6 +11361,10 @@ mod copy_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "seven-case integration matrix test covering local --overwrite-compare=content"
+    )]
     async fn local_overwrite_compare_content_skips_identical_and_replaces_differing()
     -> anyhow::Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -11320,7 +11376,9 @@ mod copy_tests {
         let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
         let mid = filetime::FileTime::from_unix_time(1_650_000_000, 0);
         let newer = filetime::FileTime::from_unix_time(1_750_000_000, 0);
-        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0usize..(150 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
         let mut modified = payload.clone();
         modified[120 * 1024] ^= 0x55;
         // 1. same bytes (> 64 KiB) + different mtime -> skipped, dst inode & mtime preserved
@@ -11430,6 +11488,10 @@ mod copy_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "four-case integration matrix test covering content comparison with mode, newer, dereference, and sparse files"
+    )]
     async fn local_overwrite_compare_content_with_mode_newer_deref_and_sparse() -> anyhow::Result<()>
     {
         use std::os::unix::fs::{FileExt, PermissionsExt};

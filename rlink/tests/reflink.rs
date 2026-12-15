@@ -209,14 +209,15 @@ async fn rejects_a_buffer_retention_limit_that_is_not_a_size_before_updating() {
     assert!(!dst.exists());
 }
 
-#[test]
-fn sparse_cli_policies_control_update_copy_allocation() {
+fn prepare_sparse_update_fixture(
+    root: &std::path::Path,
+    logical_len: usize,
+) -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
     use std::os::unix::fs::FileExt as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let logical: u64 = 8 * 1024 * 1024;
-    let src = tmp.path().join("src");
-    let update = tmp.path().join("update");
+    let logical = logical_len as u64;
+    let src = root.join("src");
+    let update = root.join("update");
     std::fs::create_dir(&src).unwrap();
     std::fs::create_dir(&update).unwrap();
     // unchanged file stays hard-linked across all sparse modes
@@ -239,7 +240,7 @@ fn sparse_cli_policies_control_update_copy_allocation() {
     let sparse_expected = std::fs::read(update.join("sparse.bin")).unwrap();
     // changed dense zero-filled file in update
     std::fs::write(src.join("dense_zeros.bin"), b"old").unwrap();
-    let mut dense_zeros = vec![0u8; logical as usize];
+    let mut dense_zeros = vec![0u8; logical_len];
     dense_zeros[..4].copy_from_slice(b"ZERO");
     dense_zeros[4 * 1024 * 1024..4 * 1024 * 1024 + 4].copy_from_slice(b"MID!");
     {
@@ -247,6 +248,24 @@ fn sparse_cli_policies_control_update_copy_allocation() {
         file.write_all(&dense_zeros).unwrap();
         file.sync_all().unwrap();
     }
+    (src, update, sparse_expected, dense_zeros)
+}
+
+fn probe_sparse_file(
+    path: &std::path::Path,
+    logical: u64,
+) -> common::copy_data::InitialSparseProbe {
+    common::copy_data::probe_initial_sparse_extent(&std::fs::File::open(path).unwrap(), logical)
+        .unwrap()
+}
+
+#[test]
+fn sparse_cli_policies_control_update_copy_allocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let logical_len: usize = 8 * 1024 * 1024;
+    let logical = logical_len as u64;
+    let (src, update, sparse_expected, dense_zeros) =
+        prepare_sparse_update_fixture(tmp.path(), logical_len);
     // 1. default (--sparse=auto) preserves holes on sparse.bin
     let dst_auto = tmp.path().join("dst_auto");
     Command::from_std(update_command(
@@ -266,11 +285,7 @@ fn sparse_cli_policies_control_update_copy_allocation() {
         sparse_expected
     );
     assert!(matches!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(dst_auto.join("sparse.bin")).unwrap(),
-            logical
-        )
-        .unwrap(),
+        probe_sparse_file(&dst_auto.join("sparse.bin"), logical),
         common::copy_data::InitialSparseProbe::Sparse(_)
     ));
     // 2. --sparse=auto --sparse-min-size=16MiB skips hole probing and copies 8 MiB densely
@@ -295,11 +310,7 @@ fn sparse_cli_policies_control_update_copy_allocation() {
         sparse_expected
     );
     assert_eq!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(dst_min_size.join("sparse.bin")).unwrap(),
-            logical
-        )
-        .unwrap(),
+        probe_sparse_file(&dst_min_size.join("sparse.bin"), logical),
         common::copy_data::InitialSparseProbe::Dense
     );
     // 3. --sparse=never copies sparse.bin densely
@@ -312,11 +323,7 @@ fn sparse_cli_policies_control_update_copy_allocation() {
         sparse_expected
     );
     assert_eq!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(dst_never.join("sparse.bin")).unwrap(),
-            logical
-        )
-        .unwrap(),
+        probe_sparse_file(&dst_never.join("sparse.bin"), logical),
         common::copy_data::InitialSparseProbe::Dense
     );
     // 4. --sparse=always --sparse-zero-block-size=64KiB punches holes in dense_zeros.bin
@@ -341,11 +348,7 @@ fn sparse_cli_policies_control_update_copy_allocation() {
         dense_zeros
     );
     assert!(matches!(
-        common::copy_data::probe_initial_sparse_extent(
-            &std::fs::File::open(dst_always.join("dense_zeros.bin")).unwrap(),
-            logical
-        )
-        .unwrap(),
+        probe_sparse_file(&dst_always.join("dense_zeros.bin"), logical),
         common::copy_data::InitialSparseProbe::Sparse(_)
     ));
 }

@@ -298,6 +298,10 @@ impl DestinationContext {
         clippy::too_many_arguments,
         reason = "directory admission threads traversal, preservation, and dry-run context directly"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "TOCTOU directory admission pipeline keeping ancestry check, overlap reservation, snapshot capture, resolution, and commit linear"
+    )]
     pub(crate) async fn enter(
         &self,
         prog_track: &'static crate::progress::Progress,

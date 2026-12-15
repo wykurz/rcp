@@ -433,6 +433,83 @@ fn account_removed_leaf(
     }
 }
 
+/// Evaluate a directory's snapshotted time filter, reporting dry-run skips and non-fail-early
+/// errors while returning `true` when the directory is eligible for removal.
+fn evaluate_dir_time_filter(
+    time_filter: Option<anyhow::Result<crate::filter::TimeFilterSnapshot>>,
+    path: &std::path::Path,
+    settings: &Settings,
+) -> anyhow::Result<bool> {
+    let Some(snapshot) = time_filter else {
+        return Ok(true);
+    };
+    match snapshot {
+        Ok(snapshot) => match snapshot.evaluate().as_skip_reason() {
+            Some(reason) => {
+                if let Some(mode) = settings.dry_run {
+                    crate::dry_run::report_time_skip(path, reason, mode, "dir");
+                }
+                Ok(false)
+            }
+            None => Ok(true),
+        },
+        Err(err) => {
+            if settings.fail_early {
+                return Err(err);
+            }
+            // log and skip — never remove a directory whose age we cannot verify.
+            // btime being unsupported on the filesystem is expected noise; downgrade
+            // to warn. anything else is unexpected and stays at error.
+            if is_unsupported_io_error(&err) {
+                tracing::warn!(
+                    "time filter evaluation unsupported for dir {:?}, leaving it intact: {:#}",
+                    &path,
+                    &err
+                );
+            } else {
+                tracing::error!(
+                    "time filter evaluation failed for dir {:?}, leaving it intact: {:#}",
+                    &path,
+                    &err
+                );
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn finish_dir_post_dry_run(
+    prog_track: &progress::Progress,
+    path: &std::path::Path,
+    mut rm_summary: Summary,
+    traversed_only: bool,
+    dir_passes_time_filter: bool,
+) -> Summary {
+    let anything_removed = rm_summary.files_removed > 0
+        || rm_summary.symlinks_removed > 0
+        || rm_summary.directories_removed > 0;
+    let anything_skipped = rm_summary.files_skipped > 0
+        || rm_summary.symlinks_skipped > 0
+        || rm_summary.directories_skipped > 0;
+    if traversed_only || anything_skipped || !dir_passes_time_filter {
+        tracing::debug!(
+            "dry-run: directory {:?} would not be removed (removed={}, skipped={}, time_ok={})",
+            &path,
+            anything_removed,
+            anything_skipped,
+            dir_passes_time_filter
+        );
+        if !dir_passes_time_filter {
+            prog_track.directories_skipped.inc();
+            rm_summary.directories_skipped += 1;
+        }
+    } else {
+        crate::dry_run::report_action("remove", path, None, "dir");
+        rm_summary.directories_removed += 1;
+    }
+    rm_summary
+}
+
 /// State threaded from [`WalkVisitor::dir_pre`] to [`WalkVisitor::dir_post`] (same task) — what the
 /// post-order `rmdir` decision needs.
 struct RmDirState {
@@ -742,52 +819,14 @@ impl WalkVisitor for RmVisitor {
         let anything_removed = rm_summary.files_removed > 0
             || rm_summary.symlinks_removed > 0
             || rm_summary.directories_removed > 0;
-        let anything_skipped = rm_summary.files_skipped > 0
-            || rm_summary.symlinks_skipped > 0
-            || rm_summary.directories_skipped > 0;
         // directories that directly match an include pattern (e.g. --include target/) should be
         // removed even if empty; only those merely traversed for matches are left intact.
         let traversed_only = !anything_removed && matches_no_include;
         // evaluate the directory's own time filter to decide whether to remove it.
         // the time filter is an entry filter, not a subtree gate: children are already handled
         // by their own recursive calls, so this decision only controls the final rmdir.
-        let dir_passes_time_filter = if let Some(snapshot) = time_filter {
-            match snapshot {
-                Ok(snapshot) => match snapshot.evaluate().as_skip_reason() {
-                    Some(reason) => {
-                        if let Some(mode) = settings.dry_run {
-                            crate::dry_run::report_time_skip(path, reason, mode, "dir");
-                        }
-                        false
-                    }
-                    None => true,
-                },
-                Err(err) => {
-                    if settings.fail_early {
-                        return Err(Error::new(err, rm_summary));
-                    }
-                    // log and skip — never remove a directory whose age we cannot verify.
-                    // btime being unsupported on the filesystem is expected noise; downgrade
-                    // to warn. anything else is unexpected and stays at error.
-                    if is_unsupported_io_error(&err) {
-                        tracing::warn!(
-                            "time filter evaluation unsupported for dir {:?}, leaving it intact: {:#}",
-                            &path,
-                            &err
-                        );
-                    } else {
-                        tracing::error!(
-                            "time filter evaluation failed for dir {:?}, leaving it intact: {:#}",
-                            &path,
-                            &err
-                        );
-                    }
-                    false
-                }
-            }
-        } else {
-            true
-        };
+        let dir_passes_time_filter = evaluate_dir_time_filter(time_filter, path, settings)
+            .map_err(|err| Error::new(err, rm_summary))?;
         // handle dry-run mode for directories.
         // `traversed_only` catches dirs only entered to search for include pattern matches.
         // `anything_skipped` catches dirs that would still have content after partial removal.
@@ -795,23 +834,13 @@ impl WalkVisitor for RmVisitor {
         // the real-mode path below only needs `traversed_only` and `!dir_passes_time_filter`
         // because the subsequent `rmdir_at` call handles the non-empty case via ENOTEMPTY.
         if settings.dry_run.is_some() {
-            if traversed_only || anything_skipped || !dir_passes_time_filter {
-                tracing::debug!(
-                    "dry-run: directory {:?} would not be removed (removed={}, skipped={}, time_ok={})",
-                    &path,
-                    anything_removed,
-                    anything_skipped,
-                    dir_passes_time_filter
-                );
-                if !dir_passes_time_filter {
-                    prog_track.directories_skipped.inc();
-                    rm_summary.directories_skipped += 1;
-                }
-            } else {
-                crate::dry_run::report_action("remove", path, None, "dir");
-                rm_summary.directories_removed += 1;
-            }
-            return Ok(rm_summary);
+            return Ok(finish_dir_post_dry_run(
+                prog_track,
+                path,
+                rm_summary,
+                traversed_only,
+                dir_passes_time_filter,
+            ));
         }
         // skip directories that were only traversed to look for include matches.
         // not needed for exclude-only filters or directly-matched directories.
@@ -906,6 +935,10 @@ mod tests {
         std::sync::LazyLock::new(progress::Progress::new);
 
     #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "four-case matrix test verifying display path and partial counts on hinted failures"
+    )]
     async fn hinted_failure_keeps_the_full_display_path_and_partial_counts() -> anyhow::Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         use std::path::{Path, PathBuf};

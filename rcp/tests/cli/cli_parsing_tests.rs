@@ -732,13 +732,10 @@ fn test_remote_direct_rcpd_exits_when_master_stdin_heartbeats_stop() {
     });
 }
 
-#[test]
-fn test_remote_direct_rcpd_drains_chrome_trace_notice_on_pre_hello_eof_under_backpressure() {
-    use std::io::{BufRead, Read, Write};
-    use std::os::fd::AsRawFd;
-    let temp = tempfile::tempdir().unwrap();
-    let trace_prefix = temp.path().join("chrome-trace");
-    let (mut stdout_read, mut stdout_write) = std::io::pipe().unwrap();
+fn create_filled_pipe() -> (std::io::PipeReader, std::io::PipeWriter, usize) {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let (stdout_read, mut stdout_write) = std::io::pipe().unwrap();
     // fill the stdout pipe until full so rcpd's stdout writer blocks on backpressure
     let write_fd = stdout_write.as_raw_fd();
     // SAFETY: `write_fd` is a valid open pipe file descriptor owned by `stdout_write`.
@@ -765,6 +762,15 @@ fn test_remote_direct_rcpd_drains_chrome_trace_notice_on_pre_hello_eof_under_bac
         restore_flags, 0,
         "restoring blocking mode on stdout pipe failed"
     );
+    (stdout_read, stdout_write, pad_bytes)
+}
+
+#[test]
+fn test_remote_direct_rcpd_drains_chrome_trace_notice_on_pre_hello_eof_under_backpressure() {
+    use std::io::{BufRead, Read};
+    let temp = tempfile::tempdir().unwrap();
+    let trace_prefix = temp.path().join("chrome-trace");
+    let (mut stdout_read, stdout_write, pad_bytes) = create_filled_pipe();
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rcpd"))
         .args([
             "--role=source",

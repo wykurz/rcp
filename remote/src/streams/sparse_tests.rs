@@ -32,7 +32,9 @@ async fn round_trip_sparse_all_hole_and_multi_extent_preserves_holes_and_framing
     let mixed_size: u64 = 8 * 1024 * 1024;
     let src_mixed = make_rw_file(tmp.path(), "src_mixed");
     src_mixed.set_len(mixed_size)?;
-    let mid_data: Vec<u8> = (0..(20 * 1024)).map(|i| ((i % 251) + 1) as u8).collect();
+    let mid_data: Vec<u8> = (0u32..(20 * 1024))
+        .map(|i| u8::try_from((i % 251) + 1).unwrap())
+        .collect();
     src_mixed.write_all_at(&mid_data, 2 * 1024 * 1024)?;
     src_mixed.write_all_at(b"SECOND-EXTENT", 6 * 1024 * 1024)?;
     src_mixed.sync_all()?;
@@ -202,7 +204,7 @@ async fn zero_block_scan_granularity_controls_wire_extent_fragmentation() -> any
                 break;
             }
             extents.push((offset, len));
-            rest = &rest[len as usize..];
+            rest = &rest[usize::try_from(len)?..];
         }
         Ok(extents)
     };
@@ -540,7 +542,7 @@ async fn retained_buffer_larger_than_configured_still_bounds_sparse_chunks() -> 
         );
         lengths.push(len);
         prev_end = offset + len;
-        let mut skip = vec![0u8; len as usize];
+        let mut skip = vec![0u8; usize::try_from(len)?];
         recv.read_exact_bytes(&mut skip).await?;
     }
     assert_eq!(lengths, vec![8 * 1024, 8 * 1024, 4 * 1024]);
@@ -563,9 +565,9 @@ async fn mixed_size_sparse_extents_preserve_prior_retained_buffers() -> anyhow::
     {
         let mut send = SendStream::new(&mut wire).with_payload_buffer_retention_limit(limit);
         // pre-seed a 16 KiB retained buffer
-        let seed = make_rw_file(tmp.path(), "seed");
-        seed.write_all_at(&vec![0x11; limit], 0)?;
-        send.send_message_with_file(&0u32, seed, limit as u64, limit, &admission)
+        let seed_file = make_rw_file(tmp.path(), "seed");
+        seed_file.write_all_at(&vec![0x11; limit], 0)?;
+        send.send_message_with_file(&0u32, seed_file, limit as u64, limit, &admission)
             .await?;
         let kept_ptr = send.payload_buffer.as_ptr();
         send.framed.get_mut().clear();

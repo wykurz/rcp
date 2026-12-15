@@ -677,7 +677,7 @@ fn populate_sample_tree(root: &Path, file_count: usize, file_size: usize) {
         };
         let mut content = vec![0u8; file_size];
         for (idx, byte) in content.iter_mut().enumerate() {
-            *byte = ((i * 31 + idx * 17 + 7) & 0xff) as u8;
+            *byte = u8::try_from((i * 31 + idx * 17 + 7) & 0xff).unwrap();
         }
         std::fs::write(dir.join(format!("file_{i:02}.bin")), content).unwrap();
     }
@@ -687,6 +687,10 @@ fn populate_sample_tree(root: &Path, file_count: usize, file_size: usize) {
 #[expect(
     clippy::too_many_arguments,
     reason = "test harness accepts all simulation parameters directly instead of introducing a one-off options struct"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "core Turmoil pair simulation harness wiring security mode, source client, and destination client"
 )]
 fn run_simulated_pair(
     mut sim: turmoil::Sim<'_>,
@@ -1166,117 +1170,123 @@ fn simulated_asymmetric_oneway_blackhole_tears_down_both_directions() -> turmoil
     Ok(())
 }
 
+fn verify_stalled_control_handshake_timeout() -> turmoil::Result {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    populate_sample_tree(&src, 3, 2048);
+    let health = TurmoilLinkHealth::healthy();
+    let health_hook = Arc::clone(&health);
+    let on_ctrl_accept: HookFn = Arc::new(move || {
+        health_hook.set_impaired(true);
+        turmoil::hold("destination", "source");
+    });
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_mins(1))
+        .rng_seed(501)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst,
+        default_copy_settings(),
+        common::preserve::preserve_none(),
+        // disable simulated keepalive so the 10s accept_control_bounded handshake timeout itself fires
+        default_tcp_config(10, 0),
+        2,
+        SecurityMode::Tls,
+        TurmoilTransport::with_hooks(
+            "source",
+            Arc::clone(&health),
+            Some(on_ctrl_accept),
+            None,
+            None,
+            None,
+        ),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    let src_err = outcome
+        .source_result
+        .expect_err("stalled control TLS handshake must fail source");
+    let dst_err = outcome
+        .destination_result
+        .expect_err("stalled control TLS handshake must fail destination");
+    assert!(
+        format!("{src_err:#}").contains("TLS handshake timed out for control connection"),
+        "expected source control handshake timeout: {src_err:#}"
+    );
+    assert!(
+        format!("{dst_err:#}").contains("TLS handshake timed out for control connection")
+            || format!("{dst_err:#}").contains("TLS handshake"),
+        "expected destination control handshake error: {dst_err:#}"
+    );
+    Ok(())
+}
+
+fn verify_stalled_data_handshake_timeout() -> turmoil::Result {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    populate_sample_tree(&src, 3, 2048);
+    let health = TurmoilLinkHealth::healthy();
+    let health_hook = Arc::clone(&health);
+    let held = Arc::new(AtomicBool::new(false));
+    let held_hook = Arc::clone(&held);
+    let on_data_accept: DataAcceptHook = Arc::new(move || {
+        if !held_hook.swap(true, Ordering::AcqRel) {
+            health_hook.set_impaired(true);
+            turmoil::hold("destination", "source");
+        }
+        Box::pin(std::future::ready(()))
+    });
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_mins(1))
+        .rng_seed(502)
+        .build();
+    let outcome = run_simulated_pair(
+        sim,
+        src,
+        dst,
+        default_copy_settings(),
+        common::preserve::preserve_none(),
+        // keepalive (20s) > conn_timeout (8s) so destination's DataConnectionPool timeout fires first
+        default_tcp_config(8, 20),
+        1,
+        SecurityMode::Tls,
+        TurmoilTransport::with_hooks(
+            "source",
+            Arc::clone(&health),
+            None,
+            Some(on_data_accept),
+            None,
+            None,
+        ),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )?;
+    assert!(held.load(Ordering::Acquire));
+    let src_err = outcome
+        .source_result
+        .expect_err("stalled data handshake must fail source");
+    let dst_err = outcome
+        .destination_result
+        .expect_err("stalled data handshake must fail destination");
+    assert!(
+        format!("{dst_err:#}").contains("timed out"),
+        "expected destination data handshake timeout: {dst_err:#}"
+    );
+    let _ = src_err;
+    Ok(())
+}
+
 #[test]
 fn simulated_stalled_control_and_data_handshakes_time_out_in_virtual_time() -> turmoil::Result {
     let wall_start = Instant::now();
     // 1. stall control handshake immediately after TCP accept -> 10s conn_timeout fires in virtual time
-    {
-        let tmp = tempfile::tempdir()?;
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
-        populate_sample_tree(&src, 3, 2048);
-        let health = TurmoilLinkHealth::healthy();
-        let health_hook = Arc::clone(&health);
-        let on_ctrl_accept: HookFn = Arc::new(move || {
-            health_hook.set_impaired(true);
-            turmoil::hold("destination", "source");
-        });
-        let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_mins(1))
-            .rng_seed(501)
-            .build();
-        let outcome = run_simulated_pair(
-            sim,
-            src,
-            dst,
-            default_copy_settings(),
-            common::preserve::preserve_none(),
-            // disable simulated keepalive so the 10s accept_control_bounded handshake timeout itself fires
-            default_tcp_config(10, 0),
-            2,
-            SecurityMode::Tls,
-            TurmoilTransport::with_hooks(
-                "source",
-                Arc::clone(&health),
-                Some(on_ctrl_accept),
-                None,
-                None,
-                None,
-            ),
-            TurmoilTransport::direct("destination", health),
-            EndpointHooks::default(),
-        )?;
-        let src_err = outcome
-            .source_result
-            .expect_err("stalled control TLS handshake must fail source");
-        let dst_err = outcome
-            .destination_result
-            .expect_err("stalled control TLS handshake must fail destination");
-        assert!(
-            format!("{src_err:#}").contains("TLS handshake timed out for control connection"),
-            "expected source control handshake timeout: {src_err:#}"
-        );
-        assert!(
-            format!("{dst_err:#}").contains("TLS handshake timed out for control connection")
-                || format!("{dst_err:#}").contains("TLS handshake"),
-            "expected destination control handshake error: {dst_err:#}"
-        );
-    }
+    verify_stalled_control_handshake_timeout()?;
     // 2. allow control handshake, stall all data handshakes -> bounded 8s DataConnectionPool timeout
-    {
-        let tmp = tempfile::tempdir()?;
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
-        populate_sample_tree(&src, 3, 2048);
-        let health = TurmoilLinkHealth::healthy();
-        let health_hook = Arc::clone(&health);
-        let held = Arc::new(AtomicBool::new(false));
-        let held_hook = Arc::clone(&held);
-        let on_data_accept: DataAcceptHook = Arc::new(move || {
-            if !held_hook.swap(true, Ordering::AcqRel) {
-                health_hook.set_impaired(true);
-                turmoil::hold("destination", "source");
-            }
-            Box::pin(std::future::ready(()))
-        });
-        let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_mins(1))
-            .rng_seed(502)
-            .build();
-        let outcome = run_simulated_pair(
-            sim,
-            src,
-            dst,
-            default_copy_settings(),
-            common::preserve::preserve_none(),
-            // keepalive (20s) > conn_timeout (8s) so destination's DataConnectionPool timeout fires first
-            default_tcp_config(8, 20),
-            1,
-            SecurityMode::Tls,
-            TurmoilTransport::with_hooks(
-                "source",
-                Arc::clone(&health),
-                None,
-                Some(on_data_accept),
-                None,
-                None,
-            ),
-            TurmoilTransport::direct("destination", health),
-            EndpointHooks::default(),
-        )?;
-        assert!(held.load(Ordering::Acquire));
-        let src_err = outcome
-            .source_result
-            .expect_err("stalled data handshake must fail source");
-        let dst_err = outcome
-            .destination_result
-            .expect_err("stalled data handshake must fail destination");
-        assert!(
-            format!("{dst_err:#}").contains("timed out"),
-            "expected destination data handshake timeout: {dst_err:#}"
-        );
-        let _ = src_err;
-    }
+    verify_stalled_data_handshake_timeout()?;
     assert!(
         wall_start.elapsed() < WALL_CLOCK_LIMIT,
         "the simulated handshake timeouts took {:?} of wall time",
@@ -1953,31 +1963,91 @@ fn simulated_short_data_teardown_closes_control_without_done_and_fails_both_endp
     Ok(())
 }
 
+const SEEDED_CHAOS_CASES: &[(u64, f64, f64, usize, SecurityMode)] = &[
+    (1, 0.0, 1.0, 1, SecurityMode::Tls),
+    (2, 0.0, 1.0, 4, SecurityMode::Tls),
+    (3, 0.0, 1.0, 2, SecurityMode::AutoDirectTls),
+    (4, 0.0, 1.0, 3, SecurityMode::Plaintext),
+    (5, 0.03, 0.5, 1, SecurityMode::Tls),
+    (6, 0.03, 0.5, 2, SecurityMode::Tls),
+    (7, 0.05, 0.4, 4, SecurityMode::Tls),
+    (8, 0.08, 0.3, 2, SecurityMode::Tls),
+    (9, 0.12, 0.2, 1, SecurityMode::Tls),
+    (10, 0.12, 0.2, 4, SecurityMode::AutoDirectTls),
+    (11, 0.05, 0.4, 2, SecurityMode::Plaintext),
+    (12, 0.10, 0.25, 3, SecurityMode::Plaintext),
+    (13, 0.04, 0.5, 2, SecurityMode::SshLoopbackHmac),
+    (14, 0.08, 0.3, 4, SecurityMode::SshLoopbackHmac),
+    (15, 0.06, 0.4, 2, SecurityMode::AutoSshLoopbackHmac),
+    (16, 0.15, 0.2, 4, SecurityMode::Tls),
+];
+
+fn verify_seeded_chaos_outcome(
+    outcome: &SimCopyOutcome,
+    dst: &Path,
+    expected_tree: &BTreeMap<PathBuf, TreeEntry>,
+    seed: u64,
+    fail_rate: f64,
+    mode: SecurityMode,
+) -> bool {
+    let completed = match (&outcome.source_result, &outcome.destination_result) {
+        (Ok(_), Ok((_, dst_summary))) => {
+            assert_eq!(
+                snapshot_tree(dst),
+                *expected_tree,
+                "silent corruption on seed={seed}, fail_rate={fail_rate}, mode={mode:?}"
+            );
+            assert_eq!(
+                dst_summary.files_copied, 6,
+                "wrong summary count on seed={seed}, mode={mode:?}"
+            );
+            true
+        }
+        (Err(_), Ok((_, dst_summary))) => {
+            // destination may only report Ok if it received and wrote every entry intact
+            assert_eq!(
+                snapshot_tree(dst),
+                *expected_tree,
+                "destination returned Ok with incomplete/corrupted tree on seed={seed}, fail_rate={fail_rate}, mode={mode:?} (source_err={:?})",
+                outcome.source_result
+            );
+            assert_eq!(
+                dst_summary.files_copied, 6,
+                "wrong summary count on seed={seed}, mode={mode:?}"
+            );
+            false
+        }
+        (Ok(_), Err(_)) => {
+            // source only returns Ok after receiving DestinationDone, so destination must have
+            // written the complete byte-identical tree before any post-Done control tear error
+            assert_eq!(
+                snapshot_tree(dst),
+                *expected_tree,
+                "source returned Ok with incomplete/corrupted destination tree on seed={seed}, fail_rate={fail_rate}, mode={mode:?} (dst_err={:?})",
+                outcome.destination_result
+            );
+            false
+        }
+        (Err(_), Err(_)) => false,
+    };
+    if fail_rate == 0.0 {
+        assert!(
+            outcome.source_result.is_ok() && outcome.destination_result.is_ok(),
+            "zero-loss seed={seed} ({mode:?}) must succeed: src={:?} dst={:?}",
+            outcome.source_result,
+            outcome.destination_result
+        );
+    }
+    completed
+}
+
 #[test]
 fn simulated_seeded_chaos_upholds_no_hang_and_no_silent_corruption_invariants() -> turmoil::Result {
     // 16 deterministic seeds sweeping healthy high-jitter transfers and random TCP link breaks
     // across mTLS 1.3, Auto, SSH-HMAC, and plaintext with varied connection pool sizes
-    let cases: &[(u64, f64, f64, usize, SecurityMode)] = &[
-        (1, 0.0, 1.0, 1, SecurityMode::Tls),
-        (2, 0.0, 1.0, 4, SecurityMode::Tls),
-        (3, 0.0, 1.0, 2, SecurityMode::AutoDirectTls),
-        (4, 0.0, 1.0, 3, SecurityMode::Plaintext),
-        (5, 0.03, 0.5, 1, SecurityMode::Tls),
-        (6, 0.03, 0.5, 2, SecurityMode::Tls),
-        (7, 0.05, 0.4, 4, SecurityMode::Tls),
-        (8, 0.08, 0.3, 2, SecurityMode::Tls),
-        (9, 0.12, 0.2, 1, SecurityMode::Tls),
-        (10, 0.12, 0.2, 4, SecurityMode::AutoDirectTls),
-        (11, 0.05, 0.4, 2, SecurityMode::Plaintext),
-        (12, 0.10, 0.25, 3, SecurityMode::Plaintext),
-        (13, 0.04, 0.5, 2, SecurityMode::SshLoopbackHmac),
-        (14, 0.08, 0.3, 4, SecurityMode::SshLoopbackHmac),
-        (15, 0.06, 0.4, 2, SecurityMode::AutoSshLoopbackHmac),
-        (16, 0.15, 0.2, 4, SecurityMode::Tls),
-    ];
     let mut completed_ok = 0usize;
     let mut failed_cleanly = 0usize;
-    for &(seed, fail_rate, repair_rate, max_conns, mode) in cases {
+    for &(seed, fail_rate, repair_rate, max_conns, mode) in SEEDED_CHAOS_CASES {
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
@@ -2028,55 +2098,10 @@ fn simulated_seeded_chaos_upholds_no_hang_and_no_silent_corruption_invariants() 
                 "simulation hung or failed harness (seed={seed}, fail_rate={fail_rate}, mode={mode:?}): {e}"
             )
         });
-        match (&outcome.source_result, &outcome.destination_result) {
-            (Ok(_), Ok((_, dst_summary))) => {
-                completed_ok += 1;
-                assert_eq!(
-                    snapshot_tree(&dst),
-                    expected_tree,
-                    "silent corruption on seed={seed}, fail_rate={fail_rate}, mode={mode:?}"
-                );
-                assert_eq!(
-                    dst_summary.files_copied, 6,
-                    "wrong summary count on seed={seed}, mode={mode:?}"
-                );
-            }
-            (Err(_), Ok((_, dst_summary))) => {
-                // destination may only report Ok if it received and wrote every entry intact
-                assert_eq!(
-                    snapshot_tree(&dst),
-                    expected_tree,
-                    "destination returned Ok with incomplete/corrupted tree on seed={seed}, fail_rate={fail_rate}, mode={mode:?} (source_err={:?})",
-                    outcome.source_result
-                );
-                assert_eq!(
-                    dst_summary.files_copied, 6,
-                    "wrong summary count on seed={seed}, mode={mode:?}"
-                );
-                failed_cleanly += 1;
-            }
-            (Ok(_), Err(_)) => {
-                // source only returns Ok after receiving DestinationDone, so destination must have
-                // written the complete byte-identical tree before any post-Done control tear error
-                assert_eq!(
-                    snapshot_tree(&dst),
-                    expected_tree,
-                    "source returned Ok with incomplete/corrupted destination tree on seed={seed}, fail_rate={fail_rate}, mode={mode:?} (dst_err={:?})",
-                    outcome.destination_result
-                );
-                failed_cleanly += 1;
-            }
-            (Err(_), Err(_)) => {
-                failed_cleanly += 1;
-            }
-        }
-        if fail_rate == 0.0 {
-            assert!(
-                outcome.source_result.is_ok() && outcome.destination_result.is_ok(),
-                "zero-loss seed={seed} ({mode:?}) must succeed: src={:?} dst={:?}",
-                outcome.source_result,
-                outcome.destination_result
-            );
+        if verify_seeded_chaos_outcome(&outcome, &dst, &expected_tree, seed, fail_rate, mode) {
+            completed_ok += 1;
+        } else {
+            failed_cleanly += 1;
         }
     }
     assert!(
@@ -2091,6 +2116,10 @@ fn simulated_seeded_chaos_upholds_no_hang_and_no_silent_corruption_invariants() 
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end turmoil source host crash scenario setting up both endpoints and stepping until mid-transfer crash"
+)]
 fn simulated_source_host_crash_fails_destination_cleanly() -> turmoil::Result {
     install_crypto_provider();
     let tmp = tempfile::tempdir()?;
@@ -2502,46 +2531,10 @@ fn run_traced_transfer_case(
     Ok((outcome, recorder))
 }
 
-#[test]
-fn simulated_tla_destination_write_failure() -> turmoil::Result {
-    const FIXTURE: &str = "RCP_TLA_FILE_SIZE_LIMIT_FIXTURE";
-    const FILE_LIMIT: usize = 8 * 1024;
-    const SMALL: &[u8] = b"complete sibling";
-    let Some(fixture) = std::env::var_os(FIXTURE) else {
-        // setrlimit and SIGXFSZ are process-wide. Create the sources before the child installs
-        // its limit and inspect both partial files after its real destination writes.
-        let tmp = tempfile::tempdir()?;
-        std::fs::write(tmp.path().join("src"), vec![0xab; FILE_LIMIT + 1])?;
-        let tree = tmp.path().join("src-tree");
-        std::fs::create_dir(&tree)?;
-        std::fs::write(tree.join("small"), SMALL)?;
-        std::fs::write(tree.join("large"), vec![0xcd; FILE_LIMIT + 1])?;
-        let child = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "simulated_tla_destination_write_failure",
-                "--nocapture",
-            ])
-            .env(FIXTURE, tmp.path())
-            .output()?;
-        assert!(
-            child.status.success(),
-            "isolated copy failed\n{}\n{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
-        assert_eq!(
-            std::fs::read(tmp.path().join("dst"))?,
-            vec![0xab; FILE_LIMIT]
-        );
-        let copied = tmp.path().join("dst-tree");
-        assert_eq!(std::fs::read(copied.join("small"))?, SMALL);
-        assert_eq!(std::fs::read(copied.join("large"))?, vec![0xcd; FILE_LIMIT]);
-        return Ok(());
-    };
+fn run_tla_write_failure_child(root: &Path, file_limit: usize, small: &[u8]) -> turmoil::Result {
     let limit = libc::rlimit {
-        rlim_cur: FILE_LIMIT as libc::rlim_t,
-        rlim_max: FILE_LIMIT as libc::rlim_t,
+        rlim_cur: file_limit as libc::rlim_t,
+        rlim_max: file_limit as libc::rlim_t,
     };
     // SAFETY: this child runs only this test and owns its SIGXFSZ disposition.
     let prev_sigxfsz = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
@@ -2549,7 +2542,6 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
     // SAFETY: `limit` is a valid `libc::rlimit` and this isolated child owns its RLIMIT_FSIZE.
     let setrlimit_rc = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) };
     assert_eq!(setrlimit_rc, 0);
-    let root = Path::new(&fixture);
     let copy = |scenario, src: &str, dst: &str, seed| -> turmoil::Result<_> {
         let health = TurmoilLinkHealth::healthy();
         let (outcome, rec) = run_traced_transfer_case(
@@ -2599,7 +2591,6 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
         "op": "DestOutcome", "ok": false, "recoverable_files": ["."]
     }));
     assert!(header < payload && payload < done && done < failed);
-
     let (summary, rec, done) = copy(
         "directory_write_failure_collect_errors",
         "src-tree",
@@ -2608,7 +2599,7 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
     )?;
     assert_eq!(
         (summary.files_copied, summary.bytes_copied),
-        (1, SMALL.len() as u64)
+        (1, small.len() as u64)
     );
     assert_eq!(summary.directories_created, 1);
     let ready = rec.event_position(&json!({"op": "DestSendReady", "dir": "."}));
@@ -2625,6 +2616,46 @@ fn simulated_tla_destination_write_failure() -> turmoil::Result {
     let failed = rec.event_position(&json!({"op": "DestOutcome", "ok": false}));
     assert!(release < done && done < failed);
     Ok(())
+}
+
+#[test]
+fn simulated_tla_destination_write_failure() -> turmoil::Result {
+    const FIXTURE: &str = "RCP_TLA_FILE_SIZE_LIMIT_FIXTURE";
+    const FILE_LIMIT: usize = 8 * 1024;
+    const SMALL: &[u8] = b"complete sibling";
+    let Some(fixture) = std::env::var_os(FIXTURE) else {
+        // setrlimit and SIGXFSZ are process-wide. Create the sources before the child installs
+        // its limit and inspect both partial files after its real destination writes.
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join("src"), vec![0xab; FILE_LIMIT + 1])?;
+        let tree = tmp.path().join("src-tree");
+        std::fs::create_dir(&tree)?;
+        std::fs::write(tree.join("small"), SMALL)?;
+        std::fs::write(tree.join("large"), vec![0xcd; FILE_LIMIT + 1])?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "simulated_tla_destination_write_failure",
+                "--nocapture",
+            ])
+            .env(FIXTURE, tmp.path())
+            .output()?;
+        assert!(
+            child.status.success(),
+            "isolated copy failed\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("dst"))?,
+            vec![0xab; FILE_LIMIT]
+        );
+        let copied = tmp.path().join("dst-tree");
+        assert_eq!(std::fs::read(copied.join("small"))?, SMALL);
+        assert_eq!(std::fs::read(copied.join("large"))?, vec![0xcd; FILE_LIMIT]);
+        return Ok(());
+    };
+    run_tla_write_failure_child(Path::new(&fixture), FILE_LIMIT, SMALL)
 }
 
 #[test]
@@ -2678,6 +2709,10 @@ fn simulated_tla_symlink_creation_failure() -> turmoil::Result {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential suite of 14 end-to-end RemoteTransfer.tla wire-trace scenarios kept under one named test entry point"
+)]
 fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
     // 1. full tree with nested dirs, empty dir, zero-byte file, regular files, and symlink
     {
@@ -3329,7 +3364,7 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         std::fs::create_dir_all(dst.join("dir")).unwrap();
         let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
         let new = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        let payload: Vec<u8> = (0..(130 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0u8..251).cycle().take(130 * 1024).collect();
         let mut modified = payload.clone();
         modified[100 * 1024] ^= 0xAA;
         // same bytes + different mtime -> ContentHashRequest -> FileUnchanged
@@ -3422,7 +3457,7 @@ fn simulated_tla_transfer_protocol_traces() -> turmoil::Result {
         let tmp = tempfile::tempdir()?;
         let src_file = tmp.path().join("src.bin");
         let dst_file = tmp.path().join("dst.bin");
-        let payload: Vec<u8> = (0..(130 * 1024)).map(|i| (i % 199) as u8).collect();
+        let payload: Vec<u8> = (0u8..199).cycle().take(130 * 1024).collect();
         std::fs::write(&src_file, &payload).unwrap();
         std::fs::write(&dst_file, &payload).unwrap();
         let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
@@ -3975,6 +4010,32 @@ fn simulated_remote_delete_fail_early_real_and_dry_run() -> turmoil::Result {
     Ok(())
 }
 
+fn run_plaintext_direct_pair(
+    src: PathBuf,
+    dst: PathBuf,
+    settings: common::copy::Settings,
+    seed: u64,
+) -> turmoil::Result<SimCopyOutcome> {
+    let health = TurmoilLinkHealth::healthy();
+    let sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_mins(1))
+        .rng_seed(seed)
+        .build();
+    run_simulated_pair(
+        sim,
+        src,
+        dst,
+        settings,
+        common::preserve::preserve_none(),
+        default_tcp_config(10, 3),
+        2,
+        SecurityMode::Plaintext,
+        TurmoilTransport::direct("source", Arc::clone(&health)),
+        TurmoilTransport::direct("destination", health),
+        EndpointHooks::default(),
+    )
+}
+
 #[test]
 fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> turmoil::Result {
     use std::os::unix::fs::PermissionsExt as _;
@@ -3995,24 +4056,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
         settings.delete = Some(common::copy::DeleteSettings {
             delete_excluded: false,
         });
-        let health = TurmoilLinkHealth::healthy();
-        let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_mins(1))
-            .rng_seed(3040)
-            .build();
-        let outcome = run_simulated_pair(
-            sim,
-            src,
-            dst,
-            settings,
-            common::preserve::preserve_none(),
-            default_tcp_config(10, 3),
-            2,
-            SecurityMode::Plaintext,
-            TurmoilTransport::direct("source", Arc::clone(&health)),
-            TurmoilTransport::direct("destination", health),
-            EndpointHooks::default(),
-        )?;
+        let outcome = run_plaintext_direct_pair(src, dst, settings, 3040)?;
         assert!(outcome.source_result.is_ok(), "{:?}", outcome.source_result);
         let (_, dst_summary) = outcome.destination_result.expect("dry-run should succeed");
         assert_eq!(
@@ -4051,24 +4095,7 @@ fn simulated_remote_delete_dry_run_skip_specials_and_unreadable_dst_dir() -> tur
         settings.delete = Some(common::copy::DeleteSettings {
             delete_excluded: false,
         });
-        let health = TurmoilLinkHealth::healthy();
-        let sim = turmoil::Builder::new()
-            .simulation_duration(Duration::from_mins(1))
-            .rng_seed(seed)
-            .build();
-        let outcome = run_simulated_pair(
-            sim,
-            src,
-            dst.clone(),
-            settings,
-            common::preserve::preserve_none(),
-            default_tcp_config(10, 3),
-            2,
-            SecurityMode::Plaintext,
-            TurmoilTransport::direct("source", Arc::clone(&health)),
-            TurmoilTransport::direct("destination", health),
-            EndpointHooks::default(),
-        )?;
+        let outcome = run_plaintext_direct_pair(src, dst, settings, seed)?;
         drop(restore);
         let dst_err = outcome
             .destination_result
@@ -4140,62 +4167,72 @@ fn simulated_remote_delete_root_file_real_and_dry_run() -> turmoil::Result {
     Ok(())
 }
 
+fn encode_test_file_header(
+    dst: &str,
+    size: u64,
+    payload_mode: remote::protocol::FilePayloadMode,
+) -> Vec<u8> {
+    use futures::FutureExt as _;
+    use remote::protocol::{File, Metadata, WireAcls};
+    let mut out = Vec::new();
+    let header = File {
+        src: PathBuf::from(dst),
+        dst: PathBuf::from(dst),
+        size,
+        metadata: Metadata {
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            atime: 0,
+            mtime: 0,
+            atime_nsec: 0,
+            mtime_nsec: 0,
+            acls: WireAcls::Unknown,
+        },
+        is_root: false,
+        payload_mode,
+    };
+    SendStream::new(&mut out)
+        .send_control_message(&header)
+        .now_or_never()
+        .expect("in-memory encode")
+        .unwrap();
+    out
+}
+
+fn encode_test_sparse_extent(offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(remote::streams::SPARSE_EXTENT_HEADER_LEN + data.len());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
 #[test]
 fn tla_data_stream_decoder_handles_sparse_extents_and_short_data() {
-    use futures::FutureExt as _;
-    use remote::protocol::{File, FilePayloadMode, Metadata, WireAcls};
-    use remote::streams::{SPARSE_EXTENT_HEADER_LEN, SendStream};
-    let meta = Metadata {
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        atime: 0,
-        mtime: 0,
-        atime_nsec: 0,
-        mtime_nsec: 0,
-        acls: WireAcls::Unknown,
-    };
-    let encode_header = |dst: &str, size: u64, payload_mode: FilePayloadMode| {
-        let mut out = Vec::new();
-        let header = File {
-            src: PathBuf::from(dst),
-            dst: PathBuf::from(dst),
-            size,
-            metadata: meta.clone(),
-            is_root: false,
-            payload_mode,
-        };
-        SendStream::new(&mut out)
-            .send_control_message(&header)
-            .now_or_never()
-            .expect("in-memory encode")
-            .unwrap();
-        out
-    };
-    let encode_extent = |offset: u64, data: &[u8]| {
-        let mut out = Vec::with_capacity(SPARSE_EXTENT_HEADER_LEN + data.len());
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(data);
-        out
-    };
+    use remote::protocol::FilePayloadMode;
+    use remote::streams::SPARSE_EXTENT_HEADER_LEN;
     // 1. all-hole SparseExtents + multi-extent SparseExtents + nonempty Raw fed byte-by-byte
     let mut wire = Vec::new();
-    wire.extend_from_slice(&encode_header(
+    wire.extend_from_slice(&encode_test_file_header(
         "all_hole.bin",
         8 * 1024 * 1024,
         FilePayloadMode::SparseExtents,
     ));
     wire.extend_from_slice(&[0u8; SPARSE_EXTENT_HEADER_LEN]);
-    wire.extend_from_slice(&encode_header(
+    wire.extend_from_slice(&encode_test_file_header(
         "sparse.bin",
         8 * 1024 * 1024,
         FilePayloadMode::SparseExtents,
     ));
-    wire.extend_from_slice(&encode_extent(0, b"HEAD"));
-    wire.extend_from_slice(&encode_extent(4 * 1024 * 1024, b"TAIL"));
+    wire.extend_from_slice(&encode_test_sparse_extent(0, b"HEAD"));
+    wire.extend_from_slice(&encode_test_sparse_extent(4 * 1024 * 1024, b"TAIL"));
     wire.extend_from_slice(&[0u8; SPARSE_EXTENT_HEADER_LEN]);
-    wire.extend_from_slice(&encode_header("dense.bin", 9, FilePayloadMode::Raw));
+    wire.extend_from_slice(&encode_test_file_header(
+        "dense.bin",
+        9,
+        FilePayloadMode::Raw,
+    ));
     wire.extend_from_slice(b"raw-bytes");
     let mut decoder = tla_trace::DataStreamDecoder::default();
     let mut events = Vec::new();
@@ -4236,7 +4273,7 @@ fn tla_data_stream_decoder_handles_sparse_extents_and_short_data() {
         ]
     );
     // 2. EOF before sparse terminator or mid-extent reports ShortData
-    let header_only = encode_header("trunc.bin", 1024, FilePayloadMode::SparseExtents);
+    let header_only = encode_test_file_header("trunc.bin", 1024, FilePayloadMode::SparseExtents);
     let mut partial_header = header_only.clone();
     partial_header.extend_from_slice(&[0u8; 7]);
     let mut mid_extent = header_only.clone();
@@ -4355,6 +4392,10 @@ fn simulated_tla_disconnect_with_unanswered_content_hash() -> turmoil::Result {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential suite of 8 content-compare overwrite edge cases under one named test"
+)]
 fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
     use std::os::unix::fs::PermissionsExt as _;
     let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
@@ -4606,7 +4647,7 @@ fn simulated_overwrite_content_compare_edge_cases() -> turmoil::Result {
         std::fs::create_dir(&src).unwrap();
         std::fs::create_dir(&dst).unwrap();
         std::fs::create_dir(&targets).unwrap();
-        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0u8..251).cycle().take(96 * 1024).collect();
         let mut modified = payload.clone();
         modified[40 * 1024] ^= 0x55;
         std::fs::write(targets.join("same_target.bin"), &payload).unwrap();

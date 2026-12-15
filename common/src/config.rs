@@ -257,71 +257,78 @@ impl ThrottleConfig {
             return Err("chunk_size must be specified when using iops_throttle".to_string());
         }
         if let Some(auto) = &self.auto_meta {
-            if auto.max_cwnd == 0 {
-                return Err("auto-meta-max-cwnd must be > 0".to_string());
-            }
-            if auto.min_cwnd == 0 {
-                return Err("auto-meta-min-cwnd must be >= 1".to_string());
-            }
-            if auto.min_cwnd > auto.max_cwnd {
-                return Err("auto-meta-min-cwnd must be <= auto-meta-max-cwnd".to_string());
-            }
-            if !(0.0..1.0).contains(&auto.baseline_percentile) {
-                return Err("auto-meta-baseline-percentile must be in [0.0, 1.0)".to_string());
-            }
-            if !(0.0..1.0).contains(&auto.current_percentile) {
-                return Err("auto-meta-current-percentile must be in [0.0, 1.0)".to_string());
-            }
-            if auto.baseline_percentile > auto.current_percentile {
-                return Err(
-                    "auto-meta-baseline-percentile must be <= auto-meta-current-percentile"
-                        .to_string(),
-                );
-            }
-            // alpha and beta gate the ratio = current / baseline:
-            // ratio < alpha → grow, ratio > beta → shrink. The only
-            // hard invariant is `0 < alpha < beta`. The "natural" placement
-            // of alpha and beta relative to 1.0 depends on the percentile
-            // pair: matched percentiles produce a steady-state ratio
-            // near 1.0, while cross percentiles produce a steady-state
-            // ratio above 1.0 set by the inter-quantile spread of the
-            // latency distribution. Either case may want alpha below or
-            // above 1.0 depending on whether the operator wants the
-            // controller to actively probe past the knee or sit passively
-            // until queueing crosses the beta threshold.
-            if !auto.alpha.is_finite() || auto.alpha <= 0.0 {
-                return Err("auto-meta-alpha must be a finite value > 0".to_string());
-            }
-            if !auto.beta.is_finite() || auto.beta <= 0.0 {
-                return Err("auto-meta-beta must be a finite value > 0".to_string());
-            }
-            if auto.alpha >= auto.beta {
-                return Err("auto-meta-alpha must be < auto-meta-beta".to_string());
-            }
-            if auto.tick_interval.is_zero() {
-                return Err("auto-meta-tick-interval must be > 0".to_string());
-            }
-            if auto.long_window.is_zero() {
-                return Err("auto-meta-long-window must be > 0".to_string());
-            }
-            if auto.short_window.is_zero() {
-                return Err("auto-meta-short-window must be > 0".to_string());
-            }
-            if auto.short_window >= auto.long_window {
-                return Err("auto-meta-short-window must be < auto-meta-long-window".to_string());
-            }
-            if self.ops_throttle > 0 && self.ops_throttle < AUTO_META_MIN_OPS_THROTTLE {
-                return Err(format!(
-                    "--auto-meta-throttle is incompatible with --ops-throttle={} \
-                     (auto-meta uses a fixed 100ms replenish interval; rates below \
-                     {} ops/sec round to zero tokens per interval and would pause \
-                     the throttle after the initial token). Either raise ops-throttle \
-                     to >= {} or drop --auto-meta-throttle to get the legacy adaptive \
-                     interval.",
-                    self.ops_throttle, AUTO_META_MIN_OPS_THROTTLE, AUTO_META_MIN_OPS_THROTTLE,
-                ));
-            }
+            self.validate_auto_meta(auto)?;
         }
+        self.validate_histogram()?;
+        Ok(())
+    }
+    fn validate_auto_meta(&self, auto: &AutoMetaThrottleConfig) -> Result<(), String> {
+        if auto.max_cwnd == 0 {
+            return Err("auto-meta-max-cwnd must be > 0".to_string());
+        }
+        if auto.min_cwnd == 0 {
+            return Err("auto-meta-min-cwnd must be >= 1".to_string());
+        }
+        if auto.min_cwnd > auto.max_cwnd {
+            return Err("auto-meta-min-cwnd must be <= auto-meta-max-cwnd".to_string());
+        }
+        if !(0.0..1.0).contains(&auto.baseline_percentile) {
+            return Err("auto-meta-baseline-percentile must be in [0.0, 1.0)".to_string());
+        }
+        if !(0.0..1.0).contains(&auto.current_percentile) {
+            return Err("auto-meta-current-percentile must be in [0.0, 1.0)".to_string());
+        }
+        if auto.baseline_percentile > auto.current_percentile {
+            return Err(
+                "auto-meta-baseline-percentile must be <= auto-meta-current-percentile".to_string(),
+            );
+        }
+        // alpha and beta gate the ratio = current / baseline:
+        // ratio < alpha → grow, ratio > beta → shrink. The only
+        // hard invariant is `0 < alpha < beta`. The "natural" placement
+        // of alpha and beta relative to 1.0 depends on the percentile
+        // pair: matched percentiles produce a steady-state ratio
+        // near 1.0, while cross percentiles produce a steady-state
+        // ratio above 1.0 set by the inter-quantile spread of the
+        // latency distribution. Either case may want alpha below or
+        // above 1.0 depending on whether the operator wants the
+        // controller to actively probe past the knee or sit passively
+        // until queueing crosses the beta threshold.
+        if !auto.alpha.is_finite() || auto.alpha <= 0.0 {
+            return Err("auto-meta-alpha must be a finite value > 0".to_string());
+        }
+        if !auto.beta.is_finite() || auto.beta <= 0.0 {
+            return Err("auto-meta-beta must be a finite value > 0".to_string());
+        }
+        if auto.alpha >= auto.beta {
+            return Err("auto-meta-alpha must be < auto-meta-beta".to_string());
+        }
+        if auto.tick_interval.is_zero() {
+            return Err("auto-meta-tick-interval must be > 0".to_string());
+        }
+        if auto.long_window.is_zero() {
+            return Err("auto-meta-long-window must be > 0".to_string());
+        }
+        if auto.short_window.is_zero() {
+            return Err("auto-meta-short-window must be > 0".to_string());
+        }
+        if auto.short_window >= auto.long_window {
+            return Err("auto-meta-short-window must be < auto-meta-long-window".to_string());
+        }
+        if self.ops_throttle > 0 && self.ops_throttle < AUTO_META_MIN_OPS_THROTTLE {
+            return Err(format!(
+                "--auto-meta-throttle is incompatible with --ops-throttle={} \
+                 (auto-meta uses a fixed 100ms replenish interval; rates below \
+                 {} ops/sec round to zero tokens per interval and would pause \
+                 the throttle after the initial token). Either raise ops-throttle \
+                 to >= {} or drop --auto-meta-throttle to get the legacy adaptive \
+                 interval.",
+                self.ops_throttle, AUTO_META_MIN_OPS_THROTTLE, AUTO_META_MIN_OPS_THROTTLE,
+            ));
+        }
+        Ok(())
+    }
+    fn validate_histogram(&self) -> Result<(), String> {
         let histogram_active = self.histogram_enabled || self.histogram_log_path.is_some();
         if histogram_active && self.auto_meta.is_none() {
             return Err(
@@ -330,61 +337,62 @@ impl ThrottleConfig {
                     .into(),
             );
         }
-        if histogram_active {
-            let min = std::time::Duration::from_millis(100);
-            let max = std::time::Duration::from_mins(1);
-            if self.histogram_interval < min || self.histogram_interval > max {
+        if !histogram_active {
+            return Ok(());
+        }
+        let min = std::time::Duration::from_millis(100);
+        let max = std::time::Duration::from_mins(1);
+        if self.histogram_interval < min || self.histogram_interval > max {
+            return Err(format!(
+                "--auto-meta-histogram-interval must be in [{}ms, {}s]",
+                min.as_millis(),
+                max.as_secs(),
+            ));
+        }
+        if let Some(path) = &self.histogram_log_path {
+            // Path::parent() of "foo.hdr" returns Some("") — empty path,
+            // not None. Treat that the same as None (i.e. current dir).
+            let parent = match path.parent() {
+                Some(p) if p.as_os_str().is_empty() => std::path::Path::new("."),
+                Some(p) => p,
+                None => std::path::Path::new("."),
+            };
+            if !parent.exists() {
                 return Err(format!(
-                    "--auto-meta-histogram-interval must be in [{}ms, {}s]",
-                    min.as_millis(),
-                    max.as_secs(),
+                    "--auto-meta-histogram-log parent directory does not exist: {parent:?}",
                 ));
             }
-            if let Some(path) = &self.histogram_log_path {
-                // Path::parent() of "foo.hdr" returns Some("") — empty path,
-                // not None. Treat that the same as None (i.e. current dir).
-                let parent = match path.parent() {
-                    Some(p) if p.as_os_str().is_empty() => std::path::Path::new("."),
-                    Some(p) => p,
-                    None => std::path::Path::new("."),
-                };
-                if !parent.exists() {
-                    return Err(format!(
-                        "--auto-meta-histogram-log parent directory does not exist: {parent:?}",
-                    ));
-                }
-                if !parent.is_dir() {
-                    return Err(format!(
-                        "--auto-meta-histogram-log parent is not a directory: {parent:?}",
-                    ));
-                }
-                // Probe writability: try to create a tiny temp file in the parent.
-                // We don't pre-create the actual log file because the spawn step
-                // adds a trace-identifier suffix.
-                //
-                // Use create_new (O_EXCL) and a random suffix so:
-                //   1. a pre-created symlink with the predictable probe name
-                //      can't redirect the create to an attacker-chosen path, and
-                //   2. two concurrent validations never collide on the probe name.
-                let suffix: u64 = rand::random();
-                let probe = parent.join(format!(
-                    ".rcp-auto-meta-probe-{}-{:016x}",
-                    std::process::id(),
-                    suffix,
+            if !parent.is_dir() {
+                return Err(format!(
+                    "--auto-meta-histogram-log parent is not a directory: {parent:?}",
                 ));
-                match std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&probe)
-                {
-                    Ok(_) => {
-                        let _ = std::fs::remove_file(&probe);
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "--auto-meta-histogram-log parent {parent:?} is not writable: {err:#}",
-                        ));
-                    }
+            }
+            // Probe writability: try to create a tiny temp file in the parent.
+            // We don't pre-create the actual log file because the spawn step
+            // adds a trace-identifier suffix.
+            //
+            // Use create_new (O_EXCL) and a random suffix so:
+            //   1. a pre-created symlink with the predictable probe name
+            //      can't redirect the create to an attacker-chosen path, and
+            //   2. two concurrent validations never collide on the probe name.
+            let suffix: u64 = rand::random();
+            let probe = parent.join(format!(
+                ".rcp-auto-meta-probe-{}-{:016x}",
+                std::process::id(),
+                suffix,
+            ));
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&probe)
+            {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "--auto-meta-histogram-log parent {parent:?} is not writable: {err:#}",
+                    ));
                 }
             }
         }
@@ -453,6 +461,10 @@ impl DryRunWarnings {
     /// `has_destination` — true for rcp/rlink (copy/link to destination), false for rrm.
     /// `has_ignore_existing` — whether --ignore-existing was specified (checks destination state).
     #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public CLI flag-combination constructor called by rcp/rlink/rrm/rchm"
+    )]
     pub fn new(
         has_progress: bool,
         has_summary: bool,

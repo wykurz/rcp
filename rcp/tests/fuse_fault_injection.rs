@@ -131,7 +131,7 @@ fn file_mode_chmod_settings(mode: u32, fail_early: bool) -> chmod::Settings {
 
 fn patterned_bytes(len: usize) -> Vec<u8> {
     (0..len)
-        .map(|i| ((i.wrapping_mul(31)).wrapping_add(i / 251)) as u8)
+        .map(|i| u8::try_from((i.wrapping_mul(31)).wrapping_add(i / 251) & 0xff).unwrap())
         .collect()
 }
 
@@ -166,23 +166,137 @@ fn write_mode_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
 
 // ── Group 1: Checked close(2) (FUSE_FLUSH) ────────────────────────────────────
 
+fn observed_errno(hits: &[fuse_faults::FaultHit], path: &str, op: &str) -> Option<i32> {
+    let mut calls = hits.iter().filter(|hit| hit.path == path && hit.op == op);
+    let first = calls
+        .next()
+        .unwrap_or_else(|| panic!("missing {op} on {path} in {hits:?}"));
+    assert!(
+        calls.all(|hit| hit.errno == first.errno),
+        "inconsistent {op} on {path}"
+    );
+    first.errno
+}
+
+fn mount_file_accounting_fuse(
+    metadata_error: bool,
+    close_error: bool,
+) -> anyhow::Result<FaultFuseMount> {
+    let mut mount = FaultFuseMount::builder();
+    if metadata_error {
+        mount = mount.rule(
+            FaultRule::errno("setattr", libc::EIO)
+                .path("dst/bad.bin")
+                .setattr_kind("time"),
+        );
+    }
+    if close_error {
+        mount = mount.rule(
+            FaultRule::errno("flush", libc::ENOSPC)
+                .path("dst/bad.bin")
+                .writable_only(),
+        );
+    }
+    // the first matching rule wins; record every other file's time update and writable close
+    mount
+        .rule(
+            FaultRule::observe("setattr")
+                .path_prefix("dst/")
+                .setattr_kind("time"),
+        )
+        .rule(
+            FaultRule::observe("flush")
+                .path_prefix("dst/")
+                .writable_only(),
+        )
+        .mount()
+}
+
+fn run_file_accounting_scenario(
+    runtime: &tokio::runtime::Runtime,
+    src_dir: &Path,
+    inputs: &[(&str, &[u8])],
+    mtime: filetime::FileTime,
+    preserve: preserve::Settings,
+    (scenario, metadata_error, close_error): (&str, bool, bool),
+) -> anyhow::Result<()> {
+    use serde_json::json;
+    let fuse = mount_file_accounting_fuse(metadata_error, close_error)?;
+    let outcome = runtime.block_on(run_remote_copy(
+        src_dir,
+        &fuse.path().join("dst"),
+        false,
+        false,
+        preserve,
+    ))?;
+    let summary = match &outcome.result {
+        Ok(summary) => *summary,
+        Err(err) => remote_error_summary(err),
+    };
+    let hits = fuse.fault_hits();
+    let mut files = std::collections::BTreeMap::new();
+    let mut events = Vec::new();
+    let mut closed_files = 0;
+    let mut closed_bytes = 0;
+    for &(name, payload) in inputs {
+        let path = format!("dst/{name}");
+        let backing = fuse.backing().join(&path);
+        assert_eq!(std::fs::read(&backing)?, payload, "{scenario}: {name}");
+        let metadata_errno = observed_errno(&hits, &path, "setattr");
+        let close_errno = observed_errno(&hits, &path, "flush");
+        assert_eq!(
+            metadata_errno,
+            (name == "bad.bin" && metadata_error).then_some(libc::EIO),
+            "{scenario}: {name}"
+        );
+        assert_eq!(
+            close_errno,
+            (name == "bad.bin" && close_error).then_some(libc::ENOSPC),
+            "{scenario}: {name}"
+        );
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&backing)?) == mtime,
+            metadata_errno.is_none(),
+            "{scenario}: {name}"
+        );
+        if close_errno.is_none() {
+            closed_files += 1;
+            closed_bytes += payload.len() as u64;
+        }
+        files.insert(name, payload.len());
+        events.push(json!({
+            "op": "FileResult",
+            "file": name,
+            "metadata_ok": metadata_errno.is_none(),
+            "close_ok": close_errno.is_none(),
+        }));
+    }
+    events.push(json!({
+        "op": "CopyResult",
+        "ok": outcome.result.is_ok(),
+        "files_copied": summary.files_copied,
+        "bytes_copied": summary.bytes_copied,
+    }));
+    tla_trace_output::write_trace_if_enabled(
+        "file-accounting",
+        scenario,
+        &json!({
+            "spec": "FileAccounting",
+            "scenario": scenario,
+            "fault_file": "bad.bin",
+            "files": files,
+            "events": events,
+        }),
+    );
+    assert!(outcome.result.is_err(), "{scenario}");
+    assert_eq!(summary.files_copied, closed_files, "{scenario}");
+    assert_eq!(summary.bytes_copied, closed_bytes, "{scenario}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
 fn remote_file_accounting_matches_fuse_results() -> anyhow::Result<()> {
-    use serde_json::json;
-
-    fn observed_errno(hits: &[fuse_faults::FaultHit], path: &str, op: &str) -> Option<i32> {
-        let mut calls = hits.iter().filter(|hit| hit.path == path && hit.op == op);
-        let first = calls
-            .next()
-            .unwrap_or_else(|| panic!("missing {op} on {path} in {hits:?}"));
-        assert!(
-            calls.all(|hit| hit.errno == first.errno),
-            "inconsistent {op} on {path}"
-        );
-        first.errno
-    }
-
     let tmp = tempfile::tempdir()?;
     let inputs: [(&str, &[u8]); 2] = [
         ("bad.bin", b"fully written before the injected fault"),
@@ -197,110 +311,12 @@ fn remote_file_accounting_matches_fuse_results() -> anyhow::Result<()> {
     let mut preserve = preserve::preserve_none();
     preserve.file.user_and_time.time = true;
     let runtime = build_runtime()?;
-    for (scenario, metadata_error, close_error) in [
+    for spec in [
         ("metadata_failure", true, false),
         ("close_failure", false, true),
         ("metadata_and_close_failure", true, true),
     ] {
-        let mut mount = FaultFuseMount::builder();
-        if metadata_error {
-            mount = mount.rule(
-                FaultRule::errno("setattr", libc::EIO)
-                    .path("dst/bad.bin")
-                    .setattr_kind("time"),
-            );
-        }
-        if close_error {
-            mount = mount.rule(
-                FaultRule::errno("flush", libc::ENOSPC)
-                    .path("dst/bad.bin")
-                    .writable_only(),
-            );
-        }
-        // the first matching rule wins; record every other file's time update and writable close
-        let fuse = mount
-            .rule(
-                FaultRule::observe("setattr")
-                    .path_prefix("dst/")
-                    .setattr_kind("time"),
-            )
-            .rule(
-                FaultRule::observe("flush")
-                    .path_prefix("dst/")
-                    .writable_only(),
-            )
-            .mount()?;
-        let outcome = runtime.block_on(run_remote_copy(
-            tmp.path(),
-            &fuse.path().join("dst"),
-            false,
-            false,
-            preserve,
-        ))?;
-        let summary = match &outcome.result {
-            Ok(summary) => *summary,
-            Err(err) => remote_error_summary(err),
-        };
-
-        let hits = fuse.fault_hits();
-        let mut files = std::collections::BTreeMap::new();
-        let mut events = Vec::new();
-        let mut closed_files = 0;
-        let mut closed_bytes = 0;
-        for (name, payload) in inputs {
-            let path = format!("dst/{name}");
-            let backing = fuse.backing().join(&path);
-            assert_eq!(std::fs::read(&backing)?, payload, "{scenario}: {name}");
-            let metadata_errno = observed_errno(&hits, &path, "setattr");
-            let close_errno = observed_errno(&hits, &path, "flush");
-            assert_eq!(
-                metadata_errno,
-                (name == "bad.bin" && metadata_error).then_some(libc::EIO),
-                "{scenario}: {name}"
-            );
-            assert_eq!(
-                close_errno,
-                (name == "bad.bin" && close_error).then_some(libc::ENOSPC),
-                "{scenario}: {name}"
-            );
-            assert_eq!(
-                filetime::FileTime::from_last_modification_time(&std::fs::metadata(&backing)?)
-                    == mtime,
-                metadata_errno.is_none(),
-                "{scenario}: {name}"
-            );
-            if close_errno.is_none() {
-                closed_files += 1;
-                closed_bytes += payload.len() as u64;
-            }
-            files.insert(name, payload.len());
-            events.push(json!({
-                "op": "FileResult",
-                "file": name,
-                "metadata_ok": metadata_errno.is_none(),
-                "close_ok": close_errno.is_none(),
-            }));
-        }
-        events.push(json!({
-            "op": "CopyResult",
-            "ok": outcome.result.is_ok(),
-            "files_copied": summary.files_copied,
-            "bytes_copied": summary.bytes_copied,
-        }));
-        tla_trace_output::write_trace_if_enabled(
-            "file-accounting",
-            scenario,
-            &json!({
-                "spec": "FileAccounting",
-                "scenario": scenario,
-                "fault_file": "bad.bin",
-                "files": files,
-                "events": events,
-            }),
-        );
-        assert!(outcome.result.is_err(), "{scenario}");
-        assert_eq!(summary.files_copied, closed_files, "{scenario}");
-        assert_eq!(summary.bytes_copied, closed_bytes, "{scenario}");
+        run_file_accounting_scenario(&runtime, tmp.path(), &inputs, mtime, preserve, spec)?;
     }
     Ok(())
 }
@@ -1046,6 +1062,56 @@ fn short_read_and_short_write_remote_copy_transfers_exact_bytes() -> anyhow::Res
 
 // ── Group 3: Directory, metadata, symlink & hardlink faults across all tools ─
 
+async fn assert_local_source_fault_copies_one_sibling(
+    fuse: &FaultFuseMount,
+    op: &str,
+    errno: i32,
+) -> anyhow::Result<tempfile::TempDir> {
+    let local_dst = tempfile::tempdir()?;
+    let Err(err) = copy::copy(
+        &PROGRESS,
+        &fuse.path().join("src"),
+        &local_dst.path().join("dst"),
+        &default_copy_settings(),
+        &preserve::preserve_none(),
+        false,
+    )
+    .await
+    else {
+        panic!("{op} errno {errno} must fail local copy");
+    };
+    fuse.assert_errno_hit(op, errno);
+    assert!(has_os_error(&err.source, errno));
+    assert_eq!(err.summary.files_copied, 1, "{:?}", err.summary);
+    Ok(local_dst)
+}
+
+async fn assert_remote_source_eio_copies_one_sibling(
+    fuse: &FaultFuseMount,
+    op: &str,
+) -> anyhow::Result<tempfile::TempDir> {
+    let hits_before = fuse.fault_hits().len();
+    let remote_dst = tempfile::tempdir()?;
+    let outcome = run_remote_copy(
+        &fuse.path().join("src"),
+        &remote_dst.path().join("dst"),
+        false,
+        false,
+        preserve::preserve_none(),
+    )
+    .await?;
+    let Err(remote_err) = outcome.result else {
+        panic!("{op} EIO must fail remote copy");
+    };
+    assert!(
+        fuse.fault_hits().len() > hits_before,
+        "expected remote {op} fault hit"
+    );
+    assert_remote_error_contains(&remote_err, EIO_DIAGNOSTICS);
+    assert_eq!(remote_error_summary(&remote_err).files_copied, 1);
+    Ok(remote_dst)
+}
+
 #[test]
 #[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
 fn rcp_local_and_remote_readdir_readlink_and_lookup_faults() -> anyhow::Result<()> {
@@ -1058,43 +1124,13 @@ fn rcp_local_and_remote_readdir_readlink_and_lookup_faults() -> anyhow::Result<(
         std::fs::write(fuse_dir.backing().join("src/bad_dir/hidden.txt"), b"x")?;
         std::fs::create_dir_all(fuse_dir.backing().join("src/good_dir"))?;
         std::fs::write(fuse_dir.backing().join("src/good_dir/ok.txt"), b"ok")?;
-        let local_dst = tempfile::tempdir()?;
-        let err = copy::copy(
-            &PROGRESS,
-            &fuse_dir.path().join("src"),
-            &local_dst.path().join("dst"),
-            &default_copy_settings(),
-            &preserve::preserve_none(),
-            false,
-        )
-        .await
-        .expect_err("readdir EIO must fail local copy");
-        fuse_dir.assert_errno_hit("readdir", libc::EIO);
-        assert!(has_os_error(&err.source, libc::EIO));
-        assert_eq!(err.summary.files_copied, 1, "{:?}", err.summary);
+        let local_dst =
+            assert_local_source_fault_copies_one_sibling(&fuse_dir, "readdir", libc::EIO).await?;
         assert_eq!(
             std::fs::read(local_dst.path().join("dst/good_dir/ok.txt"))?,
             b"ok"
         );
-        let hits_before_remote = fuse_dir.fault_hits().len();
-        let remote_dst = tempfile::tempdir()?;
-        let outcome = run_remote_copy(
-            &fuse_dir.path().join("src"),
-            &remote_dst.path().join("dst"),
-            false,
-            false,
-            preserve::preserve_none(),
-        )
-        .await?;
-        let remote_err = outcome
-            .result
-            .expect_err("readdir EIO must fail remote copy");
-        assert!(
-            fuse_dir.fault_hits().len() > hits_before_remote,
-            "expected remote readdir fault hit"
-        );
-        assert_remote_error_contains(&remote_err, EIO_DIAGNOSTICS);
-        assert_eq!(remote_error_summary(&remote_err).files_copied, 1);
+        let remote_dst = assert_remote_source_eio_copies_one_sibling(&fuse_dir, "readdir").await?;
         assert_eq!(
             std::fs::read(remote_dst.path().join("dst/good_dir/ok.txt"))?,
             b"ok"
@@ -1106,39 +1142,8 @@ fn rcp_local_and_remote_readdir_readlink_and_lookup_faults() -> anyhow::Result<(
         std::fs::create_dir(fuse_sym.backing().join("src"))?;
         symlink("target_name", fuse_sym.backing().join("src/bad_link"))?;
         std::fs::write(fuse_sym.backing().join("src/good.txt"), b"after-link")?;
-        let local_dst_sym = tempfile::tempdir()?;
-        let err_sym = copy::copy(
-            &PROGRESS,
-            &fuse_sym.path().join("src"),
-            &local_dst_sym.path().join("dst"),
-            &default_copy_settings(),
-            &preserve::preserve_none(),
-            false,
-        )
-        .await
-        .expect_err("readlink EIO must fail local copy");
-        fuse_sym.assert_errno_hit("readlink", libc::EIO);
-        assert!(has_os_error(&err_sym.source, libc::EIO));
-        assert_eq!(err_sym.summary.files_copied, 1);
-        let hits_before_remote_sym = fuse_sym.fault_hits().len();
-        let remote_dst_sym = tempfile::tempdir()?;
-        let outcome_sym = run_remote_copy(
-            &fuse_sym.path().join("src"),
-            &remote_dst_sym.path().join("dst"),
-            false,
-            false,
-            preserve::preserve_none(),
-        )
-        .await?;
-        let remote_err_sym = outcome_sym
-            .result
-            .expect_err("readlink EIO must fail remote copy");
-        assert!(
-            fuse_sym.fault_hits().len() > hits_before_remote_sym,
-            "expected remote readlink fault hit"
-        );
-        assert_remote_error_contains(&remote_err_sym, EIO_DIAGNOSTICS);
-        assert_eq!(remote_error_summary(&remote_err_sym).files_copied, 1);
+        assert_local_source_fault_copies_one_sibling(&fuse_sym, "readlink", libc::EIO).await?;
+        assert_remote_source_eio_copies_one_sibling(&fuse_sym, "readlink").await?;
         // subcase C: lookup ESTALE on src/stale.txt
         let fuse_stale = FaultFuseMount::builder()
             .rule(FaultRule::errno("lookup", libc::ESTALE).path("src/stale.txt"))
@@ -1146,20 +1151,7 @@ fn rcp_local_and_remote_readdir_readlink_and_lookup_faults() -> anyhow::Result<(
         std::fs::create_dir(fuse_stale.backing().join("src"))?;
         std::fs::write(fuse_stale.backing().join("src/stale.txt"), b"gone")?;
         std::fs::write(fuse_stale.backing().join("src/good.txt"), b"present")?;
-        let local_dst_stale = tempfile::tempdir()?;
-        let err_stale = copy::copy(
-            &PROGRESS,
-            &fuse_stale.path().join("src"),
-            &local_dst_stale.path().join("dst"),
-            &default_copy_settings(),
-            &preserve::preserve_none(),
-            false,
-        )
-        .await
-        .expect_err("lookup ESTALE must fail local copy");
-        fuse_stale.assert_errno_hit("lookup", libc::ESTALE);
-        assert!(has_os_error(&err_stale.source, libc::ESTALE));
-        assert_eq!(err_stale.summary.files_copied, 1);
+        assert_local_source_fault_copies_one_sibling(&fuse_stale, "lookup", libc::ESTALE).await?;
         anyhow::Ok(())
     })
 }
@@ -1674,6 +1666,23 @@ fn rcp_delete_unlink_eio_fails_and_deletes_other_stale_entries() -> anyhow::Resu
     })
 }
 
+async fn copy_remote_with_sparse(
+    src: &Path,
+    dst: &Path,
+    sparse: copy_data::SparsePolicy,
+) -> anyhow::Result<copy::Summary> {
+    let outcome = run_remote_copy_with_options(
+        src,
+        dst,
+        RemoteCopyOptions {
+            sparse,
+            ..Default::default()
+        },
+    )
+    .await?;
+    outcome.result
+}
+
 #[test]
 #[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
 fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::Result<()> {
@@ -1699,16 +1708,12 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
         }
         let expected = std::fs::read(&sparse_backing)?;
         let dst_auto_dir = tempfile::tempdir()?;
-        let outcome = run_remote_copy_with_options(
+        let summary = copy_remote_with_sparse(
             &fuse_src.path().join("src"),
             &dst_auto_dir.path().join("dst"),
-            RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::default(),
-                ..Default::default()
-            },
+            copy_data::SparsePolicy::default(),
         )
         .await?;
-        let summary = outcome.result?;
         assert_eq!(summary.files_copied, 1);
         assert_eq!(summary.bytes_copied, logical);
         let dst_auto_file = dst_auto_dir.path().join("dst/sparse.bin");
@@ -1718,16 +1723,12 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             "remote Auto over FUSE must preserve holes"
         );
         let dst_never_dir = tempfile::tempdir()?;
-        let outcome_never = run_remote_copy_with_options(
+        copy_remote_with_sparse(
             &fuse_src.path().join("src"),
             &dst_never_dir.path().join("dst"),
-            RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Never,
-                ..Default::default()
-            },
+            copy_data::SparsePolicy::Never,
         )
         .await?;
-        outcome_never.result?;
         let dst_never_file = dst_never_dir.path().join("dst/sparse.bin");
         assert_eq!(std::fs::read(&dst_never_file)?, expected);
         assert_eq!(
@@ -1742,7 +1743,7 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
         // Always still punches holes via zero-block scanning
         let fuse_no_seek = FaultFuseMount::builder().no_seek_data(true).mount()?;
         std::fs::create_dir(fuse_no_seek.backing().join("src"))?;
-        let mut dense_zeros = vec![0u8; logical as usize];
+        let mut dense_zeros = vec![0u8; usize::try_from(logical).unwrap()];
         dense_zeros[..8].copy_from_slice(b"NOSEEKHD");
         dense_zeros[4 * 1024 * 1024..4 * 1024 * 1024 + 8].copy_from_slice(b"NOSEEKMD");
         {
@@ -1751,31 +1752,23 @@ fn remote_sparse_copy_over_fuse_preserves_holes_and_handles_modes() -> anyhow::R
             file.sync_all()?;
         }
         let dst_noseek_auto = tempfile::tempdir()?;
-        run_remote_copy_with_options(
+        copy_remote_with_sparse(
             &fuse_no_seek.path().join("src"),
             &dst_noseek_auto.path().join("dst"),
-            RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::default(),
-                ..Default::default()
-            },
+            copy_data::SparsePolicy::default(),
         )
-        .await?
-        .result?;
+        .await?;
         assert_eq!(
             std::fs::read(dst_noseek_auto.path().join("dst/zeros.bin"))?,
             dense_zeros
         );
         let dst_noseek_always = tempfile::tempdir()?;
-        run_remote_copy_with_options(
+        copy_remote_with_sparse(
             &fuse_no_seek.path().join("src"),
             &dst_noseek_always.path().join("dst"),
-            RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Always(copy_data::SparseZeroBlockSize::default()),
-                ..Default::default()
-            },
+            copy_data::SparsePolicy::Always(copy_data::SparseZeroBlockSize::default()),
         )
-        .await?
-        .result?;
+        .await?;
         let dst_always_file = dst_noseek_always.path().join("dst/zeros.bin");
         assert_eq!(std::fs::read(&dst_always_file)?, dense_zeros);
         assert!(
@@ -1956,117 +1949,140 @@ fn remote_sparse_short_io_and_post_terminator_ftruncate_eio() -> anyhow::Result<
     })
 }
 
+fn setup_compressed_sparse_tree(
+    backing: &Path,
+    small_bytes: &[u8],
+    large_bytes: &[u8],
+    sparse_len: u64,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    let src_dir = backing.join("src");
+    std::fs::create_dir(&src_dir)?;
+    for (name, bytes) in [
+        ("small_compressed.bin", small_bytes),
+        ("large_compressed.bin", large_bytes),
+    ] {
+        let mut f = std::fs::File::create(src_dir.join(name))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    let sparse_path = src_dir.join("sparse.bin");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&sparse_path)?;
+    file.set_len(sparse_len)?;
+    file.write_all_at(b"HEAD", 0)?;
+    file.write_all_at(b"TAIL", 4 * 1024 * 1024)?;
+    file.sync_all()?;
+    Ok(std::fs::read(&sparse_path)?)
+}
+
+async fn verify_compressed_default_auto_copy(
+    is_remote: bool,
+    small_bytes: &[u8],
+    large_bytes: &[u8],
+    sparse_len: u64,
+    sparse_limit: u64,
+) -> anyhow::Result<()> {
+    let small_len = small_bytes.len() as u64;
+    let large_len = large_bytes.len() as u64;
+    let fuse = FaultFuseMount::builder()
+        .compressed_blocks(true)
+        .rule(FaultRule::observe("lseek"))
+        .mount()?;
+    let sparse_expected =
+        setup_compressed_sparse_tree(fuse.backing(), small_bytes, large_bytes, sparse_len)?;
+    // confirm the mounted FUSE reports compressed st_blocks < size for both dense files
+    for (name, len) in [
+        ("small_compressed.bin", small_len),
+        ("large_compressed.bin", large_len),
+    ] {
+        let blocks = std::fs::metadata(fuse.path().join("src").join(name))?.blocks();
+        assert!(
+            blocks * 512 < len,
+            "expected compressed st_blocks on {name}: {} >= {len}",
+            blocks * 512
+        );
+    }
+    let dst_dir = tempfile::tempdir()?;
+    let dst_root = dst_dir.path().join("dst");
+    if is_remote {
+        copy_remote_with_sparse(
+            &fuse.path().join("src"),
+            &dst_root,
+            copy_data::SparsePolicy::default(),
+        )
+        .await?;
+    } else {
+        let mut settings = default_copy_settings();
+        settings.reflink = copy_data::ReflinkMode::Never;
+        settings.sparse = copy_data::SparsePolicy::default();
+        copy::copy(
+            &PROGRESS,
+            &fuse.path().join("src"),
+            &dst_root,
+            &settings,
+            &preserve::preserve_none(),
+            false,
+        )
+        .await?;
+    }
+    fuse.assert_not_observed("lseek", "src/small_compressed.bin");
+    fuse.assert_observed("lseek", "src/large_compressed.bin");
+    fuse.assert_observed("lseek", "src/sparse.bin");
+    assert_eq!(
+        std::fs::read(dst_root.join("small_compressed.bin"))?,
+        small_bytes
+    );
+    assert_eq!(
+        std::fs::read(dst_root.join("large_compressed.bin"))?,
+        large_bytes
+    );
+    assert_eq!(
+        copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_root.join("large_compressed.bin"))?,
+            large_len
+        )?,
+        copy_data::InitialSparseProbe::Dense
+    );
+    assert_eq!(std::fs::read(dst_root.join("sparse.bin"))?, sparse_expected);
+    assert!(std::fs::metadata(dst_root.join("sparse.bin"))?.blocks() * 512 < sparse_limit);
+    assert!(matches!(
+        copy_data::probe_initial_sparse_extent(
+            &std::fs::File::open(dst_root.join("sparse.bin"))?,
+            sparse_len
+        )?,
+        copy_data::InitialSparseProbe::Sparse(_)
+    ));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires FUSE (/dev/fuse + fusermount3); run via `just test-fuse-faults`"]
 fn compressed_blocks_auto_min_size_and_dense_fallback_local_and_remote() -> anyhow::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::FileExt as _;
     build_runtime()?.block_on(async {
         let small_len: u64 = 64 * 1024;
         let large_len: u64 = 512 * 1024;
         let sparse_len: u64 = 8 * 1024 * 1024;
         let sparse_limit: u64 = 6 * 1024 * 1024;
-        let small_bytes = patterned_bytes(small_len as usize);
-        let large_bytes = patterned_bytes(large_len as usize);
-        let setup_tree = |backing: &Path| -> anyhow::Result<Vec<u8>> {
-            let src_dir = backing.join("src");
-            std::fs::create_dir(&src_dir)?;
-            for (name, bytes) in [
-                ("small_compressed.bin", &small_bytes),
-                ("large_compressed.bin", &large_bytes),
-            ] {
-                let mut f = std::fs::File::create(src_dir.join(name))?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-            }
-            let sparse_path = src_dir.join("sparse.bin");
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&sparse_path)?;
-            file.set_len(sparse_len)?;
-            file.write_all_at(b"HEAD", 0)?;
-            file.write_all_at(b"TAIL", 4 * 1024 * 1024)?;
-            file.sync_all()?;
-            Ok(std::fs::read(&sparse_path)?)
-        };
+        let small_bytes = patterned_bytes(usize::try_from(small_len).unwrap());
+        let large_bytes = patterned_bytes(usize::try_from(large_len).unwrap());
         // 1. default --sparse=auto (128 KiB): on a filesystem reporting compressed st_blocks
         // (< size / 512, like ZFS), small_compressed.bin (< 128 KiB) must incur ZERO SEEK_DATA/
         // SEEK_HOLE calls, large_compressed.bin (>= 128 KiB) probes and falls back cleanly to
         // Dense/Raw, and sparse.bin preserves holes — verified for both local userspace and remote.
         for is_remote in [false, true] {
-            let fuse = FaultFuseMount::builder()
-                .compressed_blocks(true)
-                .rule(FaultRule::observe("lseek"))
-                .mount()?;
-            let sparse_expected = setup_tree(fuse.backing())?;
-            // confirm the mounted FUSE reports compressed st_blocks < size for both dense files
-            for (name, len) in [
-                ("small_compressed.bin", small_len),
-                ("large_compressed.bin", large_len),
-            ] {
-                let blocks = std::fs::metadata(fuse.path().join("src").join(name))?.blocks();
-                assert!(
-                    blocks * 512 < len,
-                    "expected compressed st_blocks on {name}: {} >= {len}",
-                    blocks * 512
-                );
-            }
-            let dst_dir = tempfile::tempdir()?;
-            let dst_root = dst_dir.path().join("dst");
-            if is_remote {
-                run_remote_copy_with_options(
-                    &fuse.path().join("src"),
-                    &dst_root,
-                    RemoteCopyOptions {
-                        sparse: copy_data::SparsePolicy::default(),
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .result?;
-            } else {
-                let mut settings = default_copy_settings();
-                settings.reflink = copy_data::ReflinkMode::Never;
-                settings.sparse = copy_data::SparsePolicy::default();
-                copy::copy(
-                    &PROGRESS,
-                    &fuse.path().join("src"),
-                    &dst_root,
-                    &settings,
-                    &preserve::preserve_none(),
-                    false,
-                )
-                .await?;
-            }
-            fuse.assert_not_observed("lseek", "src/small_compressed.bin");
-            fuse.assert_observed("lseek", "src/large_compressed.bin");
-            fuse.assert_observed("lseek", "src/sparse.bin");
-            assert_eq!(
-                std::fs::read(dst_root.join("small_compressed.bin"))?,
-                small_bytes
-            );
-            assert_eq!(
-                std::fs::read(dst_root.join("large_compressed.bin"))?,
-                large_bytes
-            );
-            assert_eq!(
-                copy_data::probe_initial_sparse_extent(
-                    &std::fs::File::open(dst_root.join("large_compressed.bin"))?,
-                    large_len
-                )?,
-                copy_data::InitialSparseProbe::Dense
-            );
-            assert_eq!(std::fs::read(dst_root.join("sparse.bin"))?, sparse_expected);
-            assert!(std::fs::metadata(dst_root.join("sparse.bin"))?.blocks() * 512 < sparse_limit);
-            assert!(matches!(
-                copy_data::probe_initial_sparse_extent(
-                    &std::fs::File::open(dst_root.join("sparse.bin"))?,
-                    sparse_len
-                )?,
-                copy_data::InitialSparseProbe::Sparse(_)
-            ));
+            verify_compressed_default_auto_copy(
+                is_remote,
+                &small_bytes,
+                &large_bytes,
+                sparse_len,
+                sparse_limit,
+            )
+            .await?;
         }
         // 2. --sparse=auto with --sparse-min-size=0 DOES probe small_compressed.bin and still
         // falls back cleanly to Dense/Raw, while --sparse=never issues ZERO lseek calls at all.
@@ -2074,18 +2090,19 @@ fn compressed_blocks_auto_min_size_and_dense_fallback_local_and_remote() -> anyh
             .compressed_blocks(true)
             .rule(FaultRule::observe("lseek"))
             .mount()?;
-        let _ = setup_tree(fuse_zero.backing())?;
+        let _ = setup_compressed_sparse_tree(
+            fuse_zero.backing(),
+            &small_bytes,
+            &large_bytes,
+            sparse_len,
+        )?;
         let dst_zero = tempfile::tempdir()?;
-        run_remote_copy_with_options(
+        copy_remote_with_sparse(
             &fuse_zero.path().join("src"),
             &dst_zero.path().join("dst"),
-            RemoteCopyOptions {
-                sparse: copy_data::SparsePolicy::Auto(copy_data::SparseMinSize::new(0)),
-                ..Default::default()
-            },
+            copy_data::SparsePolicy::Auto(copy_data::SparseMinSize::new(0)),
         )
-        .await?
-        .result?;
+        .await?;
         fuse_zero.assert_observed("lseek", "src/small_compressed.bin");
         assert_eq!(
             std::fs::read(dst_zero.path().join("dst/small_compressed.bin"))?,
@@ -2095,7 +2112,12 @@ fn compressed_blocks_auto_min_size_and_dense_fallback_local_and_remote() -> anyh
             .compressed_blocks(true)
             .rule(FaultRule::observe("lseek"))
             .mount()?;
-        let _ = setup_tree(fuse_never.backing())?;
+        let _ = setup_compressed_sparse_tree(
+            fuse_never.backing(),
+            &small_bytes,
+            &large_bytes,
+            sparse_len,
+        )?;
         let dst_never = tempfile::tempdir()?;
         let mut never_settings = default_copy_settings();
         never_settings.reflink = copy_data::ReflinkMode::Never;

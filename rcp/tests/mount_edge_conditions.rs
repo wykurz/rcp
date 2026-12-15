@@ -108,9 +108,9 @@ fn file_mode_chmod_settings(mode: u32, fail_early: bool, dry_run: bool) -> chmod
     }
 }
 
-fn write_filled_file(path: &Path, len: usize, fill: u8) -> std::io::Result<()> {
+fn write_filled_file(path: &Path, len: usize, fill_byte: u8) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
-    let chunk = vec![fill; 64 * 1024];
+    let chunk = vec![fill_byte; 64 * 1024];
     let mut remaining = len;
     while remaining > 0 {
         let to_write = remaining.min(chunk.len());
@@ -513,8 +513,8 @@ fn enospc_inodes_remote_copy_drains_and_tears_down_cleanly() -> anyhow::Result<(
         std::fs::create_dir_all(&src)?;
         std::fs::create_dir_all(&dst_mount)?;
         let _mount = TmpfsMount::new(&dst_mount, Some("size=4m,nr_inodes=6"))?;
-        for i in 0..12 {
-            write_filled_file(&src.join(format!("item_{i:02}.bin")), 8 * 1024, i as u8)?;
+        for i in 0u8..12 {
+            write_filled_file(&src.join(format!("item_{i:02}.bin")), 8 * 1024, i)?;
         }
         let outcome = run_remote_copy(
             &src,
@@ -556,6 +556,79 @@ fn enospc_inodes_remote_copy_drains_and_tears_down_cleanly() -> anyhow::Result<(
 
 // ── Group 3: EROFS (read-only mounted filesystem) ─────────────────────────────
 
+async fn verify_erofs_dry_runs(
+    src: &Path,
+    ro_mount: &Path,
+    ro_tree: &Path,
+    mut dry_copy: copy::Settings,
+) -> anyhow::Result<()> {
+    dry_copy.dry_run = Some(common::config::DryRunMode::Brief);
+    copy::copy(
+        &PROGRESS,
+        src,
+        ro_tree,
+        &dry_copy,
+        &preserve::preserve_none(),
+        false,
+    )
+    .await
+    .map_err(|err| err.source)?;
+    let mut dry_rm = default_rm_settings();
+    dry_rm.dry_run = Some(common::config::DryRunMode::Brief);
+    rm::rm(&PROGRESS, ro_tree, &dry_rm)
+        .await
+        .map_err(|err| err.source)?;
+    let mut dry_link = default_link_settings();
+    dry_link.dry_run = Some(common::config::DryRunMode::Brief);
+    link::link(
+        &PROGRESS,
+        ro_mount,
+        &ro_tree.join("existing.txt"),
+        &ro_mount.join("linked.txt"),
+        &None,
+        &dry_link,
+        false,
+    )
+    .await
+    .map_err(|err| err.source)?;
+    chmod::chmod(
+        &PROGRESS,
+        ro_tree,
+        &file_mode_chmod_settings(0o600, false, true),
+    )
+    .await
+    .map_err(|err| err.source)?;
+    Ok(())
+}
+
+fn setup_erofs_fixture(
+    root: &Path,
+) -> anyhow::Result<(PathBuf, PathBuf, TmpfsMount, PathBuf, PathBuf)> {
+    let src = root.join("src");
+    let ro_mount = root.join("ro_mount");
+    std::fs::create_dir_all(&src)?;
+    std::fs::create_dir_all(&ro_mount)?;
+    std::fs::write(src.join("new.txt"), b"incoming")?;
+    std::fs::write(src.join("existing.txt"), b"replacement")?;
+    let mount = TmpfsMount::new(&ro_mount, Some("size=4m"))?;
+    let ro_tree = ro_mount.join("tree");
+    let ro_locked_dir = ro_tree.join("locked");
+    std::fs::create_dir_all(&ro_locked_dir)?;
+    std::fs::write(ro_tree.join("existing.txt"), b"original")?;
+    std::fs::write(ro_tree.join("extra.txt"), b"extra")?;
+    std::fs::write(ro_locked_dir.join("inner.txt"), b"inner")?;
+    symlink("existing.txt", ro_tree.join("sym"))?;
+    // explicit 0o644 ensures rchm targeting 0o600 is never a no-op under umask 077
+    std::fs::set_permissions(
+        ro_tree.join("existing.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )?;
+    // 0o555 subdir ensures rrm exercises its chmod_via_proc_fd(0o700) path against EROFS
+    std::fs::set_permissions(&ro_locked_dir, std::fs::Permissions::from_mode(0o555))?;
+    mount.remount_readonly()?;
+    Ok((src, ro_mount, mount, ro_tree, ro_locked_dir))
+}
+
 #[test]
 #[ignore = "requires unprivileged user/mount namespaces; see docs/testing.md"]
 fn erofs_mutating_tools_fail_with_erofs_and_dry_run_succeeds() -> anyhow::Result<()> {
@@ -564,28 +637,7 @@ fn erofs_mutating_tools_fail_with_erofs_and_dry_run_succeeds() -> anyhow::Result
     }
     build_runtime()?.block_on(async {
         let root = tempfile::tempdir()?;
-        let src = root.path().join("src");
-        let ro_mount = root.path().join("ro_mount");
-        std::fs::create_dir_all(&src)?;
-        std::fs::create_dir_all(&ro_mount)?;
-        std::fs::write(src.join("new.txt"), b"incoming")?;
-        std::fs::write(src.join("existing.txt"), b"replacement")?;
-        let mount = TmpfsMount::new(&ro_mount, Some("size=4m"))?;
-        let ro_tree = ro_mount.join("tree");
-        let ro_locked_dir = ro_tree.join("locked");
-        std::fs::create_dir_all(&ro_locked_dir)?;
-        std::fs::write(ro_tree.join("existing.txt"), b"original")?;
-        std::fs::write(ro_tree.join("extra.txt"), b"extra")?;
-        std::fs::write(ro_locked_dir.join("inner.txt"), b"inner")?;
-        symlink("existing.txt", ro_tree.join("sym"))?;
-        // explicit 0o644 ensures rchm targeting 0o600 is never a no-op under umask 077
-        std::fs::set_permissions(
-            ro_tree.join("existing.txt"),
-            std::fs::Permissions::from_mode(0o644),
-        )?;
-        // 0o555 subdir ensures rrm exercises its chmod_via_proc_fd(0o700) path against EROFS
-        std::fs::set_permissions(&ro_locked_dir, std::fs::Permissions::from_mode(0o555))?;
-        mount.remount_readonly()?;
+        let (src, ro_mount, _mount, ro_tree, ro_locked_dir) = setup_erofs_fixture(root.path())?;
         // 1. copy (fresh, overwrite, and delete) must fail with EROFS
         let err = copy::copy(
             &PROGRESS,
@@ -655,43 +707,7 @@ fn erofs_mutating_tools_fail_with_erofs_and_dry_run_succeeds() -> anyhow::Result
         .expect_err("rchm on EROFS must fail");
         assert!(has_os_error(&err.source, libc::EROFS), "{:#}", err.source);
         // 5. dry-run across copy, rm, link, and chmod must succeed without mutating
-        let mut dry_copy = overwrite_delete;
-        dry_copy.dry_run = Some(common::config::DryRunMode::Brief);
-        copy::copy(
-            &PROGRESS,
-            &src,
-            &ro_tree,
-            &dry_copy,
-            &preserve::preserve_none(),
-            false,
-        )
-        .await
-        .map_err(|err| err.source)?;
-        let mut dry_rm = default_rm_settings();
-        dry_rm.dry_run = Some(common::config::DryRunMode::Brief);
-        rm::rm(&PROGRESS, &ro_tree, &dry_rm)
-            .await
-            .map_err(|err| err.source)?;
-        let mut dry_link = default_link_settings();
-        dry_link.dry_run = Some(common::config::DryRunMode::Brief);
-        link::link(
-            &PROGRESS,
-            &ro_mount,
-            &ro_tree.join("existing.txt"),
-            &ro_mount.join("linked.txt"),
-            &None,
-            &dry_link,
-            false,
-        )
-        .await
-        .map_err(|err| err.source)?;
-        chmod::chmod(
-            &PROGRESS,
-            &ro_tree,
-            &file_mode_chmod_settings(0o600, false, true),
-        )
-        .await
-        .map_err(|err| err.source)?;
+        verify_erofs_dry_runs(&src, &ro_mount, &ro_tree, overwrite_delete).await?;
         // verify the real rcp CLI surfaces EROFS on stderr and exits non-zero
         let cli_output = std::process::Command::new(env!("CARGO_BIN_EXE_rcp"))
             .arg(&src)
@@ -810,6 +826,20 @@ fn erofs_read_operations_and_remote_copy_behave_cleanly() -> anyhow::Result<()> 
 
 // ── Group 4: Cross-mount EXDEV ────────────────────────────────────────────────
 
+async fn assert_link_exdev(
+    cwd: &Path,
+    src: &Path,
+    dst: &Path,
+    settings: &link::Settings,
+    context: &str,
+) -> link::Error {
+    let err = link::link(&PROGRESS, cwd, src, dst, &None, settings, false)
+        .await
+        .expect_err(context);
+    assert!(has_os_error(&err.source, libc::EXDEV), "{:#}", err.source);
+    err
+}
+
 #[test]
 #[ignore = "requires unprivileged user/mount namespaces; see docs/testing.md"]
 fn exdev_rlink_fresh_and_overwrite_fail_without_destroying_existing_destination()
@@ -837,18 +867,14 @@ fn exdev_rlink_fresh_and_overwrite_fail_without_destroying_existing_destination(
         std::fs::write(src.join("a.txt"), b"from mount a")?;
         // fresh cross-mount rlink fails with EXDEV and leaves no partial destination file
         let dst_fresh = mount_b.join("dst_fresh");
-        let err = link::link(
-            &PROGRESS,
+        let err = assert_link_exdev(
             &mount_a,
             &src,
             &dst_fresh,
-            &None,
             &default_link_settings(),
-            false,
+            "cross-mount rlink must fail with EXDEV",
         )
-        .await
-        .expect_err("cross-mount rlink must fail with EXDEV");
-        assert!(has_os_error(&err.source, libc::EXDEV), "{:#}", err.source);
+        .await;
         assert_eq!(err.summary.hard_links_created, 0);
         assert!(!dst_fresh.join("a.txt").exists());
         // rlink --overwrite against a pre-existing destination on another mount must fail with
@@ -858,18 +884,14 @@ fn exdev_rlink_fresh_and_overwrite_fail_without_destroying_existing_destination(
         std::fs::write(dst_existing.join("a.txt"), b"precious existing content")?;
         let mut overwrite_settings = default_link_settings();
         overwrite_settings.copy_settings.overwrite = true;
-        let err = link::link(
-            &PROGRESS,
+        let err = assert_link_exdev(
             &mount_a,
             &src,
             &dst_existing,
-            &None,
             &overwrite_settings,
-            false,
+            "cross-mount rlink --overwrite must fail with EXDEV",
         )
-        .await
-        .expect_err("cross-mount rlink --overwrite must fail with EXDEV");
-        assert!(has_os_error(&err.source, libc::EXDEV), "{:#}", err.source);
+        .await;
         assert_eq!(err.summary.hard_links_created, 0);
         assert_eq!(
             std::fs::read(dst_existing.join("a.txt"))?,
@@ -881,18 +903,14 @@ fn exdev_rlink_fresh_and_overwrite_fail_without_destroying_existing_destination(
         let dst_dir_target = mount_b.join("dst_dir_target");
         std::fs::create_dir_all(dst_dir_target.join("a.txt/nested"))?;
         std::fs::write(dst_dir_target.join("a.txt/nested/keep.txt"), b"keep tree")?;
-        let err = link::link(
-            &PROGRESS,
+        assert_link_exdev(
             &mount_a,
             &src,
             &dst_dir_target,
-            &None,
             &overwrite_settings,
-            false,
+            "cross-mount rlink --overwrite over directory must fail with EXDEV",
         )
-        .await
-        .expect_err("cross-mount rlink --overwrite over directory must fail with EXDEV");
-        assert!(has_os_error(&err.source, libc::EXDEV), "{:#}", err.source);
+        .await;
         assert_eq!(
             std::fs::read(dst_dir_target.join("a.txt/nested/keep.txt"))?,
             b"keep tree",
@@ -912,18 +930,14 @@ fn exdev_rlink_fresh_and_overwrite_fail_without_destroying_existing_destination(
             std::fs::metadata(&bind_target)?.dev(),
             "bind mount over the same tmpfs must share st_dev so the mnt_id check is exercised"
         );
-        let err = link::link(
-            &PROGRESS,
+        assert_link_exdev(
             &mount_a,
             &src,
             &bind_target,
-            &None,
             &overwrite_settings,
-            false,
+            "cross-bind-mount rlink --overwrite must fail with EXDEV",
         )
-        .await
-        .expect_err("cross-bind-mount rlink --overwrite must fail with EXDEV");
-        assert!(has_os_error(&err.source, libc::EXDEV), "{:#}", err.source);
+        .await;
         assert_eq!(
             std::fs::read(bind_target.join("a.txt"))?,
             b"precious bind content",
@@ -1150,21 +1164,16 @@ async fn eacces_unwritable_parent_and_unreadable_source_preserve_existing_destin
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires passwordless sudo"]
-async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Result<()> {
-    if !require_unprivileged_with_sudo()? {
-        return Ok(());
-    }
-    let root = SudoCleanupDir(tempfile::tempdir()?.keep());
-    let sticky_dir = root.0.join("sticky");
-    let src = root.0.join("src");
-    let prune_src = root.0.join("prune_src");
+fn assert_sticky_denied(err: &anyhow::Error) {
+    assert!(
+        has_any_os_error(err, &[libc::EPERM, libc::EACCES]),
+        "{err:#}"
+    );
+}
+
+fn setup_sticky_dir(root: &Path) -> anyhow::Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let sticky_dir = root.join("sticky");
     std::fs::create_dir_all(&sticky_dir)?;
-    std::fs::create_dir_all(&src)?;
-    std::fs::create_dir_all(&prune_src)?;
-    std::fs::write(src.join("foreign.txt"), b"replacement content")?;
-    std::fs::write(prune_src.join("keep.txt"), b"keep")?;
     let foreign = sticky_dir.join("foreign.txt");
     let foreign_extra = sticky_dir.join("foreign_extra.txt");
     let mine_rm = sticky_dir.join("mine_rm.txt");
@@ -1192,6 +1201,23 @@ async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Res
             .status()?
             .success()
     );
+    Ok((sticky_dir, foreign, foreign_extra, mine_rm, mine_del))
+}
+
+#[tokio::test]
+#[ignore = "requires passwordless sudo"]
+async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Result<()> {
+    if !require_unprivileged_with_sudo()? {
+        return Ok(());
+    }
+    let root = SudoCleanupDir(tempfile::tempdir()?.keep());
+    let src = root.0.join("src");
+    let prune_src = root.0.join("prune_src");
+    std::fs::create_dir_all(&src)?;
+    std::fs::create_dir_all(&prune_src)?;
+    std::fs::write(src.join("foreign.txt"), b"replacement content")?;
+    std::fs::write(prune_src.join("keep.txt"), b"keep")?;
+    let (sticky_dir, foreign, foreign_extra, mine_rm, mine_del) = setup_sticky_dir(&root.0)?;
     // 1. copy --overwrite targeting foreign.txt fails with EPERM/EACCES and leaves foreign intact
     let mut overwrite = default_copy_settings();
     overwrite.overwrite = true;
@@ -1205,11 +1231,7 @@ async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Res
     )
     .await
     .expect_err("copy --overwrite over foreign file in sticky dir must fail");
-    assert!(
-        has_any_os_error(&err.source, &[libc::EPERM, libc::EACCES]),
-        "{:#}",
-        err.source
-    );
+    assert_sticky_denied(&err.source);
     assert_eq!(std::fs::read(&foreign)?, b"owned by root");
     // 2. rlink --overwrite targeting foreign.txt fails with EPERM/EACCES and leaves foreign intact
     let mut link_overwrite = default_link_settings();
@@ -1225,11 +1247,7 @@ async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Res
     )
     .await
     .expect_err("rlink --overwrite over foreign file in sticky dir must fail");
-    assert!(
-        has_any_os_error(&err.source, &[libc::EPERM, libc::EACCES]),
-        "{:#}",
-        err.source
-    );
+    assert_sticky_denied(&err.source);
     assert_eq!(std::fs::read(&foreign)?, b"owned by root");
     // 3. copy --delete pruning sticky dir hits EPERM on extraneous foreign files while pruning
     // user-owned extras and copying new files from prune_src
@@ -1248,11 +1266,7 @@ async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Res
     )
     .await
     .expect_err("copy --delete on sticky dir with extraneous foreign files must fail");
-    assert!(
-        has_any_os_error(&err.source, &[libc::EPERM, libc::EACCES]),
-        "{:#}",
-        err.source
-    );
+    assert_sticky_denied(&err.source);
     assert!(!mine_del.exists(), "user-owned extra file must be pruned");
     assert_eq!(std::fs::read(sticky_dir.join("keep.txt"))?, b"keep");
     assert_eq!(std::fs::read(&foreign)?, b"owned by root");
@@ -1263,11 +1277,7 @@ async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Res
     let err = rm::rm(&PROGRESS, &sticky_dir, &default_rm_settings())
         .await
         .expect_err("rrm on sticky dir with foreign file must fail");
-    assert!(
-        has_any_os_error(&err.source, &[libc::EPERM, libc::EACCES]),
-        "{:#}",
-        err.source
-    );
+    assert_sticky_denied(&err.source);
     assert!(!mine_rm.exists(), "user-owned sibling must be removed");
     assert_eq!(std::fs::read(&foreign)?, b"owned by root");
     assert_eq!(std::fs::read(&foreign_extra)?, b"extra owned by root");
@@ -1277,11 +1287,7 @@ async fn sudo_sticky_bit_prevents_foreign_removal_and_overwrite() -> anyhow::Res
     let err = rm::rm(&PROGRESS, &sticky_dir, &rm_fail_early)
         .await
         .expect_err("rrm --fail-early on sticky dir with foreign file must fail");
-    assert!(
-        has_any_os_error(&err.source, &[libc::EPERM, libc::EACCES]),
-        "{:#}",
-        err.source
-    );
+    assert_sticky_denied(&err.source);
     assert_eq!(std::fs::read(&foreign)?, b"owned by root");
     Ok(())
 }

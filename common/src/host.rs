@@ -170,7 +170,8 @@ impl RequestProbe {
         use std::os::fd::AsRawFd;
         let request: libc::c_int = libc::c_int::MAX;
         let mut granted: libc::c_int = 0;
-        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let mut length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+            .expect("c_int size fits in socklen_t");
         // SAFETY: `request` is a live `c_int` matching `length`
         let set_rc = unsafe {
             libc::setsockopt(

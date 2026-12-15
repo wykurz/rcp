@@ -106,7 +106,9 @@ impl ScenarioResult {
         }
         let total_nanos: u128 = self.samples.iter().map(|s| s.latency().as_nanos()).sum();
         let mean_nanos = total_nanos / (self.samples.len() as u128);
-        Some(std::time::Duration::from_nanos(mean_nanos as u64))
+        Some(std::time::Duration::from_nanos(
+            u64::try_from(mean_nanos).unwrap_or(u64::MAX),
+        ))
     }
     /// Observed throughput over the given window, in ops/sec.
     pub fn throughput_ops_per_sec(&self, window: std::time::Duration) -> f64 {
@@ -114,7 +116,12 @@ impl ScenarioResult {
         if window_secs <= 0.0 {
             return 0.0;
         }
-        (self.total_ops as f64) / window_secs
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "throughput metric in ops/sec intentionally converts u64 counter to f64"
+        )]
+        let ops = self.total_ops as f64;
+        ops / window_secs
     }
     /// Observed throughput over the given window, in bytes/sec.
     pub fn throughput_bytes_per_sec(&self, window: std::time::Duration) -> f64 {
@@ -122,7 +129,12 @@ impl ScenarioResult {
         if window_secs <= 0.0 {
             return 0.0;
         }
-        (self.total_bytes as f64) / window_secs
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "throughput metric in bytes/sec intentionally converts u64 counter to f64"
+        )]
+        let bytes = self.total_bytes as f64;
+        bytes / window_secs
     }
 }
 
@@ -243,6 +255,10 @@ fn next_pacing_time(
         return None;
     }
     let last = last_submit?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "op_bytes pacing weight intentionally converts byte count to f64"
+    )]
     let weight = if op_bytes == 0 { 1.0 } else { op_bytes as f64 };
     let spacing = std::time::Duration::from_secs_f64(weight / rate);
     Some(last + spacing)

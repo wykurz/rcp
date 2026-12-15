@@ -530,6 +530,10 @@ pub enum RcpdFilesInFlight {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat daemon spawn configuration struct mirroring independent CLI flags"
+)]
 pub struct RcpdConfig {
     pub verbose: u8,
     pub fail_early: bool,
@@ -705,6 +709,19 @@ impl RcpdConfig {
         if let Some(ref delay) = self.progress_delay {
             args.push(format!("--progress-delay={delay}"));
         }
+        self.push_network_args(&mut args);
+        self.push_profiling_args(&mut args);
+        if !self.encryption {
+            args.push("--no-encryption".to_string());
+        }
+        if self.ssh_tunnels > 0 {
+            args.push(format!("--ssh-tunnels={}", self.ssh_tunnels));
+        }
+        self.push_auto_meta_args(&mut args);
+        args
+    }
+
+    fn push_network_args(&self, args: &mut Vec<String>) {
         args.push(format!(
             "--remote-copy-conn-timeout-sec={}",
             self.remote_copy_conn_timeout_sec
@@ -730,6 +747,9 @@ impl RcpdConfig {
             "--pending-writes-multiplier={}",
             self.pending_writes_multiplier
         ));
+    }
+
+    fn push_profiling_args(&self, args: &mut Vec<String>) {
         // profiling options (only add --profile-level when a tracing-based profile layer is enabled)
         let profiling_enabled = self.chrome_trace_prefix.is_some()
             || self.flamegraph_prefix.is_some()
@@ -767,12 +787,9 @@ impl RcpdConfig {
         if let Some(port) = self.tokio_console_port {
             args.push(format!("--tokio-console-port={port}"));
         }
-        if !self.encryption {
-            args.push("--no-encryption".to_string());
-        }
-        if self.ssh_tunnels > 0 {
-            args.push(format!("--ssh-tunnels={}", self.ssh_tunnels));
-        }
+    }
+
+    fn push_auto_meta_args(&self, args: &mut Vec<String>) {
         // propagate the adaptive metadata-ops throttle settings to rcpd so a
         // remote copy uses the same control law as the master-side tool.
         if let Some(auto) = &self.auto_meta {
@@ -819,7 +836,6 @@ impl RcpdConfig {
                 humantime::format_duration(self.auto_meta_histogram_interval),
             ));
         }
-        args
     }
 }
 

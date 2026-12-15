@@ -280,6 +280,18 @@ async fn a_finished_source_reader_is_dropped_off_the_runtime_thread() -> anyhow:
     Ok(())
 }
 
+#[track_caller]
+fn assert_io_root_cause(error: &anyhow::Error, expected: ErrorKind) {
+    assert_eq!(
+        error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        expected
+    );
+}
+
 #[tokio::test]
 async fn read_write_and_final_flush_errors_preserve_their_causes() {
     let admission = throttle::open_file_permit().await;
@@ -299,14 +311,7 @@ async fn read_write_and_final_flush_errors_preserve_their_causes() {
             .send_message_with_file(&1_u64, reader, 6, 4, &admission)
             .await
             .unwrap_err();
-        assert_eq!(
-            error
-                .root_cause()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
-            expected
-        );
+        assert_io_root_cause(&error, expected);
         assert_eq!(
             error.to_string(),
             match expected {
@@ -336,14 +341,7 @@ async fn read_write_and_final_flush_errors_preserve_their_causes() {
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "failed to send source header");
-    assert_eq!(
-        error
-            .root_cause()
-            .downcast_ref::<std::io::Error>()
-            .unwrap()
-            .kind(),
-        ErrorKind::BrokenPipe
-    );
+    assert_io_root_cause(&error, ErrorKind::BrokenPipe);
     {
         let observed = observed.lock().unwrap();
         assert!(observed.dropped && observed.reads.is_empty() && observed.buffers.is_empty());
@@ -378,14 +376,7 @@ async fn read_write_and_final_flush_errors_preserve_their_causes() {
         .send_message_with_file(&1_u64, reader, 8, 4, &admission)
         .await
         .unwrap_err();
-    assert_eq!(
-        error
-            .root_cause()
-            .downcast_ref::<std::io::Error>()
-            .unwrap()
-            .kind(),
-        ErrorKind::ConnectionReset
-    );
+    assert_io_root_cause(&error, ErrorKind::ConnectionReset);
 }
 
 // these tests change process-wide admission; keep the parent test process untouched.
