@@ -11,13 +11,16 @@
 
 use congestion::ControllerSnapshot;
 
-/// One entry in the registry: the unit's stable label plus a watch
-/// receiver for its snapshot stream. The receiver is cheap to clone
-/// (one ref-count bump), so renderers can pull the latest value
-/// non-blockingly with `borrow()`.
+/// One entry in the congestion-control snapshot registry.
+///
+/// Pairs the unit's stable label with a watch receiver for its snapshot
+/// stream. The receiver is cheap to clone (one ref-count bump), so renderers
+/// can pull the latest value non-blockingly with `borrow()`.
 #[derive(Clone, Debug)]
 pub struct RegisteredUnit {
+    /// Stable display label for this congestion-control unit.
     pub label: &'static str,
+    /// Watch receiver publishing the unit's latest controller snapshot.
     pub snapshot_rx: tokio::sync::watch::Receiver<ControllerSnapshot>,
 }
 
@@ -29,6 +32,10 @@ static REGISTRY: std::sync::LazyLock<std::sync::RwLock<Vec<RegisteredUnit>>> =
 /// Called once per spawned `ControlUnit`. Order is preserved — renderers
 /// display units in registration order, so callers should register in
 /// the order they want lines to appear.
+///
+/// # Panics
+///
+/// Panics if the observability registry lock is poisoned.
 pub fn register_unit(
     label: &'static str,
     snapshot_rx: tokio::sync::watch::Receiver<ControllerSnapshot>,
@@ -39,9 +46,14 @@ pub fn register_unit(
         .push(RegisteredUnit { label, snapshot_rx });
 }
 
-/// Snapshot of the current registry. Cheap (clones the inner Vec of
-/// `Arc`-backed receivers); intended to be called once per
-/// progress-render tick.
+/// Snapshot of the current registry.
+///
+/// Cheap (clones the inner `Vec` of `Arc`-backed receivers); intended to be
+/// called once per progress-render tick.
+///
+/// # Panics
+///
+/// Panics if the observability registry lock is poisoned.
 #[must_use]
 pub fn registered_units() -> Vec<RegisteredUnit> {
     REGISTRY
@@ -50,9 +62,14 @@ pub fn registered_units() -> Vec<RegisteredUnit> {
         .clone()
 }
 
-/// Drop all registered units. Called from the process-wide reset path
-/// in `crate::run` so a second invocation of `run()` in the same
-/// process starts with a clean registry.
+/// Drop all registered units and histograms.
+///
+/// Called from the process-wide reset path in `crate::run` so a second
+/// invocation of `run()` in the same process starts with a clean registry.
+///
+/// # Panics
+///
+/// Panics if either the observability or histogram registry lock is poisoned.
 pub fn clear() {
     REGISTRY
         .write()
@@ -67,7 +84,9 @@ pub fn clear() {
 /// One entry in the histogram registry.
 #[derive(Clone, Debug)]
 pub struct RegisteredHistogram {
+    /// Stable display label for this histogram stream.
     pub label: &'static str,
+    /// Watch receiver publishing the latest latency histogram snapshot.
     pub snapshot_rx: tokio::sync::watch::Receiver<hdrhistogram::Histogram<u64>>,
     /// The configured snapshot interval — used by the panel renderer to
     /// label its "(last X.Xs)" header so the label matches the actual
@@ -78,8 +97,14 @@ pub struct RegisteredHistogram {
 static HIST_REGISTRY: std::sync::LazyLock<std::sync::RwLock<Vec<RegisteredHistogram>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
 
-/// Register a per-(side, op) histogram snapshot stream. Called once per
-/// active unit by the auto-meta setup when histograms are enabled.
+/// Register a per-(side, op) histogram snapshot stream.
+///
+/// Called once per active unit by the auto-meta setup when histograms are
+/// enabled.
+///
+/// # Panics
+///
+/// Panics if the histogram registry lock is poisoned.
 pub fn register_histogram(
     label: &'static str,
     snapshot_rx: tokio::sync::watch::Receiver<hdrhistogram::Histogram<u64>>,
@@ -96,6 +121,10 @@ pub fn register_histogram(
 }
 
 /// Cheap clone of the current histogram registry.
+///
+/// # Panics
+///
+/// Panics if the histogram registry lock is poisoned.
 #[must_use]
 pub fn registered_histograms() -> Vec<RegisteredHistogram> {
     HIST_REGISTRY
@@ -114,14 +143,15 @@ const FIELD_WIDTH: usize = 7;
 /// reads as just another section break rather than free-floating text.
 const SEPARATOR: &str = "-----------------------";
 
-/// Render the registered units as a multi-line block suitable for
-/// appending to the progress display. Returns an empty string when
-/// either (a) no units are registered (non-adaptive run) or (b) every
-/// registered unit has zero samples — typically a brief startup window
-/// before the first probe lands, or a unit class that the current tool
-/// never exercises (e.g. `mkdir` for `rcmp`, which only stats both
-/// sides). With per-syscall controllers we register up to 18 units
-/// (Side × MetadataOp); per-tool only a handful actually fire probes
+/// Render the registered units as a multi-line block suitable for appending to
+/// the progress display.
+///
+/// Returns an empty string when either (a) no units are registered
+/// (non-adaptive run) or (b) every registered unit has zero samples —
+/// typically a brief startup window before the first probe lands, or a unit
+/// class that the current tool never exercises (e.g. `mkdir` for `rcmp`, which
+/// only stats both sides). With per-syscall controllers we register up to 18
+/// units (`Side` × `MetadataOp`); per-tool only a handful actually fire probes
 /// and the rest stay hidden via this `samples_seen > 0` filter.
 ///
 /// The format is one fixed-width line per unit, prefixed by a dashed

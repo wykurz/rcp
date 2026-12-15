@@ -1,3 +1,5 @@
+//! Command-line entry point for `rcp`, a fast local and remote file copy tool.
+
 use anyhow::{Context, anyhow};
 use clap::Parser;
 use tracing::instrument;
@@ -59,7 +61,7 @@ struct Args {
     /// Control reflink-capable acceleration for local file copies
     ///
     /// In auto mode, use filesystem acceleration when available. In never mode, use userspace
-    /// read/write copying, bypassing all copy_file_range acceleration (including
+    /// read/write copying, bypassing all `copy_file_range` acceleration (including
     /// non-reflink kernel and server-side copying). Remote transfers already stream
     /// bytes, so both values have the same effect there.
     #[arg(
@@ -74,11 +76,11 @@ struct Args {
     /// Control detection and preservation of sparse file holes
     ///
     /// In auto mode (default), preserve holes detected in sparse source files of at least
-    /// --sparse-min-size (default 128 KiB) whose st_blocks * 512 < size. In always mode,
+    /// --sparse-min-size (default 128 KiB) whose `st_blocks * 512 < size`. In always mode,
     /// preserve holes and also punch holes for all-zero blocks (controlled by
     /// --sparse-zero-block-size, default 4 KiB). In never mode, transfer and write files densely
     /// without skipping holes. For local copies, --reflink=auto still uses in-kernel
-    /// copy_file_range (including reflinks) when available; pass --reflink=never to force
+    /// `copy_file_range` (including reflinks) when available; pass --reflink=never to force
     /// userspace sparse handling locally.
     #[arg(
         long,
@@ -92,8 +94,8 @@ struct Args {
     /// Minimum logical file size eligible for --sparse=auto hole probing
     ///
     /// Only used with --sparse=auto, for both local userspace and remote copies. Files smaller
-    /// than this threshold skip SEEK_DATA/SEEK_HOLE probing and copy densely, avoiding per-file
-    /// extent-tree syscalls on compressed or inline-data filesystems that report reduced st_blocks
+    /// than this threshold skip `SEEK_DATA`/`SEEK_HOLE` probing and copy densely, avoiding per-file
+    /// extent-tree syscalls on compressed or inline-data filesystems that report reduced `st_blocks`
     /// (e.g. ZFS, F2FS compression, or inline-data filesystems). Set to 0 to disable the
     /// minimum-size floor. Accepts sizes like "0", "128KiB", "1MiB", or plain numbers in bytes.
     #[arg(
@@ -132,7 +134,7 @@ struct Args {
 
     /// Largest read/write buffer each copying thread keeps between local files
     ///
-    /// Local copies that cannot use copy_file_range, such as those between different filesystems
+    /// Local copies that cannot use `copy_file_range`, such as those between different filesystems
     /// or with --reflink=never, go through a buffer of up to 1 MiB. A thread keeps that buffer for
     /// its next file unless it is larger than this limit. Zero keeps nothing: every file then
     /// allocates its own buffer. This bounds idle memory only, not how much is read at a time.
@@ -351,7 +353,7 @@ struct Args {
     /// nor RST, so a copy waiting on it would otherwise hang forever. Master↔rcpd SSH sessions
     /// enforce this budget via OpenSSH ServerAlive probes and periodic stdin heartbeats.
     /// Source↔Destination TCP connections probe when idle (TCP keepalive); the control connection
-    /// additionally bounds unacknowledged data (TCP_USER_TIMEOUT). The bulk data connections
+    /// additionally bounds unacknowledged data (`TCP_USER_TIMEOUT`). The bulk data connections
     /// deliberately do not, because a throttled receiver legitimately stops reading mid-file — so
     /// a host that vanishes mid-transfer is still only detected by the kernel's retransmission
     /// limit (~15 min). Widen it on a flaky WAN; a stall shorter than the budget is survived
@@ -388,7 +390,7 @@ struct Args {
     /// is also the size of its file writes.
     /// The configured value must fit usize on the master and each daemon; otherwise
     /// argument validation or daemon startup fails. Accepted per-file limits are capped
-    /// to the file size and the host's isize::MAX, with a one-byte minimum.
+    /// to the file size and the host's `isize::MAX`, with a one-byte minimum.
     /// These are representability limits, not available-memory checks; oversized settings
     /// can still exhaust memory and abort a daemon. Individual disk/network operations can be shorter;
     /// this does not set TCP packet or TLS record sizes.
@@ -471,7 +473,7 @@ struct Args {
     // Profiling options
     /// Enable Chrome tracing output for profiling
     ///
-    /// Produces JSON files viewable in Perfetto UI (ui.perfetto.dev) or chrome://tracing.
+    /// Produces JSON files viewable in Perfetto UI (ui.perfetto.dev) or `chrome://tracing`.
     /// Accepts a path prefix; full filename includes tool name, role, hostname, PID, and timestamp.
     /// For remote operations, tracing is automatically enabled on rcpd processes too.
     /// Example: --chrome-trace=/tmp/trace produces:
@@ -533,7 +535,7 @@ struct Args {
     /// Refuses `--dereference`/`-L` (follows symlinks by design), non-Linux builds, kernels
     /// without openat2 (Linux 5.6+), and any operand that is not absolute and lexically
     /// normal (no `.`/`..`/`//`; realpath output qualifies). Operand root opens then resolve
-    /// with openat2(RESOLVE_NO_SYMLINKS), so a symlink in any directory component fails closed
+    /// with `openat2(RESOLVE_NO_SYMLINKS)`, so a symlink in any directory component fails closed
     /// (a symlink operand itself is never followed — it is handled as the link object).
     /// Path POLICY stays the caller's: lock paths down in the sudo rule. See "Scope of
     /// TOCTOU safety" in docs/tocttou.md. Intended for sudo rules:

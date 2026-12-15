@@ -1,3 +1,5 @@
+//! File metadata and content comparison utilities.
+
 use std::io::Read;
 use std::os::unix::prelude::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,18 +8,26 @@ use tracing::instrument;
 /// Chunk size used for streaming local byte-for-byte comparison and remote BLAKE3 hashing.
 const CONTENT_COMPARE_BUF_SIZE: usize = 64 * 1024;
 
+/// Selects which metadata attributes (and optionally contents) are compared between two entries.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat metadata-comparison flags struct matching --overwrite-compare / --update-compare"
 )]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataCmpSettings {
+    /// Compare owner user ID (`uid`).
     pub uid: bool,
+    /// Compare owner group ID (`gid`).
     pub gid: bool,
+    /// Compare file mode / permission bits.
     pub mode: bool,
+    /// Compare logical file size in bytes.
     pub size: bool,
+    /// Compare modification time (`mtime`), comparing nanoseconds only when both sides provide them.
     pub mtime: bool,
+    /// Compare status-change time (`ctime`) when both sides provide non-zero values.
     pub ctime: bool,
+    /// Compare file contents byte-for-byte (or via BLAKE3 digest for remote copies).
     pub content: bool,
 }
 
@@ -45,6 +55,11 @@ pub(crate) fn regular_file_metadata_equal<
     metadata_equal(settings, metadata1, metadata2)
 }
 
+/// Returns `true` when all metadata attributes enabled in `settings` match between `metadata1`
+/// and `metadata2`.
+///
+/// Only checks metadata fields (`uid`, `gid`, `mode`, `size`, `mtime`, `ctime`); `settings.content`
+/// is not checked here.
 #[instrument]
 pub fn metadata_equal<
     M1: crate::preserve::Metadata + std::fmt::Debug,
@@ -160,11 +175,14 @@ pub fn blake3_empty_digest() -> [u8; 32] {
 /// Compute the BLAKE3 digest of `reader`, verifying that the stream yields exactly `expected_size`
 /// bytes before EOF.
 ///
-/// Returns:
-/// - `Ok(Some(digest))` if the stream reached EOF after exactly `expected_size` bytes.
-/// - `Ok(None)` if `cancel` became true, if the stream exceeded `expected_size` (aborted
-///   immediately without reading unbounded growth), or if EOF arrived before `expected_size`.
-/// - `Err(err)` on I/O errors (other than `EINTR`, which is retried).
+/// Returns `Ok(Some(digest))` if the stream reached EOF after exactly `expected_size` bytes, or
+/// `Ok(None)` if `cancel` became true, if the stream exceeded `expected_size` (aborted
+/// immediately without reading unbounded growth), or if EOF arrived before `expected_size`.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if reading from `reader` fails (other than `EINTR`, which is
+/// retried).
 pub fn blake3_file_sync(
     reader: &mut impl Read,
     expected_size: u64,

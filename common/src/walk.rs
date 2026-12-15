@@ -61,9 +61,13 @@ pub(crate) fn join_rel(root: &std::path::Path, rel_path: &std::path::Path) -> st
 /// type is treated as `File` to match historical behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
+    /// Regular file (or unknown type when falling back from a best-effort hint).
     File,
+    /// Directory.
     Dir,
+    /// Symbolic link.
     Symlink,
+    /// Special filesystem object (FIFO, socket, or block/character device).
     Special,
 }
 
@@ -140,16 +144,17 @@ pub enum PermitKind {
     None,
 }
 
-/// A pre-acquired leaf permit, type-erased over the two distinct backpressure
-/// pools so a single caller (the traversal driver) can hold either uniformly
-/// and drop it in exactly one place before recursing into a directory.
+/// Type-erased leaf backpressure permit from either leaf pool.
+///
+/// Wrapping both pools lets the traversal driver hold a permit uniformly and
+/// drop it in exactly one place before recursing into a directory.
 ///
 /// The two pools must stay distinct: [`throttle::OpenFileGuard`] gates fd-bearing
 /// copy/link leaf operations while [`throttle::PendingMetaGuard`] gates in-flight
 /// metadata traversal tasks, some of which retain an `O_PATH` classification
 /// handle. They are separate semaphores, each configured to the same `N`, so a path that composes
 /// the two operations (for example, `copy_file_fd → remove_existing → rm_child` when overwriting a
-/// directory destination) cannot self-deadlock against a saturated OpenFile pool.
+/// directory destination) cannot self-deadlock against a saturated `OpenFile` pool.
 /// This enum unifies only the *lifecycle*, never the pools themselves.
 ///
 /// Neither guard is `Clone`; the only shared ownership they expose is an explicit
@@ -391,6 +396,11 @@ impl AdmittedLeaf {
     }
 
     /// Borrow the authoritative classification handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal handle-ownership invariant is violated (impossible through the
+    /// public API, as the handle is only removed during drop or `into_permit`).
     #[must_use]
     pub fn handle(&self) -> &crate::safedir::Handle {
         &self
@@ -493,6 +503,10 @@ pub async fn ensure_entry_admission(kind: PermitKind, admission: EntryAdmission)
 /// The shared driver and rlink own the hinted-directory state machine because a stale positive
 /// hint must close its first handle, acquire admission, install a new scope, and keep that scope
 /// through final leaf work. This helper is deliberately only the authoritative fd-based open.
+///
+/// # Errors
+///
+/// Returns an I/O error if opening or stating `name` relative to `dir` fails.
 pub async fn classify_entry(
     dir: &crate::safedir::Dir,
     name: &std::ffi::OsStr,
@@ -579,6 +593,10 @@ pub(crate) fn meta_resource(
 /// The error is left as `anyhow::Error` so each caller can wrap it in the
 /// site-specific error type (`copy::Error`, `link::Error`, `rm::Error`)
 /// without this helper needing to be generic over the summary payload.
+///
+/// # Errors
+///
+/// Returns an error annotated with `context()` if advancing `entries` fails.
 pub async fn next_entry_probed<F>(
     entries: &mut tokio::fs::ReadDir,
     _side: congestion::Side,
@@ -596,12 +614,12 @@ where
     Ok(Some((entry, entry_file_type)))
 }
 
-/// Bracket a single metadata-producing future with the full per-op
-/// gating prologue: the static ops rate gate, the cwnd permit for the
-/// matching `(side, op_kind)` resource, and a congestion probe. The
-/// probe completes successfully when `fut` returns `Ok`, and is
-/// discarded on error so error paths don't skew the controller's
-/// latency baseline.
+/// Bracket a metadata-producing future with rate gating, concurrency gating, and a congestion probe.
+///
+/// Applies the full per-op gating prologue: the static ops rate gate, the cwnd
+/// permit for the matching `(side, op_kind)` resource, and a congestion probe.
+/// The probe completes successfully when `fut` returns `Ok`, and is discarded
+/// on error so error paths don't skew the controller's latency baseline.
 ///
 /// `op_kind` selects which per-syscall controller this call is
 /// reported to and gated by — `Stat`, `MkDir`, `Unlink`, etc. Pick the
@@ -616,6 +634,10 @@ where
 /// per-task spawn time so we don't fan out an unbounded task queue
 /// before any token is consumed) must use
 /// [`run_metadata_probed_no_rate`] instead to avoid double-counting.
+///
+/// # Errors
+///
+/// Propagates any error returned by `fut`.
 pub async fn run_metadata_probed<F, T, E>(
     side: congestion::Side,
     op_kind: congestion::MetadataOp,
@@ -640,6 +662,10 @@ where
 /// enabled. The `OpenOptions::open(O_CREAT)` inside the spawned task is the
 /// only metadata syscall in that path; rate-gating it again would halve the
 /// effective rate.
+///
+/// # Errors
+///
+/// Propagates any error returned by `fut`.
 pub async fn run_metadata_probed_no_rate<F, T, E>(
     side: congestion::Side,
     op_kind: congestion::MetadataOp,
@@ -687,6 +713,11 @@ where
 /// error (e.g. the entry vanished mid-walk), the error is returned. A failed authoritative probe
 /// cannot safely be interpreted as a non-directory because that could defeat directory-only
 /// filtering or delete protection.
+///
+/// # Errors
+///
+/// Returns an I/O error if `hint` is `None`, an authoritative check is required, and
+/// `dir.child(name)` fails.
 pub async fn filter_is_dir(
     filter: Option<&FilterSettings>,
     dir: &crate::safedir::Dir,
@@ -719,9 +750,10 @@ pub fn should_skip_entry(
     should_skip_entry_ref(filter.as_ref(), relative_path, is_dir)
 }
 
-/// [`should_skip_entry`] taking the filter by `Option<&_>` rather than
-/// `&Option<_>`, so callers that already hold an `Option<&FilterSettings>` (the
-/// traversal driver) don't have to clone it. Identical semantics otherwise.
+/// Variant of [`should_skip_entry`] accepting `Option<&FilterSettings>`.
+///
+/// Avoids cloning for callers that already hold an `Option<&FilterSettings>`
+/// (such as the traversal driver). Identical semantics otherwise.
 #[must_use]
 pub fn should_skip_entry_ref(
     filter: Option<&FilterSettings>,
@@ -739,11 +771,12 @@ pub fn should_skip_entry_ref(
     }
 }
 
-/// Path of `entry` relative to `root` (typically `source_root` or `dest_root` at the call
-/// site), with the `unwrap_or(entry)` defensive fallback rcp uses when `entry` isn't
-/// actually under `root`. Naming the pattern lets call sites read "the entry's path inside
-/// the tree" instead of `entry.strip_prefix(root).unwrap_or(entry)` — and removes a class
-/// of "did I get strip_prefix the right way round?" regressions.
+/// Return the path of `entry` relative to `root`, falling back to `entry` if outside `root`.
+///
+/// Typically called with `source_root` or `dest_root` as `root`. Naming the
+/// pattern lets call sites read "the entry's path inside the tree" instead of
+/// `entry.strip_prefix(root).unwrap_or(entry)` — and removes a class of
+/// "did I get `strip_prefix` the right way round?" regressions.
 #[must_use]
 pub fn relative_to_root<'a>(
     entry: &'a std::path::Path,
@@ -752,9 +785,11 @@ pub fn relative_to_root<'a>(
     entry.strip_prefix(root).unwrap_or(entry)
 }
 
-/// Strip trailing path separators from a root operand. A trailing slash forces the OS to resolve
-/// the final component as a directory, which would dereference a symlink root like `link/`
-/// (following it to its target). Stripping makes `link/` behave like `link` (the symlink itself),
+/// Strip trailing path separators from a root operand.
+///
+/// A trailing slash forces the OS to resolve the final component as a directory,
+/// which would dereference a symlink root like `link/` (following it to its
+/// target). Stripping makes `link/` behave like `link` (the symlink itself),
 /// which is then classified/operated on `O_NOFOLLOW` relative to its parent fd.
 #[must_use]
 pub fn without_trailing_separators(path: &std::path::Path) -> std::path::PathBuf {
@@ -781,8 +816,9 @@ pub struct RootOperand {
     pub display: std::path::PathBuf,
 }
 
-/// Decompose a root operand into the `(parent, final_component)` the fd-relative walk needs (see
-/// [`RootOperand`]): the parent prefix is opened with [`crate::safedir::Dir::open_parent_dir`]
+/// Decompose a root operand into the `(parent, final_component)` pair for an fd-relative walk.
+///
+/// See [`RootOperand`]: the parent prefix is opened with [`crate::safedir::Dir::open_parent_dir`]
 /// (trusted, follows symlinks) and the final component is then classified `O_NOFOLLOW` via
 /// `child(name)` below it.
 ///
@@ -794,6 +830,11 @@ pub struct RootOperand {
 /// never touches a normal operand, so a symlinked final component on the normal path is still
 /// opened `O_NOFOLLOW`; `.`/`..` are themselves never symlinks.) The filesystem root `/` has no
 /// parent and cannot be expressed as parent + component, so it is rejected with a clear error.
+///
+/// # Errors
+///
+/// Returns an error if canonicalizing a `.`/`..` operand fails or if `path` resolves to the
+/// filesystem root `/`.
 pub async fn split_root_operand(path: &std::path::Path) -> anyhow::Result<RootOperand> {
     let stripped = without_trailing_separators(path);
     if let Some(name) = stripped.file_name() {
@@ -826,9 +867,10 @@ pub async fn split_root_operand(path: &std::path::Path) -> anyhow::Result<RootOp
     })
 }
 
-/// The basename a root operand contributes to the trailing-slash "copy INTO directory" rule: the
-/// name of the entry the walk will create for `path`, so a CLI forming `dst/<name>` matches it
-/// exactly (`rcp . out/` / `rlink . out/` -> `out/<cwd-name>`; `… tree/.. out/` ->
+/// Return the basename a root operand contributes to the trailing-slash "copy INTO directory" rule.
+///
+/// This is the name of the entry the walk will create for `path`, so a CLI forming `dst/<name>`
+/// matches it exactly (`rcp . out/` / `rlink . out/` -> `out/<cwd-name>`; `… tree/.. out/` ->
 /// `out/<parent-name>`).
 ///
 /// This is the synchronous twin of [`split_root_operand`]'s `name`, for the CLI path-resolution
@@ -836,6 +878,11 @@ pub async fn split_root_operand(path: &std::path::Path) -> anyhow::Result<RootOp
 /// with no `file_name()` (`.`/`..`/`dir/..`) is canonicalized first, exactly as
 /// [`split_root_operand`] does. The filesystem root has no basename and is rejected. The
 /// `root_operand_basename_matches_split_root_operand` test keeps the two in lock-step.
+///
+/// # Errors
+///
+/// Returns an error if canonicalizing a `.`/`..` operand fails or if `path` resolves to the
+/// filesystem root `/`.
 pub fn root_operand_basename(path: &std::path::Path) -> anyhow::Result<std::ffi::OsString> {
     let stripped = without_trailing_separators(path);
     if let Some(name) = stripped.file_name() {

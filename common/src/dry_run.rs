@@ -61,9 +61,11 @@ pub fn report_skip(
     }
 }
 
-/// Returns a human-readable skip reason for a FilterResult.
-/// Returns None for Included (which is not a skip).
+/// Returns a human-readable skip reason for a [`FilterResult`].
+///
+/// Returns `None` for [`FilterResult::Included`] (which is not a skip).
 /// Used by the remote dry-run path to format structured log messages.
+#[must_use]
 pub fn format_skip_reason(result: &FilterResult) -> Option<String> {
     match result {
         FilterResult::Included => None,

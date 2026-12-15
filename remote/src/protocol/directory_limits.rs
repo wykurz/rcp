@@ -7,7 +7,9 @@ use std::num::NonZeroUsize;
 /// Normal parallel traversal or the single reserved subtree with pipelined completion.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum DirectoryClass {
+    /// Standard parallel directory traversal sharing the normal lifetime pool.
     Normal,
+    /// Single deep-subtree reserve path with pipelined completion.
     Reserve,
 }
 
@@ -17,12 +19,20 @@ pub enum DirectoryClass {
 /// capacity for each class across both endpoints. Ready does not return lifetime admission.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DirectoryLimits {
+    /// Maximum concurrent directory lifetimes in the [`DirectoryClass::Normal`] class.
     pub normal: NonZeroUsize,
+    /// Maximum concurrent directory lifetimes in the [`DirectoryClass::Reserve`] class.
     pub reserve: NonZeroUsize,
 }
 
 impl DirectoryLimits {
     /// Use the remote plan installed during startup, or bounded logical limits for direct callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `admission` is [`common::EndpointAdmission::Configured`], or if
+    /// `admission` is [`common::EndpointAdmission::Disabled`] and `streams` or `pending` is zero
+    /// or yields invalid remote resource limits.
     pub fn for_endpoint(
         admission: common::EndpointAdmission,
         streams: usize,
@@ -48,6 +58,7 @@ impl DirectoryLimits {
     }
 
     /// Take the per-class capacity supported by both endpoints.
+    #[must_use]
     pub fn intersect(self, other: Self) -> Self {
         Self {
             normal: self.normal.min(other.normal),

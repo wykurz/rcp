@@ -147,7 +147,7 @@ impl DockerEnv {
     /// clean error was reported rather than a panic). Captures to real files rather than
     /// `Stdio::piped()`: `-vv` output is verbose enough to fill a pipe's kernel buffer well before
     /// the process exits, and nothing drains a piped child's output while the caller is off
-    /// polling with `try_wait()` - that combination deadlocks the child on a blocked write().
+    /// polling with `try_wait()` - that combination deadlocks the child on a blocked `write()`.
     /// Files have no such limit.
     ///
     /// The caller is responsible for waiting on the child. The returned temp files must be kept

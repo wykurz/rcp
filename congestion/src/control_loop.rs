@@ -245,6 +245,7 @@ pub struct RoutingSink {
 impl RoutingSink {
     /// Cumulative count of samples dropped because the destination channel
     /// was full. Closed-channel drops (receiver went away) are not counted.
+    #[must_use]
     pub fn dropped_samples(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -263,7 +264,7 @@ impl SampleSink for RoutingSink {
     /// on, which may be less when the per-resource mpsc is saturated; the
     /// difference is the count surfaced via [`RoutingSink::dropped_samples`]
     /// and the periodic warning log. By design, n (histogram) >=
-    /// samples_seen (controller); their difference is the queue-saturation
+    /// `samples_seen` (controller); their difference is the queue-saturation
     /// signal. Recording only on `try_send` success would cause histogram
     /// data loss precisely when the user most needs it: under heavy load,
     /// the controller's queue can saturate, and that's exactly when the
@@ -329,10 +330,13 @@ impl Default for RoutingSinkBuilder {
 }
 
 impl RoutingSinkBuilder {
+    /// Create a new builder with the default per-channel capacity and no registered resources.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
     /// Override the per-channel capacity. Must be at least 1.
+    #[must_use]
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity.max(1);
         self
@@ -376,6 +380,8 @@ impl RoutingSinkBuilder {
         self.write = Some(tx);
         rx
     }
+    /// Finalize the builder into a [`RoutingSink`].
+    #[must_use]
     pub fn build(self) -> RoutingSink {
         RoutingSink {
             metadata: self.metadata,

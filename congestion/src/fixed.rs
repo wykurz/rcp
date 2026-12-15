@@ -14,15 +14,23 @@ pub struct FixedController {
 }
 
 impl FixedController {
+    /// Create a controller that always emits `decision`.
+    #[must_use]
     pub fn new(decision: Decision) -> Self {
         Self { decision }
     }
+    /// Create a controller capped at `max_in_flight` concurrent operations.
+    #[must_use]
     pub fn with_concurrency(max_in_flight: u32) -> Self {
         Self::new(Decision::with_concurrency(max_in_flight))
     }
+    /// Create a controller capped at `rate_per_sec` operations or bytes per second.
+    #[must_use]
     pub fn with_rate(rate_per_sec: f64) -> Self {
         Self::new(Decision::with_rate(rate_per_sec))
     }
+    /// Create a controller capped by both concurrency and rate.
+    #[must_use]
     pub fn with_concurrency_and_rate(max_in_flight: u32, rate_per_sec: f64) -> Self {
         Self::new(Decision::with_concurrency_and_rate(
             max_in_flight,

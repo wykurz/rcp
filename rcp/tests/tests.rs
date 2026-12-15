@@ -1,3 +1,5 @@
+//! Core integration tests for `rcp` local copy, metadata preservation, and CLI behavior.
+
 use predicates::prelude::PredicateBooleanExt;
 use std::os::unix::fs::PermissionsExt;
 

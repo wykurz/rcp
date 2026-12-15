@@ -38,9 +38,12 @@ const EXTRA_TUNNEL_MUX_CONCURRENCY: usize = 4;
 /// Address family configured for an SSH host in `~/.ssh/config` (`AddressFamily`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SshAddressFamily {
+    /// Allow either IPv4 or IPv6 (`AddressFamily any`).
     #[default]
     Any,
+    /// Restrict to IPv4 only (`AddressFamily inet`).
     Inet,
+    /// Restrict to IPv6 only (`AddressFamily inet6`).
     Inet6,
 }
 
@@ -314,6 +317,11 @@ pub(crate) fn parse_ssh_g_output(
 /// locally using `ssh -G`.
 ///
 /// Runs purely locally without opening any network connection.
+///
+/// # Errors
+///
+/// Returns an error if `ssh -G` fails to spawn, times out, exits with a non-zero status, produces
+/// non-UTF-8 or truncated output, or contains invalid configuration directives.
 pub async fn resolve_ssh_config(
     session: &crate::SshSession,
     timeout: std::time::Duration,
@@ -1027,6 +1035,11 @@ impl SshTunnelSet {
     /// extra tunnels `2..=K` are verified before advertising their ports (degrading gracefully down
     /// to 1). `admitted_tunnels` caps total local SSH tunnel processes to destination descriptor
     /// headroom while keeping `requested_tunnels` for notice reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if establishing or verifying the primary SSH session fails (including peer
+    /// identity mismatch or timeout), or if opening the primary `-L` port forward fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "public 3-host direct tunnel opener wiring source target, endpoints, tunnel caps, peer identity, timeouts, and cleanup scope"

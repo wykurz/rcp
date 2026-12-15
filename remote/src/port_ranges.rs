@@ -1,14 +1,22 @@
+//! Port range parsing and randomized TCP/UDP socket binding.
+
 use anyhow::{Context, anyhow};
 
+/// Parsed set of allowed TCP/UDP port ranges for binding remote sockets.
 #[derive(Debug, Clone)]
 pub struct PortRanges {
     ranges: Vec<std::ops::Range<u16>>,
 }
 
 impl PortRanges {
-    /// Parse port ranges from a string like "8000-8999,10000-10999"
+    /// Parse port ranges from a string like `"8000-8999,10000-10999"`.
     ///
-    /// Both `-` and `:` are accepted as range separators (e.g., "8000-8999" or "8000:8999").
+    /// Both `-` and `:` are accepted as range separators (e.g., `"8000-8999"` or `"8000:8999"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any port fails to parse, a range has `start > end`, port `0` is
+    /// specified, or no valid port ranges are present.
     pub fn parse(ranges_str: &str) -> anyhow::Result<Self> {
         let mut ranges = Vec::new();
         for segment in ranges_str.split(',') {
@@ -53,7 +61,12 @@ impl PortRanges {
         Ok(Self { ranges })
     }
 
-    /// Try to bind to a UDP socket within the specified port ranges
+    /// Try to bind to a UDP socket within the specified port ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no port in the configured ranges can be bound before the bind timeout
+    /// expires or all candidate ports fail.
     pub fn bind_udp_socket(&self, ip: std::net::IpAddr) -> anyhow::Result<std::net::UdpSocket> {
         use rand::seq::SliceRandom;
         use std::time::{Duration, Instant};
@@ -121,7 +134,12 @@ impl PortRanges {
         ))
     }
 
-    /// Try to bind to a TCP listener within the specified port ranges
+    /// Try to bind to a TCP listener within the specified port ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no port in the configured ranges can be bound before the bind timeout
+    /// expires or all candidate ports fail.
     pub async fn bind_tcp_listener(
         &self,
         ip: std::net::IpAddr,

@@ -1,3 +1,5 @@
+//! CLI tool for comparing large filesets by metadata attributes and file content.
+
 use anyhow::Result;
 use clap::Parser;
 
@@ -84,7 +86,7 @@ struct Args {
 
     /// Verify that src is a subset of dst (one-way comparison)
     ///
-    /// Ignores entries present only in dst (src_missing) without scanning dst directories.
+    /// Ignores entries present only in dst (`src_missing`) without scanning dst directories.
     /// Unless --compare is specified explicitly, directory metadata (such as directory
     /// mtime) is not compared since extra entries in dst modify parent directory timestamps.
     #[arg(long, help_heading = "Comparison options")]

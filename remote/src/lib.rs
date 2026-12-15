@@ -569,6 +569,10 @@ impl Drop for CleanupWorkerCompletion {
 
 impl RemoteCleanup {
     /// Create a cleanup scope before any remote-resource ownership is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if spawning the cleanup supervisor thread fails.
     pub fn new() -> std::io::Result<Self> {
         Self::try_new_with(|operation| {
             std::thread::Builder::new()
@@ -1023,11 +1027,16 @@ impl<T> std::fmt::Debug for AbortOnDropTask<T> {
 
 impl<T> AbortOnDropTask<T> {
     /// Retain a task under cancellation-safe ownership.
+    #[must_use]
     pub fn new(task: tokio::task::JoinHandle<T>) -> Self {
         Self(task)
     }
 
     /// Await and consume the retained task.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`tokio::task::JoinError`] if the underlying task panicked or was cancelled.
     pub async fn join(mut self) -> Result<T, tokio::task::JoinError> {
         (&mut self.0).await
     }
@@ -1858,6 +1867,7 @@ impl NetworkProfile {
     /// keeps per data connection between files
     /// ([`TcpConfig::effective_buffer_retention_limit`]); those do not follow what the socket ends
     /// up with.
+    #[must_use]
     pub fn socket_buffer_size(&self) -> usize {
         match self {
             Self::Datacenter => 16 * 1024 * 1024,
@@ -1896,7 +1906,7 @@ pub struct TcpConfig {
 /// Default ceiling for concurrent remote data connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 100;
 
-/// Default multiplier for pending writes (4× max_connections).
+/// Default multiplier for pending writes (4× `max_connections`).
 pub const DEFAULT_PENDING_WRITES_MULTIPLIER: usize = 4;
 
 /// Default liveness budget for an rcp TCP connection (seconds).
@@ -1914,16 +1924,19 @@ pub struct ResolvedRemoteConcurrency {
 }
 
 impl ResolvedRemoteConcurrency {
+    /// Validated per-daemon file-work concurrency ceiling.
     #[must_use]
     pub const fn files_in_flight(self) -> common::ConcurrencyLimit {
         self.files_in_flight
     }
 
+    /// Effective concurrent data-stream ceiling (capped by `files_in_flight`).
     #[must_use]
     pub const fn max_connections(self) -> std::num::NonZeroUsize {
         self.max_connections
     }
 
+    /// Validated maximum number of in-flight pending files (`max_connections × multiplier`).
     #[must_use]
     pub const fn max_pending_files(self) -> std::num::NonZeroUsize {
         self.max_pending_files
@@ -1931,6 +1944,11 @@ impl ResolvedRemoteConcurrency {
 }
 
 /// Resolve and validate all capacities that become Tokio semaphores in remote copy.
+///
+/// # Errors
+///
+/// Returns an error if the effective stream capacity or pending file capacity overflows `usize`
+/// or exceeds [`tokio::sync::Semaphore::MAX_PERMITS`].
 pub fn resolve_remote_concurrency(
     files_in_flight: common::ConcurrencyLimit,
     max_connections: std::num::NonZeroUsize,
@@ -1945,10 +1963,9 @@ pub fn resolve_remote_concurrency(
         );
     }
     let max_pending_files = max_connections
-        .get()
-        .checked_mul(pending_writes_multiplier.get())
+        .checked_mul(pending_writes_multiplier)
         .context("pending file capacity overflow")?;
-    if max_pending_files > tokio::sync::Semaphore::MAX_PERMITS {
+    if max_pending_files.get() > tokio::sync::Semaphore::MAX_PERMITS {
         anyhow::bail!(
             "pending file capacity {} exceeds the Tokio semaphore maximum {}",
             max_pending_files,
@@ -1958,8 +1975,7 @@ pub fn resolve_remote_concurrency(
     Ok(ResolvedRemoteConcurrency {
         files_in_flight,
         max_connections,
-        max_pending_files: std::num::NonZeroUsize::new(max_pending_files)
-            .expect("nonzero factors have a nonzero product"),
+        max_pending_files,
     })
 }
 
@@ -1993,6 +2009,7 @@ impl Default for TcpConfig {
 
 impl TcpConfig {
     /// Get the effective copy buffer size: the explicit one, or the profile's socket buffer size.
+    #[must_use]
     pub fn effective_buffer_size(&self) -> usize {
         self.buffer_size
             .unwrap_or_else(|| self.network_profile.socket_buffer_size())
@@ -2010,6 +2027,7 @@ impl TcpConfig {
     /// less time for 4 MiB files and 7% less for 16 MiB files with whole buffers kept (11% and 5%
     /// without encryption). The price is idle memory: up to this limit for every data connection,
     /// in each daemon.
+    #[must_use]
     pub fn effective_buffer_retention_limit(&self) -> usize {
         self.buffer_retention_limit.unwrap_or_else(|| {
             self.effective_buffer_size()
@@ -2018,14 +2036,20 @@ impl TcpConfig {
     }
 }
 
+/// Connection target identifying a remote SSH host and optional user and port.
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]
 pub struct SshSession {
+    /// Optional SSH username override (`-l`).
     pub user: Option<String>,
+    /// Remote hostname, SSH config alias, or IP address (optionally bracketed IPv6).
     pub host: String,
+    /// Optional SSH TCP port override (`-p`).
     pub port: Option<u16>,
 }
 
 impl SshSession {
+    /// Create a session targeting `localhost` with default user and port.
+    #[must_use]
     pub fn local() -> Self {
         Self {
             user: None,
@@ -2626,6 +2650,11 @@ fn control_dir_is_usable(dir: &std::path::Path) -> bool {
 }
 
 /// Retrieve a remote home directory with a caller-selected bootstrap timeout.
+///
+/// # Errors
+///
+/// Returns an error if establishing the SSH session or querying the remote `HOME` directory fails
+/// or exceeds `bootstrap_timeout`.
 #[instrument(skip(cleanup, local_operand_roots))]
 pub async fn get_remote_home_for_session_with_timeout(
     session: &SshSession,
@@ -2667,27 +2696,35 @@ fn rcpd_exit_wait_timeout(rcpd_config: &protocol::RcpdConfig) -> std::time::Dura
     }
 }
 
+/// Close any untaken stdio pipes and wait for a remote `rcpd` process to exit.
+///
+/// Always joins the bounded stderr collector so teardown neither detaches tasks nor drops
+/// diagnostics on failure or timeout.
+///
+/// # Errors
+///
+/// Returns an error if waiting on the child process fails, the process does not exit before its
+/// teardown timeout, or `rcpd` exits with a non-zero status.
 #[instrument(skip(process))]
-pub async fn wait_for_rcpd_process(mut process: RcpdProcess) -> anyhow::Result<()> {
+pub async fn wait_for_rcpd_process(process: RcpdProcess) -> anyhow::Result<()> {
+    let RcpdProcess {
+        stdin,
+        stdout,
+        child,
+        stderr_drain,
+        exit_wait_timeout,
+        ..
+    } = process;
     // drop untaken stdio pipes before waiting so the daemon always observes stdin EOF even when
     // teardown runs before attaching master↔rcpd stream handlers
-    drop(process.stdin.take());
-    drop(process.stdout.take());
-    let child = process
-        .child
-        .take()
-        .expect("an owned rcpd process retains its child until wait");
+    drop(stdin);
+    drop(stdout);
     let exec_log = child.exec_log_path().map(std::path::Path::to_path_buf);
     // keep the session alive while reading the bounded diagnostic tail on failure/timeout so
     // dropping the final ManagedSshSession clone cannot race SshMasterReaper's directory removal;
     // supervised directory cleanup owns file removal on every path
     let session = child.session();
     let cleanup = session.as_ref().map(ManagedSshSession::cleanup);
-    let stderr_drain = process
-        .stderr_drain
-        .take()
-        .expect("an owned rcpd process retains its stderr collector until wait");
-    let exit_wait_timeout = process.exit_wait_timeout;
     tracing::info!("Waiting on rcpd server on: {:?}", child);
     // closing the child's stdin is the daemon watchdog signal. Always join the stderr collector,
     // even when waiting fails, so teardown neither detaches tasks nor loses bounded diagnostics.
@@ -3347,6 +3384,12 @@ fn parse_rcpd_startup_record(line: &str) -> anyhow::Result<RcpdReadiness> {
 /// Read and parse the first stderr startup record (`RCP_READY` or `RCP_ERROR`) emitted by `rcpd`.
 ///
 /// Enforces the 64 KiB startup record limit and rejects non-UTF-8 or unexpected preamble lines.
+///
+/// # Errors
+///
+/// Returns an error if reading fails, EOF occurs before any record, the record exceeds the 64 KiB
+/// limit or is not valid UTF-8, `rcpd` emitted an `RCP_ERROR` refusal, or the `RCP_READY` line is
+/// malformed.
 pub async fn read_rcpd_startup_record<R>(reader: &mut R) -> anyhow::Result<RcpdReadiness>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -3481,11 +3524,11 @@ pub struct RcpdProcess {
     /// Stdout pipe from the remote daemon until taken by the master stdout demux loop.
     stdout: Option<streams::BoxedRead>,
     /// SSH child process handle.
-    child: Option<RcpdChild>,
+    child: RcpdChild,
     /// Readiness metadata reported by the daemon (optional TLS fingerprint and concurrency limits).
     pub readiness: RcpdReadiness,
     /// Handle for the bounded stderr collector.
-    stderr_drain: Option<AbortOnDropTask<CapturedOutput>>,
+    stderr_drain: AbortOnDropTask<CapturedOutput>,
     /// Bounded wait for the remote `rcpd` process to exit after closing stdin.
     exit_wait_timeout: std::time::Duration,
 }
@@ -3506,6 +3549,8 @@ impl std::fmt::Debug for RcpdProcess {
 impl RcpdProcess {
     /// Take ownership of the daemon's SSH stdin and stdout pipes for binary master↔rcpd framing.
     ///
+    /// # Errors
+    ///
     /// Returns an error if the pipes have already been taken.
     pub fn take_stdio(&mut self) -> anyhow::Result<(streams::BoxedWrite, streams::BoxedRead)> {
         let (Some(stdin), Some(stdout)) = (self.stdin.take(), self.stdout.take()) else {
@@ -3515,6 +3560,7 @@ impl RcpdProcess {
     }
 }
 
+/// Authenticated SSH multiplex session paired with a verified remote `rcpd` binary path.
 #[derive(Clone, Debug)]
 pub struct PreparedRcpd {
     session: ManagedSshSession,
@@ -3543,6 +3589,11 @@ impl PreauthenticatedDestination {
     /// The foreground `ssh -M -N` master opens no session channel, and subsequent bootstrap
     /// commands (remote `~` HOME lookup, `rcpd` discovery, peer identity probing) run over the
     /// native OpenSSH mux protocol with agent forwarding disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if establishing or authenticating the destination SSH multiplex master
+    /// fails or exceeds `bootstrap_timeout`.
     #[instrument(skip(cleanup, local_operand_roots))]
     pub async fn connect(
         session: &SshSession,
@@ -3576,6 +3627,11 @@ impl PreauthenticatedDestination {
 
     /// Retrieve the destination's remote `HOME` directory over the already-authenticated master
     /// session without opening a second SSH connection or forwarding the SSH agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if querying the remote `HOME` directory over the session fails or exceeds
+    /// `bootstrap_timeout`.
     pub async fn get_remote_home_with_timeout(
         &self,
         bootstrap_timeout: std::time::Duration,
@@ -3588,6 +3644,12 @@ impl PreauthenticatedDestination {
 }
 
 /// Prepare two endpoints with a caller-selected remote bootstrap timeout.
+///
+/// # Errors
+///
+/// Returns an error if `preauthenticated_destination` does not match `destination` or
+/// `destination_agent_forward`, or if SSH setup, `rcpd` discovery, compatibility verification, or
+/// optional auto-deployment fails or times out on either endpoint.
 #[expect(
     clippy::too_many_arguments,
     reason = "public endpoint bootstrap entrypoint wiring caller-supplied session, deploy, timeout, keepalive, and pre-auth parameters"
@@ -4032,6 +4094,11 @@ fn ssh_mux_exec_args(
 impl PreparedRcpd {
     /// Open `1..=requested_tunnels` SSH port forwards reusing this prepared master session as
     /// tunnel #1 and spawning up to `requested_tunnels - 1` verified extra tunnels in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening the primary SSH port forward on this session fails or exceeds
+    /// `timeout`.
     #[expect(
         clippy::too_many_arguments,
         reason = "public SSH tunnel opener wiring direction, target endpoints, tunnel count, peer identity, timeouts, and cleanup scope"
@@ -4070,6 +4137,11 @@ impl PreparedRcpd {
 
     /// Probe the peer identity and concrete `SSH_CONNECTION` server endpoint of this prepared
     /// session over its existing multiplex control socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if running or parsing the remote identity probe fails or exceeds
+    /// `timeout`.
     pub async fn probe_peer_identity(
         &self,
         timeout: std::time::Duration,
@@ -4144,6 +4216,12 @@ impl PreparedRcpd {
         }
     }
 
+    /// Spawn `rcpd` on the prepared remote host and wait for its `RCP_READY` startup record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning the remote process fails, waiting for `RCP_READY` times out or
+    /// fails (including an `RCP_ERROR` refusal), or the child stdio pipes are unavailable.
     pub async fn spawn(
         &self,
         rcpd_config: &protocol::RcpdConfig,
@@ -4217,9 +4295,9 @@ impl PreparedRcpd {
         Ok(RcpdProcess {
             stdin: Some(stdin),
             stdout: Some(stdout),
-            child: Some(child),
+            child,
             readiness,
-            stderr_drain: Some(stderr_drain),
+            stderr_drain,
             exit_wait_timeout: rcpd_exit_wait_timeout(rcpd_config),
         })
     }
@@ -4533,9 +4611,14 @@ pub fn get_random_server_name() -> String {
 // tcp server and client functions
 // ============================================================================
 
-/// Create a TCP listener for control connections
+/// Create a TCP listener for control connections.
 ///
 /// Returns a listener bound to the specified port range (or any available port).
+///
+/// # Errors
+///
+/// Returns an error if `bind_ip` is not a valid IP address, `config.port_ranges` fails to parse,
+/// or binding the TCP listener fails.
 #[instrument(skip(config))]
 pub async fn create_tcp_control_listener(
     config: &TcpConfig,
@@ -4560,9 +4643,14 @@ pub async fn create_tcp_control_listener(
     Ok(listener)
 }
 
-/// Create a TCP listener for data connections (file transfers)
+/// Create a TCP listener for data connections (file transfers).
 ///
 /// Returns a listener bound to the specified port range (or any available port).
+///
+/// # Errors
+///
+/// Returns an error if `bind_ip` is not a valid IP address, `config.port_ranges` fails to parse,
+/// or binding the TCP listener fails.
 #[instrument(skip(config))]
 pub async fn create_tcp_data_listener(
     config: &TcpConfig,
@@ -4587,9 +4675,14 @@ pub async fn create_tcp_data_listener(
     Ok(listener)
 }
 
-/// Get the external address of a TCP listener
+/// Get the external address of a TCP listener.
 ///
-/// Similar to `get_endpoint_addr_with_bind_ip`, replaces 0.0.0.0 with the local IP.
+/// Similar to `get_endpoint_addr_with_bind_ip`, replaces `0.0.0.0` with the local IP.
+///
+/// # Errors
+///
+/// Returns an error if querying the listener's local address fails or resolving a non-wildcard
+/// local IP address fails.
 pub fn get_tcp_listener_addr(
     listener: &tokio::net::TcpListener,
     bind_ip: Option<&str>,
@@ -4607,6 +4700,10 @@ pub fn get_tcp_listener_addr(
 ///
 /// Wildcard listeners (`0.0.0.0` / `::`) map to their matching loopback address (`127.0.0.1` /
 /// `::1`); explicitly bound addresses are preserved as-is.
+///
+/// # Errors
+///
+/// Returns an error if querying the listener's local socket address fails.
 pub fn get_tcp_listener_tunnel_target_ip(
     listener: &tokio::net::TcpListener,
 ) -> anyhow::Result<std::net::IpAddr> {
@@ -4623,6 +4720,10 @@ pub fn get_tcp_listener_tunnel_target_ip(
 }
 
 /// Connect to a TCP control server with a caller-selected timeout and the standard socket options.
+///
+/// # Errors
+///
+/// Returns an error if connecting to `addr` fails or exceeds `timeout`.
 #[instrument(skip(config))]
 pub async fn connect_tcp_control_with_timeout(
     addr: std::net::SocketAddr,
@@ -4644,7 +4745,11 @@ pub async fn connect_tcp_control_with_timeout(
     Ok(stream)
 }
 
-/// Connect to a TCP control server, applying the connect timeout and the standard socket options
+/// Connect to a TCP control server, applying the connect timeout and the standard socket options.
+///
+/// # Errors
+///
+/// Returns an error if connecting to `addr` fails or exceeds `config.conn_timeout_sec`.
 #[instrument(skip(config))]
 pub async fn connect_tcp_control(
     addr: std::net::SocketAddr,
@@ -4675,6 +4780,10 @@ pub async fn connect_tcp_control(
 /// `scripts/check-tcp-socket-config.sh` forbids raw `TcpStream::connect`/`.accept()` and the
 /// creation of sockets to connect later outside this file, and inside it requires every
 /// connecting/accepting function to configure what it opened.
+///
+/// # Errors
+///
+/// Returns an I/O error if creating the socket or connecting to `addr` fails.
 pub async fn connect_tcp_data(
     addr: std::net::SocketAddr,
     profile: NetworkProfile,
@@ -4710,6 +4819,10 @@ async fn connect_tcp_data_requesting(
 /// timeout and error wording); the configuration lives here so no accepted control connection can
 /// miss it. Cancel-safe exactly as `TcpListener::accept` is: the accept is the only await, and the
 /// configuration runs synchronously in the same poll that completes it.
+///
+/// # Errors
+///
+/// Returns an I/O error if accepting a connection from `listener` fails.
 pub async fn accept_tcp_control(
     listener: &tokio::net::TcpListener,
     config: &TcpConfig,
@@ -4730,6 +4843,10 @@ pub async fn accept_tcp_control(
 /// [`ConnectionKind`]). Unbounded like [`connect_tcp_data`]: the source's accept loop runs
 /// for the life of the pool. Cancel-safe as `TcpListener::accept` is (see
 /// [`accept_tcp_control`]), so it can sit in a `select!` arm.
+///
+/// # Errors
+///
+/// Returns an I/O error if accepting a connection from `listener` fails.
 pub async fn accept_tcp_data(
     listener: &tokio::net::TcpListener,
     profile: NetworkProfile,
@@ -5827,7 +5944,7 @@ mod tests {
                 .spawn(&test_rcpd_config(), None, protocol::RcpdRole::Destination)
                 .await
                 .unwrap();
-            assert!(matches!(process.child, Some(RcpdChild::SshProcess { .. })));
+            assert!(matches!(process.child, RcpdChild::SshProcess { .. }));
             wait_for_rcpd_process(process).await.unwrap();
             drop(prepared);
             cleanup.finish();
@@ -9974,14 +10091,14 @@ mod tests {
         );
     }
 
-    /// verify that tokio_unstable is enabled
+    /// Verify that `tokio_unstable` is enabled.
     ///
-    /// this test ensures that the tokio_unstable cfg flag is properly set, which is required
-    /// for console-subscriber (used in common/src/lib.rs) to function correctly.
+    /// This test ensures that the `tokio_unstable` cfg flag is properly set, which is required
+    /// for `console-subscriber` (used in `common/src/lib.rs`) to function correctly.
     ///
-    /// the compile_error! at the top of this file prevents compilation without tokio_unstable,
+    /// The `compile_error!` at the top of this file prevents compilation without `tokio_unstable`,
     /// but this test provides additional verification that the cfg flag is properly configured
-    /// and catches cases where someone might remove the compile_error! macro.
+    /// and catches cases where someone might remove the `compile_error!` macro.
     #[test]
     fn test_tokio_unstable_enabled() {
         // compile-time check: this will cause a test failure if tokio_unstable is not set

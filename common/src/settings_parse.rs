@@ -7,6 +7,13 @@ use crate::cmp::{self, ObjType};
 use crate::{filecmp, preserve};
 use anyhow::{Context, anyhow};
 
+/// Parse a comma-separated metadata comparison specification (e.g. `size,mtime`).
+///
+/// Recognized attributes are `uid`, `gid`, `mode`, `size`, `mtime`, `ctime`, and `content`.
+///
+/// # Errors
+///
+/// Returns an error if any comma-separated token is not a recognized attribute name.
 pub fn parse_metadata_cmp_settings(
     settings: &str,
 ) -> Result<filecmp::MetadataCmpSettings, anyhow::Error> {
@@ -121,6 +128,12 @@ fn check_acl_vs_mode_mask(settings: &preserve::Settings) -> Result<(), anyhow::E
 /// Two grammars: the `all` / `none` presets with optional `+`-separated modifiers (`all+acl`), and
 /// the per-type DSL (`f:uid,gid,time,acl,7777 d:uid,gid,time l:uid,gid,time`). A string is a preset
 /// only when its first `+`-token is `all` or `none`; every other string is per-type DSL.
+///
+/// # Errors
+///
+/// Returns an error if a preset modifier is unknown, the per-type syntax is malformed, an object
+/// type or attribute is unrecognized, `acl` is requested for symlinks, or `acl` is paired with a
+/// mode mask that strips any `rwx` permission bit.
 pub fn parse_preserve_settings(settings: &str) -> Result<preserve::Settings, anyhow::Error> {
     let preserve_settings = match parse_preset_settings(settings)? {
         Some(preset) => preset,
@@ -177,9 +190,15 @@ fn parse_per_type_settings(settings: &str) -> Result<preserve::Settings, anyhow:
     Ok(preserve_settings)
 }
 
-/// Validates that every attribute checked by --update's comparison is actually being preserved.
+/// Validates that every attribute checked by `--update`'s comparison is actually being preserved.
+///
 /// Skips `size` and `content` (always preserved via content copy) and `ctime` (kernel-managed,
 /// cannot be set).
+///
+/// # Errors
+///
+/// Returns a user-facing error message naming any compared attributes (`mtime`, `uid`, `gid`,
+/// `mode`) that are not preserved by `preserve`.
 pub fn validate_update_compare_vs_preserve(
     update_compare: &filecmp::MetadataCmpSettings,
     preserve: &preserve::Settings,
@@ -209,6 +228,12 @@ pub fn validate_update_compare_vs_preserve(
     }
 }
 
+/// Parse a per-object-type comparison specification (e.g. `f:size,mtime d:mode l:content`).
+///
+/// # Errors
+///
+/// Returns an error if the `<type>:<attrs>` syntax is malformed, an object type or attribute is
+/// unrecognized, or `content` is specified for directories or other non-file/symlink objects.
 pub fn parse_compare_settings(settings: &str) -> Result<cmp::ObjSettings, anyhow::Error> {
     let mut cmp_settings = cmp::ObjSettings::default();
     for type_settings in settings.split_whitespace() {

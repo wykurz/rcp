@@ -292,6 +292,7 @@ fn raise_soft_limit(
     limit.rlim_cur
 }
 
+/// Generate a debug log filename formatted as `{prefix}-{utc-timestamp}-{pid}`.
 #[must_use]
 pub fn generate_debug_log_filename(prefix: &str) -> String {
     let now = chrono::Utc::now();
@@ -379,7 +380,7 @@ fn build_verbose_env_filter(verbose: u8) -> tracing_subscriber::EnvFilter {
 /// Build the [`tracing_subscriber::EnvFilter`] used by chrome/flame profile
 /// layers. Profiling layers don't share the verbose-level filter because they
 /// have their own `--profile-level`. Returns the formatted filter string —
-/// callers re-parse it per layer because EnvFilter isn't Clone.
+/// callers re-parse it per layer because `EnvFilter` isn't `Clone`.
 fn build_profile_filter_str(profile_level: Option<&str>) -> anyhow::Result<String> {
     let level_str = profile_level.unwrap_or("trace");
     let valid_levels = ["trace", "debug", "info", "warn", "error", "off"];
@@ -712,9 +713,13 @@ const MAX_LEAF_OPERATIONS_PER_POOL: usize = 4096;
 /// guarantee.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RemoteResources {
+    /// Observed soft `RLIMIT_NOFILE` descriptor limit, or `None` when unknown.
     pub soft_limit: Option<std::num::NonZeroU64>,
+    /// Admitted per-pool leaf-operation capacity installed in both leaf pools.
     pub leaf_capacity: std::num::NonZeroUsize,
+    /// Directory descriptor capacity reserved for normal parallel traversal.
     pub normal_directories: std::num::NonZeroUsize,
+    /// Directory descriptor capacity held in reserve to guarantee forward progress.
     pub reserved_directories: std::num::NonZeroUsize,
     /// Admitted local SSH tunnel ceiling for a 3-host destination daemon (0 when not applicable).
     pub ssh_tunnels: usize,
@@ -722,6 +727,17 @@ pub struct RemoteResources {
 
 impl RemoteResources {
     /// Resolve remote work bounds from one startup limit observation and resolved concurrency.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `streams` or `pending` exceeds `tokio::sync::Semaphore::MAX_PERMITS`,
+    /// if `soft_limit` lacks enough descriptor headroom for data connections, support reserve,
+    /// SSH tunnel reserve, and at least one work slot, or if any computed capacity is zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an admitted tunnel count or leaf-operation cap (`usize`) cannot be converted to
+    /// `u64` (unreachable on 64-bit targets).
     pub fn for_limits(
         soft_limit: Option<std::num::NonZeroU64>,
         leaf_ceiling: std::num::NonZeroUsize,
@@ -825,22 +841,27 @@ impl RemoteResources {
 /// A configured endpoint can have an unknown soft limit after explicit finite query fallback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EndpointAdmission {
+    /// Leaf admission backpressure is disabled; both leaf pools remain unbounded.
     Disabled,
+    /// Local endpoint admission configured with a per-pool leaf capacity.
     Configured {
+        /// Observed soft `RLIMIT_NOFILE` limit, or `None` when unknown.
         soft_limit: Option<std::num::NonZeroU64>,
+        /// Admitted per-pool leaf-operation capacity.
         leaf_capacity: std::num::NonZeroUsize,
     },
+    /// Remote endpoint admission with jointly resolved leaf, directory, and tunnel bounds.
     Remote(RemoteResources),
 }
 
 /// Derive a conservative leaf-operation count from the process descriptor limit.
 ///
-/// Local copy/link can overlap three known OpenFile descriptors during overwrite (source
+/// Local copy/link can overlap three known `OpenFile` descriptors during overwrite (source
 /// classification, destination planning, and source data); the model reserves a fourth unit as
-/// headroom for transient support use. Recursive rm/delete work can overlap one PendingMeta
+/// headroom for transient support use. Recursive rm/delete work can overlap one `PendingMeta`
 /// classification descriptor. Dividing an 80%-of-soft-`RLIMIT_NOFILE` budget by those five units
 /// gives the same admission count to each pool. Metadata-only tools can transiently hold two
-/// descriptors per PendingMeta operation, but do not use the OpenFile path concurrently. This is a
+/// descriptors per `PendingMeta` operation, but do not use the `OpenFile` path concurrently. This is a
 /// heuristic for shipped tool workflows, not a hard process-wide ceiling: recursive directories and
 /// process support descriptors are outside leaf admission. A nonzero soft limit gets at least one
 /// operation so very small test/container limits do not silently disable backpressure.
@@ -1944,7 +1965,7 @@ pub(crate) fn spawn_throttle_replenishers(
 
 /// Compute the per-tool resolved log path by inserting `trace_identifier`
 /// between the user-supplied stem and extension. Mirrors the
-/// chrome_trace_prefix convention so master and rcpds don't collide on
+/// `chrome_trace_prefix` convention so master and rcpds don't collide on
 /// localhost runs.
 ///
 /// Handles three edge cases consistently with the validator:

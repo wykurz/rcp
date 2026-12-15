@@ -139,6 +139,7 @@ impl std::fmt::Display for LocalCopyHandoff {
     }
 }
 
+/// Configuration for a local or remote copy operation.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat copy settings struct matching CLI flags"
@@ -154,19 +155,27 @@ pub struct Settings {
     /// The largest read/write buffer a copying thread keeps between local files; defaults to
     /// the whole 1 MiB chunk.
     pub local_copy_buffer_retention_limit: crate::copy_data::BufferRetentionLimit,
+    /// Follow symbolic links in the source tree and copy their referents instead of recreating links.
     pub dereference: bool,
+    /// Stop traversing and return immediately upon the first error.
     pub fail_early: bool,
+    /// Allow overwriting existing destination entries when comparison/filter criteria permit.
     pub overwrite: bool,
+    /// Metadata and optional content attributes used to decide whether an existing destination
+    /// already matches the source when `overwrite` is enabled.
     pub overwrite_compare: filecmp::MetadataCmpSettings,
+    /// Optional directional filter (such as skipping files when the destination is newer).
     pub overwrite_filter: Option<OverwriteFilter>,
+    /// Skip existing destination files and symlinks without modifying them.
     pub ignore_existing: bool,
+    /// Chunk size in bytes used for I/O throttling token calculation (`0` disables IOPS chunking).
     pub chunk_size: u64,
     /// Skip special files (sockets, FIFOs, devices) without error.
     pub skip_specials: bool,
     /// Maximum remote transfer buffer and file I/O request size in bytes.
     ///
     /// Source buffer size, destination Tokio file I/O limits, and receiver scratch requests are
-    /// capped to the file size and isize::MAX, with a one-byte minimum. These bounds ensure
+    /// capped to the file size and `isize::MAX`, with a one-byte minimum. These bounds ensure
     /// representability, not allocation success or an available-memory budget.
     /// Individual operations can be shorter. Destination internal and outer buffers can coexist;
     /// previously retained receiver scratch follows its independent retention limit.
@@ -258,6 +267,9 @@ pub(crate) fn check_empty_dir_cleanup(
     }
 }
 
+/// Returns `true` when two metadata snapshots share the same broad file kind (directory,
+/// regular file, symlink, or other).
+#[must_use]
 #[instrument]
 pub fn is_file_type_same(md1: &std::fs::Metadata, md2: &std::fs::Metadata) -> bool {
     let ft1 = md1.file_type();
@@ -267,19 +279,32 @@ pub fn is_file_type_same(md1: &std::fs::Metadata, md2: &std::fs::Metadata) -> bo
         && ft1.is_symlink() == ft2.is_symlink()
 }
 
+/// Aggregate counts of copied, unchanged, skipped, and deleted entries from a [`copy`] run.
 #[derive(Copy, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
+    /// Total logical bytes copied across regular files.
     pub bytes_copied: u64,
+    /// Regular files copied to the destination.
     pub files_copied: usize,
+    /// Symbolic links created at the destination.
     pub symlinks_created: usize,
+    /// Directories created at the destination.
     pub directories_created: usize,
+    /// Regular files left untouched because the destination already matched or was ignored.
     pub files_unchanged: usize,
+    /// Symbolic links left untouched because the destination already matched or was ignored.
     pub symlinks_unchanged: usize,
+    /// Directories reused without recreation.
     pub directories_unchanged: usize,
+    /// Regular files skipped by include/exclude filters.
     pub files_skipped: usize,
+    /// Symbolic links skipped by include/exclude filters.
     pub symlinks_skipped: usize,
+    /// Directories skipped by include/exclude filters.
     pub directories_skipped: usize,
+    /// Special files (sockets, FIFOs, devices) skipped under `--skip-specials`.
     pub specials_skipped: usize,
+    /// Removal counts produced by overwrites and `--delete` pruning.
     pub rm_summary: RmSummary,
 }
 
@@ -349,6 +374,12 @@ impl std::fmt::Display for Summary {
 /// (`canonicalize`) and is not hardened. Read-only leaf `--dry-run --ignore-existing` destination
 /// probes also re-resolve paths: default mode may observe a redirected preview, while strict mode
 /// rejects intermediate symlinks via `openat2` and a no-follow final-component probe.
+///
+/// # Errors
+///
+/// Returns [`Error`] containing the partial [`Summary`] if preparing or resolving roots,
+/// reading sources, creating destinations, copying data, removing overwritten/pruned entries,
+/// or preserving metadata fails.
 pub async fn copy(
     prog_track: &'static progress::Progress,
     src: &std::path::Path,
@@ -403,7 +434,13 @@ fn root_is_selected(settings: &Settings, name: &OsStr, kind: EntryKind) -> bool 
 
 impl CopySession {
     /// Register an explicit input root before any operand can mutate the destination.
+    ///
     /// This performs only root lookups, and is needed only for destructive local operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if `--dereference` is combined with strict operand resolution, or if
+    /// resolving or registering the source root fails.
     pub async fn prepare(
         &self,
         src: &std::path::Path,
@@ -482,6 +519,11 @@ impl CopySession {
     }
 
     /// Copy one operand while retaining the other operands' directory identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] containing any partial [`Summary`] if preparing or executing the copy
+    /// fails.
     pub async fn copy(
         &self,
         prog_track: &'static progress::Progress,
@@ -500,6 +542,11 @@ impl CopySession {
 
 impl PreparedCopy {
     /// Execute a prepared operand, retaining its tentative root claim until admission or failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] containing any partial [`Summary`] if traversing, copying, overwriting,
+    /// pruning, or preserving metadata fails.
     #[instrument(name = "copy", skip(self, prog_track, preserve), fields(src = ?self.src, dst = ?self.dst))]
     pub async fn copy(
         self,
@@ -3011,6 +3058,11 @@ async fn remove_existing_non_directory(
 /// comparison and mutation, and exact final-component identity is outside the overwrite guarantee.
 /// Overwrite comparison/filter decisions and direct-leaf removal counters therefore describe the
 /// planning snapshot; a compatible replacement is not re-evaluated before the by-name syscall.
+///
+/// # Errors
+///
+/// Returns [`Error`] containing any partial removal summary if unlinking `dst_name` or
+/// recursively removing an existing destination directory fails.
 pub async fn remove_existing(
     prog_track: impl Into<crate::ProgressRef>,
     dst_parent: &Arc<Dir>,
@@ -6342,8 +6394,9 @@ mod copy_tests {
     }
 
     /// Verify that directory metadata is applied even when child operations fail.
+    ///
     /// This is a regression test for a bug where directory permissions were not preserved
-    /// when copying with fail_early=false and some children failed to copy.
+    /// when copying with `fail_early=false` and some children failed to copy.
     #[tokio::test]
     #[traced_test]
     async fn test_directory_metadata_applied_on_child_error() -> Result<(), anyhow::Error> {
@@ -6534,8 +6587,9 @@ mod copy_tests {
     mod filter_tests {
         use super::*;
         use crate::filter::FilterSettings;
-        /// Test that path-based patterns (with /) work correctly with nested paths.
-        /// This test exposes the bug where only entry_name is passed to the filter
+        /// Test that path-based patterns (with `/`) work correctly with nested paths.
+        ///
+        /// This test exposes the bug where only `entry_name` is passed to the filter
         /// instead of the relative path.
         #[tokio::test]
         #[traced_test]
@@ -7691,7 +7745,7 @@ mod copy_tests {
             Ok(())
         }
         /// Regression: in dry-run, `--ignore-existing` must report an existing destination file as
-        /// skipped (files_unchanged), not as a would-be copy. The dry-run signal is `dst_parent ==
+        /// skipped (`files_unchanged`), not as a would-be copy. The dry-run signal is `dst_parent ==
         /// None`, so the skip must probe existence by path rather than via a held dst fd.
         #[tokio::test]
         async fn dry_run_ignore_existing_reports_file_as_skipped() -> Result<(), anyhow::Error> {
@@ -8568,10 +8622,10 @@ mod copy_tests {
         /// Regression: copy-file overwrite removal must use the separate rm pool.
         ///
         /// Scenario: many parallel copies overwrite destinations that are directories. Each
-        /// `copy_child` / `copy_file_fd` path retains OpenFile admission while `remove_existing`
-        /// invokes recursive `rm_child`. If rm also drew from OpenFile, a saturated pool would
+        /// `copy_child` / `copy_file_fd` path retains `OpenFile` admission while `remove_existing`
+        /// invokes recursive `rm_child`. If rm also drew from `OpenFile`, a saturated pool would
         /// deadlock — every permit would be held by a copy task waiting for rm to release one. The
-        /// separate PendingMeta pool avoids that cycle.
+        /// separate `PendingMeta` pool avoids that cycle.
         #[tokio::test]
         #[traced_test]
         async fn parallel_overwrite_dir_with_file_no_deadlock() -> Result<(), anyhow::Error> {

@@ -1,3 +1,5 @@
+//! Integration tests for the `rcmp` CLI binary.
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::tempdir;

@@ -1008,7 +1008,7 @@ fn test_progress_type_auto_capitalized() {
         .success();
 }
 
-/// Test that the original "ProgressBar" PascalCase format is accepted
+/// Test that the original `ProgressBar` PascalCase format is accepted.
 #[test]
 fn test_progress_type_progress_bar_pascal_case() {
     Command::cargo_bin("rcp")
@@ -1018,7 +1018,7 @@ fn test_progress_type_progress_bar_pascal_case() {
         .success();
 }
 
-/// Test that the new "progress-bar" kebab-case alias is accepted
+/// Test that the new `progress-bar` kebab-case alias is accepted.
 #[test]
 fn test_progress_type_progress_bar_kebab_case() {
     Command::cargo_bin("rcp")
@@ -1028,7 +1028,7 @@ fn test_progress_type_progress_bar_kebab_case() {
         .success();
 }
 
-/// Test that the original "TextUpdates" PascalCase format is accepted
+/// Test that the original `TextUpdates` PascalCase format is accepted.
 #[test]
 fn test_progress_type_text_updates_pascal_case() {
     Command::cargo_bin("rcp")
@@ -1761,8 +1761,8 @@ fn require_toctou_safe_copies_with_resolved_absolute_operands() {
     assert_eq!(std::fs::read(tmp.join("dst/a.txt")).unwrap(), b"hello");
 }
 
-/// --require-toctou-safe fails closed when an operand path crosses a symlink:
-/// the strict open resolves RESOLVE_NO_SYMLINKS and gets ELOOP
+/// `--require-toctou-safe` fails closed when an operand path crosses a symlink:
+/// the strict open resolves `RESOLVE_NO_SYMLINKS` and gets `ELOOP`.
 #[cfg(target_os = "linux")]
 #[test]
 fn require_toctou_safe_refuses_symlinked_prefix() {

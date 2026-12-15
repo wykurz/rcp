@@ -1,3 +1,5 @@
+//! Command-line entry point for `rcpd`, the remote copy daemon launched by `rcp`.
+
 use anyhow::Context;
 use clap::Parser;
 use tracing::instrument;
@@ -130,7 +132,7 @@ struct Args {
     /// Mirror of master's --require-toctou-safe flag
     ///
     /// Arms strict operand resolution on this rcpd instance: the operand
-    /// root/parent opens resolve with openat2(RESOLVE_NO_SYMLINKS). The operand
+    /// root/parent opens resolve with `openat2(RESOLVE_NO_SYMLINKS)`. The operand
     /// paths themselves arrive via the master (which validated their strict
     /// form), so no operands are linted here.
     #[arg(long, help_heading = "Copy options")]
@@ -220,8 +222,8 @@ struct Args {
     /// Liveness budget for remote connections in seconds, 0 disables (set by rcp master)
     ///
     /// Mirrors the master's --remote-keepalive-sec. Applies to source↔destination TCP connections
-    /// (keepalive on every connection; TCP_USER_TIMEOUT only on control connections — see
-    /// remote::configure_tcp_socket) and to master↔rcpd SSH stdin heartbeat timeouts.
+    /// (keepalive on every connection; `TCP_USER_TIMEOUT` only on control connections — see
+    /// `remote::configure_tcp_socket`) and to master↔rcpd SSH stdin heartbeat timeouts.
     #[arg(
         long,
         value_name = "N",
@@ -250,7 +252,7 @@ struct Args {
     /// is also the size of its file writes.
     /// The configured value must fit usize on the master and each daemon; otherwise
     /// argument validation or daemon startup fails. Accepted per-file limits are capped
-    /// to the file size and the host's isize::MAX, with a one-byte minimum.
+    /// to the file size and the host's `isize::MAX`, with a one-byte minimum.
     /// These are representability limits, not available-memory checks; oversized settings
     /// can still exhaust memory and abort a daemon. Individual disk/network operations can be shorter;
     /// this does not set TCP packet or TLS record sizes.
@@ -315,7 +317,7 @@ struct Args {
     // Profiling options
     /// Enable Chrome tracing output for profiling (set by rcp master)
     ///
-    /// Produces JSON file viewable in Perfetto UI (ui.perfetto.dev) or chrome://tracing.
+    /// Produces JSON file viewable in Perfetto UI (ui.perfetto.dev) or `chrome://tracing`.
     #[arg(long, value_name = "PREFIX", help_heading = "Profiling")]
     chrome_trace: Option<String>,
 

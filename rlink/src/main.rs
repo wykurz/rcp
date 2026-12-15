@@ -1,3 +1,5 @@
+//! CLI tool for efficiently hard-linking large filesets with an optional update directory.
+
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 
@@ -81,7 +83,7 @@ struct Args {
     /// Control reflink-capable acceleration for files copied during --update
     ///
     /// In auto mode, use filesystem acceleration when available. In never mode, use userspace
-    /// read/write copying, bypassing all copy_file_range acceleration (including non-reflink
+    /// read/write copying, bypassing all `copy_file_range` acceleration (including non-reflink
     /// kernel and server-side copying). This does not change which files are hard-linked.
     #[arg(
         long,
@@ -95,10 +97,10 @@ struct Args {
     /// Control detection and preservation of sparse file holes for files copied during --update
     ///
     /// In auto mode (default), preserve holes detected in sparse source files of at least
-    /// --sparse-min-size (default 128 KiB) whose st_blocks * 512 < size. In always mode,
+    /// --sparse-min-size (default 128 KiB) whose `st_blocks * 512 < size`. In always mode,
     /// preserve holes and also punch holes for all-zero blocks (controlled by
     /// --sparse-zero-block-size, default 4 KiB). In never mode, write copied files densely
-    /// without skipping holes. With --reflink=auto, in-kernel copy_file_range still takes
+    /// without skipping holes. With --reflink=auto, in-kernel `copy_file_range` still takes
     /// precedence when available; pass --reflink=never to force userspace sparse handling. This
     /// does not change which files are hard-linked.
     #[arg(
@@ -113,8 +115,8 @@ struct Args {
     /// Minimum logical file size eligible for --sparse=auto hole probing during --update
     ///
     /// Only used with --sparse=auto for files copied during --update. Files smaller than this
-    /// threshold skip SEEK_DATA/SEEK_HOLE probing and copy densely, avoiding per-file extent-tree
-    /// syscalls on compressed or inline-data filesystems that report reduced st_blocks (e.g. ZFS,
+    /// threshold skip `SEEK_DATA`/`SEEK_HOLE` probing and copy densely, avoiding per-file extent-tree
+    /// syscalls on compressed or inline-data filesystems that report reduced `st_blocks` (e.g. ZFS,
     /// F2FS compression, or inline-data filesystems). Set to 0 to disable the minimum-size floor.
     /// Accepts sizes like "0", "128KiB", "1MiB", or plain numbers in bytes.
     #[arg(
@@ -151,7 +153,7 @@ struct Args {
 
     /// Largest read/write buffer each copying thread keeps between local files
     ///
-    /// Local copies that cannot use copy_file_range, such as those between different filesystems
+    /// Local copies that cannot use `copy_file_range`, such as those between different filesystems
     /// or with --reflink=never, go through a buffer of up to 1 MiB. A thread keeps that buffer for
     /// its next file unless it is larger than this limit. Zero keeps nothing: every file then
     /// allocates its own buffer. This bounds idle memory only, not how much is read at a time.
@@ -277,7 +279,7 @@ struct Args {
     /// Refuses non-Linux builds (rlink has no --dereference), kernels without openat2
     /// (Linux 5.6+), and any operand — src, dst, or --update — that is not absolute and
     /// lexically normal (no `.`/`..`/`//`; realpath output qualifies). Operand root opens
-    /// then resolve with openat2(RESOLVE_NO_SYMLINKS), so a symlink in any directory component
+    /// then resolve with `openat2(RESOLVE_NO_SYMLINKS)`, so a symlink in any directory component
     /// fails closed (a symlink operand itself is never followed — it is handled as the link
     /// object). Path POLICY stays the caller's: lock paths down in the sudo rule. See
     /// "Scope of TOCTOU safety" in docs/tocttou.md. Intended for sudo rules:

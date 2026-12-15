@@ -194,23 +194,23 @@ pub(super) struct DirectoryTracker {
     tla_trace: Option<tla_trace::Trace>,
     #[cfg(test)]
     delete_trace: Option<delete_trace::SharedDeleteTrace>,
-    /// Independent of rejected history, which DiscoveryComplete compacts before replies may flush.
+    /// Independent of rejected history, which `DiscoveryComplete` compacts before replies may flush.
     pending_acknowledgements: std::collections::HashSet<std::path::PathBuf>,
-    /// open `Dir` fd for the root directory's PARENT (the trusted user-specified
+    /// Open `Dir` fd for the root directory's parent (the trusted user-specified
     /// destination parent, opened once via `open_parent_dir`). Held so the root
     /// directory's own empty-directory cleanup can `rmdir_at` it through a pinned
     /// parent fd, since the root's parent is itself never a tracked directory.
     root_parent_dir: Option<Arc<Dir>>,
-    /// have we received DiscoveryComplete?
+    /// Whether `DiscoveryComplete` has been received.
     structure_complete: bool,
-    /// root item observation/completion state
+    /// Root item observation and completion state.
     root_state: RootState,
-    /// path of the root directory (if root is a directory)
+    /// Path of the root directory (if root is a directory).
     root_directory: Option<std::path::PathBuf>,
-    /// have we already sent DestinationDone?
+    /// Whether `DestinationDone` has already been sent.
     done_phase: DonePhase,
     shutdown: ReceiverShutdown,
-    /// control stream for sending DirectoryReady
+    /// Control stream for sending `DirectoryReady`.
     control_send_stream: remote::streams::BoxedSharedSendStream,
     /// preserve settings for applying metadata
     preserve: common::preserve::Settings,

@@ -275,6 +275,11 @@ where
 /// (`filter` + `delete_settings.delete_excluded`) and `dry_run` mode. In real mode (`dry_run` is
 /// `None`), `common::rm` updates `prog_track` removal counters as entries are removed; in dry-run
 /// mode, would-be removal counts are returned in [`crate::rm::Summary`] without touching disk.
+///
+/// # Errors
+///
+/// Returns [`crate::rm::Error`] containing any partial removal summary if scanning `dst_dir`,
+/// reading entry metadata, or removing an extraneous entry fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "remote destination pruning receives separate keep-set, filter, and policy arguments"

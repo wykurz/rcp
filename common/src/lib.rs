@@ -134,8 +134,11 @@ pub mod host;
 mod input_protection;
 pub mod link;
 pub mod observability;
+/// Metadata preservation settings and platform-specific attribute setters.
 pub mod preserve;
+/// Tracing layer and message types for forwarding remote daemon logs and progress.
 pub mod remote_tracing;
+/// Recursive file and directory removal operations.
 pub mod rm;
 mod runtime_setup;
 pub mod safedir;
@@ -144,6 +147,7 @@ pub mod task_scope;
 pub mod timing;
 
 pub mod filecmp;
+/// Sharded progress counters and terminal/JSON-Lines progress printers.
 pub mod progress;
 mod testutils;
 pub mod toctou_check;
@@ -176,10 +180,13 @@ pub use settings_parse::{
     validate_update_compare_vs_preserve,
 };
 
+/// Role of a remote copy daemon (`rcpd`) process.
 // Define RcpdType in common since remote depends on common
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, enum_map::Enum)]
 pub enum RcpdType {
+    /// Daemon reading source files and sending them to the destination.
     Source,
+    /// Daemon receiving files and writing them to the destination.
     Destination,
 }
 
@@ -212,12 +219,16 @@ pub struct RuntimeStats {
     pub major_page_faults: u64,
 }
 
-/// runtime stats collected from remote rcpd processes for display at the end of a remote copy
+/// Runtime stats collected from remote `rcpd` processes for display at the end of a remote copy.
 #[derive(Debug, Default)]
 pub struct RemoteRuntimeStats {
+    /// Hostname of the source `rcpd` process.
     pub source_host: String,
+    /// Process resource statistics reported by the source daemon.
     pub source_stats: RuntimeStats,
+    /// Hostname of the destination `rcpd` process.
     pub dest_host: String,
+    /// Process resource statistics reported by the destination daemon.
     pub dest_stats: RuntimeStats,
 }
 
@@ -316,6 +327,7 @@ impl std::ops::Deref for ProgressRef {
     }
 }
 
+/// Returns the process-global [`progress::Progress`] counters, initializing them on first call.
 #[must_use]
 pub fn get_progress() -> &'static progress::Progress {
     &PROGRESS
@@ -331,7 +343,11 @@ pub fn current_progress() -> ProgressRef {
     }
 }
 
-/// stores remote runtime stats for display at the end of a remote copy operation
+/// Stores remote runtime stats for display at the end of a remote copy operation.
+///
+/// # Panics
+///
+/// Panics if the global remote runtime-stats mutex is poisoned.
 pub fn set_remote_runtime_stats(stats: RemoteRuntimeStats) {
     *REMOTE_RUNTIME_STATS.lock().unwrap() = Some(stats);
 }
@@ -341,13 +357,17 @@ struct ProgressTracker {
     pbar_thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// User-facing progress output format selected by `--progress-type`.
 #[derive(Copy, Clone, Debug, Default, clap::ValueEnum)]
 pub enum ProgressType {
+    /// Automatically pick an animated progress bar on interactive terminals or text updates otherwise.
     #[default]
     #[value(name = "auto", alias = "Auto")]
     Auto,
+    /// Animated terminal spinner and live status block on stderr.
     #[value(name = "ProgressBar", alias = "progress-bar")]
     ProgressBar,
+    /// Periodic plain-text status snapshots printed to stderr.
     #[value(name = "TextUpdates", alias = "text-updates")]
     TextUpdates,
     /// Emit cumulative copy and hard-link counters as JSON Lines on stderr.
@@ -362,14 +382,22 @@ impl ProgressType {
     }
 }
 
+/// Progress reporting backend selected for a [`run`] invocation.
 pub enum GeneralProgressType {
+    /// Local tool progress rendered directly to stderr.
     User {
+        /// Display format (`Auto`, `ProgressBar`, `TextUpdates`, or `JsonLines`).
         progress_type: ProgressType,
+        /// Tool-specific printer selecting which counters to display.
         kind: progress::LocalProgressKind,
     },
+    /// Remote daemon progress forwarded over the tracing channel to the master.
     Remote(tokio::sync::mpsc::UnboundedSender<remote_tracing::TracingMessage>),
+    /// Master-side progress combining source and destination daemon snapshots.
     RemoteMaster {
+        /// Display format for rendering aggregated remote progress.
         progress_type: ProgressType,
+        /// Closure returning the latest combined remote progress snapshot.
         take_progress_snapshot: Box<dyn Fn() -> progress::RemoteProgress + Send + 'static>,
     },
 }
@@ -392,9 +420,12 @@ impl std::fmt::Debug for GeneralProgressType {
     }
 }
 
+/// Progress reporting configuration passed into [`run`].
 #[derive(Debug)]
 pub struct ProgressSettings {
+    /// Progress backend and display format.
     pub progress_type: GeneralProgressType,
+    /// Optional human-readable delay between updates (parsed with `humantime`).
     pub progress_delay: Option<String>,
 }
 
@@ -620,6 +651,12 @@ impl Drop for ProgressTracker {
     }
 }
 
+/// Compares `src` and `dst` using the process-global progress tracker.
+///
+/// # Errors
+///
+/// Returns an error if reading metadata, traversing directories, comparing file contents, or
+/// writing difference log entries fails.
 pub async fn cmp(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -629,6 +666,12 @@ pub async fn cmp(
     cmp::cmp(&PROGRESS, src, dst, log, settings).await
 }
 
+/// Copies `src` to `dst` within `session` using the process-global progress tracker.
+///
+/// # Errors
+///
+/// Returns [`copy::Error`] containing the partial copy summary if reading sources, creating
+/// destination entries, transferring data, or preserving metadata fails.
 pub async fn copy(
     session: &copy::CopySession,
     src: &std::path::Path,
@@ -642,6 +685,11 @@ pub async fn copy(
 }
 
 /// Execute an operand prepared before local batch dispatch.
+///
+/// # Errors
+///
+/// Returns [`copy::Error`] containing the partial copy summary if executing the prepared copy
+/// fails.
 pub async fn copy_prepared(
     prepared: copy::PreparedCopy,
     preserve: &preserve::Settings,
@@ -649,10 +697,23 @@ pub async fn copy_prepared(
     prepared.copy(&PROGRESS, preserve, false).await
 }
 
+/// Removes `path` recursively according to `settings` using the process-global progress tracker.
+///
+/// # Errors
+///
+/// Returns [`rm::Error`] containing the partial removal summary if traversing or unlinking
+/// entries fails.
 pub async fn rm(path: &std::path::Path, settings: &rm::Settings) -> Result<rm::Summary, rm::Error> {
     rm::rm(&PROGRESS, path, settings).await
 }
 
+/// Updates file mode bits under `path` according to `settings` using the process-global progress
+/// tracker.
+///
+/// # Errors
+///
+/// Returns [`chmod::Error`] containing the partial summary if traversing entries or applying
+/// permission changes fails.
 pub async fn chmod(
     path: &std::path::Path,
     settings: &chmod::Settings,
@@ -660,6 +721,13 @@ pub async fn chmod(
     chmod::chmod(&PROGRESS, path, settings).await
 }
 
+/// Hard-links `src` to `dst` (optionally updating against `update`) using the process-global
+/// progress tracker.
+///
+/// # Errors
+///
+/// Returns [`link::Error`] containing the partial summary if determining the current working
+/// directory or linking entries fails.
 pub async fn link(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -725,6 +793,11 @@ fn print_startup_configuration_error(
 /// A failed operation reports its error unless `quiet`, and then the summary that its
 /// [`RunError`] carries, if any: a summary that was asked for is printed whether or not the
 /// error is.
+///
+/// # Panics
+///
+/// Panics if `progress` specifies a `progress_delay` string that cannot be parsed as a
+/// `humantime` duration, or if the internal histogram-logger mutexes are poisoned.
 #[instrument(skip(func))] // "func" is not Debug printable
 #[expect(
     clippy::needless_pass_by_value,

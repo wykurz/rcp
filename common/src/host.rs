@@ -220,6 +220,11 @@ impl Host {
     /// Found out on the first call and kept. Not earlier, because finding out opens a socket,
     /// which a tool that never talks to the network has no business doing. The reason for a
     /// failure is kept as text for whoever acts on the limits to report.
+    ///
+    /// # Errors
+    ///
+    /// Returns the cached error description if probing a socket via `setsockopt`/`getsockopt`
+    /// or reading `/proc/sys/net/ipv4/tcp_{wmem,rmem,moderate_rcvbuf}` failed.
     pub fn tcp_buffers(&self) -> Result<&TcpBufferLimits, &str> {
         self.tcp_buffers
             .get_or_init(|| TcpBufferLimits::detect().map_err(|error| format!("{error:#}")))

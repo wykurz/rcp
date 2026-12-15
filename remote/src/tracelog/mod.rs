@@ -1,3 +1,5 @@
+//! Dispatch and aggregation for tracing logs and progress updates forwarded from remote `rcpd` daemons.
+
 use chrono::TimeZone;
 // re-export RcpdType from common to avoid duplication
 pub use common::RcpdType;
@@ -7,6 +9,10 @@ static PROGRESS_MAP: std::sync::LazyLock<std::sync::Mutex<common::progress::Remo
     std::sync::LazyLock::new(Default::default);
 
 /// Get the latest progress counters and drain any new destination observation.
+///
+/// # Panics
+///
+/// Panics if the internal progress mutex is poisoned.
 pub fn take_progress_snapshot() -> common::progress::RemoteProgress {
     PROGRESS_MAP.lock().unwrap().take_snapshot()
 }

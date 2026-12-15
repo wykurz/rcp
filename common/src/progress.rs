@@ -12,7 +12,7 @@ const NUM_SHARDS: usize = 64;
 struct PaddedAtomicU64(std::sync::atomic::AtomicU64);
 
 /// Global counter for assigning shard indices to threads.
-/// Each thread gets a unique index (mod NUM_SHARDS) on first access.
+/// Each thread gets a unique index (mod `NUM_SHARDS`) on first access.
 static NEXT_SHARD_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
@@ -33,8 +33,8 @@ thread_local! {
 ///
 /// # Memory
 ///
-/// Each counter uses NUM_SHARDS × 128 bytes = 8KB (with 64 shards).
-/// This is larger than a simple AtomicU64 but virtually eliminates contention.
+/// Each counter uses `NUM_SHARDS` × 128 bytes = 8KB (with 64 shards).
+/// This is larger than a simple `AtomicU64` but virtually eliminates contention.
 pub struct TlsCounter {
     // heap-allocated so constructing a Progress (22 counters = ~176 KiB) never blows small
     // thread stacks in debug/musl builds while keeping all 64 128-byte-aligned shards contiguous
@@ -42,6 +42,7 @@ pub struct TlsCounter {
 }
 
 impl TlsCounter {
+    /// Creates a zero-initialized sharded counter.
     #[must_use]
     pub fn new() -> Self {
         let shards: Box<[PaddedAtomicU64; NUM_SHARDS]> = (0..NUM_SHARDS)
@@ -53,6 +54,7 @@ impl TlsCounter {
         Self { shards }
     }
 
+    /// Adds `value` to the calling thread's shard.
     pub fn add(&self, value: u64) {
         let shard = MY_SHARD.with(|&s| s);
         self.shards[shard]
@@ -60,10 +62,13 @@ impl TlsCounter {
             .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Increments the calling thread's shard by `1`.
     pub fn inc(&self) {
         self.add(1);
     }
 
+    /// Sums all shards to return the counter's approximate total value.
+    #[must_use]
     pub fn get(&self) -> u64 {
         self.shards
             .iter()
@@ -86,6 +91,7 @@ impl Default for TlsCounter {
     }
 }
 
+/// Paired sharded counters tracking started and finished operations.
 #[derive(Debug)]
 pub struct ProgressCounter {
     started: TlsCounter,
@@ -98,12 +104,16 @@ impl Default for ProgressCounter {
     }
 }
 
+/// RAII guard that increments a [`ProgressCounter`]'s started count on creation and finished count
+/// on drop.
 #[derive(Debug)]
 pub struct ProgressGuard<'a> {
     progress: &'a ProgressCounter,
 }
 
 impl<'a> ProgressGuard<'a> {
+    /// Records an operation start and returns a guard that records completion when dropped.
+    #[must_use]
     pub fn new(progress: &'a ProgressCounter) -> Self {
         progress.started.inc();
         Self { progress }
@@ -116,13 +126,17 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
+/// Snapshot of started and finished operation counts from a [`ProgressCounter`].
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
+    /// Total operations started so far (clamped to be at least `finished`).
     pub started: u64,
+    /// Total operations completed so far.
     pub finished: u64,
 }
 
 impl ProgressCounter {
+    /// Creates a new counter with zero started and finished operations.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -131,10 +145,13 @@ impl ProgressCounter {
         }
     }
 
+    /// Starts tracking an in-flight operation and returns its RAII completion guard.
+    #[must_use]
     pub fn guard(&self) -> ProgressGuard<'_> {
         ProgressGuard::new(self)
     }
 
+    /// Reads the current started and finished counts, clamping inversions caused by relaxed reads.
     #[instrument]
     pub fn get(&self) -> Status {
         let mut status = Status {
@@ -153,33 +170,56 @@ impl ProgressCounter {
     }
 }
 
+/// Live process-wide progress counters across all file, symlink, directory, and removal operations.
 #[derive(Debug)]
 pub struct Progress {
+    /// Started and finished operation counter.
     pub ops: ProgressCounter,
+    /// Total file payload bytes copied.
     pub bytes_copied: TlsCounter,
+    /// Number of hard links created.
     pub hard_links_created: TlsCounter,
+    /// Number of regular files copied (or generated).
     pub files_copied: TlsCounter,
+    /// Number of symbolic links created.
     pub symlinks_created: TlsCounter,
+    /// Number of directories created.
     pub directories_created: TlsCounter,
+    /// Number of regular files whose metadata was changed.
     pub files_changed: TlsCounter,
+    /// Number of symbolic links whose metadata was changed.
     pub symlinks_changed: TlsCounter,
+    /// Number of directories whose metadata was changed.
     pub directories_changed: TlsCounter,
+    /// Number of regular files left unchanged.
     pub files_unchanged: TlsCounter,
+    /// Number of symbolic links left unchanged.
     pub symlinks_unchanged: TlsCounter,
+    /// Number of directories left unchanged.
     pub directories_unchanged: TlsCounter,
+    /// Number of hard links left unchanged.
     pub hard_links_unchanged: TlsCounter,
+    /// Number of regular files removed.
     pub files_removed: TlsCounter,
+    /// Number of symbolic links removed.
     pub symlinks_removed: TlsCounter,
+    /// Number of directories removed.
     pub directories_removed: TlsCounter,
+    /// Total bytes reclaimed from removed files.
     pub bytes_removed: TlsCounter,
+    /// Number of regular files skipped (e.g. by filter rules).
     pub files_skipped: TlsCounter,
+    /// Number of symbolic links skipped.
     pub symlinks_skipped: TlsCounter,
+    /// Number of directories skipped.
     pub directories_skipped: TlsCounter,
+    /// Number of special files (FIFOs, sockets, device nodes) skipped.
     pub specials_skipped: TlsCounter,
     start_time: std::time::Instant,
 }
 
 impl Progress {
+    /// Creates a new zeroed progress tracker stamped with the current start time.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -208,6 +248,8 @@ impl Progress {
         }
     }
 
+    /// Returns the elapsed wall-clock duration since this tracker was created.
+    #[must_use]
     pub fn get_duration(&self) -> std::time::Duration {
         self.start_time.elapsed()
     }
@@ -270,6 +312,7 @@ impl RemoteProgress {
     }
 
     /// Return the current counters and consume the newest pending destination observation.
+    #[must_use]
     pub fn take_snapshot(&mut self) -> Self {
         Self {
             counters: self.counters.clone(),
@@ -278,31 +321,52 @@ impl RemoteProgress {
     }
 }
 
+/// Wire-serializable snapshot of [`Progress`] counters emitted by remote daemons.
 #[expect(
     missing_copy_implementations,
     reason = "SerializableProgress is 168 bytes and serialized over the wire; explicit Clone avoids accidental large copies"
 )]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SerializableProgress {
+    /// Total operations started.
     pub ops_started: u64,
+    /// Total operations finished.
     pub ops_finished: u64,
+    /// Total file payload bytes copied.
     pub bytes_copied: u64,
+    /// Number of hard links created.
     pub hard_links_created: u64,
+    /// Number of regular files copied.
     pub files_copied: u64,
+    /// Number of symbolic links created.
     pub symlinks_created: u64,
+    /// Number of directories created.
     pub directories_created: u64,
+    /// Number of regular files left unchanged.
     pub files_unchanged: u64,
+    /// Number of symbolic links left unchanged.
     pub symlinks_unchanged: u64,
+    /// Number of directories left unchanged.
     pub directories_unchanged: u64,
+    /// Number of hard links left unchanged.
     pub hard_links_unchanged: u64,
+    /// Number of regular files removed.
     pub files_removed: u64,
+    /// Number of symbolic links removed.
     pub symlinks_removed: u64,
+    /// Number of directories removed.
     pub directories_removed: u64,
+    /// Total bytes reclaimed from removed files.
     pub bytes_removed: u64,
+    /// Number of regular files skipped.
     pub files_skipped: u64,
+    /// Number of symbolic links skipped.
     pub symlinks_skipped: u64,
+    /// Number of directories skipped.
     pub directories_skipped: u64,
+    /// Number of special files skipped.
     pub specials_skipped: u64,
+    /// Wall-clock timestamp when this snapshot was captured.
     pub current_time: std::time::SystemTime,
 }
 
@@ -368,17 +432,28 @@ impl From<&Progress> for SerializableProgress {
 /// the tool actually does (e.g. `rrm` has no COPIED section; `rcmp` only shows
 /// OPS). Prefer adding a new specialized printer over extending a shared one.
 pub trait LocalProgressReport: Send {
+    /// Renders a multi-line progress report and advances the printer's rate window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if formatting or reading progress state fails.
     fn print(&mut self) -> anyhow::Result<String>;
 }
 
 /// Selects which tool-specific printer to instantiate for a local progress run.
 #[derive(Copy, Clone, Debug)]
 pub enum LocalProgressKind {
+    /// Local copy (`rcp`).
     Copy,
+    /// Removal (`rrm`).
     Remove,
+    /// Hard-link/copy (`rlink`).
     Link,
+    /// Tree comparison (`rcmp`).
     Compare,
+    /// Synthetic file generation (`filegen`).
     Filegen,
+    /// Metadata modification (`rchm`).
     Modify,
 }
 
@@ -452,6 +527,8 @@ pub struct CopyProgressPrinter<'a> {
 }
 
 impl<'a> CopyProgressPrinter<'a> {
+    /// Creates a new copy progress printer borrowing `progress`.
+    #[must_use]
     pub fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
@@ -540,6 +617,8 @@ pub struct RemoveProgressPrinter<'a> {
 }
 
 impl<'a> RemoveProgressPrinter<'a> {
+    /// Creates a new removal progress printer borrowing `progress`.
+    #[must_use]
     pub fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
@@ -612,6 +691,8 @@ pub struct ModifyProgressPrinter<'a> {
 }
 
 impl<'a> ModifyProgressPrinter<'a> {
+    /// Creates a new metadata-modification progress printer borrowing `progress`.
+    #[must_use]
     pub fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
@@ -677,6 +758,8 @@ pub struct LinkProgressPrinter<'a> {
 }
 
 impl<'a> LinkProgressPrinter<'a> {
+    /// Creates a new hard-link progress printer borrowing `progress`.
+    #[must_use]
     pub fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
@@ -768,6 +851,8 @@ pub struct CompareProgressPrinter<'a> {
 }
 
 impl<'a> CompareProgressPrinter<'a> {
+    /// Creates a new comparison progress printer borrowing `progress`.
+    #[must_use]
     pub fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
@@ -810,6 +895,8 @@ pub struct FilegenProgressPrinter<'a> {
 }
 
 impl<'a> FilegenProgressPrinter<'a> {
+    /// Creates a new file-generation progress printer borrowing `progress`.
+    #[must_use]
     pub fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
@@ -874,6 +961,7 @@ pub fn make_local_printer<'a>(
     }
 }
 
+/// Stateful progress printer for remote copy runs with separate source and destination daemons.
 #[expect(
     missing_copy_implementations,
     reason = "RcpdProgressPrinter is a stateful progress tracker whose implicit copies would duplicate delta state"
@@ -890,6 +978,7 @@ pub struct RcpdProgressPrinter {
 }
 
 impl RcpdProgressPrinter {
+    /// Creates a new remote progress printer initialized at the current instant.
     #[must_use]
     pub fn new() -> Self {
         let now = std::time::Instant::now();
@@ -993,6 +1082,11 @@ impl RcpdProgressPrinter {
         rates
     }
 
+    /// Renders a combined source and destination progress block and updates stored rate baselines.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `anyhow::Result` to match [`LocalProgressReport::print`].
     pub fn print(
         &mut self,
         source_progress: &SerializableProgress,

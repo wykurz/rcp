@@ -550,13 +550,21 @@ async fn finish_stdout_writer(
 
 /// Static configuration for one post-readiness `rcpd` session.
 pub struct DaemonSessionConfig {
+    /// Whether this daemon was started strictly for `--dry-run` preview mode.
     pub preview_only: bool,
+    /// Maximum pre-existing destination entries per directory eligible for manifest-based skipping.
     pub overwrite_manifest_max_entries: usize,
+    /// Optional explicit IP address for source TCP listeners to bind to.
     pub bind_ip: Option<String>,
+    /// TCP socket tuning, port range, and timeout configuration.
     pub tcp_config: remote::TcpConfig,
+    /// Resolved remote file, stream, and pending-write concurrency limits.
     pub concurrency: remote::ResolvedRemoteConcurrency,
+    /// File-descriptor admission policy for this daemon endpoint.
     pub admission: common::EndpointAdmission,
+    /// Provenance of the configured `--max-files-in-flight` ceiling.
     pub files_source: common::FilesInFlightSource,
+    /// Optional TLS certificate and private key for mutual authentication with the peer daemon.
     pub cert_key: Option<remote::tls::CertifiedKey>,
     /// Base copy settings before applying `MasterHello`'s `filter` and `dry_run`.
     pub copy_settings_base: common::copy::Settings,

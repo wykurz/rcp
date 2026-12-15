@@ -3,15 +3,21 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
+/// Lower bound for the automatic `--max-files-in-flight` default derived from available CPU
+/// parallelism.
 pub const MIN_DEFAULT_FILES_IN_FLIGHT: usize = 4;
 
+/// User-configured ceiling on concurrent file-like operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ConcurrencyLimit {
+    /// No user-imposed ceiling (internal descriptor safety ceilings may still apply).
     Unlimited,
+    /// Finite ceiling on concurrent file-like operations.
     Limited(std::num::NonZeroUsize),
 }
 
 impl ConcurrencyLimit {
+    /// Returns the stricter (smaller) of `self` and `other`.
     #[must_use]
     pub fn meet(self, other: Self) -> Self {
         match (self, other) {
@@ -32,13 +38,18 @@ impl std::fmt::Display for ConcurrencyLimit {
     }
 }
 
+/// Origin of a [`ResolvedFilesInFlight`] concurrency ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilesInFlightSource {
+    /// Derived automatically from available CPU parallelism with floor [`MIN_DEFAULT_FILES_IN_FLIGHT`].
     Automatic,
+    /// Provided explicitly via `--max-files-in-flight`.
     Explicit,
+    /// Provided via the deprecated `--max-open-files` alias.
     DeprecatedMaxOpenFiles,
 }
 
+/// Effective file-like concurrency limit together with how it was selected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedFilesInFlight {
     limit: ConcurrencyLimit,
@@ -57,10 +68,14 @@ fn default_files_in_flight() -> NonZeroUsize {
 }
 
 impl ResolvedFilesInFlight {
+    /// Computes the automatic concurrency limit from the current host's available CPU parallelism.
+    #[must_use]
     pub fn automatic() -> Self {
         Self::automatic_with(default_files_in_flight())
     }
 
+    /// Constructs an automatic concurrency limit with a precomputed finite value.
+    #[must_use]
     pub const fn automatic_with(value: NonZeroUsize) -> Self {
         Self {
             limit: ConcurrencyLimit::Limited(value),
@@ -69,10 +84,14 @@ impl ResolvedFilesInFlight {
         }
     }
 
+    /// Constructs an explicit finite concurrency limit.
+    #[must_use]
     pub const fn explicit(value: NonZeroUsize) -> Self {
         Self::explicit_limit(ConcurrencyLimit::Limited(value))
     }
 
+    /// Constructs an explicit concurrency limit from a [`ConcurrencyLimit`].
+    #[must_use]
     pub const fn explicit_limit(limit: ConcurrencyLimit) -> Self {
         Self {
             limit,
@@ -81,14 +100,22 @@ impl ResolvedFilesInFlight {
         }
     }
 
+    /// Constructs an explicit unlimited concurrency limit.
+    #[must_use]
     pub const fn unlimited() -> Self {
         Self::explicit_limit(ConcurrencyLimit::Unlimited)
     }
 
+    /// Constructs a limit from the deprecated `--max-open-files` flag (`0` means unlimited),
+    /// enabling a deprecation warning.
+    #[must_use]
     pub fn legacy(value: usize) -> Self {
         Self::legacy_with_warning(value, true)
     }
 
+    /// Constructs a legacy `--max-open-files` limit forwarded to a child daemon without
+    /// repeating the deprecation warning.
+    #[must_use]
     pub fn forwarded_legacy(value: usize) -> Self {
         Self::legacy_with_warning(value, false)
     }
@@ -102,10 +129,14 @@ impl ResolvedFilesInFlight {
         }
     }
 
+    /// Returns the resolved [`ConcurrencyLimit`].
+    #[must_use]
     pub const fn limit(self) -> ConcurrencyLimit {
         self.limit
     }
 
+    /// Returns the [`FilesInFlightSource`] indicating how this limit was chosen.
+    #[must_use]
     pub const fn source(self) -> FilesInFlightSource {
         self.source
     }
@@ -142,12 +173,19 @@ pub struct RuntimeConfig {
 /// remote `rcpd` processes over the control channel.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct AutoMetaThrottleConfig {
+    /// Starting concurrency window (`cwnd`) before the first control tick.
     pub initial_cwnd: u32,
+    /// Minimum concurrency window floor below which `cwnd` cannot shrink.
     pub min_cwnd: u32,
+    /// Maximum concurrency window ceiling on adaptive growth.
     pub max_cwnd: u32,
+    /// Latency ratio (`current / baseline`) threshold below which `cwnd` grows.
     pub alpha: f64,
+    /// Latency ratio (`current / baseline`) threshold above which `cwnd` shrinks.
     pub beta: f64,
+    /// Additive increment applied to `cwnd` on each under-shoot tick.
     pub increase_step: u32,
+    /// Additive decrement applied to `cwnd` on each over-shoot tick.
     pub decrease_step: u32,
     /// Percentile (in `[0.0, 1.0)`) applied to the long-horizon window
     /// to derive the baseline statistic. Must be `<= current_percentile`.
@@ -159,18 +197,22 @@ pub struct AutoMetaThrottleConfig {
     pub long_window: std::time::Duration,
     /// Short-horizon window age. Drives the current statistic.
     pub short_window: std::time::Duration,
+    /// Interval between adaptive control-loop evaluation ticks.
     pub tick_interval: std::time::Duration,
 }
 
 /// Descriptor admission appropriate to the work performed by this process.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum AdmissionPolicy {
+    /// Local tool process without remote data streams or SSH tunnels.
     #[default]
     Local,
     /// Jointly reserve leaf, directory, socket, and optional 3-host SSH tunnel capacity for a
     /// remote endpoint.
     Remote {
+        /// Maximum concurrent TCP data streams reserved for the transfer.
         streams: std::num::NonZeroUsize,
+        /// Maximum pending destination accept/transfer slots reserved for the endpoint.
         pending: std::num::NonZeroUsize,
         /// Number of destination-owned direct SSH tunnel processes requested for 3-host SSH/auto
         /// transfers (0 for source daemons, direct TCP, same-host, and 2-host transfers).
@@ -237,6 +279,7 @@ impl Default for ThrottleConfig {
 pub const AUTO_META_MIN_OPS_THROTTLE: usize = 10;
 
 impl ThrottleConfig {
+    /// Returns a deprecation notice when the limit came directly from `--max-open-files`.
     #[must_use]
     pub fn deprecated_max_open_files_warning(&self) -> Option<&'static str> {
         if !self.files_in_flight.warn_deprecated_max_open_files {
@@ -251,7 +294,14 @@ impl ThrottleConfig {
             }
         }
     }
-    /// Validate configuration and return errors if invalid
+    /// Validates throttling, adaptive metadata-throttle, and histogram settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if `iops_throttle` lacks `chunk_size`, if any
+    /// `auto_meta` parameter violates its ordering or range invariants, if `ops_throttle` is
+    /// incompatible with `auto_meta`, or if histogram logging is enabled with an out-of-range
+    /// interval or an unwritable target directory.
     pub fn validate(&self) -> Result<(), String> {
         if self.iops_throttle > 0 && self.chunk_size == 0 {
             return Err("chunk_size must be specified when using iops_throttle".to_string());

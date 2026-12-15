@@ -29,12 +29,13 @@ use std::os::unix::prelude::PermissionsExt;
 mod directory_limits;
 pub use directory_limits::{DirectoryClass, DirectoryLimits};
 
-/// Default cap on the number of pre-existing destination entries the destination will put in a
-/// directory's overwrite/ignore-existing manifest. Above this, the manifest is omitted and
-/// `DirectoryReady.manifest_complete` is `false`: metadata-only overwrite falls back to
-/// transferring-and-draining files, while `content` comparison falls back to on-demand
-/// `ContentHashRequest` checks (see `docs/remote_protocol.md`). High by default — rcp typically
-/// runs on large hosts; the cap is a backstop, not a normal limit.
+/// Default cap on pre-existing destination entries included in a directory's overwrite manifest.
+///
+/// Above this cap, the manifest is omitted and `DirectoryReady.manifest_complete` is `false`:
+/// metadata-only overwrite falls back to transferring-and-draining files, while `content`
+/// comparison falls back to on-demand `ContentHashRequest` checks (see
+/// `docs/remote_protocol.md`). High by default — rcp typically runs on large hosts; the cap is
+/// a backstop, not a normal limit.
 pub const DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES: usize = 5_000_000;
 
 /// A source entry's ACL payload as captured for the wire — or the fact that it was never captured.
@@ -65,14 +66,22 @@ pub enum WireAcls {
     },
 }
 
+/// File or directory POSIX metadata transmitted over the wire.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Metadata {
+    /// POSIX file type and permission mode bits (`st_mode`).
     pub mode: u32,
+    /// Owner numeric user ID (`st_uid`).
     pub uid: u32,
+    /// Owner numeric group ID (`st_gid`).
     pub gid: u32,
+    /// Last access time in whole seconds since the Unix epoch (`st_atime`).
     pub atime: i64,
+    /// Last modification time in whole seconds since the Unix epoch (`st_mtime`).
     pub mtime: i64,
+    /// Nanosecond component of last access time (`st_atime_nsec`).
     pub atime_nsec: i64,
+    /// Nanosecond component of last modification time (`st_mtime_nsec`).
     pub mtime_nsec: i64,
     /// The source's POSIX ACLs — or [`WireAcls::Unknown`] when they were never read (capture off,
     /// or the source could not read them). Only ever `Captured` when the master asked via
@@ -112,6 +121,7 @@ impl Metadata {
     /// source only reads ACLs when the master asked it to, and the master derives that request
     /// from the very same `preserve` settings it hands the destination — see
     /// [`ExtendedMetadataCapture::for_preserve`].
+    #[must_use]
     pub fn captured_acls(&self) -> Option<common::safedir::Acls> {
         match &self.acls {
             WireAcls::Unknown => None,
@@ -214,10 +224,11 @@ impl From<&common::safedir::FileMeta> for Metadata {
     }
 }
 
-/// One pre-existing destination directory entry, sent in a `DirectoryManifestChunk` so the
-/// source can skip transferring identical files. `name` is the child name (serialized as a
-/// `PathBuf`, matching the rest of the protocol's path handling). `metadata`/`size` are only
-/// meaningful when `is_file`.
+/// One pre-existing destination directory entry sent in a [`DestinationMessage::DirectoryManifestChunk`].
+///
+/// Allows the source to skip transferring identical files. `name` is the child name (serialized as
+/// a `PathBuf`, matching the rest of the protocol's path handling). `metadata`/`size` are only
+/// meaningful when `is_file` is `true`.
 ///
 /// The `metadata`'s ACL fields are always `None` here and deliberately so: the manifest exists to
 /// answer `--overwrite-compare` (default `size,mtime`), which has no `acl` term, so an ACL-only
@@ -226,15 +237,20 @@ impl From<&common::safedir::FileMeta> for Metadata {
 /// the compare DSL as well as the bytes here, and is a follow-up rather than part of ACL transport.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExistingEntry {
+    /// Direct child entry name relative to the parent directory.
     pub name: std::path::PathBuf,
+    /// Whether the existing destination entry is a regular file.
     pub is_file: bool,
+    /// POSIX metadata snapshot of the existing destination entry (meaningful when `is_file` is `true`).
     pub metadata: Metadata,
+    /// Byte length of the existing destination file (meaningful when `is_file` is `true`).
     pub size: u64,
 }
 
-/// Conservative byte budget for a single `DirectoryManifestChunk`. Well under the control
-/// stream's 8 MiB `LengthDelimitedCodec` frame limit, leaving ample margin for the message
-/// envelope and the worst-case final entry (a single ~`PATH_MAX` name).
+/// Conservative byte budget for a single [`DestinationMessage::DirectoryManifestChunk`].
+///
+/// Well under the control stream's 8 MiB `LengthDelimitedCodec` frame limit, leaving ample margin
+/// for the message envelope and the worst-case final entry (a single ~`PATH_MAX` name).
 pub const MANIFEST_CHUNK_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 
 /// Conservative serialized-size estimate for one `ExistingEntry`: the variable-length name plus a
@@ -244,11 +260,14 @@ fn estimate_entry_size(entry: &ExistingEntry) -> usize {
     entry.name.as_os_str().len() + 64
 }
 
-/// Split a directory manifest into chunks each estimated to stay within `byte_budget`, so every
-/// `DirectoryManifestChunk` frame fits under the control stream's frame limit. A single entry
-/// larger than the budget still gets its own chunk (it cannot be split further); with the 4 MiB
-/// budget versus a worst-case ~4 KiB path, a chunk never approaches the 8 MiB frame limit.
-/// `chunk_manifest(v, b).concat() == v` for any `v` (no entries lost or reordered).
+/// Split a directory manifest into chunks each estimated to stay within `byte_budget`.
+///
+/// Ensures every [`DestinationMessage::DirectoryManifestChunk`] frame fits under the control
+/// stream's frame limit. A single entry larger than the budget still gets its own chunk (it cannot
+/// be split further); with the 4 MiB budget versus a worst-case ~4 KiB path, a chunk never
+/// approaches the 8 MiB frame limit. `chunk_manifest(v, b).concat() == v` for any `v` (no entries
+/// lost or reordered).
+#[must_use]
 pub fn chunk_manifest(entries: Vec<ExistingEntry>, byte_budget: usize) -> Vec<Vec<ExistingEntry>> {
     let mut chunks: Vec<Vec<ExistingEntry>> = Vec::new();
     let mut current: Vec<ExistingEntry> = Vec::new();
@@ -270,6 +289,7 @@ pub fn chunk_manifest(entries: Vec<ExistingEntry>, byte_budget: usize) -> Vec<Ve
 
 /// Split a directory keep-name list into chunks estimated to stay well under the 8 MiB control
 /// frame limit, preserving every name without reordering.
+#[must_use]
 pub fn chunk_keep_names(
     names: Vec<std::path::PathBuf>,
     byte_budget: usize,
@@ -307,18 +327,26 @@ pub enum FilePayloadMode {
 /// [`File::payload_mode`].
 #[derive(Debug, Deserialize, Serialize)]
 pub struct File {
+    /// Source path of the file being transferred.
     pub src: std::path::PathBuf,
+    /// Destination path where the file will be created or updated.
     pub dst: std::path::PathBuf,
+    /// Logical byte length of the file.
     pub size: u64,
+    /// Source POSIX metadata (and optional ACLs) to apply at the destination.
     pub metadata: Metadata,
+    /// Whether this file is the root copy operand rather than a directory child.
     pub is_root: bool,
+    /// Wire encoding of the payload bytes immediately following this header.
     pub payload_mode: FilePayloadMode,
 }
 
 /// Wrapper that includes size for comparison purposes.
 #[derive(Debug)]
 pub struct FileMetadata<'a> {
+    /// Underlying wire metadata for the file.
     pub metadata: &'a Metadata,
+    /// File length in bytes.
     pub size: u64,
 }
 
@@ -354,9 +382,13 @@ impl common::preserve::Metadata for FileMetadata<'_> {
 pub enum SourceMessage {
     /// Begin a directory before submitting its children. Final metadata waits for End.
     DirectoryBegin {
+        /// Source directory path.
         src: std::path::PathBuf,
+        /// Destination directory path.
         dst: std::path::PathBuf,
+        /// Source directory POSIX metadata (and optional ACLs) applied upon finalization.
         metadata: Metadata,
+        /// Whether this directory is the root copy operand.
         is_root: bool,
         /// Whether to retain this directory if no children remain after filtering.
         keep_if_empty: bool,
@@ -365,8 +397,11 @@ pub enum SourceMessage {
     },
     /// Seal discovery with the number of admitted direct-child obligations.
     DirectoryEnd {
+        /// Source directory path.
         src: std::path::PathBuf,
+        /// Destination directory path.
         dst: std::path::PathBuf,
+        /// Number of admitted direct-child obligations submitted for this directory.
         entry_count: usize,
         /// Whether `--delete` pruning of this directory is authorized by source discovery.
         /// True only when `--delete` is enabled and source listed and classified every direct
@@ -375,21 +410,31 @@ pub enum SourceMessage {
     },
     /// Create symlink with metadata.
     Symlink {
+        /// Source symlink path.
         src: std::path::PathBuf,
+        /// Destination symlink path.
         dst: std::path::PathBuf,
+        /// Raw symlink target path.
         target: std::path::PathBuf,
+        /// Source symlink POSIX metadata.
         metadata: Metadata,
+        /// Whether this symlink is the root copy operand.
         is_root: bool,
     },
     /// Signal that all directories and symlinks have been sent.
     /// Required before destination can send `DestinationDone`.
     /// `has_root_item` indicates whether a root file/directory/symlink will be sent.
     /// When false (dry-run or filtered root), destination can mark root as complete.
-    DiscoveryComplete { has_root_item: bool },
+    DiscoveryComplete {
+        /// Whether a root file, directory, or symlink is emitted for this copy.
+        has_root_item: bool,
+    },
     /// Notify destination that a file failed to send.
     /// Counts as a processed entry for the parent directory's completion tracking.
     FileSkipped {
+        /// Source path of the skipped file.
         src: std::path::PathBuf,
+        /// Destination path of the skipped file.
         dst: std::path::PathBuf,
     },
     /// Notify destination that the source skipped sending a file because the destination
@@ -398,8 +443,11 @@ pub enum SourceMessage {
     /// item when `is_root` is true) and increments `files_unchanged` (the destination is the
     /// authority for that count). The control-stream sibling of `FileSkipped`.
     FileUnchanged {
+        /// Source path of the unchanged file.
         src: std::path::PathBuf,
+        /// Destination path of the unchanged file.
         dst: std::path::PathBuf,
+        /// Whether this file is the root copy operand.
         is_root: bool,
     },
     /// Signal that source accepted the dry-run control connection and is starting traversal.
@@ -410,24 +458,32 @@ pub enum SourceMessage {
     /// admitted child entries (specifically special files skipped via `--skip-specials`).
     /// Emitted in chunks well under the control frame limit before `DirectoryEnd`.
     DirectoryExtraKeepNames {
+        /// Destination directory path that these keep-names protect.
         dst: std::path::PathBuf,
+        /// Direct child names to protect from `--delete` pruning.
         names: Vec<std::path::PathBuf>,
     },
     /// Open one source directory for `--dry-run --delete` destination-side prune preview.
     DryRunDeleteDirBegin {
+        /// Destination directory path to preview for `--delete` pruning.
         dst: std::path::PathBuf,
+        /// Whether this directory is the root copy operand.
         is_root: bool,
     },
     /// Carry a chunk of source child names (included entries plus `--skip-specials` entries) to
     /// protect during `--dry-run --delete` preview of `dst`.
     DryRunDeleteKeepNames {
+        /// Destination directory path that these keep-names protect.
         dst: std::path::PathBuf,
+        /// Direct child names to protect during `--dry-run --delete` preview.
         names: Vec<std::path::PathBuf>,
     },
     /// Finish `--dry-run --delete` preview for `dst`, authorizing dry-run pruning only when
     /// source traversal of `dst` and its subtree succeeded without errors.
     DryRunDeleteDirEnd {
+        /// Destination directory path whose dry-run delete preview is closing.
         dst: std::path::PathBuf,
+        /// Whether source traversal succeeded without errors and authorizes dry-run pruning.
         delete_authorized: bool,
     },
     /// Ask destination to inspect an existing file for `--overwrite --overwrite-compare=...content...`
@@ -437,17 +493,25 @@ pub enum SourceMessage {
     /// only after the parent's `DirectoryReady`. Source hashes its own held file in parallel and
     /// follows up with either `FileUnchanged` or a normal `File` transfer on a data stream.
     ContentHashRequest {
+        /// Request correlation ID echoed back in [`DestinationMessage::ContentHashResponse`].
         id: u64,
+        /// Destination file path to inspect and hash.
         dst: std::path::PathBuf,
+        /// Source file byte length for fast-path comparison.
         size: u64,
+        /// Source file metadata for overwrite-filter and metadata comparison.
         metadata: Metadata,
+        /// Whether this file is the root copy operand.
         is_root: bool,
     },
 }
 
+/// Source and destination path pair identifying a single transferred entry.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SrcDst {
+    /// Source path.
     pub src: std::path::PathBuf,
+    /// Destination path.
     pub dst: std::path::PathBuf,
 }
 
@@ -476,7 +540,9 @@ pub enum DestinationMessage {
     /// freshly-created directory, when neither `--overwrite` nor `--ignore-existing` is active, or
     /// when the directory exceeds the manifest cap (see `RcpdConfig::overwrite_manifest_max_entries`).
     DirectoryManifestChunk {
+        /// Destination directory path this manifest chunk describes.
         dst: std::path::PathBuf,
+        /// Pre-existing direct child entries in this chunk.
         entries: Vec<ExistingEntry>,
     },
     /// Confirm readiness to receive files, after all manifest chunks for this directory.
@@ -485,19 +551,26 @@ pub enum DestinationMessage {
     /// and false when the manifest was omitted or truncated (e.g. exceeded
     /// `overwrite_manifest_max_entries` or enumeration failed).
     DirectoryReady {
+        /// Source directory path.
         src: std::path::PathBuf,
+        /// Destination directory path.
         dst: std::path::PathBuf,
+        /// Whether preceding manifest chunks completely describe all pre-existing entries.
         manifest_complete: bool,
     },
     /// Reject a Begin, settling its parent slot and releasing source readiness credit.
     /// Every Begin receives exactly one Ready or Skipped unless the session aborts.
     DirectorySkipped {
+        /// Source directory path.
         src: std::path::PathBuf,
+        /// Destination directory path.
         dst: std::path::PathBuf,
     },
     /// Return directory lifetime admission after all held descriptors and rollback owners close.
     DirectoryReleased {
+        /// Source directory path.
         src: std::path::PathBuf,
+        /// Destination directory path.
         dst: std::path::PathBuf,
     },
     /// Signal destination has finished all operations.
@@ -505,7 +578,9 @@ pub enum DestinationMessage {
     DestinationDone,
     /// Answer to [`SourceMessage::ContentHashRequest`] with matching `id`.
     ContentHashResponse {
+        /// Correlation ID matching the originating [`SourceMessage::ContentHashRequest`].
         id: u64,
+        /// Destination comparison or digest outcome for the requested file.
         outcome: ContentHashOutcome,
     },
 }
@@ -529,57 +604,78 @@ pub enum RcpdFilesInFlight {
     DeprecatedMaxOpenFiles(common::ConcurrencyLimit),
 }
 
+/// CLI configuration passed from master `rcp` when spawning a remote `rcpd` daemon.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat daemon spawn configuration struct mirroring independent CLI flags"
 )]
 pub struct RcpdConfig {
+    /// Verbosity level (`0` = default, higher adds `-v` flags).
     pub verbose: u8,
+    /// Abort the copy immediately on the first error (`--fail-early`).
     pub fail_early: bool,
     /// Preview mode must be known before startup descriptor admission and match the role hello.
     pub preview_only: bool,
+    /// Maximum Tokio worker threads (`--max-workers`).
     pub max_workers: usize,
+    /// Maximum Tokio blocking pool threads (`--max-blocking-threads`).
     pub max_blocking_threads: usize,
     /// File-like work policy for this daemon's version-sensitive spawn contract.
     pub files_in_flight: RcpdFilesInFlight,
+    /// Operations-per-second rate limit (`0` = unlimited, `--ops-throttle`).
     pub ops_throttle: usize,
+    /// I/O operations-per-second rate limit (`0` = unlimited, `--iops-throttle`).
     pub iops_throttle: usize,
+    /// Chunk size in bytes for IOPS throttling accounting (`--chunk-size`).
     pub chunk_size: usize,
     /// Adaptive metadata-ops throttle settings, propagated from the
     /// master's `--auto-meta-*` flags. `None` means the feature is off on
     /// this rcpd instance.
     pub auto_meta: Option<common::AutoMetaThrottleConfig>,
-    /// Mirror of master's --auto-meta-histogram flag.
+    /// Mirror of master's `--auto-meta-histogram` flag.
     pub auto_meta_histogram: bool,
-    /// Mirror of master's --auto-meta-histogram-log path. Each rcpd
+    /// Mirror of master's `--auto-meta-histogram-log` path. Each rcpd
     /// suffixes its own trace identifier so the master and rcpds don't
     /// collide on a localhost run.
     pub auto_meta_histogram_log: Option<String>,
-    /// Mirror of master's --auto-meta-histogram-interval.
+    /// Mirror of master's `--auto-meta-histogram-interval`.
     pub auto_meta_histogram_interval: std::time::Duration,
     // common::copy::Settings
+    /// Sparse file detection and transmission policy (`--sparse`).
     pub sparse: common::copy_data::SparsePolicy,
+    /// Follow symlinks on the source instead of copying them as symlinks (`--dereference`).
     pub dereference: bool,
-    /// Mirror of master's --require-toctou-safe flag: arms strict operand
-    /// resolution (openat2 RESOLVE_NO_SYMLINKS root opens) on the rcpd side.
+    /// Mirror of master's `--require-toctou-safe` flag: arms strict operand
+    /// resolution (`openat2` `RESOLVE_NO_SYMLINKS` root opens) on the rcpd side.
     pub require_toctou_safe: bool,
+    /// Allow overwriting existing destination entries (`--overwrite`).
     pub overwrite: bool,
+    /// Overwrite comparison criteria expression (`--overwrite-compare`).
     pub overwrite_compare: String,
     /// Cap on pre-existing entries put into a directory's overwrite/ignore-existing manifest.
     pub overwrite_manifest_max_entries: usize,
+    /// Optional overwrite filter expression such as `"newer"` (`--overwrite-filter`).
     pub overwrite_filter: Option<String>,
+    /// Skip files that already exist at the destination (`--ignore-existing`).
     pub ignore_existing: bool,
+    /// Delete extraneous entries from destination directories (`--delete`).
     pub delete: bool,
+    /// Also delete destination entries matched by exclude filters (`--delete-excluded`).
     pub delete_excluded: bool,
+    /// Skip special files such as FIFOs, sockets, and device nodes (`--skip-specials`).
     pub skip_specials: bool,
+    /// Optional path prefix for daemon debug log files (`--debug-log-prefix`).
     pub debug_log_prefix: Option<String>,
     /// Port ranges for TCP connections (e.g., "8000-8999,9000-9999")
     pub port_ranges: Option<String>,
+    /// Periodically send progress snapshots to the master (`--progress`).
     pub progress: bool,
+    /// Optional delay before starting progress reporting (`--progress-delay`).
     pub progress_delay: Option<String>,
+    /// Timeout in seconds for establishing remote copy connections (`--remote-copy-conn-timeout-sec`).
     pub remote_copy_conn_timeout_sec: u64,
-    /// Mirror of master's --remote-keepalive-sec: the liveness budget for source↔destination TCP
+    /// Mirror of master's `--remote-keepalive-sec`: the liveness budget for source↔destination TCP
     /// connections and master↔rcpd SSH stdin heartbeats. Without propagation the master would
     /// recover from a vanished host while both rcpds keep hanging.
     pub remote_keepalive_sec: u64,
@@ -596,7 +692,7 @@ pub struct RcpdConfig {
     /// Connection ceiling passed to this daemon. The automatic source receives configured `M`;
     /// negotiated source/destination configurations receive effective `E`.
     pub max_connections: usize,
-    /// Multiplier for pending file writes (max pending = max_connections × multiplier)
+    /// Multiplier for pending file writes (max pending = `max_connections` × multiplier).
     pub pending_writes_multiplier: usize,
     /// Chrome trace output prefix for profiling
     pub chrome_trace_prefix: Option<String>,
@@ -622,6 +718,8 @@ pub struct RcpdConfig {
 }
 
 impl RcpdConfig {
+    /// Render this configuration into CLI arguments passed when spawning `rcpd`.
+    #[must_use]
     pub fn to_args(&self) -> Vec<String> {
         let mut args = vec![
             format!("--max-workers={}", self.max_workers),
@@ -839,9 +937,12 @@ impl RcpdConfig {
     }
 }
 
+/// Role played by a spawned `rcpd` daemon in a remote copy session.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum RcpdRole {
+    /// Reads source files and listens for destination connections.
     Source,
+    /// Connects to the source daemon and writes destination files.
     Destination,
 }
 
@@ -913,6 +1014,7 @@ impl ExtendedMetadataCapture {
     /// the destination's `preserve` said `true` would silently strip every ACL instead of copying
     /// it. Symlinks are absent by construction — the kernel has no symlink ACL, and the settings
     /// parser rejects `l:acl`.
+    #[must_use]
     pub fn for_preserve(preserve: &common::preserve::Settings) -> Self {
         Self {
             file_acl: preserve.file.acl,
@@ -1069,8 +1171,11 @@ impl PeerIdentity {
 /// Serializable SSH connection target passed to a destination daemon for direct 3-host tunneling.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SshTarget {
+    /// Optional SSH username.
     pub user: Option<String>,
+    /// Target hostname or IP address.
     pub host: String,
+    /// Optional SSH TCP port override.
     pub port: Option<u16>,
 }
 
@@ -1095,16 +1200,25 @@ pub enum DestinationTransport {
     /// Probe `source_control_addr` for `probe_timeout_sec`; if TCP connect fails, notify the
     /// master with [`RcpdToMaster::DirectConnectFailed`] and wait for
     /// [`MasterToRcpd::SshFallbackEndpoints`].
-    AutoMasterSsh { probe_timeout_sec: u64 },
+    AutoMasterSsh {
+        /// Seconds to wait for the direct TCP probe before requesting SSH fallback.
+        probe_timeout_sec: u64,
+    },
     /// Open `ssh_tunnels` parallel `-L` tunnels directly from destination to `source_ssh`,
     /// forwarding to `tunnel_target_ip` on the source host (3-host explicit `ssh`).
     /// `dest_root` is excluded when choosing a local SSH control directory on the destination host.
     DirectSsh {
+        /// SSH connection target for reaching the source host directly.
         source_ssh: SshTarget,
+        /// IP address on the source host that `-L` port forwards connect to.
         tunnel_target_ip: std::net::IpAddr,
+        /// Requested number of parallel destination-to-source SSH tunnels.
         ssh_tunnels: usize,
+        /// Destination copy root excluded when selecting a local SSH control directory.
         dest_root: std::path::PathBuf,
+        /// Expected peer identity of the source host for verifying direct SSH tunnels.
         source_peer: PeerIdentity,
+        /// Concrete source `sshd` endpoint observed via `SSH_CONNECTION`, used for node pinning.
         source_node_endpoint: Option<std::net::SocketAddr>,
     },
     /// Probe `source_control_addr` for `probe_timeout_sec`; if TCP connect fails, emit a slow-path
@@ -1112,12 +1226,19 @@ pub enum DestinationTransport {
     /// `source_ssh` (3-host `auto`).
     /// `dest_root` is excluded when choosing a local SSH control directory on the destination host.
     AutoDirectSsh {
+        /// Seconds to wait for the direct TCP probe before opening direct SSH tunnels.
         probe_timeout_sec: u64,
+        /// SSH connection target for reaching the source host directly.
         source_ssh: SshTarget,
+        /// IP address on the source host that `-L` port forwards connect to.
         tunnel_target_ip: std::net::IpAddr,
+        /// Requested number of parallel destination-to-source SSH tunnels.
         ssh_tunnels: usize,
+        /// Destination copy root excluded when selecting a local SSH control directory.
         dest_root: std::path::PathBuf,
+        /// Expected peer identity of the source host for verifying direct SSH tunnels.
         source_peer: PeerIdentity,
+        /// Concrete source `sshd` endpoint observed via `SSH_CONNECTION`, used for node pinning.
         source_node_endpoint: Option<std::net::SocketAddr>,
     },
 }
@@ -1131,7 +1252,9 @@ pub enum MasterToRcpd {
     Heartbeat,
     /// Loopback tunnel endpoints opened by the master after [`RcpdToMaster::DirectConnectFailed`].
     SshFallbackEndpoints {
+        /// Forwarded loopback address for the source control listener.
         control_addr: std::net::SocketAddr,
+        /// Forwarded loopback addresses for source data connections (empty on dry-run).
         data_addrs: Vec<std::net::SocketAddr>,
     },
 }
@@ -1142,18 +1265,21 @@ pub enum RcpdToMaster {
     /// Source daemon's TCP listener addresses for the destination to connect to.
     SourceHello(SourceMasterHello),
     /// Destination failed its `auto` direct-TCP probe and requests master-managed SSH tunnels.
-    DirectConnectFailed { reason: String },
+    DirectConnectFailed {
+        /// Diagnostic message explaining why the direct TCP probe failed.
+        reason: String,
+    },
     /// Final operation status, summary, and process runtime statistics.
     Result(RcpdResult),
     /// Forwarded tracing log event or progress snapshot.
     Tracing(common::remote_tracing::TracingMessage),
 }
 
-/// Per-session 256-bit shared secret used for 1-RTT mutual HMAC-SHA256 authentication on
-/// SSH-forwarded loopback TCP streams (preventing unauthorized local connections without adding a
-/// second bulk encryption layer inside SSH).
+/// Per-session 256-bit shared secret for 1-RTT mutual HMAC-SHA256 authentication on SSH tunnels.
 ///
-/// Redacts its bytes in [`std::fmt::Debug`] so logging [`MasterHello`] never exposes key material.
+/// Authenticates SSH-forwarded loopback TCP streams to prevent unauthorized local connections
+/// without adding a second bulk encryption layer inside SSH. Redacts its bytes in
+/// [`std::fmt::Debug`] so logging [`MasterHello`] never exposes key material.
 #[expect(
     missing_copy_implementations,
     reason = "32-byte session secret key material; require explicit clones rather than silent bitwise copies"
@@ -1192,13 +1318,21 @@ impl std::fmt::Debug for SshAuthSecret {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum PeerAuth {
     /// Direct TCP with mutual TLS 1.3 and SHA-256 certificate fingerprint pinning.
-    Tls { peer_fingerprint: CertFingerprint },
+    Tls {
+        /// Expected SHA-256 fingerprint of the peer's DER-encoded TLS certificate.
+        peer_fingerprint: CertFingerprint,
+    },
     /// Loopback-only 1-RTT mutual HMAC-SHA256 handshake over SSH-forwarded TCP (no bulk TLS).
-    SshSharedSecret { secret: SshAuthSecret },
+    SshSharedSecret {
+        /// Shared 256-bit secret for the loopback HMAC-SHA256 handshake.
+        secret: SshAuthSecret,
+    },
     /// Automatic transport: mutual TLS 1.3 on direct TCP, or loopback-only mutual HMAC-SHA256 on
     /// SSH fallback (never allowed from non-loopback peers).
     AutoTlsOrSshSecret {
+        /// Expected SHA-256 certificate fingerprint when connecting over direct TLS.
         peer_fingerprint: CertFingerprint,
+        /// Shared 256-bit secret when falling back to an SSH-forwarded loopback tunnel.
         secret: SshAuthSecret,
     },
     /// Explicit `--no-encryption` opt-out (plaintext TCP with no peer authentication).
@@ -1207,6 +1341,11 @@ pub enum PeerAuth {
 
 impl PeerAuth {
     /// Validate that the daemon's local TLS certificate presence matches this policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `has_cert` does not match whether this policy requires a local TLS
+    /// certificate (`true` for [`Self::Tls`] and [`Self::AutoTlsOrSshSecret`], `false` otherwise).
     pub fn validate_cert_presence(&self, has_cert: bool) -> anyhow::Result<()> {
         let expects_cert = matches!(self, Self::Tls { .. } | Self::AutoTlsOrSshSecret { .. });
         if has_cert != expects_cert {
@@ -1218,10 +1357,14 @@ impl PeerAuth {
     }
 }
 
+/// Role-specific session configuration sent from master `rcp` to each `rcpd` at startup.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum MasterHello {
+    /// Configuration sent to the source daemon.
     Source {
+        /// Root source path to read from.
         src: std::path::PathBuf,
+        /// Root destination path used to compute destination-relative paths.
         dst: std::path::PathBuf,
         /// Source↔Destination authentication and encryption policy.
         peer_auth: PeerAuth,
@@ -1237,6 +1380,7 @@ pub enum MasterHello {
         /// tunnel setup runs before destination connects.
         accept_timeout_sec: u64,
     },
+    /// Configuration sent to the destination daemon.
     Destination {
         /// TCP address for control connection to source
         source_control_addr: std::net::SocketAddr,
@@ -1244,7 +1388,9 @@ pub enum MasterHello {
         /// Empty on `--dry-run`; otherwise non-empty (1 address for direct TCP, or one forwarded
         /// address per tunnel for multi-tunnel SSH).
         source_data_addrs: Vec<std::net::SocketAddr>,
+        /// Source server identifier forwarded from [`SourceMasterHello::server_name`].
         server_name: String,
+        /// Metadata preservation settings applied to destination entries.
         preserve: common::preserve::Settings,
         /// Source↔Destination authentication and encryption policy.
         peer_auth: PeerAuth,
@@ -1259,6 +1405,7 @@ pub enum MasterHello {
     },
 }
 
+/// Startup handshake returned by the source `rcpd` after binding its TCP listeners.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SourceMasterHello {
     /// Externally-routable TCP address for control connection (bidirectional messages)
@@ -1269,6 +1416,7 @@ pub struct SourceMasterHello {
     /// listeners bound `0.0.0.0`, `::1` when listeners bound `::`, or the explicit bound IP
     /// address otherwise).
     pub tunnel_target_ip: std::net::IpAddr,
+    /// Random server identifier generated by the source daemon for this session.
     pub server_name: String,
     /// Identity of the host/SSH instance running this source daemon, used to detect load-balanced
     /// SSH tunnel mismatches.
@@ -1281,16 +1429,25 @@ pub struct SourceMasterHello {
 // re-export RuntimeStats from common for convenience
 pub use common::RuntimeStats;
 
+/// Terminal outcome reported by an `rcpd` daemon to master `rcp` at session end.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum RcpdResult {
+    /// Copy completed without fatal errors.
     Success {
+        /// Human-readable completion message.
         message: String,
+        /// Aggregated copy counts reported by this daemon.
         summary: common::copy::Summary,
+        /// Process CPU and memory statistics collected by this daemon.
         runtime_stats: common::RuntimeStats,
     },
+    /// Copy encountered one or more errors or failed to complete.
     Failure {
+        /// Formatted error chain describing the failure.
         error: String,
+        /// Partial copy counts accumulated before failure.
         summary: common::copy::Summary,
+        /// Process CPU and memory statistics collected before exit.
         runtime_stats: common::RuntimeStats,
         /// True when the source↔destination control session had already been established
         /// (including mutual TLS or SSH loopback HMAC authentication when enabled) before this

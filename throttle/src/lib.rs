@@ -19,8 +19,8 @@
 //!
 //! ## Descriptor Admission
 //!
-//! Applies descriptor backpressure through two independent semaphores. The configured OpenFile
-//! capacity gates fd-bearing leaf work, and the configured PendingMeta capacity gates spawned
+//! Applies descriptor backpressure through two independent semaphores. The configured `OpenFile`
+//! capacity gates fd-bearing leaf work, and the configured `PendingMeta` capacity gates spawned
 //! metadata work. This is not a hard process-wide descriptor ceiling or a combined total: one
 //! operation may own multiple fds, and recursive directory handles are deliberately outside these
 //! pools so traversal cannot hold-and-wait deadlock.
@@ -170,7 +170,9 @@ pub use bandwidth::BandwidthLimiter;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Side {
+    /// Operations reading from or traversing the source filesystem.
     Source = 0,
+    /// Operations writing to or mutating the destination filesystem.
     Destination = 1,
 }
 
@@ -186,14 +188,23 @@ pub enum Side {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MetadataOp {
+    /// Metadata lookup (`stat`, `lstat`, `canonicalize`, read-only `open`).
     Stat = 0,
+    /// Reading a symbolic link target (`readlink`).
     ReadLink = 1,
+    /// Creating a directory (`mkdir`).
     MkDir = 2,
+    /// Removing an empty directory (`rmdir`).
     RmDir = 3,
+    /// Unlinking a file or symlink (`unlink`).
     Unlink = 4,
+    /// Creating a hard link (`link`).
     HardLink = 5,
+    /// Creating a symbolic link (`symlink`).
     Symlink = 6,
+    /// Updating permissions, ownership, or timestamps (`chmod`, `chown`, `utimensat`).
     Chmod = 7,
+    /// Creating a regular file (`open(O_CREAT)`).
     OpenCreate = 8,
 }
 
@@ -201,7 +212,7 @@ pub enum MetadataOp {
 pub const N_META_OPS: usize = 9;
 /// Number of [`Side`] variants.
 pub const N_SIDES: usize = 2;
-/// Total number of distinct (Side, MetadataOp) controllers.
+/// Total number of distinct `(Side, MetadataOp)` controllers.
 pub const N_META_RESOURCES: usize = N_META_OPS * N_SIDES;
 
 impl MetadataOp {
@@ -232,12 +243,15 @@ impl Side {
 /// `(Destination, Unlink)` are completely independent enforcement gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Resource {
+    /// Filesystem side targeted by the operation.
     pub side: Side,
+    /// Metadata syscall category throttled by this resource.
     pub op: MetadataOp,
 }
 
 impl Resource {
     /// Construct a metadata resource for the given side + op.
+    #[must_use]
     pub const fn meta(side: Side, op: MetadataOp) -> Self {
         Self { side, op }
     }
@@ -348,8 +362,8 @@ fn ops_in_flight_limit(resource: Resource) -> &'static semaphore::Semaphore {
 ///   open fds (copy/link). One operation can hold multiple descriptors.
 /// * [`pending_meta_permit`] — task-spawn backpressure for recursive metadata walks
 ///   (rm/chmod/cmp). Hardened entry classification can carry an `O_PATH` fd; the pool remains
-///   separate so copy/link overwrite leaf work can retain OpenFile admission while recursively
-///   invoking rm, which draws only from PendingMeta.
+///   separate so copy/link overwrite leaf work can retain `OpenFile` admission while recursively
+///   invoking rm, which draws only from `PendingMeta`.
 ///
 /// Pass `None` for unlimited admission. Every call replaces and closes both semaphore epochs, so
 /// this is intended for startup, process reset, and test reset rather than live refresh.
@@ -361,6 +375,10 @@ pub fn set_admission_limits(capacity: Option<std::num::NonZeroUsize>) {
 ///
 /// The capacity is validated before either pool is changed, so an error leaves the current
 /// admission configuration intact. Pass `None` for unlimited admission.
+///
+/// # Errors
+///
+/// Returns [`AdmissionCapacityError`] if `capacity` exceeds `tokio::sync::Semaphore::MAX_PERMITS`.
 pub fn try_set_admission_limits(
     capacity: Option<std::num::NonZeroUsize>,
 ) -> Result<(), AdmissionCapacityError> {
@@ -396,6 +414,9 @@ pub struct BlockingFdAdmissionLease {
     _permit: Option<std::sync::Arc<semaphore::Permit>>,
 }
 
+/// Backpressure guard for an in-flight fd-bearing leaf operation (copy or link).
+///
+/// Dropping the guard returns its permit to the `OpenFile` admission pool.
 #[derive(Debug)]
 pub struct OpenFileGuard {
     permit: Option<std::sync::Arc<semaphore::Permit>>,
@@ -411,6 +432,9 @@ impl OpenFileGuard {
     }
 }
 
+/// Acquire a permit from the `OpenFile` admission pool.
+///
+/// Returns immediately with an empty guard when admission limits are disabled.
 pub async fn open_file_permit() -> OpenFileGuard {
     ADMISSION_POOLS.open_file_permit().await
 }
@@ -420,8 +444,8 @@ pub async fn open_file_permit() -> OpenFileGuard {
 /// Held across a spawned task to bound the live task count under
 /// recursive walk operations. Hardened rm/chmod workers can retain an `O_PATH`
 /// classification handle while this guard is live.
-/// Kept distinct from [`OpenFileGuard`] so copy/link overwrite leaf work can retain OpenFile
-/// admission while recursively invoking rm without deadlocking against a saturated OpenFile pool.
+/// Kept distinct from [`OpenFileGuard`] so copy/link overwrite leaf work can retain `OpenFile`
+/// admission while recursively invoking rm without deadlocking against a saturated `OpenFile` pool.
 #[derive(Debug)]
 pub struct PendingMetaGuard {
     permit: Option<std::sync::Arc<semaphore::Permit>>,
@@ -437,6 +461,9 @@ impl PendingMetaGuard {
     }
 }
 
+/// Acquire a permit from the `PendingMeta` admission pool.
+///
+/// Returns immediately with an empty guard when admission limits are disabled.
 pub async fn pending_meta_permit() -> PendingMetaGuard {
     ADMISSION_POOLS.pending_meta_permit().await
 }
@@ -454,6 +481,9 @@ pub fn set_max_ops_in_flight(resource: Resource, max_in_flight: usize) {
     ops_in_flight_limit(resource).set_max(max_in_flight);
 }
 
+/// RAII guard holding one slot in a per-resource in-flight operations cap.
+///
+/// Dropping the guard returns the permit (or retires it against outstanding shrink debt).
 #[derive(Debug)]
 pub struct OpsInFlightGuard {
     _permit: Option<semaphore::Permit>,
@@ -467,14 +497,23 @@ pub async fn ops_in_flight_permit(resource: Resource) -> OpsInFlightGuard {
     }
 }
 
+/// Initialize the operations-per-second token bucket with `ops_tokens` initial permits.
+///
+/// Passing `0` disables ops throttling.
 pub fn init_ops_tokens(ops_tokens: usize) {
     OPS_THROTTLE.setup(ops_tokens);
 }
 
+/// Initialize the I/O operations-per-second token bucket with `ops_tokens` initial permits.
+///
+/// Passing `0` disables IOPS throttling.
 pub fn init_iops_tokens(ops_tokens: usize) {
     IOPS_THROTTLE.setup(ops_tokens);
 }
 
+/// Consume one token from the operations throttle, waiting if the bucket is empty.
+///
+/// Returns immediately when ops throttling is disabled.
 pub async fn get_ops_token() {
     OPS_THROTTLE.consume().await;
 }
@@ -493,6 +532,11 @@ fn file_iops_token_count(chunk_size: u64, file_size: u64) -> Option<u64> {
         .map(|div| 1 + div)
 }
 
+/// Consume IOPS tokens proportional to `file_size` divided into `chunk_size`-byte chunks.
+///
+/// Charges at least one token for non-zero `chunk_size` (even for empty files). Returns
+/// immediately when `chunk_size == 0` or IOPS throttling is disabled, and logs an error
+/// without consuming tokens if the required token count overflows `u32`.
 pub async fn get_file_iops_tokens(chunk_size: u64, file_size: u64) {
     let Some(tokens) = file_iops_token_count(chunk_size, file_size) else {
         // chunk_size == 0: iops throttling is off for this call
@@ -509,10 +553,16 @@ pub async fn get_file_iops_tokens(chunk_size: u64, file_size: u64) {
     }
 }
 
+/// Continuously replenish the operations token bucket by `replenish` tokens every `interval`.
+///
+/// The per-interval count can be updated dynamically via [`set_ops_replenish`].
 pub async fn run_ops_replenish_thread(replenish: usize, interval: std::time::Duration) -> ! {
     OPS_THROTTLE.run_replenish_thread(replenish, interval).await
 }
 
+/// Continuously replenish the IOPS token bucket by `replenish` tokens every `interval`.
+///
+/// The per-interval count can be updated dynamically via [`set_iops_replenish`].
 pub async fn run_iops_replenish_thread(replenish: usize, interval: std::time::Duration) -> ! {
     IOPS_THROTTLE
         .run_replenish_thread(replenish, interval)
@@ -548,6 +598,7 @@ pub fn set_iops_replenish(value: usize) {
 }
 
 /// Disable the ops-throttle, making future [`get_ops_token`] calls a no-op.
+///
 /// Mirrors the "unlimited on this dimension" semantics of `Decision` so an
 /// adaptive controller can transition a previously-set rate back to "no
 /// limit" by sending `rate_per_sec: None`.
@@ -560,12 +611,13 @@ pub fn disable_ops_throttle() {
     OPS_THROTTLE.disable();
 }
 
-/// Re-enable the ops-throttle after [`disable_ops_throttle`] — the
-/// counterpart that allows a controller to toggle rate capping on and
-/// off via `Decision::rate_per_sec`. Returns `true` if enablement took
-/// effect, `false` if the current configured limit is zero so there is
-/// nothing to enable. Auto-meta startup can initialize this semaphore
-/// even when `--ops-throttle` was omitted.
+/// Re-enable the ops-throttle after [`disable_ops_throttle`].
+///
+/// This is the counterpart that allows a controller to toggle rate capping on and
+/// off via `Decision::rate_per_sec`. Returns `true` if enablement took effect, or
+/// `false` if the current configured limit is zero so there is nothing to enable.
+/// Auto-meta startup can initialize this semaphore even when `--ops-throttle` was
+/// omitted.
 pub fn enable_ops_throttle() -> bool {
     OPS_THROTTLE.enable()
 }

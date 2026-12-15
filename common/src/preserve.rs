@@ -2,24 +2,40 @@ use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::prelude::PermissionsExt;
 
+/// Filesystem metadata fields read during preservation and comparison.
 pub trait Metadata {
+    /// Owner user ID (`st_uid`).
     fn uid(&self) -> u32;
+    /// Owner group ID (`st_gid`).
     fn gid(&self) -> u32;
+    /// Last access time in whole seconds since the Unix epoch.
     fn atime(&self) -> i64;
+    /// Nanosecond component of the last access time.
     fn atime_nsec(&self) -> i64;
+    /// Last modification time in whole seconds since the Unix epoch.
     fn mtime(&self) -> i64;
+    /// Nanosecond component of the last modification time.
     fn mtime_nsec(&self) -> i64;
+    /// POSIX permission bits.
     fn permissions(&self) -> std::fs::Permissions;
-    // ctime cannot be set manually, but we include it for comparison purposes
-    // default implementation returns 0 to indicate ctime is not available (e.g., in protocol::Metadata)
+    /// Last status-change time in whole seconds since the Unix epoch.
+    ///
+    /// `ctime` cannot be set manually, but is exposed for metadata comparison;
+    /// the default returns `0` when unavailable (e.g. in wire protocol
+    /// metadata).
     fn ctime(&self) -> i64 {
         0
     }
+    /// Nanosecond component of the last status-change time.
+    ///
+    /// Defaults to `0` when unavailable.
     fn ctime_nsec(&self) -> i64 {
         0
     }
-    // size is not preserved (cannot be set), but included for comparison purposes
-    // default implementation returns 0 to indicate size is not available or not applicable
+    /// File size in bytes.
+    ///
+    /// Size is not preserved directly, but is exposed for metadata comparison;
+    /// the default returns `0` when unavailable or not applicable.
     fn size(&self) -> u64 {
         0
     }
@@ -58,25 +74,34 @@ impl Metadata for std::fs::Metadata {
     }
 }
 
+/// Ownership and timestamp preservation flags shared by files, directories, and symlinks.
 #[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UserAndTimeSettings {
+    /// Preserve owner user ID (`uid`).
     pub uid: bool,
+    /// Preserve owner group ID (`gid`).
     pub gid: bool,
+    /// Preserve access and modification timestamps.
     pub time: bool,
 }
 
 impl UserAndTimeSettings {
+    /// Returns `true` if any of `uid`, `gid`, or `time` preservation is enabled.
     #[must_use]
     pub fn any(&self) -> bool {
         self.uid || self.gid || self.time
     }
 }
 
+/// Bitmask applied to source POSIX permission bits when setting destination modes.
 pub type ModeMask = u32;
 
+/// Metadata preservation settings for regular files.
 #[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FileSettings {
+    /// Ownership and timestamp preservation flags.
     pub user_and_time: UserAndTimeSettings,
+    /// Bitmask applied to source permission bits (defaults to `0o0777`).
     pub mode_mask: ModeMask,
     /// Preserve the POSIX.1e access ACL (`system.posix_acl_access`).
     ///
@@ -94,9 +119,12 @@ impl Default for FileSettings {
     }
 }
 
+/// Metadata preservation settings for directories.
 #[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DirSettings {
+    /// Ownership and timestamp preservation flags.
     pub user_and_time: UserAndTimeSettings,
+    /// Bitmask applied to source permission bits (defaults to `0o0777`).
     pub mode_mask: ModeMask,
     /// Preserve the POSIX.1e access *and* default ACLs (`system.posix_acl_access` and
     /// `system.posix_acl_default`).
@@ -122,20 +150,26 @@ impl Default for DirSettings {
 /// instead.
 #[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SymlinkSettings {
+    /// Ownership and timestamp preservation flags for symlinks.
     pub user_and_time: UserAndTimeSettings,
 }
 
 impl SymlinkSettings {
+    /// Returns `true` if any symlink metadata preservation flag is enabled.
     #[must_use]
     pub fn any(&self) -> bool {
         self.user_and_time.any()
     }
 }
 
+/// Combined metadata preservation settings across files, directories, and symlinks.
 #[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Settings {
+    /// Preservation settings for regular files.
     pub file: FileSettings,
+    /// Preservation settings for directories.
     pub dir: DirSettings,
+    /// Preservation settings for symlinks.
     pub symlink: SymlinkSettings,
 }
 
@@ -242,6 +276,7 @@ pub fn preserve_all_with_acls() -> Settings {
     preserve_all().with_acl(true)
 }
 
+/// Return the default preservation settings (`none`), copying only basic `rwx` bits (`0o0777`).
 #[must_use]
 pub fn preserve_none() -> Settings {
     Settings::default()

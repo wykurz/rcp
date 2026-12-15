@@ -34,12 +34,16 @@ pub type Error = crate::error::OperationError<Summary>;
 /// type unchanged for this operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnerProgram {
+    /// Target user or group ID for regular and special files.
     pub file: Option<u32>,
+    /// Target user or group ID for directories.
     pub dir: Option<u32>,
+    /// Target user or group ID for symbolic links.
     pub symlink: Option<u32>,
 }
 
 impl OwnerProgram {
+    /// Returns the configured ID for `kind`, or `None` if that entry type is left unchanged.
     #[must_use]
     pub fn for_kind(&self, kind: EntryKind) -> Option<u32> {
         match kind {
@@ -48,6 +52,7 @@ impl OwnerProgram {
             EntryKind::File | EntryKind::Special => self.file,
         }
     }
+    /// Returns `true` if no entry type has an owner or group ID configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.file.is_none() && self.dir.is_none() && self.symlink.is_none()
@@ -58,7 +63,9 @@ impl OwnerProgram {
 /// to the current mode) or an absolute octal value (12-bit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModeSpec {
+    /// Sequence of symbolic `[ugoa][+-=][rwxXst]` clauses applied in order.
     Symbolic(Vec<SymbolicClause>),
+    /// Absolute 12-bit octal permission value (`0o0000..=0o7777`).
     Octal(u32),
 }
 
@@ -66,16 +73,22 @@ pub enum ModeSpec {
 /// `PERM_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SymbolicClause {
+    /// Bitmask of target permission classes (`u`, `g`, `o`, or `a`).
     pub who: u8,
+    /// Operation (`+`, `-`, or `=`) to apply to the selected classes.
     pub op: ModeOp,
+    /// Bitmask of permission bits (`r`, `w`, `x`, `X`, `s`, `t`).
     pub perms: u8,
 }
 
 /// The operator in a symbolic mode clause: add, remove, or set permissions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeOp {
+    /// Add permissions (`+`).
     Add,
+    /// Remove permissions (`-`).
     Remove,
+    /// Assign exact permissions (`=`).
     Set,
 }
 
@@ -94,11 +107,14 @@ pub(crate) const PERM_T: u8 = 0b10_0000;
 /// on Linux symlinks).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModeProgram {
+    /// Mode rule applied to regular and special files.
     pub file: Option<ModeSpec>,
+    /// Mode rule applied to directories.
     pub dir: Option<ModeSpec>,
 }
 
 impl ModeProgram {
+    /// Returns the mode rule for `kind`, or `None` for symlinks and unconfigured types.
     #[must_use]
     pub fn for_kind(&self, kind: EntryKind) -> Option<&ModeSpec> {
         match kind {
@@ -107,6 +123,7 @@ impl ModeProgram {
             EntryKind::File | EntryKind::Special => self.file.as_ref(),
         }
     }
+    /// Returns `true` if neither file nor directory mode rules are configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.file.is_none() && self.dir.is_none()
@@ -116,31 +133,48 @@ impl ModeProgram {
 /// Configuration for a recursive chmod/chgrp/chown run.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    /// Per-type permission mode rules to apply.
     pub mode: ModeProgram,
+    /// Per-type owner user ID rules to apply.
     pub owner: OwnerProgram,
+    /// Per-type group ID rules to apply.
     pub group: OwnerProgram,
     /// Clear set-user-ID and set-group-ID from every selected non-symlink's final mode.
     pub no_setid: bool,
+    /// Stop traversing and return immediately upon the first error.
     pub fail_early: bool,
     /// Apply directory mode/owner changes after their contents (post-order) instead of
     /// before (the default). Needed when recursively removing the owner's own traversal
     /// permission from directories.
     pub defer_dir_changes: bool,
+    /// Optional include/exclude glob filter selecting which entries to modify.
     pub filter: Option<crate::filter::FilterSettings>,
+    /// Optional age-based filter restricting modifications to entries older than a threshold.
     pub time_filter: Option<TimeFilter>,
+    /// When set, preview changes without mutating the filesystem.
     pub dry_run: Option<crate::config::DryRunMode>,
 }
 
+/// Counts of entries modified, left unchanged, or skipped by a [`chmod`] run.
 #[derive(Copy, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
+    /// Regular and special files whose metadata was modified.
     pub files_changed: usize,
+    /// Symlinks whose ownership was modified.
     pub symlinks_changed: usize,
+    /// Directories whose metadata was modified.
     pub directories_changed: usize,
+    /// Regular and special files that already matched the target metadata.
     pub files_unchanged: usize,
+    /// Symlinks that already matched the target ownership (or had no rule).
     pub symlinks_unchanged: usize,
+    /// Directories that already matched the target metadata.
     pub directories_unchanged: usize,
+    /// Regular and special files skipped by glob or time filters.
     pub files_skipped: usize,
+    /// Symlinks skipped by glob or time filters.
     pub symlinks_skipped: usize,
+    /// Directories skipped by glob or time filters.
     pub directories_skipped: usize,
 }
 
@@ -190,7 +224,9 @@ impl std::fmt::Display for Summary {
 /// Whether a DSL id token refers to a user or group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdKind {
+    /// User name or numeric UID (`passwd` database).
     User,
+    /// Group name or numeric GID (`group` database).
     Group,
 }
 
@@ -317,11 +353,13 @@ fn resolve_via_getent_cmd(
 /// system tools do not live in `/usr/bin`.
 const TRUSTED_GETENT_DIRS: &[&str] = &["/usr/bin", "/bin", "/run/current-system/sw/bin"];
 
-/// Whether this process runs with elevated privilege: effective-root, or a setuid
-/// mismatch (real ≠ effective uid). rchm is not installed setuid, but the mismatch
-/// check is cheap defense-in-depth. The check keys on uid, not Linux capabilities, so a
-/// `CAP_CHOWN` deployment without effective-root is treated as unprivileged (there the
-/// PATH is the operator's own, not a third party's).
+/// Returns `true` when this process runs with elevated privilege.
+///
+/// Treats effective-root (`euid == 0`) or a setuid mismatch (`real != effective uid`) as
+/// privileged. `rchm` is not installed setuid, but the mismatch check is cheap defense-in-depth.
+/// The check keys on UID rather than Linux capabilities, so a `CAP_CHOWN` deployment without
+/// effective-root is treated as unprivileged (there `PATH` is the operator's own, not a third
+/// party's).
 #[must_use]
 pub fn is_privileged() -> bool {
     let euid = nix::unistd::geteuid();
@@ -355,10 +393,16 @@ impl Default for GetentResolver {
 }
 
 impl GetentResolver {
-    /// Build from the parsed CLI. `getent_path` is an explicit `--getent-path` (already
-    /// reduced to at most one by the caller); `privileged` is [`is_privileged`]. A
-    /// relative `--getent-path` is rejected here (fail-fast) — a relative program would
-    /// re-introduce a PATH/cwd lookup, defeating the point.
+    /// Build from the parsed CLI.
+    ///
+    /// `getent_path` is an explicit `--getent-path` (already reduced to at most one by the
+    /// caller); `privileged` is [`is_privileged`]. A relative `--getent-path` is rejected here
+    /// (fail-fast) — a relative program would re-introduce a `PATH`/cwd lookup, defeating the
+    /// point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `getent_path` is `Some` and is not an absolute path.
     pub fn from_cli(getent_path: Option<PathBuf>, privileged: bool) -> anyhow::Result<Self> {
         if let Some(path) = &getent_path
             && !path.is_absolute()
@@ -418,9 +462,16 @@ fn parse_getent_id(line: &str) -> anyhow::Result<u32> {
         .with_context(|| format!("parsing id field {field:?}"))
 }
 
-/// Parse a `--group`/`--owner` DSL string. A bare token is the default for all
-/// types; `f:`/`d:`/`l:` sections override per type. `getent` locates the `getent`
-/// binary used to resolve any non-numeric, NSS-only names (see [`GetentResolver`]).
+/// Parse a `--group`/`--owner` DSL string into an [`OwnerProgram`].
+///
+/// A bare token is the default for all types; `f:`/`d:`/`l:` sections override per type.
+/// `getent` locates the `getent` binary used to resolve any non-numeric, NSS-only names (see
+/// [`GetentResolver`]).
+///
+/// # Errors
+///
+/// Returns an error if `s` contains an unknown type prefix, multiple bare values, an unknown
+/// user/group name, or if invoking `getent` fails.
 pub fn parse_owner_dsl(
     s: &str,
     kind: IdKind,
@@ -608,9 +659,15 @@ fn parse_symbolic_clause(clause: &str) -> anyhow::Result<SymbolicClause> {
     Ok(SymbolicClause { who, op, perms })
 }
 
-/// Parse a `--mode` DSL string. A bare token is the default for files+dirs;
-/// `f:`/`d:` sections override per type. `l:` is rejected (symlink mode bits
-/// are not settable on Linux).
+/// Parse a `--mode` DSL string into a [`ModeProgram`].
+///
+/// A bare token is the default for files+dirs; `f:`/`d:` sections override per type. `l:` is
+/// rejected (symlink mode bits are not settable on Linux).
+///
+/// # Errors
+///
+/// Returns an error if `s` contains a symlink (`l:`) section, an unknown type prefix, multiple
+/// bare expressions, or an invalid octal/symbolic mode expression.
 pub fn parse_mode_dsl(s: &str) -> anyhow::Result<ModeProgram> {
     let mut prog = ModeProgram::default();
     let mut bare: Option<ModeSpec> = None;
@@ -918,6 +975,11 @@ async fn apply_entry_change(
 /// be redirected by a concurrent symlink swap into chmod/chown'ing a target outside
 /// the intended tree — the `O_NOFOLLOW` opens and the inode-pinned `O_PATH` handles
 /// catch the swap and fail closed.
+///
+/// # Errors
+///
+/// Returns [`Error`] containing the partial [`Summary`] if resolving or opening the root
+/// operand fails, or if traversing entries or applying permission/ownership syscalls fails.
 #[instrument(skip(prog_track, settings))]
 pub async fn chmod(
     prog_track: &'static Progress,
@@ -1985,7 +2047,7 @@ mod tests {
         }
 
         /// Regression for the hold-and-wait deadlock when a getdents leaf-hint entry is actually a
-        /// directory (the DT_UNKNOWN edge, or a getdents-vs-`child()` swap). A `pending_meta` permit
+        /// directory (the `DT_UNKNOWN` edge, or a getdents-vs-`child()` swap). A `pending_meta` permit
         /// is pre-acquired for every possible leaf; if such an entry is really a directory, the
         /// permit must be DROPPED before recursing, or it is held while its children block acquiring
         /// one and a saturated pool hangs the walk.

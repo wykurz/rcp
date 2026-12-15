@@ -1,3 +1,5 @@
+//! CLI tool for generating sample directory trees and filesets for testing and benchmarking.
+
 use anyhow::Result;
 use clap::Parser;
 use tracing::instrument;

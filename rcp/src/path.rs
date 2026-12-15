@@ -1,5 +1,12 @@
+//! Parsing, validation, and resolution of local and remote copy path operands.
+//!
+//! Distinguishes local filesystem paths from SSH-style `[user@]host[:port]:path` remote operands,
+//! handles tilde (`~`) expansion and the `localhost:` escape hatch for paths containing colons,
+//! and applies `rcp`'s trailing-slash destination resolution rules.
+
 use anyhow::Context;
 
+/// Parsed remote copy operand pairing an SSH target with its remote filesystem path.
 #[derive(Debug, Clone)]
 pub struct RemotePath {
     session: remote::SshSession,
@@ -29,6 +36,14 @@ impl RemotePath {
         })
     }
 
+    /// Wrap a local filesystem path as a local [`RemotePath`] for `--force-remote` mode.
+    ///
+    /// Relative paths are resolved against the current working directory via
+    /// [`std::path::absolute`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolving a relative path against the current working directory fails.
     pub fn from_local(path: &std::path::Path) -> anyhow::Result<Self> {
         let path = if path.is_relative() {
             std::path::absolute(path)
@@ -43,21 +58,25 @@ impl RemotePath {
         })
     }
 
+    /// Return the target SSH session parameters for this remote path.
     #[must_use]
     pub fn session(&self) -> &remote::SshSession {
         &self.session
     }
 
+    /// Return the remote filesystem path (or home-relative suffix before home expansion).
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
 
+    /// Return `true` when [`Self::path`] still needs the remote user's home directory prepended.
     #[must_use]
     pub fn needs_remote_home(&self) -> bool {
         self.needs_remote_home
     }
 
+    /// Prepend the resolved remote `home` directory when this path used tilde (`~`) syntax.
     pub fn apply_remote_home(&mut self, home: &std::path::Path) {
         if self.needs_remote_home {
             let suffix = &self.path;
@@ -78,9 +97,12 @@ impl RemotePath {
     }
 }
 
+/// Classification of a parsed CLI path operand as local or remote.
 #[derive(Debug)]
 pub enum PathType {
+    /// Path on the local filesystem.
     Local(std::path::PathBuf),
+    /// Path on a remote host accessed via SSH.
     Remote(RemotePath),
 }
 
@@ -129,19 +151,21 @@ fn is_localhost(host: &str) -> bool {
     host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]"
 }
 
-/// Checks if a path string has a localhost-like prefix (e.g., "localhost:/path").
+/// Checks if a path string has a localhost-like prefix (e.g., `localhost:/path`).
+///
 /// This is used to detect when the user explicitly used localhost syntax but the
 /// path was parsed as local due to default behavior.
 #[must_use]
 pub fn has_localhost_prefix(path: &str) -> bool {
     let re = get_remote_path_regex();
-    if let Some(captures) = re.captures(path) {
-        let host = captures.name("host").unwrap().as_str();
+    if let Some(captures) = re.captures(path)
+        && let Some(host) = captures.name("host")
+    {
         let user = captures.name("user");
         let port = captures.name("port");
         // only return true if it's a bare localhost (no user/port)
         // because user@localhost or localhost:22 would be treated as remote anyway
-        is_localhost(host) && user.is_none() && port.is_none()
+        is_localhost(host.as_str()) && user.is_none() && port.is_none()
     } else {
         false
     }
@@ -163,12 +187,13 @@ fn split_remote_path(path_str: &str) -> (Option<String>, &str) {
     }
 }
 
-/// The filesystem-path portion of an operand string, with any `host:` prefix
-/// stripped but NO tilde (`~`) expansion — i.e. exactly what a string-level
-/// operand policy (a sudo rule / vetted wrapper) sees. `--require-toctou-safe`
-/// validates THIS, so a home-relative `~/x` (whose expansion is environment-
-/// dependent) is rejected as non-absolute, while the `localhost:/abs` colon
-/// escape hatch keeps its absolute `/abs`.
+/// Return the filesystem-path portion of an operand string with any `host:` prefix stripped.
+///
+/// Performs no tilde (`~`) expansion — this returns exactly what a string-level operand policy
+/// (a sudo rule or vetted wrapper) sees. `--require-toctou-safe` validates this value, so a
+/// home-relative `~/x` (whose expansion is environment-dependent) is rejected as non-absolute,
+/// while the `localhost:/abs` colon escape hatch keeps its absolute `/abs`.
+#[must_use]
 pub fn operand_fs_path(path_str: &str) -> &str {
     extract_filesystem_path(path_str)
 }
@@ -180,6 +205,14 @@ fn extract_filesystem_path(path_str: &str) -> &str {
     split_remote_path(path_str).1
 }
 
+/// Expand a leading `~` or `~/` prefix using the local `HOME` environment variable.
+///
+/// Paths that do not start with `~` or `~/` are returned unchanged without reading `HOME`.
+///
+/// # Errors
+///
+/// Returns an error if `path` uses tilde syntax and the `HOME` environment variable is unset or
+/// not valid UTF-8.
 pub fn expand_local_home(path: &str) -> anyhow::Result<std::path::PathBuf> {
     expand_home_with(path, || {
         std::env::var("HOME")
@@ -261,6 +294,11 @@ If you intended a local path, omit the host prefix."
 /// - Paths starting with `/` are always local (absolute paths)
 /// - `localhost:/path` is treated as local path `/path` (escape hatch for paths with colons)
 /// - `127.0.0.1:/path` and `[::1]:/path` are also treated as local
+///
+/// # Errors
+///
+/// Returns an error if a remote operand uses a relative path without `~`, or if local tilde
+/// expansion fails because `HOME` is unset.
 pub fn parse_path(path: &str) -> anyhow::Result<PathType> {
     parse_path_internal(path, true)
 }
@@ -271,18 +309,21 @@ pub fn parse_path(path: &str) -> anyhow::Result<PathType> {
 /// even when both paths use localhost.
 ///
 /// Remote path syntax: `[user@]host[:port]:path`
+///
+/// # Errors
+///
+/// Returns an error if a remote operand uses a relative path without `~`, or if local tilde
+/// expansion fails because `HOME` is unset.
 pub fn parse_path_force_remote(path: &str) -> anyhow::Result<PathType> {
     parse_path_internal(path, false)
 }
 
-/// Validates that destination path doesn't end with problematic patterns like . or ..
+/// Validates that a destination path does not end with problematic patterns like `.` or `..`.
 ///
-/// # Arguments
-/// * `dst_path_str` - Destination path string to validate
+/// # Errors
 ///
-/// # Returns
-/// * `Ok(())` - If path is valid
-/// * `Err(...)` - If path ends with . or .. with clear error message
+/// Returns an error if the filesystem portion of `dst_path_str` is `.` or `..`, or ends with
+/// `/.` or `/..`.
 pub fn validate_destination_path(dst_path_str: &str) -> anyhow::Result<()> {
     // Extract the filesystem path part for validation
     let path_part = extract_filesystem_path(dst_path_str);
@@ -326,6 +367,12 @@ pub fn validate_destination_path(dst_path_str: &str) -> anyhow::Result<()> {
 /// the trailing-slash rule (parsing does not preserve a trailing slash). `dst` must be the
 /// result of parsing this same `dst_str` — the function trusts `dst_str` for the slash rule
 /// and `dst` for the value.
+///
+/// # Errors
+///
+/// Returns an error if `dst_str` fails [`validate_destination_path`], if a local source operand
+/// cannot be resolved to a root basename when `dst_str` ends with `/`, or if a remote source
+/// operand has no locally derivable basename (such as bare `host:~` or a path ending in `..`).
 pub fn resolve_destination(
     src: &PathType,
     dst: &PathType,
@@ -381,7 +428,7 @@ pub fn resolve_destination(
 mod tests {
     use super::*;
 
-    /// Unwrap a local PathType or panic with a useful message.
+    /// Unwrap a local `PathType` or panic with a useful message.
     fn expect_local(pt: PathType) -> std::path::PathBuf {
         match pt {
             PathType::Local(p) => p,
@@ -389,7 +436,7 @@ mod tests {
         }
     }
 
-    /// Unwrap a remote PathType or panic with a useful message.
+    /// Unwrap a remote `PathType` or panic with a useful message.
     fn expect_remote(pt: PathType) -> RemotePath {
         match pt {
             PathType::Remote(r) => r,

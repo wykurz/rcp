@@ -3020,7 +3020,9 @@ async fn reap_control_job(
 /// Loopback tunnel endpoints supplied by the master after an `auto` direct-TCP probe fails.
 #[derive(Clone, Debug)]
 pub struct SshFallbackEndpoints {
+    /// Loopback address for the forwarded source control listener.
     pub control_addr: std::net::SocketAddr,
+    /// Loopback addresses for the forwarded source data listeners.
     pub data_addrs: Vec<std::net::SocketAddr>,
 }
 
@@ -3335,6 +3337,18 @@ async fn connect_direct_ssh_tunnels(
     })
 }
 
+/// Run the destination side of a remote copy session over direct TCP or SSH tunnels.
+///
+/// Connects to the source daemon's control and data listeners using the default TCP transport,
+/// drives control and file-data streams to completion, and returns a status message alongside the
+/// destination [`common::copy::Summary`].
+///
+/// # Errors
+///
+/// Returns an error if endpoint admission limits or peer-authentication settings are invalid,
+/// connecting or handshaking with the source fails, a control or data stream encounters a fatal
+/// error, or the transfer finishes incomplete or with collected copy errors (wrapped in
+/// [`common::copy::Error`] with the partial summary).
 #[expect(
     clippy::too_many_arguments,
     reason = "public destination entrypoint mirroring daemon session configuration fields"
@@ -3491,6 +3505,17 @@ async fn drive_destination_streams(
     }
 }
 
+/// Run the destination side of a remote copy session using a caller-supplied transport.
+///
+/// Executes the same state machine as [`run_destination`], parameterized by `transport_layer` so
+/// tests and simulations can substitute a custom [`remote::transport::Transport`].
+///
+/// # Errors
+///
+/// Returns an error if endpoint admission limits or peer-authentication settings are invalid,
+/// connecting or handshaking with the source fails, a control or data stream encounters a fatal
+/// error, or the transfer finishes incomplete or with collected copy errors (wrapped in
+/// [`common::copy::Error`] with the partial summary).
 #[instrument(
     name = "run_destination",
     skip(cert_key, master_control, fallback_rx, cleanup, transport_layer)

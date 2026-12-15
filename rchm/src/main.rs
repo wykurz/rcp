@@ -1,3 +1,5 @@
+//! CLI tool for recursively changing file permissions and ownership across large filesets.
+
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use tracing::instrument;
@@ -112,7 +114,7 @@ struct Args {
     /// Refuses non-Linux builds (rchm has no --dereference), kernels without openat2
     /// (Linux 5.6+), and any operand that is not absolute and lexically normal (no
     /// `.`/`..`/`//`; realpath output qualifies). Operand root opens then resolve with
-    /// openat2(RESOLVE_NO_SYMLINKS), so a symlink in any directory component fails closed (a
+    /// `openat2(RESOLVE_NO_SYMLINKS)`, so a symlink in any directory component fails closed (a
     /// symlink operand itself is never followed — it is handled as the link object). Path
     /// POLICY stays the caller's — lock paths down in the wrapper or sudo rule. See "Scope
     /// of TOCTOU safety" in docs/tocttou.md. Intended to be pinned by a privileged wrapper

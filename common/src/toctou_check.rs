@@ -38,6 +38,7 @@ pub struct Verdict {
 
 impl Verdict {
     /// Render a human-readable summary of this verdict.
+    #[must_use]
     pub fn render(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -70,6 +71,7 @@ impl Verdict {
 /// responsibility (see the "Scope of TOCTOU safety" section of `docs/tocttou.md`).
 /// The "safe" verdict therefore always carries a caveat stating the trusted-boundary
 /// assumption the caller must ensure.
+#[must_use]
 pub fn toctou_verdict(inputs: &VerdictInputs) -> Verdict {
     let linux_build = cfg!(target_os = "linux");
     let safe = !inputs.dereference && linux_build;
@@ -113,6 +115,7 @@ pub fn toctou_verdict(inputs: &VerdictInputs) -> Verdict {
 /// *resolution* guarantee (no symlink in any component at open time) is
 /// enforced separately via `openat2(RESOLVE_NO_SYMLINKS)` — see
 /// [`crate::safedir::enable_strict_operand_resolution`].
+#[must_use]
 pub fn strict_operand_violation(path: &std::path::Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
@@ -154,7 +157,12 @@ pub fn strict_operand_violation(path: &std::path::Path) -> Option<String> {
 #[derive(Debug)]
 pub enum LinterAction {
     /// Caller should print the message and exit with this code.
-    Exit { output: String, code: i32 },
+    Exit {
+        /// Human-readable verdict or refusal output to print before exiting.
+        output: String,
+        /// Process exit code to return (`0` for a passing check, `1` on failure or refusal).
+        code: i32,
+    },
     /// Caller should proceed with the normal operation.
     Proceed,
 }
@@ -186,6 +194,7 @@ pub enum LinterAction {
 /// - `operands`: every path operand as written on the command line (for remote
 ///   operands, the path part). rcpd passes `&[]` — its operands arrive from the
 ///   master, which has already validated them.
+#[must_use]
 pub fn run_linter(
     dereference: bool,
     toctou_check: bool,
@@ -257,9 +266,10 @@ pub fn run_linter(
     LinterAction::Proceed
 }
 
-/// Run the TOCTOU CLI linter and act on its verdict: print the message and exit the process when
-/// the linter demands it ([`LinterAction::Exit`]), or return so the caller proceeds
-/// ([`LinterAction::Proceed`]).
+/// Run the TOCTOU CLI linter and exit immediately if it demands an early exit.
+///
+/// Prints the message and exits the process on [`LinterAction::Exit`], or returns so the caller
+/// proceeds on [`LinterAction::Proceed`].
 ///
 /// This is the print-and-exit half of [`run_linter`], shared verbatim by every tool's `main()` so
 /// the print/exit policy lives in one place (the testable verdict core stays in [`run_linter`] /

@@ -1,3 +1,5 @@
+//! Recursive hard-linking and incremental copy-on-update operations (`rlink`).
+
 use crate::delete::LinkChildOutcomes;
 use anyhow::{Context, anyhow};
 use async_recursion::async_recursion;
@@ -18,10 +20,16 @@ use crate::walk::{self, AdmittedEntry, EntryAdmission, EntryKind, LeafPermit, Pe
 /// logging conventions and rationale.
 pub type Error = crate::error::OperationError<Summary>;
 
+/// Configuration for a [`link`] operation.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Underlying copy settings used for directories, symlinks, overwrites, deletion, and
+    /// files copied from `--update`.
     pub copy_settings: CopySettings,
+    /// Metadata and optional content attributes compared between `src` and `--update` to decide
+    /// whether a file can be hard-linked or must be copied.
     pub update_compare: filecmp::MetadataCmpSettings,
+    /// When `true`, omit entries present in `src` that do not also exist in `--update`.
     pub update_exclusive: bool,
     /// filter settings for include/exclude patterns
     pub filter: Option<crate::filter::FilterSettings>,
@@ -117,10 +125,14 @@ fn skipped_summary_for(kind: EntryKind) -> Summary {
     }
 }
 
+/// Aggregate hard-link and copy/delete counts returned by [`link`].
 #[derive(Copy, Clone, Debug, Default, serde::Serialize)]
 pub struct Summary {
+    /// Hard links newly created at the destination.
     pub hard_links_created: usize,
+    /// Existing destination entries left untouched because they already linked to the source inode.
     pub hard_links_unchanged: usize,
+    /// Counts for directories, symlinks, copied update files, skipped entries, and deletions.
     pub copy_summary: CopySummary,
 }
 
@@ -266,6 +278,12 @@ async fn hard_link_entry_fd(
 /// each by-name operation, while the pinned source handle makes hard-link creation inode-exact.
 /// `--dereference` is the one exception — copy still resolves symlinks by path (`canonicalize`) and
 /// is not hardened.
+///
+/// # Errors
+///
+/// Returns [`Error`] containing the partial [`Summary`] if resolving roots, reading source or
+/// update entries, creating hard links or copied files, overwriting/pruning destinations, or
+/// preserving metadata fails.
 #[instrument(skip(prog_track, settings))]
 pub async fn link(
     prog_track: &'static progress::Progress,
@@ -4170,8 +4188,9 @@ mod link_tests {
     }
 
     /// Verify that directory metadata is applied even when child link operations fail.
+    ///
     /// This is a regression test for a bug where directory permissions were not preserved
-    /// when linking with fail_early=false and some children failed to link.
+    /// when linking with `fail_early=false` and some children failed to link.
     #[tokio::test]
     #[traced_test]
     async fn test_link_directory_metadata_applied_on_child_error() -> Result<(), anyhow::Error> {
@@ -6796,8 +6815,8 @@ mod link_tests {
     /// Verify that fail-early preserves the summary from the failing subtree.
     ///
     /// Regression test: the fail-early return path in the join loop must
-    /// accumulate error.summary from the failing child into the parent's
-    /// link_summary. Without this, directories_created from the child subtree
+    /// accumulate `error.summary` from the failing child into the parent's
+    /// `link_summary`. Without this, `directories_created` from the child subtree
     /// would be lost.
     #[tokio::test]
     #[traced_test]
@@ -7680,7 +7699,7 @@ mod link_tests {
         ///
         /// Scenario: many src entries are regular files (so the spawn loop
         /// pre-acquires files-in-flight permits for them), but the corresponding
-        /// `update` entries are directories (file types differ). link_internal
+        /// `update` entries are directories (file types differ). `link_internal`
         /// then closes the source comparison handle and transfers the selected update handle plus
         /// admission into `copy_child`. The copy driver dispatches that exact classification and
         /// releases admission before directory descent; retaining it while children acquire would
@@ -8707,7 +8726,7 @@ mod link_tests {
         }
 
         /// Update-only scheduling must stop before spawning a second fd-bearing copy when the
-        /// first owns all open-file capacity. The ReadLink gate keeps that first worker live long
+        /// first owns all open-file capacity. The `ReadLink` gate keeps that first worker live long
         /// enough to observe the number of started entry tasks deterministically.
         #[tokio::test]
         async fn update_only_spawning_stops_at_open_file_capacity() -> Result<(), anyhow::Error> {
@@ -8772,11 +8791,11 @@ mod link_tests {
         }
 
         /// Regression: the update-only entries loop must transfer open-file admission into
-        /// copy_child without deadlocking against copy's own classification or rm's pending-meta.
+        /// `copy_child` without deadlocking against copy's own classification or rm's pending-meta.
         ///
         /// Scenario: update has many regular files that don't exist in src.
-        /// The loop at site 3 spawns a copy::copy task per entry under a
-        /// saturated files-in-flight pool. Each outer iteration transfers its guard into copy_child, so
+        /// The loop at site 3 spawns a `copy::copy` task per entry under a
+        /// saturated files-in-flight pool. Each outer iteration transfers its guard into `copy_child`, so
         /// delegated classification does not reacquire while the caller retains capacity.
         #[tokio::test]
         #[traced_test]
@@ -8827,7 +8846,7 @@ mod link_tests {
         /// directories at those same names; the user passes --overwrite. Each
         /// update-only task delegates through `copy_child` / `copy_file_fd`, whose
         /// `remove_existing` invokes `rm_child` to remove the preexisting destination directory.
-        /// rm draws from PendingMeta. If the outer task also held PendingMeta across delegated copy,
+        /// rm draws from `PendingMeta`. If the outer task also held `PendingMeta` across delegated copy,
         /// every running task would hold a permit while waiting on inner rm to acquire one — a
         /// self-deadlock once the pool is saturated.
         #[tokio::test]

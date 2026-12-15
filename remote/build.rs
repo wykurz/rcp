@@ -1,3 +1,5 @@
+//! Build script that declares the `tokio_unstable` cfg flag and records git revision metadata.
+
 use std::os::unix::ffi::OsStrExt;
 
 fn main() {

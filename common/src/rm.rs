@@ -17,20 +17,22 @@ use crate::walk_driver::{
 /// logging conventions and rationale.
 pub type Error = crate::error::OperationError<Summary>;
 
+/// Configuration for recursive remove operations.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Stop on the first error rather than continuing through remaining entries.
     pub fail_early: bool,
-    /// filter settings for include/exclude patterns
+    /// Filter settings for include/exclude patterns.
     pub filter: Option<crate::filter::FilterSettings>,
-    /// time-based filter (mtime/btime); applied to each entry individually (files,
-    /// symlinks, and directories). This is an entry filter, not a subtree gate:
-    /// directories are always traversed, and the filter only decides whether each
-    /// entry — including the directory itself, after its children are processed — is
-    /// eligible for removal. A directory whose own timestamps are too recent is left
-    /// intact even when its children have been removed; a non-empty leftover directory
-    /// is logged at info and not treated as an error.
+    /// Time-based filter (`mtime`/`btime`) applied to each entry individually.
+    ///
+    /// This is an entry filter, not a subtree gate: directories are always traversed, and the
+    /// filter only decides whether each entry — including the directory itself, after its children
+    /// are processed — is eligible for removal. A directory whose own timestamps are too recent is
+    /// left intact even when its children have been removed; a non-empty leftover directory is
+    /// logged at info and not treated as an error.
     pub time_filter: Option<TimeFilter>,
-    /// dry-run mode for previewing operations
+    /// Dry-run mode for previewing operations.
     pub dry_run: Option<crate::config::DryRunMode>,
 }
 
@@ -66,14 +68,22 @@ fn skipped_summary_for(kind: EntryKind) -> Summary {
     }
 }
 
+/// Cumulative counts of entries removed and skipped by a remove operation.
 #[derive(Copy, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
+    /// Total file payload bytes removed.
     pub bytes_removed: u64,
+    /// Number of regular files removed.
     pub files_removed: usize,
+    /// Number of symbolic links removed.
     pub symlinks_removed: usize,
+    /// Number of directories removed.
     pub directories_removed: usize,
+    /// Number of regular (and special) files skipped by filters.
     pub files_skipped: usize,
+    /// Number of symbolic links skipped by filters.
     pub symlinks_skipped: usize,
+    /// Number of directories skipped by filters.
     pub directories_skipped: usize,
 }
 
@@ -169,6 +179,12 @@ async fn restore_retained_dir(
 /// `unlinkat` (never follows a symlink). The recursive walk skeleton — enumeration, the
 /// leaf-permit lifecycle, spawning, the single drop-before-recurse site, and the error fold —
 /// lives in the generic `walk_driver`; this module supplies the remove visitor.
+///
+/// # Errors
+///
+/// Returns an [`Error`] (carrying partial [`Summary`] counts) if `path` cannot be decomposed
+/// (for example `/`), its parent directory or root entry cannot be opened/classified, or any entry
+/// removal fails.
 #[instrument(skip(prog_track, settings))]
 pub async fn rm(
     prog_track: &'static progress::Progress,
@@ -297,6 +313,11 @@ pub async fn rm(
 /// display path and disables filtering. Neither form is opened by path. The caller owns the
 /// top-level decision on `name` (keep-set membership, exclude protection, or overwrite policy);
 /// this only removes the subtree.
+///
+/// # Errors
+///
+/// Returns an [`Error`] (carrying partial [`Summary`] counts) if classifying `name` or removing
+/// any entry in its subtree fails.
 pub async fn rm_child(
     prog_track: &'static progress::Progress,
     parent: &Arc<Dir>,
@@ -1991,7 +2012,7 @@ mod tests {
         }
 
         /// A fresh subdirectory is descended into (children are handled individually),
-        /// but the fresh_dir itself is not removed because its own mtime is too recent.
+        /// but the `fresh_dir` itself is not removed because its own mtime is too recent.
         #[tokio::test]
         #[traced_test]
         async fn fresh_subdirectory_is_descended_but_not_removed() -> Result<(), anyhow::Error> {
@@ -2479,7 +2500,7 @@ mod tests {
         }
 
         /// Regression for the hold-and-wait deadlock when a getdents leaf-hint entry is actually a
-        /// directory (the DT_UNKNOWN edge, or a swap between `getdents` and the authoritative
+        /// directory (the `DT_UNKNOWN` edge, or a swap between `getdents` and the authoritative
         /// `child()`). The walk pre-acquires a `pending_meta` permit for every possible leaf; if such
         /// an entry turns out to be a directory, the spawned task must DROP that permit before
         /// recursing — otherwise it holds the permit AND its children block trying to acquire one,

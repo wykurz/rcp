@@ -1,13 +1,20 @@
 use serde::{Deserialize, Serialize};
 
+/// Message emitted by a remote daemon over its tracing/progress channel to the master.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum TracingMessage {
+    /// Structured log event captured by [`RemoteTracingLayer`].
     Log {
+        /// Wall-clock time when the event was recorded.
         timestamp: std::time::SystemTime,
+        /// Tracing level name (e.g. `"INFO"`, `"WARN"`).
         level: String,
+        /// Event target module path.
         target: String,
+        /// Formatted log message or serialized field map.
         message: String,
     },
+    /// Periodic progress counter snapshot from the daemon.
     Progress(crate::progress::SerializableProgress),
 }
 
@@ -18,10 +25,12 @@ pub enum TracingMessage {
 /// reaches the master as a frame of the protocol, never as text ahead of that record.
 #[derive(Debug)]
 pub struct RemoteTracingLayer {
+    /// Channel sender used to forward captured events to the stdout writer.
     pub sender: tokio::sync::mpsc::UnboundedSender<TracingMessage>,
 }
 
 impl RemoteTracingLayer {
+    /// Creates a new layer together with a cloned channel sender and the receiving end.
     #[must_use]
     pub fn new() -> (
         Self,
@@ -39,6 +48,11 @@ impl RemoteTracingLayer {
     }
 }
 
+/// Snapshots `progress` and sends it over `sender` as a [`TracingMessage::Progress`] frame.
+///
+/// # Errors
+///
+/// Returns an error if the channel receiver has been dropped.
 pub fn send_progress_update(
     sender: &tokio::sync::mpsc::UnboundedSender<TracingMessage>,
     progress: &crate::progress::Progress,

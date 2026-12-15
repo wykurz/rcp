@@ -1,3 +1,5 @@
+//! Integration tests for the `rlink` CLI binary.
+
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[test]
