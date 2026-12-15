@@ -47,13 +47,15 @@ pub fn render_histogram_panel(units: &[PanelUnit<'_>]) -> String {
 }
 
 fn render_unit(out: &mut String, unit: &PanelUnit<'_>) {
+    use std::fmt::Write as _;
     let n = unit.histogram.len();
-    out.push_str(&format!(
-        "{label} distribution (last {secs:.1}s, n={n}):\n",
+    let _ = writeln!(
+        out,
+        "{label} distribution (last {secs:.1}s, n={n}):",
         label = unit.label,
         secs = unit.interval.as_secs_f64(),
         n = n,
-    ));
+    );
     // HDR's iter_log returns values bucketed at log-scale boundaries.
     // We iterate, find the densest 8 contiguous bands centered on the
     // mode, and render those.
@@ -71,8 +73,7 @@ fn render_unit(out: &mut String, unit: &PanelUnit<'_>) {
         .iter()
         .enumerate()
         .max_by_key(|(_, (_, c))| *c)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+        .map_or(0, |(i, _)| i);
     let half = ROWS_PER_UNIT / 2;
     let lo = mode_idx.saturating_sub(half);
     let hi = (lo + ROWS_PER_UNIT).min(bands.len());
@@ -82,13 +83,14 @@ fn render_unit(out: &mut String, unit: &PanelUnit<'_>) {
     for &(value, count) in visible_bands {
         let bar_len = ((count * BAR_WIDTH as u64) / max_count) as usize;
         let bar = "█".repeat(bar_len);
-        out.push_str(&format!(
-            "  {value:>8} {bar:<bar_width$} {count}\n",
+        let _ = writeln!(
+            out,
+            "  {value:>8} {bar:<bar_width$} {count}",
             value = format_micros(value),
             bar = bar,
             bar_width = BAR_WIDTH,
             count = count,
-        ));
+        );
     }
 }
 

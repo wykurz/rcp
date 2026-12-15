@@ -184,7 +184,7 @@ async fn async_main(
                 rm_summary = rm_summary + error.summary;
                 if args.fail_early {
                     return Err(common::RunError::new(
-                        anyhow!("{}", error),
+                        anyhow!("{error}"),
                         args.summary.then_some(rm_summary),
                     ));
                 }
@@ -195,10 +195,7 @@ async fn async_main(
     if let Some(err) = error_collector.into_error() {
         if args.summary {
             // beside a summary the error is its chain on one line, as it always was
-            return Err(common::RunError::new(
-                anyhow!("{:#}", err),
-                Some(rm_summary),
-            ));
+            return Err(common::RunError::new(anyhow!("{err:#}"), Some(rm_summary)));
         }
         return Err(err.into());
     }

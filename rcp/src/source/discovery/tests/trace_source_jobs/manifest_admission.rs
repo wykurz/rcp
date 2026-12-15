@@ -39,7 +39,7 @@ fn ready_manifest_preserves_file_while_only_sender_is_blocked() -> turmoil::Resu
             let wire_trace = endpoint.trace.clone();
             let hooks = Arc::new(Hooks {
                 observe_directory_lifetimes: false,
-                events: Default::default(),
+                events: std::sync::Mutex::default(),
                 callback: Box::new(move |event, path, _| {
                     if event == "destination_done" {
                         control_trace.record_source_recv_done();
@@ -64,14 +64,14 @@ fn ready_manifest_preserves_file_while_only_sender_is_blocked() -> turmoil::Resu
                     .await
                     .context("changed file never reached its final flush")?;
                 assert_eq!(file, dst.join("changed"));
-                wire_trace.event_position(json!({"op": "DestSendManifestChunk", "dir": "."}));
+                wire_trace.event_position(&json!({"op": "DestSendManifestChunk", "dir": "."}));
                 classify.notify_one();
                 let (directory, resume) = released
                     .await
                     .context("destination never settled both files")?;
                 assert_eq!(directory, dst);
                 wire_trace.event_position(
-                    json!({"op": "DestProcessLeaf", "file": "kept", "outcome": "unchanged"}),
+                    &json!({"op": "DestProcessLeaf", "file": "kept", "outcome": "unchanged"}),
                 );
                 flush
                     .send(Ok(()))

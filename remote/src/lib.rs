@@ -366,7 +366,7 @@ impl Drop for SupervisedSshMaster {
                 thread_name: "rcp-ssh-cleanup",
                 deadline: std::time::Instant::now() + REMOTE_CLEANUP_GRACE,
                 operation: CleanupOperation::Bounded(Box::new(move |budget| {
-                    reaper.reap(budget);
+                    reaper.reap(&budget);
                 })),
             },
         };
@@ -1298,13 +1298,13 @@ fn reap_process_and_control_directory(
 }
 
 impl SshMasterReaper {
-    fn reap(mut self, budget: CleanupBudget) {
+    fn reap(mut self, budget: &CleanupBudget) {
         if let Some(launcher) = self.launcher.as_mut() {
-            reap_process_and_control_directory(&budget, self.control_directory.as_deref(), || {
+            reap_process_and_control_directory(budget, self.control_directory.as_deref(), || {
                 launcher.try_wait_exited()
             });
         } else {
-            reap_process_and_control_directory(&budget, self.control_directory.as_deref(), || {
+            reap_process_and_control_directory(budget, self.control_directory.as_deref(), || {
                 Ok(true)
             });
         }
@@ -1360,7 +1360,7 @@ impl Drop for ManagedChildProcess {
             control_directory: None,
         };
         self.cleanup
-            .defer_bounded("rcp-ssh-child-cleanup", move |budget| reaper.reap(budget));
+            .defer_bounded("rcp-ssh-child-cleanup", move |budget| reaper.reap(&budget));
     }
 }
 
@@ -1390,7 +1390,7 @@ impl Drop for ManagedSshSessionInner {
             control_directory: self.control_directory.take(),
         };
         self.cleanup
-            .defer_bounded("rcp-ssh-cleanup", move |budget| reaper.reap(budget));
+            .defer_bounded("rcp-ssh-cleanup", move |budget| reaper.reap(&budget));
     }
 }
 
@@ -1742,8 +1742,7 @@ pub(crate) fn finish_remote_output_capture(
     }
     if output.truncated && reject_truncation {
         anyhow::bail!(
-            "{operation} {stream} exceeded the {}-byte capture limit",
-            DIAGNOSTIC_CAPTURE_LIMIT
+            "{operation} {stream} exceeded the {DIAGNOSTIC_CAPTURE_LIMIT}-byte capture limit"
         );
     }
     if output.truncated {
@@ -1841,8 +1840,7 @@ impl std::str::FromStr for NetworkProfile {
             "datacenter" => Ok(Self::Datacenter),
             "internet" => Ok(Self::Internet),
             _ => Err(format!(
-                "invalid network profile '{}', expected 'datacenter' or 'internet'",
-                s
+                "invalid network profile '{s}', expected 'datacenter' or 'internet'"
             )),
         }
     }
@@ -2170,9 +2168,7 @@ pub(crate) async fn setup_ssh_session_with_options(
 ) -> anyhow::Result<ManagedSshSession> {
     let started = std::time::Instant::now();
     if options.host_key_policy == HostKeyPolicy::AcceptNewOnAsk {
-        options.host_key_policy = if options.agent_forward != AgentForwardMode::Off {
-            HostKeyPolicy::HonorConfig
-        } else {
+        options.host_key_policy = if options.agent_forward == AgentForwardMode::Off {
             resolve_effective_host_key_policy(
                 session,
                 options.hostname_override,
@@ -2180,6 +2176,8 @@ pub(crate) async fn setup_ssh_session_with_options(
                 deadline,
             )
             .await?
+        } else {
+            HostKeyPolicy::HonorConfig
         };
     }
     let remaining = deadline.0.saturating_sub(started.elapsed());
@@ -2276,8 +2274,8 @@ where
     run_disposable_blocking(cleanup.clone(), "rcp-ssh-control-inspect", move || {
         // start with short sleeps so freshly created control sockets are noticed quickly without
         // spinning, capping at 10ms for slow/high-RTT handshakes.
-        let mut poll_interval = std::time::Duration::from_millis(1);
         const MAX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+        let mut poll_interval = std::time::Duration::from_millis(1);
         while !stopped.load(std::sync::atomic::Ordering::Acquire) {
             if inspect()? {
                 return Ok(());
@@ -2374,19 +2372,16 @@ fn ssh_master_args(
         args.push("-o".into());
         args.push(format!("HostName={ip}").into());
     }
-    match stdio::ssh_server_alive_params(options.keepalive_sec) {
-        Some((interval, count)) => {
-            args.push("-o".into());
-            args.push(format!("ServerAliveInterval={interval}").into());
-            args.push("-o".into());
-            args.push(format!("ServerAliveCountMax={count}").into());
-        }
-        None => {
-            // override any ServerAliveInterval configured in the user's ~/.ssh/config so
-            // --remote-keepalive-sec=0 disables SSH-level liveness probing
-            args.push("-o".into());
-            args.push("ServerAliveInterval=0".into());
-        }
+    if let Some((interval, count)) = stdio::ssh_server_alive_params(options.keepalive_sec) {
+        args.push("-o".into());
+        args.push(format!("ServerAliveInterval={interval}").into());
+        args.push("-o".into());
+        args.push(format!("ServerAliveCountMax={count}").into());
+    } else {
+        // override any ServerAliveInterval configured in the user's ~/.ssh/config so
+        // --remote-keepalive-sec=0 disables SSH-level liveness probing
+        args.push("-o".into());
+        args.push("ServerAliveInterval=0".into());
     }
     if let Some(port) = session.port {
         args.push("-p".into());
@@ -2869,11 +2864,10 @@ async fn run_remote_home_probe<S: SshSessionOwner>(
         return Err(anyhow::Error::new(RemoteHomeUnavailable(format!(
             "HOME environment variable is not set on remote host\n\
             \n\
-            stderr: {}\n\
+            stderr: {stderr}\n\
             \n\
             The HOME environment variable is required for remote ~ expansion and rcpd deployment.\n\
-            Please ensure your SSH configuration preserves environment variables.",
-            stderr
+            Please ensure your SSH configuration preserves environment variables."
         ))));
     }
 
@@ -3055,14 +3049,11 @@ async fn discover_rcpd_path_internal<S: DiscoverySession + ?Sized>(
         // explicit path was provided but not found - return error immediately
         // don't fall back to other discovery methods
         return Err(anyhow::anyhow!(
-            "rcpd binary not found or not executable at explicit path: {}",
-            path
+            "rcpd binary not found or not executable at explicit path: {path}"
         ));
     }
     // try same directory as local rcp binary
-    if let Ok(current_exe) = current_exe_override
-        .map(Ok)
-        .unwrap_or_else(std::env::current_exe)
+    if let Ok(current_exe) = current_exe_override.map_or_else(std::env::current_exe, Ok)
         && let Some(bin_dir) = current_exe.parent()
     {
         let path = bin_dir.join("rcpd").display().to_string();
@@ -3080,27 +3071,24 @@ async fn discover_rcpd_path_internal<S: DiscoverySession + ?Sized>(
     }
     // try deployed cache directory as last resort (reuse already-deployed binaries)
     // if HOME is not set, skip cache check
-    let cache_path = match session.remote_home().await? {
-        Some(home) => {
-            let path = format!("{}/.cache/rcp/bin/rcpd-{}", home, local_version.cache_tag());
-            tracing::debug!("Trying deployed cache path: {}", path);
-            if session.test_executable(&path).await? {
-                tracing::info!("Found rcpd in deployed cache: {}", path);
-                return Ok(path);
-            }
-            Some(path)
+    let cache_path = if let Some(home) = session.remote_home().await? {
+        let path = format!("{}/.cache/rcp/bin/rcpd-{}", home, local_version.cache_tag());
+        tracing::debug!("Trying deployed cache path: {}", path);
+        if session.test_executable(&path).await? {
+            tracing::info!("Found rcpd in deployed cache: {}", path);
+            return Ok(path);
         }
-        None => {
-            tracing::debug!("HOME not set on remote host, skipping cache directory check");
-            None
-        }
+        Some(path)
+    } else {
+        tracing::debug!("HOME not set on remote host, skipping cache directory check");
+        None
     };
     // build error message with what we searched
     let mut searched = vec![];
     searched.push("- Same directory as local rcp binary".to_string());
     searched.push("- PATH (via 'command -v rcpd')".to_string());
     if let Some(path) = cache_path.as_ref() {
-        searched.push(format!("- Deployed cache: {}", path));
+        searched.push(format!("- Deployed cache: {path}"));
     } else {
         searched.push("- Deployed cache: (skipped, HOME not set)".to_string());
     }
@@ -3181,14 +3169,12 @@ async fn check_rcpd_version<S: SshSessionOwner>(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow::anyhow!(
-            "rcpd --protocol-version failed on remote host '{}'\n\
+            "rcpd --protocol-version failed on remote host '{remote_host}'\n\
             \n\
-            stderr: {}\n\
+            stderr: {stderr}\n\
             \n\
             This may indicate an old version of rcpd that does not support --protocol-version.\n\
-            Install a matching build of rcpd on the remote host: {RCPD_INSTALL_GUIDE}",
-            remote_host,
-            stderr
+            Install a matching build of rcpd on the remote host: {RCPD_INSTALL_GUIDE}"
         ));
     }
 
@@ -3381,8 +3367,7 @@ where
         let take = newline.map_or(available.len(), |index| index + 1);
         if bytes.len().saturating_add(take) > RCPD_STARTUP_RECORD_LIMIT {
             anyhow::bail!(
-                "rcpd readiness record exceeds the {}-byte limit",
-                RCPD_STARTUP_RECORD_LIMIT
+                "rcpd readiness record exceeds the {RCPD_STARTUP_RECORD_LIMIT}-byte limit"
             );
         }
         bytes.extend_from_slice(&available[..take]);
@@ -3422,7 +3407,7 @@ enum RcpdChild {
         child: ManagedChildProcess,
         exec_log: std::path::PathBuf,
         // retain the multiplex master for the lifetime of the `ssh -S` client process
-        _session: ManagedSshSession,
+        session: ManagedSshSession,
     },
 }
 
@@ -3449,7 +3434,7 @@ impl RcpdChild {
     fn session(&self) -> Option<ManagedSshSession> {
         match self {
             Self::Mux(_) => None,
-            Self::SshProcess { _session, .. } => Some(_session.clone()),
+            Self::SshProcess { session, .. } => Some(session.clone()),
         }
     }
 
@@ -3766,15 +3751,13 @@ where
         (source, destination) => {
             let source_error = take_error_and_defer_success(cleanup, source);
             let destination_error = take_error_and_defer_success(cleanup, destination);
-            match (
-                first_failure.load(std::sync::atomic::Ordering::SeqCst),
-                source_error,
-                destination_error,
-            ) {
-                (SOURCE, Some(error), _) | (DESTINATION, _, Some(error)) => Err(error),
-                (_, Some(error), _) | (_, _, Some(error)) => Err(error),
-                (_, None, None) => unreachable!("an error outcome must retain at least one error"),
+            let error = if first_failure.load(std::sync::atomic::Ordering::SeqCst) == DESTINATION {
+                destination_error.or(source_error)
+            } else {
+                source_error.or(destination_error)
             }
+            .expect("an error outcome must retain at least one error");
+            Err(error)
         }
     }
 }
@@ -3810,30 +3793,27 @@ async fn prepare_rcpd_with_context(
 ) -> anyhow::Result<PreparedRcpd> {
     tracing::info!("Preparing rcpd server on: {:?}", session);
     let remote_host = &session.host;
-    let ssh_session = match existing_session {
-        Some(existing) => {
-            preparation.ensure_active()?;
-            existing
-        }
-        None => {
-            let host_key_policy = if agent_forward == AgentForwardMode::Off {
-                HostKeyPolicy::AcceptNewOnAsk
-            } else {
-                HostKeyPolicy::HonorConfig
-            };
-            setup_ssh_session_with_options(
-                session,
-                &preparation,
-                BootstrapDeadline::new(bootstrap_timeout),
-                SshConnectOptions {
-                    keepalive_sec,
-                    agent_forward,
-                    host_key_policy,
-                    hostname_override: None,
-                },
-            )
-            .await?
-        }
+    let ssh_session = if let Some(existing) = existing_session {
+        preparation.ensure_active()?;
+        existing
+    } else {
+        let host_key_policy = if agent_forward == AgentForwardMode::Off {
+            HostKeyPolicy::AcceptNewOnAsk
+        } else {
+            HostKeyPolicy::HonorConfig
+        };
+        setup_ssh_session_with_options(
+            session,
+            &preparation,
+            BootstrapDeadline::new(bootstrap_timeout),
+            SshConnectOptions {
+                keepalive_sec,
+                agent_forward,
+                host_key_policy,
+                hostname_override: None,
+            },
+        )
+        .await?
     };
     let rcpd_path = match try_discover_and_check_version(
         &ssh_session,
@@ -4174,7 +4154,7 @@ impl PreparedRcpd {
                     Ok(RcpdChild::SshProcess {
                         child: ManagedChildProcess::new(child, cleanup),
                         exec_log,
-                        _session: retained_session,
+                        session: retained_session,
                     })
                 });
                 PreparationContext::uncancelled(self.session.cleanup())
@@ -4333,7 +4313,7 @@ fn get_local_ip(explicit_bind_ip: Option<&str>) -> anyhow::Result<std::net::IpAd
     let allow_ipv6_loopback_fallback = if let Some(ip_str) = explicit_bind_ip {
         let ip = ip_str
             .parse::<std::net::IpAddr>()
-            .with_context(|| format!("invalid IP address: {}", ip_str))?;
+            .with_context(|| format!("invalid IP address: {ip_str}"))?;
         match ip {
             std::net::IpAddr::V4(ipv4) if !ipv4.is_unspecified() => {
                 tracing::debug!("using explicit bind IP: {}", ipv4);
@@ -4357,9 +4337,8 @@ fn get_local_ip(explicit_bind_ip: Option<&str>) -> anyhow::Result<std::net::IpAd
             }
             std::net::IpAddr::V6(_) => {
                 anyhow::bail!(
-                    "IPv6 address not supported for binding (got {}). \
-                     TCP endpoints bind to 0.0.0.0 (IPv4 only)",
-                    ip
+                    "IPv6 address not supported for binding (got {ip}). \
+                     TCP endpoints bind to 0.0.0.0 (IPv4 only)"
                 );
             }
         }
@@ -4367,7 +4346,7 @@ fn get_local_ip(explicit_bind_ip: Option<&str>) -> anyhow::Result<std::net::IpAd
         false
     };
     // auto-detection: try kernel routing first
-    if let Some(ipv4) = try_ipv4_via_kernel_routing()? {
+    if let Some(ipv4) = try_ipv4_via_kernel_routing() {
         return Ok(std::net::IpAddr::V4(ipv4));
     }
     // fallback to interface enumeration
@@ -4384,7 +4363,7 @@ fn get_local_ip(explicit_bind_ip: Option<&str>) -> anyhow::Result<std::net::IpAd
     anyhow::bail!("No IPv4 interfaces found (TCP endpoints require IPv4 as they bind to 0.0.0.0)")
 }
 
-fn try_ipv4_via_kernel_routing() -> anyhow::Result<Option<std::net::Ipv4Addr>> {
+fn try_ipv4_via_kernel_routing() -> Option<std::net::Ipv4Addr> {
     // strategy: ask the kernel which interface it would use by connecting to RFC1918 targets.
     // these addresses never leave the local network but still exercise the routing table.
     let private_ips = ["10.0.0.1:80", "172.16.0.1:80", "192.168.1.1:80"];
@@ -4412,7 +4391,7 @@ fn try_ipv4_via_kernel_routing() -> anyhow::Result<Option<std::net::Ipv4Addr>> {
                         addr,
                         ipv4
                     );
-                    return Ok(Some(ipv4));
+                    return Some(ipv4);
                 }
             }
             Ok(_) => {
@@ -4423,7 +4402,7 @@ fn try_ipv4_via_kernel_routing() -> anyhow::Result<Option<std::net::Ipv4Addr>> {
             }
         }
     }
-    Ok(None)
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4450,19 +4429,19 @@ fn choose_best_ipv4(interfaces: &[InterfaceIpv4]) -> Option<std::net::Ipv4Addr> 
     interfaces
         .iter()
         .filter(|iface| !iface.addr.is_unspecified())
-        .min_by_key(|iface| interface_priority(&iface.name, &iface.addr))
+        .min_by_key(|iface| interface_priority(&iface.name, iface.addr))
         .map(|iface| iface.addr)
 }
 
 fn interface_priority(
     name: &str,
-    addr: &std::net::Ipv4Addr,
+    addr: std::net::Ipv4Addr,
 ) -> (InterfaceCategory, u8, u8, std::net::Ipv4Addr) {
     (
         classify_interface(name, addr),
-        if addr.is_link_local() { 1 } else { 0 },
-        if addr.is_private() { 1 } else { 0 },
-        *addr,
+        u8::from(addr.is_link_local()),
+        u8::from(addr.is_private()),
+        addr,
     )
 }
 
@@ -4474,7 +4453,7 @@ enum InterfaceCategory {
     Loopback = 3,
 }
 
-fn classify_interface(name: &str, addr: &std::net::Ipv4Addr) -> InterfaceCategory {
+fn classify_interface(name: &str, addr: std::net::Ipv4Addr) -> InterfaceCategory {
     if addr.is_loopback() {
         return InterfaceCategory::Loopback;
     }
@@ -4536,7 +4515,7 @@ fn is_preferred_physical_interface(name: &str) -> bool {
 #[instrument]
 pub fn get_random_server_name() -> String {
     rand::random_iter::<u8>()
-        .filter(|b| b.is_ascii_alphanumeric())
+        .filter(u8::is_ascii_alphanumeric)
         .take(20)
         .map(char::from)
         .collect()
@@ -4557,7 +4536,7 @@ pub async fn create_tcp_control_listener(
     let bind_addr = if let Some(ip_str) = bind_ip {
         let ip = ip_str
             .parse::<std::net::IpAddr>()
-            .with_context(|| format!("invalid IP address: {}", ip_str))?;
+            .with_context(|| format!("invalid IP address: {ip_str}"))?;
         std::net::SocketAddr::new(ip, 0)
     } else {
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
@@ -4584,7 +4563,7 @@ pub async fn create_tcp_data_listener(
     let bind_addr = if let Some(ip_str) = bind_ip {
         let ip = ip_str
             .parse::<std::net::IpAddr>()
-            .with_context(|| format!("invalid IP address: {}", ip_str))?;
+            .with_context(|| format!("invalid IP address: {ip_str}"))?;
         std::net::SocketAddr::new(ip, 0)
     } else {
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
@@ -4651,7 +4630,7 @@ pub async fn connect_tcp_control_with_timeout(
                 humantime::format_duration(timeout)
             )
         })?
-        .with_context(|| format!("failed to connect to {}", addr))?;
+        .with_context(|| format!("failed to connect to {addr}"))?;
     configure_control_connection(&stream, config.keepalive_sec);
     tracing::debug!("connected to TCP control server at {}", addr);
     Ok(stream)
@@ -4800,7 +4779,7 @@ impl std::fmt::Display for ConnectionKind {
 /// Control connections carry little data and ask the kernel for no buffer size.
 fn configure_control_connection(stream: &tokio::net::TcpStream, keepalive_sec: u64) {
     configure_tcp_socket(
-        socket2::SockRef::from(stream),
+        &socket2::SockRef::from(stream),
         keepalive_sec,
         ConnectionKind::Control,
         None,
@@ -4818,7 +4797,7 @@ fn configure_accepted_data_connection(
     send_buffer: SendBufferRequest,
 ) {
     configure_tcp_socket(
-        socket2::SockRef::from(stream),
+        &socket2::SockRef::from(stream),
         keepalive_sec,
         ConnectionKind::Data,
         send_buffer.size(),
@@ -4842,7 +4821,7 @@ fn configure_data_socket_before_connect(
     receive_buffer: ReceiveBufferRequest,
 ) {
     configure_tcp_socket(
-        socket2::SockRef::from(socket),
+        &socket2::SockRef::from(socket),
         keepalive_sec,
         ConnectionKind::Data,
         None,
@@ -4987,7 +4966,7 @@ fn clear_window_limit(socket: &socket2::SockRef<'_>) {
 /// Every option is best effort: a failure is logged and tolerated, because a socket option that a
 /// platform or a container policy refuses is not a reason to fail a copy.
 fn configure_tcp_socket(
-    sock_ref: socket2::SockRef<'_>,
+    sock_ref: &socket2::SockRef<'_>,
     keepalive_sec: u64,
     kind: ConnectionKind,
     send_buffer: Option<usize>,
@@ -5004,9 +4983,9 @@ fn configure_tcp_socket(
     if let Some(size) = receive_buffer {
         match sock_ref.set_recv_buffer_size(size) {
             Ok(()) => {
-                unmark_receive_buffer(&sock_ref);
+                unmark_receive_buffer(sock_ref);
                 #[cfg(target_os = "linux")]
-                clear_window_limit(&sock_ref);
+                clear_window_limit(sock_ref);
             }
             Err(err) => tracing::warn!("failed to set TCP receive buffer size: {err:#}"),
         }
@@ -5059,7 +5038,7 @@ fn configure_tcp_socket(
         let user_timeout = std::time::Duration::from_secs(keepalive_sec);
         match sock_ref.set_tcp_user_timeout(Some(user_timeout)) {
             Ok(()) => {
-                tracing::debug!("TCP_USER_TIMEOUT on control connection: {keepalive_sec}s")
+                tracing::debug!("TCP_USER_TIMEOUT on control connection: {keepalive_sec}s");
             }
             Err(err) => tracing::warn!("failed to set TCP_USER_TIMEOUT: {err:#}"),
         }
@@ -5509,9 +5488,8 @@ mod tests {
             })
             .await
             .expect("the configured one-second probe deadline was not honored");
-            let error = match result {
-                Ok(_) => panic!("the hanging version probe unexpectedly succeeded"),
-                Err(error) => error,
+            let Err(error) = result else {
+                panic!("the hanging version probe unexpectedly succeeded");
             };
             let error = format!("{error:#}");
             assert!(
@@ -5765,12 +5743,11 @@ mod tests {
             .unwrap();
             let config = test_rcpd_config();
 
-            let refusal = match prepared
+            let Err(refusal) = prepared
                 .spawn(&config, None, protocol::RcpdRole::Source)
                 .await
-            {
-                Ok(_) => panic!("startup refusal unexpectedly produced an rcpd process"),
-                Err(error) => error,
+            else {
+                panic!("startup refusal unexpectedly produced an rcpd process");
             };
             assert!(refusal.to_string().contains("rcpd refused startup"));
             assert!(refusal.chain().any(|cause| {
@@ -5780,12 +5757,11 @@ mod tests {
             }));
             assert_eq!(std::fs::read_to_string(&source_exit).unwrap(), "exited\n");
 
-            let malformed = match prepared
+            let Err(malformed) = prepared
                 .spawn(&config, None, protocol::RcpdRole::Destination)
                 .await
-            {
-                Ok(_) => panic!("malformed readiness unexpectedly produced an rcpd process"),
-                Err(error) => error,
+            else {
+                panic!("malformed readiness unexpectedly produced an rcpd process");
             };
             assert!(
                 format!("{malformed:#}").contains("unexpected output from rcpd"),
@@ -6206,6 +6182,17 @@ mod tests {
             acknowledge_rollback: bool,
         ) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            async fn rebind(addr: std::net::SocketAddr) -> std::net::TcpListener {
+                loop {
+                    match std::net::TcpListener::bind(addr) {
+                        Ok(listener) => return listener,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("cannot rebind {addr}: {error:#}"),
+                    }
+                }
+            }
             let directory = tempfile::tempdir().unwrap();
             let sshd = PrivateSshd::start(std::net::Ipv4Addr::LOCALHOST.into());
             let known_hosts = directory.path().join("known_hosts");
@@ -6277,17 +6264,6 @@ mod tests {
                 );
             }
             drop(opening);
-            async fn rebind(addr: std::net::SocketAddr) -> std::net::TcpListener {
-                loop {
-                    match std::net::TcpListener::bind(addr) {
-                        Ok(listener) => return listener,
-                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                        }
-                        Err(error) => panic!("cannot rebind {addr}: {error:#}"),
-                    }
-                }
-            }
             // retry immediately, while the original mux still withholds its acknowledgements.
             // Hold both old ports so the retry must allocate new listeners.
             let mut retry = Box::pin(open());
@@ -7079,12 +7055,11 @@ mod tests {
                 .parent()
                 .unwrap()
                 .to_path_buf();
-            let err = match prepared_fail
+            let Err(err) = prepared_fail
                 .spawn(&test_rcpd_config(), None, protocol::RcpdRole::Destination)
                 .await
-            {
-                Ok(_) => panic!("failing rcpd script must return startup error"),
-                Err(err) => err,
+            else {
+                panic!("failing rcpd script must return startup error");
             };
             let rendered = format!("{err:#}");
             assert!(
@@ -8096,10 +8071,7 @@ mod tests {
             .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while std::fs::read_to_string(&pid_file)
-                .map(|pid| pid.trim().is_empty())
-                .unwrap_or(true)
-            {
+            while std::fs::read_to_string(&pid_file).map_or(true, |pid| pid.trim().is_empty()) {
                 tokio::task::yield_now().await;
             }
         })
@@ -8114,9 +8086,8 @@ mod tests {
         let control_directory = ssh_control_directory_from_arguments(&arguments);
         assert!(control_directory.exists());
         cancellation.cancel();
-        let error = match setup.await.unwrap() {
-            Ok(_) => panic!("cancelled SSH setup unexpectedly succeeded"),
-            Err(error) => error,
+        let Err(error) = setup.await.unwrap() else {
+            panic!("cancelled SSH setup unexpectedly succeeded");
         };
         assert!(
             error
@@ -8193,10 +8164,7 @@ mod tests {
         .await
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while std::fs::read_to_string(&pid_file)
-                .map(|pid| pid.trim().is_empty())
-                .unwrap_or(true)
-            {
+            while std::fs::read_to_string(&pid_file).map_or(true, |pid| pid.trim().is_empty()) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
@@ -8209,9 +8177,8 @@ mod tests {
         // cancel setup BEFORE reply delivery completes; setup returns immediately while the single
         // SupervisedSshMaster still owns both child and control_directory on the supervisor thread
         cancellation.cancel();
-        let err = match setup.await.unwrap() {
-            Ok(_) => panic!("cancelled SSH setup unexpectedly succeeded"),
-            Err(error) => error,
+        let Err(err) = setup.await.unwrap() else {
+            panic!("cancelled SSH setup unexpectedly succeeded");
         };
         assert!(err.to_string().contains("cancelled"));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -8543,10 +8510,7 @@ mod tests {
             .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while std::fs::read_to_string(&pid_file)
-                .map(|pid| pid.trim().is_empty())
-                .unwrap_or(true)
-            {
+            while std::fs::read_to_string(&pid_file).map_or(true, |pid| pid.trim().is_empty()) {
                 tokio::task::yield_now().await;
             }
         })
@@ -8559,17 +8523,17 @@ mod tests {
         let arguments = std::fs::read_to_string(&args_file).unwrap();
         let control_directory = ssh_control_directory_from_arguments(&arguments);
         assert!(control_directory.exists());
-        let result = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut setup).await
+        let result = if let Ok(result) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut setup).await
         {
-            Ok(result) => result.unwrap(),
-            Err(_) => {
-                setup.abort();
-                let _ = setup.await;
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", pid.trim()])
-                    .status();
-                panic!("the configured SSH setup deadline was not honored");
-            }
+            result.unwrap()
+        } else {
+            setup.abort();
+            let _ = setup.await;
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid.trim()])
+                .status();
+            panic!("the configured SSH setup deadline was not honored");
         };
         let error = match result {
             Ok(_) => panic!("SSH setup without a control socket unexpectedly succeeded"),
@@ -9024,7 +8988,7 @@ mod tests {
             self
         }
         fn with_path(mut self, path: Option<&str>) -> Self {
-            self.path_response = path.map(|p| p.to_string());
+            self.path_response = path.map(std::string::ToString::to_string);
             self
         }
         fn set_test_response(&mut self, path: &str, exists: bool) {
@@ -9041,7 +9005,7 @@ mod tests {
             path: &'a str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
         {
-            self.calls.lock().unwrap().push(format!("test:{}", path));
+            self.calls.lock().unwrap().push(format!("test:{path}"));
             let exists = self.test_responses.get(path).copied().unwrap_or(false);
             Box::pin(async move { Ok(exists) })
         }
@@ -9051,7 +9015,7 @@ mod tests {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'a>,
         > {
-            self.calls.lock().unwrap().push(format!("path:{}", binary));
+            self.calls.lock().unwrap().push(format!("path:{binary}"));
             let result = self.path_response.clone();
             Box::pin(async move { Ok(result) })
         }
@@ -9429,7 +9393,7 @@ mod tests {
         let budget =
             CleanupBudget::for_job(cleanup.state.clone(), std::time::Duration::from_millis(20));
 
-        reaper.reap(budget);
+        reaper.reap(&budget);
 
         assert!(
             control_directory.exists(),
@@ -9453,7 +9417,7 @@ mod tests {
                 };
                 self.cleanup
                     .defer_bounded("rcp-test-nested-ssh-cleanup", move |budget| {
-                        reaper.reap(budget);
+                        reaper.reap(&budget);
                     });
             }
         }
@@ -9743,9 +9707,8 @@ mod tests {
             returned_while_drop_blocked,
             "the intrinsic endpoint error must return without synchronously waiting for successful peer Drop"
         );
-        let error = match coordinator_result.expect("coordinator must return a result") {
-            Ok(_) => panic!("paired preparation unexpectedly succeeded"),
-            Err(error) => error,
+        let Err(error) = coordinator_result.expect("coordinator must return a result") else {
+            panic!("paired preparation unexpectedly succeeded");
         };
         assert_eq!(error.to_string(), "destination preparation failed");
     }
@@ -10141,7 +10104,7 @@ mod tests {
         let interfaces = vec![iface("lo", [127, 0, 0, 1]), iface("docker0", [0, 0, 0, 0])];
         assert_eq!(
             choose_best_ipv4(&interfaces),
-            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+            Some(std::net::Ipv4Addr::LOCALHOST)
         );
     }
 
@@ -10163,10 +10126,7 @@ mod tests {
         let result = get_local_ip(Some("127.0.0.1"));
         assert!(result.is_ok(), "should accept loopback address");
         let ip = result.unwrap();
-        assert_eq!(
-            ip,
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))
-        );
+        assert_eq!(ip, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     }
 
     #[test]
@@ -10289,7 +10249,7 @@ mod tests {
         assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE must be on");
         assert_eq!(
             sock.tcp_keepalive_time().unwrap(),
-            std::time::Duration::from_secs(60),
+            std::time::Duration::from_mins(1),
             "TCP_KEEPIDLE must be half the budget"
         );
         assert_eq!(
@@ -10305,7 +10265,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(
             sock.tcp_user_timeout().unwrap(),
-            Some(std::time::Duration::from_secs(120)),
+            Some(std::time::Duration::from_mins(2)),
             "TCP_USER_TIMEOUT must be the budget itself"
         );
     }
@@ -10326,7 +10286,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(
             sock.tcp_user_timeout().unwrap(),
-            Some(std::time::Duration::from_secs(60))
+            Some(std::time::Duration::from_mins(1))
         );
     }
 
@@ -10390,7 +10350,7 @@ mod tests {
         );
         assert_eq!(
             sock.tcp_keepalive_time().unwrap(),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_mins(1)
         );
         assert_eq!(
             sock.tcp_keepalive_retries().unwrap(),
@@ -10682,7 +10642,7 @@ mod tests {
         )
         .unwrap();
         configure_tcp_socket(
-            socket2::SockRef::from(&socket),
+            &socket2::SockRef::from(&socket),
             0,
             ConnectionKind::Data,
             Some(32 * 1024),
@@ -10729,7 +10689,7 @@ mod tests {
         assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE must be on");
         assert_eq!(
             sock.tcp_keepalive_time().unwrap(),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_mins(1)
         );
         assert_eq!(
             sock.tcp_keepalive_interval().unwrap(),

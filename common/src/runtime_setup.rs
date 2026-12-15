@@ -242,7 +242,7 @@ pub(crate) fn print_runtime_stats() {
         return;
     }
     // local operation - print stats for this process only
-    println!("walltime : {:.2?}", &PROGRESS.get_duration(),);
+    println!("walltime : {:.2?}", &PROGRESS.get_duration());
     print_runtime_stats_for_role("", &collect_runtime_stats());
 }
 
@@ -694,65 +694,62 @@ impl RemoteResources {
             .min(streams.get())
             .min(MAX_LEAF_OPERATIONS_PER_POOL);
         let requested_tunnels = ssh_tunnels.min(streams.get());
-        let (leaf_capacity, normal, reserve, admitted_tunnels) = match soft_limit {
-            Some(soft) => {
-                let streams_u64 = u64::try_from(streams.get()).unwrap_or(u64::MAX);
-                let min_tunnel_fds = if requested_tunnels > 0 {
-                    DESCRIPTORS_PER_SSH_TUNNEL
-                } else {
-                    0
-                };
-                let base_available = soft
-                    .get()
-                    .saturating_sub(streams_u64)
-                    .saturating_sub(SUPPORT_DESCRIPTORS);
-                let minimum = streams_u64
-                    .saturating_add(SUPPORT_DESCRIPTORS)
-                    .saturating_add(min_tunnel_fds)
-                    .saturating_add(DESCRIPTORS_PER_WORK_SLOT);
-                let shortfall = minimum.saturating_sub(soft.get());
-                anyhow::ensure!(
-                    base_available >= DESCRIPTORS_PER_WORK_SLOT + min_tunnel_fds,
-                    "insufficient remote descriptor headroom: soft RLIMIT_NOFILE={}, data connections={}, support reserve={SUPPORT_DESCRIPTORS}, ssh tunnel reserve={min_tunnel_fds}, minimum soft limit={minimum}, shortfall={shortfall}; reduce --max-connections or --max-files-in-flight, or configure a higher hard limit inherited by rcpd in the affected host's SSH session (ulimit -H -n / sshd session limits); changing only the local rcp shell limit does not change a remote daemon's limit",
-                    soft.get(),
-                    streams,
-                );
-                let admitted_tunnels = if requested_tunnels > 0 {
-                    let tunnel_budget =
-                        (base_available - DESCRIPTORS_PER_WORK_SLOT) / DESCRIPTORS_PER_SSH_TUNNEL;
-                    let max_tunnels = usize::try_from(tunnel_budget).unwrap_or(usize::MAX);
-                    requested_tunnels.min(max_tunnels).max(1)
-                } else {
-                    0
-                };
-                let tunnel_fds = u64::try_from(admitted_tunnels)
-                    .expect("admitted tunnel count fits in u64")
-                    .saturating_mul(DESCRIPTORS_PER_SSH_TUNNEL);
-                let available = base_available - tunnel_fds;
-                let work_capacity =
-                    usize::try_from(available / DESCRIPTORS_PER_WORK_SLOT).unwrap_or(usize::MAX);
-                let leaf = requested.min(work_capacity);
-                let leaf_u64 = u64::try_from(leaf).expect("the leaf-operation cap fits in u64");
-                let groups = usize::try_from((available - LEAF_DESCRIPTORS * leaf_u64) / 2)
-                    .unwrap_or(usize::MAX);
-                // a scanner can retain an ancestor path independently of pending file work.
-                // split actual headroom between parallel traversal and its progress reserve.
-                let normal = (groups / 2).min(maximum);
-                (
-                    leaf,
-                    normal,
-                    (groups - normal).min(maximum),
-                    admitted_tunnels,
-                )
-            }
-            None => {
-                let logical = pending
-                    .get()
-                    .saturating_add(streams.get())
-                    .saturating_mul(2)
-                    .min(maximum);
-                (requested, logical, logical, requested_tunnels)
-            }
+        let (leaf_capacity, normal, reserve, admitted_tunnels) = if let Some(soft) = soft_limit {
+            let streams_u64 = u64::try_from(streams.get()).unwrap_or(u64::MAX);
+            let min_tunnel_fds = if requested_tunnels > 0 {
+                DESCRIPTORS_PER_SSH_TUNNEL
+            } else {
+                0
+            };
+            let base_available = soft
+                .get()
+                .saturating_sub(streams_u64)
+                .saturating_sub(SUPPORT_DESCRIPTORS);
+            let minimum = streams_u64
+                .saturating_add(SUPPORT_DESCRIPTORS)
+                .saturating_add(min_tunnel_fds)
+                .saturating_add(DESCRIPTORS_PER_WORK_SLOT);
+            let shortfall = minimum.saturating_sub(soft.get());
+            anyhow::ensure!(
+                base_available >= DESCRIPTORS_PER_WORK_SLOT + min_tunnel_fds,
+                "insufficient remote descriptor headroom: soft RLIMIT_NOFILE={}, data connections={}, support reserve={SUPPORT_DESCRIPTORS}, ssh tunnel reserve={min_tunnel_fds}, minimum soft limit={minimum}, shortfall={shortfall}; reduce --max-connections or --max-files-in-flight, or configure a higher hard limit inherited by rcpd in the affected host's SSH session (ulimit -H -n / sshd session limits); changing only the local rcp shell limit does not change a remote daemon's limit",
+                soft.get(),
+                streams,
+            );
+            let admitted_tunnels = if requested_tunnels > 0 {
+                let tunnel_budget =
+                    (base_available - DESCRIPTORS_PER_WORK_SLOT) / DESCRIPTORS_PER_SSH_TUNNEL;
+                let max_tunnels = usize::try_from(tunnel_budget).unwrap_or(usize::MAX);
+                requested_tunnels.min(max_tunnels).max(1)
+            } else {
+                0
+            };
+            let tunnel_fds = u64::try_from(admitted_tunnels)
+                .expect("admitted tunnel count fits in u64")
+                .saturating_mul(DESCRIPTORS_PER_SSH_TUNNEL);
+            let available = base_available - tunnel_fds;
+            let work_capacity =
+                usize::try_from(available / DESCRIPTORS_PER_WORK_SLOT).unwrap_or(usize::MAX);
+            let leaf = requested.min(work_capacity);
+            let leaf_u64 = u64::try_from(leaf).expect("the leaf-operation cap fits in u64");
+            let groups = usize::try_from((available - LEAF_DESCRIPTORS * leaf_u64) / 2)
+                .unwrap_or(usize::MAX);
+            // a scanner can retain an ancestor path independently of pending file work.
+            // split actual headroom between parallel traversal and its progress reserve.
+            let normal = (groups / 2).min(maximum);
+            (
+                leaf,
+                normal,
+                (groups - normal).min(maximum),
+                admitted_tunnels,
+            )
+        } else {
+            let logical = pending
+                .get()
+                .saturating_add(streams.get())
+                .saturating_mul(2)
+                .min(maximum);
+            (requested, logical, logical, requested_tunnels)
         };
         Ok(Self {
             soft_limit,
@@ -933,9 +930,8 @@ fn configure_file_admission(
     };
     let (admission, leaf_capacity, diagnostic) = match throttle.admission_policy {
         AdmissionPolicy::Local => {
-            let descriptor_limit = soft_limit
-                .map(descriptor_admission_limit)
-                .unwrap_or(ConcurrencyLimit::Unlimited);
+            let descriptor_limit =
+                soft_limit.map_or(ConcurrencyLimit::Unlimited, descriptor_admission_limit);
             let leaf_capacity =
                 resolve_leaf_capacity(throttle.files_in_flight.limit(), descriptor_limit);
             let ConcurrencyLimit::Limited(leaf) = leaf_capacity else {
@@ -1665,6 +1661,8 @@ mod default_leaf_operation_limit_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn runtime_raises_soft_limit_and_budgets_without_raising_file_concurrency() {
+        const TARGET_SOFT_LIMIT: libc::rlim_t = 256;
+        const TARGET_HARD_LIMIT: libc::rlim_t = 512;
         let is_child = std::env::var_os(RLIMIT_CHILD_MARKER)
             .is_some_and(|value| value == std::ffi::OsStr::new(RLIMIT_CHILD_MARKER_VALUE));
         if !is_child {
@@ -1693,8 +1691,6 @@ mod default_leaf_operation_limit_tests {
             return;
         }
         let original = nofile_limit();
-        const TARGET_SOFT_LIMIT: libc::rlim_t = 256;
-        const TARGET_HARD_LIMIT: libc::rlim_t = 512;
         if original.rlim_max < TARGET_HARD_LIMIT {
             eprintln!(
                 "{RLIMIT_CHILD_SKIP}: current={} hard={}",
@@ -1864,7 +1860,7 @@ pub(crate) fn spawn_throttle_replenishers(
             runtime,
             auto,
             throttle.histogram_enabled,
-            throttle.histogram_log_path.clone(),
+            throttle.histogram_log_path.as_deref(),
             throttle.histogram_interval,
             trace_identifier,
         );
@@ -1889,10 +1885,10 @@ fn resolve_log_path(path: &std::path::Path, trace_identifier: &str) -> std::path
         Some(p) => p,
         None => std::path::Path::new("."),
     };
-    let mut name: std::ffi::OsString = path
-        .file_stem()
-        .map(|s| s.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("auto-meta"));
+    let mut name: std::ffi::OsString = path.file_stem().map_or_else(
+        || std::ffi::OsString::from("auto-meta"),
+        std::ffi::OsStr::to_os_string,
+    );
     name.push(".");
     name.push(trace_identifier);
     name.push(".");
@@ -1980,8 +1976,10 @@ pub(crate) fn validate_histogram_log_target(
 /// no per-`run()` accumulation when callers invoke the runtime more
 /// than once in a single process.
 const fn unit_label(side: congestion::Side, op: congestion::MetadataOp) -> &'static str {
-    use congestion::MetadataOp::*;
-    use congestion::Side::*;
+    use congestion::MetadataOp::{
+        Chmod, HardLink, MkDir, OpenCreate, ReadLink, RmDir, Stat, Symlink, Unlink,
+    };
+    use congestion::Side::{Destination, Source};
     match (side, op) {
         // Lookups: prefix with side because both sides exercise them.
         (Source, Stat) => "src-stat",
@@ -2035,8 +2033,7 @@ fn build_histogram_header(
         pid: std::process::id(),
         start_unix_micros: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
-            .unwrap_or(0),
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
         snapshot_interval_micros: u64::try_from(snapshot_interval.as_micros()).unwrap_or(u64::MAX),
         auto_meta: AutoMetaSnapshot {
             initial_cwnd: auto.initial_cwnd,
@@ -2089,24 +2086,10 @@ fn spawn_auto_meta_throttle(
     runtime: &tokio::runtime::Runtime,
     auto: AutoMetaThrottleConfig,
     histogram_enabled: bool,
-    histogram_log_path: Option<std::path::PathBuf>,
+    histogram_log_path: Option<&std::path::Path>,
     histogram_interval: std::time::Duration,
     trace_identifier: &str,
 ) {
-    let initial_cwnd = auto
-        .initial_cwnd
-        .clamp(auto.min_cwnd.max(1), auto.max_cwnd.max(1));
-    let histogram_active = histogram_enabled || histogram_log_path.is_some();
-    // Per-tool log path: each rcpd / master writes to its own file by
-    // suffixing trace_identifier on the user-supplied path, mirroring
-    // chrome_trace_prefix's convention.
-    let resolved_log_path = histogram_log_path
-        .as_ref()
-        .map(|p| resolve_log_path(p, trace_identifier));
-
-    // Build receivers + accumulators in parallel arrays so we can pass
-    // each accumulator both to a ControlUnit and to a LoggerUnit.
-    let mut builder = congestion::RoutingSinkBuilder::new();
     struct Slot {
         label: &'static str,
         side: congestion::Side,
@@ -2115,6 +2098,18 @@ fn spawn_auto_meta_throttle(
         apply_rate: bool,
         accumulator: Option<std::sync::Arc<std::sync::Mutex<congestion::HistogramAccumulator>>>,
     }
+    let initial_cwnd = auto
+        .initial_cwnd
+        .clamp(auto.min_cwnd.max(1), auto.max_cwnd.max(1));
+    let histogram_active = histogram_enabled || histogram_log_path.is_some();
+    // Per-tool log path: each rcpd / master writes to its own file by
+    // suffixing trace_identifier on the user-supplied path, mirroring
+    // chrome_trace_prefix's convention.
+    let resolved_log_path = histogram_log_path.map(|p| resolve_log_path(p, trace_identifier));
+
+    // Build receivers + accumulators in parallel arrays so we can pass
+    // each accumulator both to a ControlUnit and to a LoggerUnit.
+    let mut builder = congestion::RoutingSinkBuilder::new();
     let mut slots: Vec<Slot> = Vec::with_capacity(congestion::N_META_RESOURCES);
     for &side in &congestion::Side::ALL {
         for &op in &congestion::MetadataOp::ALL {

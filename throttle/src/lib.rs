@@ -498,13 +498,14 @@ pub async fn get_file_iops_tokens(chunk_size: u64, file_size: u64) {
         // chunk_size == 0: iops throttling is off for this call
         return;
     };
-    match u32::try_from(tokens) {
-        Ok(tokens_u32) => get_iops_tokens(tokens_u32).await,
-        Err(_) => tracing::error!(
+    if let Ok(tokens_u32) = u32::try_from(tokens) {
+        get_iops_tokens(tokens_u32).await;
+    } else {
+        tracing::error!(
             "chunk size: {} is too small to limit throughput for files this big, size: {}",
             chunk_size,
             file_size,
-        ),
+        );
     }
 }
 

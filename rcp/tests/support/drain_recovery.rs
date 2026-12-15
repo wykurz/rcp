@@ -21,6 +21,7 @@ const FILES: [(&str, usize, u8); 2] = [("left.bin", 12_289, 31), ("right.bin", 1
 const ORIGINAL: &[u8] = b"existing destination must survive";
 const PREFIX: usize = 257;
 
+#[derive(Clone, Copy)]
 pub(super) enum StreamKind {
     Control,
     Data,
@@ -278,23 +279,25 @@ fn rejected_file_drain_recovers_the_sibling_only_if_the_stream_stays_aligned() {
         } else {
             "DestRecvFilePayload"
         };
-        let terminal = trace.event_position(json!({"op":terminal, "file":drain_file}));
+        let terminal = trace.event_position(&json!({"op":terminal, "file":drain_file}));
         if interrupted {
             assert_eq!(
                 probe.cut_eof_reads.load(Ordering::Relaxed),
                 1,
                 "receiver must abandon this stream after the interrupted discard returns EOF"
             );
-            let closed = trace.event_position(json!({"op":"ControlDestEOF"}));
-            let source_failed = trace.event_position(json!({"op":"SourceOutcome", "ok":false}));
+            let closed = trace.event_position(&json!({"op":"ControlDestEOF"}));
+            let source_failed = trace.event_position(&json!({"op":"SourceOutcome", "ok":false}));
             assert!(
                 terminal < closed && closed < source_failed,
                 "short data must close destination control before the source reports failure"
             );
         }
-        assert!(trace.event_position(json!({"op":"DestRecvEnd", "dir":".", "count":2})) < terminal);
         assert!(
-            trace.event_position(json!({"op":"DestRecvDiscoveryComplete", "has_root":true}))
+            trace.event_position(&json!({"op":"DestRecvEnd", "dir":".", "count":2})) < terminal
+        );
+        assert!(
+            trace.event_position(&json!({"op":"DestRecvDiscoveryComplete", "has_root":true}))
                 < terminal
         );
 

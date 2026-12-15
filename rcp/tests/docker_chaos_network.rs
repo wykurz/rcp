@@ -53,15 +53,12 @@ fn test_chaos_high_latency_copy_succeeds() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-latency-{}.txt", timestamp);
-    let dst_path = format!("/tmp/chaos-latency-{}-dst.txt", timestamp);
+    let src_path = format!("/tmp/chaos-latency-{timestamp}.txt");
+    let dst_path = format!("/tmp/chaos-latency-{timestamp}-dst.txt");
     env.write_file("host-a", &src_path, b"high latency test content")?;
     // time the copy operation (informational only, not asserted)
     let start = Instant::now();
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     let elapsed = start.elapsed();
     // verify copy succeeded
     assert!(
@@ -75,10 +72,7 @@ fn test_chaos_high_latency_copy_succeeds() -> Result<()> {
     // cleanup test files (network conditions cleared automatically by _guard)
     env.remove_file("host-a", &src_path)?;
     env.remove_file("host-b", &dst_path)?;
-    eprintln!(
-        "✓ High latency test passed (200ms each way, transfer took {:?})",
-        elapsed
-    );
+    eprintln!("✓ High latency test passed (200ms each way, transfer took {elapsed:?})");
     Ok(())
 }
 
@@ -106,15 +100,12 @@ fn test_chaos_bandwidth_limit_copy_succeeds() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-bw-{}.txt", timestamp);
-    let dst_path = format!("/tmp/chaos-bw-{}-dst.txt", timestamp);
+    let src_path = format!("/tmp/chaos-bw-{timestamp}.txt");
+    let dst_path = format!("/tmp/chaos-bw-{timestamp}-dst.txt");
     env.create_file_with_size("host-a", &src_path, 128)?;
     // time the copy operation (informational only, not asserted due to tc burst behavior)
     let start = Instant::now();
-    let output = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let output = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     let elapsed = start.elapsed();
     // verify copy succeeded
     assert!(
@@ -129,10 +120,7 @@ fn test_chaos_bandwidth_limit_copy_succeeds() -> Result<()> {
     // cleanup test files (network conditions cleared automatically by _guard)
     env.remove_file("host-a", &src_path)?;
     env.remove_file("host-b", &dst_path)?;
-    eprintln!(
-        "✓ Bandwidth limit test passed (1Mbit/s, 128KB took {:?})",
-        elapsed
-    );
+    eprintln!("✓ Bandwidth limit test passed (1Mbit/s, 128KB took {elapsed:?})");
     Ok(())
 }
 
@@ -185,10 +173,7 @@ fn test_chaos_latency_directory_copy() -> Result<()> {
     // cleanup test files (network conditions cleared automatically by _guard)
     env.exec("host-a", None, &["rm", "-rf", "/tmp/chaos-dir-src"])?;
     env.exec("host-b", None, &["rm", "-rf", "/tmp/chaos-dir-dst"])?;
-    eprintln!(
-        "✓ Directory copy under latency passed (150ms each way, took {:?})",
-        elapsed
-    );
+    eprintln!("✓ Directory copy under latency passed (150ms each way, took {elapsed:?})");
     Ok(())
 }
 

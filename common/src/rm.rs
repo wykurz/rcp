@@ -198,7 +198,7 @@ pub async fn rm(
             // unlink/rmdir on Destination).
             let operand = crate::walk::split_root_operand(path)
                 .await
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             let parent_path = operand.parent.as_path();
             let name = operand.name.as_os_str();
             let path = operand.display.as_path();
@@ -210,7 +210,7 @@ pub async fn rm(
             let parent = Dir::open_parent_dir(parent_path, congestion::Side::Source)
                 .await
                 .with_context(|| format!("cannot open parent directory {parent_path:?}"))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below here).
             let parent = Arc::new(parent.into_tree());
             // classify the root once under admission. A filter decides from this handle, and an
@@ -218,7 +218,7 @@ pub async fn rm(
             let entry = crate::walk::classify_admitted_entry(&parent, name, permit)
                 .await
                 .with_context(|| format!("failed reading metadata from {path:?}"))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             if let Some(ref filter) = settings.filter {
                 let name_path = std::path::Path::new(name);
                 let result =
@@ -557,7 +557,7 @@ impl WalkVisitor for RmVisitor {
                 }
                 Err(err) => {
                     if settings.fail_early {
-                        return Err(Error::new(err, Default::default()));
+                        return Err(Error::new(err, Summary::default()));
                     }
                     // log and skip — never delete an entry whose age we cannot verify.
                     // btime being unsupported (common for symlinks) is expected noise, so
@@ -590,7 +590,7 @@ impl WalkVisitor for RmVisitor {
             protection
                 .check_child(parent, name, path)
                 .await
-                .map_err(|error| Error::new(error.into(), Default::default()))?;
+                .map_err(|error| Error::new(error.into(), Summary::default()))?;
         }
         // handle dry-run mode for files/symlinks
         if settings.dry_run.is_some() {
@@ -598,8 +598,8 @@ impl WalkVisitor for RmVisitor {
             crate::dry_run::report_action("remove", path, None, entry_type);
             return Ok(Summary {
                 bytes_removed: file_size,
-                files_removed: if is_symlink { 0 } else { 1 },
-                symlinks_removed: if is_symlink { 1 } else { 0 },
+                files_removed: usize::from(!is_symlink),
+                symlinks_removed: usize::from(is_symlink),
                 ..Default::default()
             });
         }
@@ -623,7 +623,7 @@ impl WalkVisitor for RmVisitor {
             .await
             .with_context(|| format!("failed removing {:?}", &path))
         {
-            return Err(Error::new(err, Default::default()));
+            return Err(Error::new(err, Summary::default()));
         }
         Ok(account_removed_leaf(prog_track, kind, file_size))
     }
@@ -637,7 +637,7 @@ impl WalkVisitor for RmVisitor {
                 .check_child(&cx.parent, &cx.name, path)
                 .await
                 .and_then(|()| protection.check_directory(handle.meta(), path))
-                .map_err(|error| Error::new(error.into(), Default::default()))?;
+                .map_err(|error| Error::new(error.into(), Summary::default()))?;
         }
 
         // removing children changes the directory's mtime. capture timestamps here and compare
@@ -679,7 +679,7 @@ impl WalkVisitor for RmVisitor {
                 // exact directory even if its name has changed.
                 let prepared = RelaxedDir::prepare(handle, original_mode)
                     .with_context(|| format!("failed to pin relaxed directory {path:?}"))
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 // gated as a Destination Chmod: the relax is a permission mutation that enables the
                 // removal, so it shares the destructive side/bucket with the unlink/rmdir below.
                 safedir::chmod_via_proc_fd(handle, congestion::Side::Destination, 0o700)
@@ -687,7 +687,7 @@ impl WalkVisitor for RmVisitor {
                     .with_context(|| {
                         format!("failed to make {path:?} directory readable and writable")
                     })
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 relaxed = Some(prepared);
             }
         }
@@ -699,13 +699,13 @@ impl WalkVisitor for RmVisitor {
             .open_dir_with_meta(&cx.name)
             .await
             .with_context(|| format!("failed reading directory {path:?}"))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
         dir.verify_same_inode(handle)
             .await
             .with_context(|| {
                 format!("directory {path:?} changed identity before descent (possible TOCTOU swap)")
             })
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
         let dir = Arc::new(dir);
         Ok(DirAction::Descend {
             dir,
@@ -1186,12 +1186,11 @@ mod tests {
         // should fail with permission denied error
         assert!(result.is_err());
         let err = result.unwrap_err();
-        let err_string = format!("{:#}", err);
+        let err_string = format!("{err:#}");
         // verify the error chain includes "Permission denied"
         assert!(
             err_string.contains("Permission denied") || err_string.contains("permission denied"),
-            "Error should contain 'Permission denied' but got: {}",
-            err_string
+            "Error should contain 'Permission denied' but got: {err_string}"
         );
         Ok(())
     }
@@ -1906,9 +1905,9 @@ mod tests {
             let test_path = testutils::create_temp_dir().await?;
             let file = test_path.join("old.txt");
             tokio::fs::write(&file, "x").await?;
-            set_mtime_age(&file, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&file, std::time::Duration::from_hours(2))?;
             // age test_path so the root dir passes its own time filter check
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             let summary = rm(
                 &PROGRESS,
                 &test_path,
@@ -1916,7 +1915,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -1936,8 +1935,8 @@ mod tests {
             let test_path = testutils::create_temp_dir().await?;
             let file = test_path.join("new.txt");
             tokio::fs::write(&file, "x").await?;
-            set_mtime_age(&file, std::time::Duration::from_secs(60))?;
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&file, std::time::Duration::from_mins(1))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             let summary = rm(
                 &PROGRESS,
                 &test_path,
@@ -1945,7 +1944,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -1972,11 +1971,11 @@ mod tests {
             tokio::fs::create_dir(&fresh_dir).await?;
             tokio::fs::write(&fresh_child, "x").await?;
             tokio::fs::write(&old_child, "x").await?;
-            set_mtime_age(&old_file, std::time::Duration::from_secs(7200))?;
-            set_mtime_age(&old_child, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&old_file, std::time::Duration::from_hours(2))?;
+            set_mtime_age(&old_child, std::time::Duration::from_hours(2))?;
             // fresh_child keeps its recent mtime; so does fresh_dir (we took the mtime
             // snapshot before remove_file mutates it)
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             let summary = rm(
                 &PROGRESS,
                 &test_path,
@@ -1984,7 +1983,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -2026,9 +2025,9 @@ mod tests {
             tokio::fs::create_dir(&old_dir).await?;
             let new_file = old_dir.join("new.txt");
             tokio::fs::write(&new_file, "x").await?;
-            set_mtime_age(&new_file, std::time::Duration::from_secs(60))?;
-            set_mtime_age(&old_dir, std::time::Duration::from_secs(7200))?;
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&new_file, std::time::Duration::from_mins(1))?;
+            set_mtime_age(&old_dir, std::time::Duration::from_hours(2))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             tokio::fs::set_permissions(&old_dir, std::fs::Permissions::from_mode(0o555)).await?;
             let result = rm(
                 &PROGRESS,
@@ -2037,7 +2036,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -2072,8 +2071,8 @@ mod tests {
             let test_path = testutils::create_temp_dir().await?;
             let old_empty = test_path.join("old_empty");
             tokio::fs::create_dir(&old_empty).await?;
-            set_mtime_age(&old_empty, std::time::Duration::from_secs(7200))?;
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&old_empty, std::time::Duration::from_hours(2))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             let summary = rm(
                 &PROGRESS,
                 &test_path,
@@ -2081,7 +2080,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -2106,10 +2105,10 @@ mod tests {
             tokio::fs::write(&old_keep, "x").await?;
             tokio::fs::write(&old_drop, "x").await?;
             tokio::fs::write(&new_drop, "x").await?;
-            set_mtime_age(&old_keep, std::time::Duration::from_secs(7200))?;
-            set_mtime_age(&old_drop, std::time::Duration::from_secs(7200))?;
-            set_mtime_age(&new_drop, std::time::Duration::from_secs(60))?;
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&old_keep, std::time::Duration::from_hours(2))?;
+            set_mtime_age(&old_drop, std::time::Duration::from_hours(2))?;
+            set_mtime_age(&new_drop, std::time::Duration::from_mins(1))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             let mut filter = crate::filter::FilterSettings::new();
             filter.add_exclude("*.log").unwrap();
             let summary = rm(
@@ -2119,7 +2118,7 @@ mod tests {
                     fail_early: false,
                     filter: Some(filter),
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -2150,9 +2149,9 @@ mod tests {
             let new_file = test_path.join("new.txt");
             tokio::fs::write(&old_file, "x").await?;
             tokio::fs::write(&new_file, "x").await?;
-            set_mtime_age(&old_file, std::time::Duration::from_secs(7200))?;
-            set_mtime_age(&new_file, std::time::Duration::from_secs(60))?;
-            set_mtime_age(&test_path, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&old_file, std::time::Duration::from_hours(2))?;
+            set_mtime_age(&new_file, std::time::Duration::from_mins(1))?;
+            set_mtime_age(&test_path, std::time::Duration::from_hours(2))?;
             let summary = rm(
                 &PROGRESS,
                 &test_path,
@@ -2160,7 +2159,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: Some(DryRunMode::Explain),
@@ -2189,7 +2188,7 @@ mod tests {
             let test_path = testutils::create_temp_dir().await?;
             let old_inside = test_path.join("old.txt");
             tokio::fs::write(&old_inside, "x").await?;
-            set_mtime_age(&old_inside, std::time::Duration::from_secs(7200))?;
+            set_mtime_age(&old_inside, std::time::Duration::from_hours(2))?;
             // test_path itself is left fresh (recent mtime)
             tokio::fs::set_permissions(&test_path, std::fs::Permissions::from_mode(0o555)).await?;
             let summary = rm(
@@ -2199,7 +2198,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -2235,7 +2234,7 @@ mod tests {
             let test_path = testutils::create_temp_dir().await?;
             let new_file = test_path.join("new.txt");
             tokio::fs::write(&new_file, "x").await?;
-            set_mtime_age(&new_file, std::time::Duration::from_secs(60))?;
+            set_mtime_age(&new_file, std::time::Duration::from_mins(1))?;
             let summary = rm(
                 &PROGRESS,
                 &new_file,
@@ -2243,7 +2242,7 @@ mod tests {
                     fail_early: false,
                     filter: None,
                     time_filter: Some(TimeFilter {
-                        modified_before: Some(std::time::Duration::from_secs(3600)),
+                        modified_before: Some(std::time::Duration::from_hours(1)),
                         created_before: None,
                     }),
                     dry_run: None,
@@ -2318,11 +2317,8 @@ mod tests {
             let test_path = testutils::create_temp_dir().await?;
             let file_count = 200;
             for i in 0..file_count {
-                tokio::fs::write(
-                    test_path.join(format!("{}.txt", i)),
-                    format!("content-{}", i),
-                )
-                .await?;
+                tokio::fs::write(test_path.join(format!("{i}.txt")), format!("content-{i}"))
+                    .await?;
             }
             // set a very low limit to force permit contention
             let admission = testutils::AdmissionLimit::new().await;
@@ -2365,12 +2361,12 @@ mod tests {
                 tokio::fs::create_dir_all(&dir).await?;
                 for f in 0..files_per_level {
                     tokio::fs::write(
-                        dir.join(format!("f{}_{}.txt", level, f)),
-                        format!("L{}F{}", level, f),
+                        dir.join(format!("f{level}_{f}.txt")),
+                        format!("L{level}F{f}"),
                     )
                     .await?;
                 }
-                dir = dir.join(format!("d{}", level));
+                dir = dir.join(format!("d{level}"));
             }
             let admission = testutils::AdmissionLimit::new().await;
             admission.set_files_in_flight(limit);
@@ -2627,9 +2623,8 @@ mod tests {
                 &RACE_PROGRESS,
             )
             .with_relative_path(std::path::PathBuf::from("entry"));
-            let error = match visitor.dir_pre(&cx, &(), &handle).await {
-                Ok(_) => anyhow::bail!("a replacement passed the directory identity check"),
-                Err(error) => error,
+            let Err(error) = visitor.dir_pre(&cx, &(), &handle).await else {
+                anyhow::bail!("a replacement passed the directory identity check");
             };
             assert!(format!("{:#}", error.source).contains("changed identity before descent"));
             assert_eq!(

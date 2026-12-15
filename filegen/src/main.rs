@@ -19,7 +19,7 @@ impl std::str::FromStr for Dirwidth {
             .split(',')
             .map(str::parse::<usize>)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!("Invalid dirwidth specification '{}': {}", s, e))?;
+            .map_err(|e| anyhow::anyhow!("Invalid dirwidth specification '{s}': {e}"))?;
         // validate that all values are > 0
         if let Some((index, _)) = value.iter().enumerate().find(|&(_, &v)| v == 0) {
             anyhow::bail!(
@@ -154,7 +154,7 @@ async fn async_main(args: Args) -> Result<common::filegen::Summary> {
     Ok(summary)
 }
 
-fn main() -> Result<(), anyhow::Error> {
+fn main() {
     let args = Args::parse();
     let files_in_flight = args.common.resolve_files_in_flight();
     let func = {
@@ -184,5 +184,4 @@ fn main() -> Result<(), anyhow::Error> {
     if res.is_none() {
         std::process::exit(1);
     }
-    Ok(())
 }

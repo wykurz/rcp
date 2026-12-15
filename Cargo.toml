@@ -38,9 +38,27 @@ remote = { package = "rcp-tools-remote", version = "0.44.0", path = "remote", de
 # CI and `just lint` pass `-D warnings` so warnings fail the build without
 # breaking quick local checks or future toolchain upgrades.
 all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
 cargo = { level = "warn", priority = -1 }
 # transitive dependency version splits are outside our direct control
 multiple_crate_versions = "allow"
+# `{path:?}` intentionally quotes and escapes filenames in CLI errors and dry-run output
+unnecessary_debug_formatting = "allow"
+# temporary deferrals removed in Slices 3 and 4
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+doc_markdown = "allow"
+fn_params_excessive_bools = "allow"
+large_futures = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
 # sound nursery lints
 derive_partial_eq_without_eq = "warn"
 equatable_if_let = "warn"

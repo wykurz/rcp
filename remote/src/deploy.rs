@@ -131,7 +131,7 @@ use std::time::Duration;
 
 const LOCAL_RCPD_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_STAGING_OWNER_GRACE: Duration = Duration::from_secs(1);
-const REMOTE_STAGING_FINALIZATION_MINIMUM: Duration = Duration::from_secs(60);
+const REMOTE_STAGING_FINALIZATION_MINIMUM: Duration = Duration::from_mins(1);
 const DEPLOYMENT_READY_RECORD: &str = "RCP_DEPLOY_READY";
 const DEPLOYMENT_READY_OUTPUT_LIMIT: usize = 4096;
 const DEPLOYMENT_WRITE_CHUNK_SIZE: usize = 64 * 1024;
@@ -173,10 +173,10 @@ fn validate_transfer_completion(
     write_result: Option<anyhow::Result<()>>,
     shutdown_result: Option<std::io::Result<()>>,
     stderr_data: &crate::CapturedOutput,
-    status: &std::process::ExitStatus,
+    status: std::process::ExitStatus,
 ) -> anyhow::Result<()> {
     if let Some(Err(write_error)) = write_result {
-        let context = format_write_error_context(stderr_data.rendered().as_bytes(), status);
+        let context = format_write_error_context(stderr_data.rendered().as_bytes(), &status);
         return Err(write_error.context(context));
     }
 
@@ -185,10 +185,9 @@ fn validate_transfer_completion(
         anyhow::bail!(
             "failed to transfer binary to remote host\n\
             \n\
-            stderr: {}\n\
+            stderr: {stderr}\n\
             \n\
-            {TRANSFER_HINTS}",
-            stderr
+            {TRANSFER_HINTS}"
         );
     }
 
@@ -231,7 +230,10 @@ fn path_discovery_result(
     }
 }
 
-fn path_candidate_from_output(output: Output, searched_paths: &mut Vec<String>) -> Option<PathBuf> {
+fn path_candidate_from_output(
+    output: &Output,
+    searched_paths: &mut Vec<String>,
+) -> Option<PathBuf> {
     if output.status.success() {
         let path = String::from_utf8_lossy(&output.stdout);
         let path = path.trim();
@@ -345,8 +347,9 @@ async fn find_local_rcpd_binary_with_context_from_current_exe(
         &mut searched_paths,
     )?;
 
-    if let Some(path) =
-        path_output.and_then(|output| path_candidate_from_output(output, &mut searched_paths))
+    if let Some(path) = path_output
+        .as_ref()
+        .and_then(|output| path_candidate_from_output(output, &mut searched_paths))
     {
         // keep child ownership inside the probe's fixed-deadline termination/reap funnel.
         match check_local_rcpd_version(
@@ -396,7 +399,7 @@ fn final_local_candidate_failure(
         - or build for this host with: ./scripts/cargo-host.sh build --release --bin rcpd",
         searched_paths
             .iter()
-            .map(|p| format!("- {}", p))
+            .map(|p| format!("- {p}"))
             .collect::<Vec<_>>()
             .join("\n"),
         crate::RCPD_INSTALL_GUIDE
@@ -524,7 +527,7 @@ async fn run_local_version_probe(
             preparation
                 .cleanup
                 .defer_bounded("rcp-local-candidate-reap", move |budget| {
-                    reap_interrupted_local_candidate(child, &candidate, budget);
+                    reap_interrupted_local_candidate(child, &candidate, &budget);
                 });
             match interrupted {
                 LocalProbeOutcome::Cancelled => {
@@ -546,9 +549,9 @@ async fn run_local_version_probe(
 fn reap_interrupted_local_candidate(
     mut child: tokio::process::Child,
     candidate: &std::path::Path,
-    budget: crate::CleanupBudget,
+    budget: &crate::CleanupBudget,
 ) {
-    match crate::poll_process_exit_until_deadline(&budget, || {
+    match crate::poll_process_exit_until_deadline(budget, || {
         child.try_wait().map(|status| status.is_some())
     }) {
         Ok(true) => {}
@@ -690,7 +693,7 @@ pub(crate) async fn deploy_rcpd_with_context<S: crate::SshSessionOwner>(
     )
     .await?;
     preparation.ensure_active()?;
-    let remote_path = format!("{}/.cache/rcp/bin/rcpd-{}", home, version);
+    let remote_path = format!("{home}/.cache/rcp/bin/rcpd-{version}");
 
     // choose the temp path before starting the transaction, then give the remote shell sole cleanup
     // ownership through its EXIT trap. A transfer that fails after creating the file must not leak
@@ -791,8 +794,8 @@ fn unique_temp_filename(filename: &str) -> String {
     let unique = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
     // extract version from filename (format: rcpd-{version})
     match filename.strip_prefix("rcpd-") {
-        Some(version) => format!(".rcpd-{}.tmp.{}", version, unique),
-        None => format!(".{}.tmp.{}", filename, unique),
+        Some(version) => format!(".rcpd-{version}.tmp.{unique}"),
+        None => format!(".{filename}.tmp.{unique}"),
     }
 }
 
@@ -826,6 +829,7 @@ async fn transfer_binary_base64<S: crate::SshSessionOwner>(
     deadline: crate::BootstrapDeadline,
 ) -> anyhow::Result<()> {
     use base64::Engine;
+    use tokio::io::AsyncWriteExt;
 
     // encode binary as base64
     let encoded = base64::engine::general_purpose::STANDARD.encode(binary);
@@ -911,13 +915,10 @@ async fn transfer_binary_base64<S: crate::SshSessionOwner>(
         );
     }
 
-    // write to stdin and close it before reading stdout/stderr
-    // this ensures the child process receives EOF on stdin before we wait for it to finish
-    use tokio::io::AsyncWriteExt;
-
-    // write all base64 data to stdin, capturing errors instead of returning
-    // immediately — if this fails (e.g. broken pipe), we still need to read
-    // stderr to learn why the remote command failed
+    // write all base64 data to stdin and close it before reading stdout/stderr
+    // this ensures the child process receives EOF on stdin before we wait for it to finish;
+    // capture errors instead of returning immediately — if this fails (e.g. broken pipe), we
+    // still need to read stderr to learn why the remote command failed
     let write_result = tokio::select! {
         biased;
         () = preparation.cancellation.cancelled() => None,
@@ -972,7 +973,7 @@ async fn transfer_binary_base64<S: crate::SshSessionOwner>(
         tracing::debug!("failed to drain remote deployment stderr: {error:#}");
     }
 
-    validate_transfer_completion(write_result, shutdown_result, &stderr_data, &status)
+    validate_transfer_completion(write_result, shutdown_result, &stderr_data, status)
 }
 
 async fn write_deployment_payload<W>(
@@ -1069,8 +1070,7 @@ where
             > DEPLOYMENT_READY_OUTPUT_LIMIT
         {
             anyhow::bail!(
-                "remote deployment output before readiness exceeds the {}-byte limit",
-                DEPLOYMENT_READY_OUTPUT_LIMIT
+                "remote deployment output before readiness exceeds the {DEPLOYMENT_READY_OUTPUT_LIMIT}-byte limit"
             );
         }
         line.extend_from_slice(&available[..take]);
@@ -1137,7 +1137,7 @@ pub(crate) async fn cleanup_old_versions_with_context<S: crate::SshSessionOwner>
 
     // list all rcpd-* files sorted by modification time (newest first)
     // keep the newest N, remove the rest
-    let cache_dir = format!("{}/.cache/rcp/bin", home);
+    let cache_dir = format!("{home}/.cache/rcp/bin");
     let cmd = format!(
         "cd {} 2>/dev/null && ls -t rcpd-* 2>/dev/null | tail -n +{} | xargs -r rm -f",
         crate::shell_escape(&cache_dir),
@@ -1155,13 +1155,13 @@ pub(crate) async fn cleanup_old_versions_with_context<S: crate::SshSessionOwner>
         .await
         .context("failed to run cleanup command on remote host")?;
 
-    if !output.status.success() {
+    if output.status.success() {
+        tracing::debug!("Old versions cleaned up successfully");
+    } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // log but don't fail - cleanup is best-effort
         // rcp-error-log-allow: stderr is already-rendered remote output, not an error chain
         tracing::warn!("cleanup of old versions failed (non-fatal): {}", stderr);
-    } else {
-        tracing::debug!("Old versions cleaned up successfully");
     }
 
     Ok(())
@@ -1506,7 +1506,7 @@ mod tests {
         };
         let mut searched_paths = Vec::new();
 
-        let candidate = path_candidate_from_output(output, &mut searched_paths);
+        let candidate = path_candidate_from_output(&output, &mut searched_paths);
 
         assert_eq!(candidate, None);
         assert_eq!(searched_paths, ["PATH (via 'command -v rcpd'): not found"]);
@@ -1592,7 +1592,7 @@ mod tests {
                 .expect("deployment read worker dropped its start signal");
             cancellation.cancel();
         };
-        let (_, result) = tokio::join!(
+        let ((), result) = tokio::join!(
             cancel_after_start,
             tokio::time::timeout(Duration::from_secs(1), read),
         );
@@ -2027,7 +2027,7 @@ mod tests {
             .into())),
             None,
             &stderr,
-            &std::process::ExitStatus::from_raw(1 << 8),
+            std::process::ExitStatus::from_raw(1 << 8),
         )
         .unwrap_err();
 
@@ -2067,7 +2067,7 @@ mod tests {
                 "shutdown failed",
             ))),
             &stderr,
-            &std::process::ExitStatus::from_raw(1 << 8),
+            std::process::ExitStatus::from_raw(1 << 8),
         )
         .unwrap_err();
         let error = format!("{error:#}");
@@ -2087,7 +2087,7 @@ mod tests {
                 "shutdown failed",
             ))),
             &crate::CapturedOutput::default(),
-            &std::process::ExitStatus::from_raw(0),
+            std::process::ExitStatus::from_raw(0),
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("failed to shutdown stdin: shutdown failed"));

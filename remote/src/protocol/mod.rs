@@ -844,7 +844,7 @@ impl std::str::FromStr for RcpdRole {
         match s.to_lowercase().as_str() {
             "source" => Ok(Self::Source),
             "destination" | "dest" => Ok(Self::Destination),
-            _ => Err(anyhow::anyhow!("invalid role: {}", s)),
+            _ => Err(anyhow::anyhow!("invalid role: {s}")),
         }
     }
 }
@@ -932,7 +932,7 @@ pub fn parse_ssh_connection_server_addr(value: &str) -> Option<std::net::SocketA
         std::net::IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
             .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
-        v4 => v4,
+        v4 @ std::net::IpAddr::V4(_) => v4,
     };
     let server_port = parts.next()?.parse::<u16>().ok()?;
     if server_ip.is_unspecified() || server_port == 0 {

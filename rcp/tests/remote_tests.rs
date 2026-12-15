@@ -5,6 +5,7 @@
 
 #![cfg(not(rcp_nix_sandbox))]
 
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 
 #[path = "support/acl.rs"]
@@ -96,9 +97,9 @@ fn require_local_ssh() {
 
 #[tokio::test]
 async fn remote_buffer_settings_preserve_small_frames_over_tcp_and_tls() {
-    require_local_ssh();
     static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
         std::sync::LazyLock::new(common::progress::Progress::new);
+    require_local_ssh();
     let fixture = tempfile::tempdir().unwrap();
     let src = fixture.path().join("source");
     std::fs::create_dir(&src).unwrap();
@@ -156,9 +157,9 @@ async fn remote_buffer_settings_preserve_small_frames_over_tcp_and_tls() {
 
 #[tokio::test]
 async fn remote_buffer_retention_overrides_copy_multiple_files_in_both_directions() {
-    require_local_ssh();
     static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
         std::sync::LazyLock::new(common::progress::Progress::new);
+    require_local_ssh();
     let fixture = tempfile::tempdir().unwrap();
     let src = fixture.path().join("source");
     std::fs::create_dir(&src).unwrap();
@@ -242,9 +243,9 @@ async fn remote_buffer_retention_overrides_copy_multiple_files_in_both_direction
 
 #[tokio::test]
 async fn remote_scoped_timings_cover_single_pass_discovery_and_all_process_roles() {
-    require_local_ssh();
     static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
         std::sync::LazyLock::new(common::progress::Progress::new);
+    require_local_ssh();
     let fixture = tempfile::tempdir().unwrap();
     let src = fixture.path().join("source");
     std::fs::create_dir_all(src.join("nested")).unwrap();
@@ -633,7 +634,7 @@ fn run_rcp_and_capture_daemon_logs(args: &[&str]) -> (std::process::Output, Stri
     for entry in std::fs::read_dir(logs.path()).unwrap() {
         let path = entry.unwrap().path();
         let content = std::fs::read_to_string(&path).unwrap();
-        contents.push_str(&format!("{}:\n{content}\n", path.display()));
+        let _ = writeln!(contents, "{}:\n{content}", path.display());
     }
     assert!(
         rcpd_role_hellos_received(logs.path()),
@@ -1226,10 +1227,13 @@ fn test_remote_dial9_trace_copies_and_forwards_daemon_notices() {
             .map(|entry| entry.unwrap().path())
             .filter(|path| {
                 path.is_file()
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+                    && (path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+                        || path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.ends_with(".bin.gz")))
             })
             .collect();
         assert!(
@@ -3356,9 +3360,8 @@ fn test_remote_copy_directory_permissions_preserved_despite_file_errors() {
     let dst_parent_mode = dst_parent.metadata().unwrap().permissions().mode() & 0o777;
     assert_eq!(
         dst_parent_mode, 0o750,
-        "parent directory should have preserved permissions (0o750), got 0o{:o}. \
-         This indicates DirectoryComplete was not sent after file errors.",
-        dst_parent_mode
+        "parent directory should have preserved permissions (0o750), got 0o{dst_parent_mode:o}. \
+         This indicates DirectoryComplete was not sent after file errors."
     );
     // non-zero exit due to failures
     assert!(
@@ -3611,11 +3614,11 @@ fn create_large_test_file(path: &std::path::Path, size_mb: usize) {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_remote_rcpd_exits_when_master_killed() {
-    require_local_ssh();
     // each rcpd reserves 50 one-MiB DATA tokens at five tokens/sec, keeping the copy alive long
     // enough to observe both marked roles without relying on loopback throughput or metadata ops.
     const IOPS_THROTTLE: usize = 5;
     const FILE_SIZE_MIB: usize = 50;
+    require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
     let src_file = src_dir.path().join("throttled_file.dat");
     create_large_test_file(&src_file, FILE_SIZE_MIB);
@@ -3733,6 +3736,14 @@ fn test_remote_rcpd_exits_when_master_killed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_remote_destination_rcpd_killed_reports_error_not_abort() {
+    // `--iops-throttle` is the lever that bites, because it gates the DATA path: rcpd takes
+    // `((size - 1) / chunk_size) + 1` tokens per file before it writes any of it (see
+    // `rcp::destination::process_single_file`). 50 MiB at a 1 MiB chunk is 50 tokens, and at 5
+    // tokens/sec that is a ~10s stall — deterministic, bounded, and comfortably inside the 40s
+    // `timeout` below. Both rcpds get the setting (`RcpdConfig::to_args` forwards
+    // `--iops-throttle`/`--chunk-size`), so the transfer cannot outrun the kill from either end.
+    const IOPS_THROTTLE: usize = 5;
+    const FILE_SIZE_MIB: usize = 50;
     // regression test: the master used to `.expect()` a clean EOF when a peer's control
     // connection closed without a message. Since the workspace sets `panic = "abort"`, that
     // hit SIGABRT (exit 134, core dump, discarded tracing output) instead of the intended
@@ -3748,15 +3759,6 @@ fn test_remote_destination_rcpd_killed_reports_error_not_abort() {
     // in well under a second — and neither does `--ops-throttle`, which gates METADATA syscalls, of
     // which a single-file copy has only a handful. Left to chance the copy finishes before the kill
     // and the test fails on the "no destination rcpd of ours to kill" assert below.
-    //
-    // `--iops-throttle` is the lever that bites, because it gates the DATA path: rcpd takes
-    // `((size - 1) / chunk_size) + 1` tokens per file before it writes any of it (see
-    // `rcp::destination::process_single_file`). 50 MiB at a 1 MiB chunk is 50 tokens, and at 5
-    // tokens/sec that is a ~10s stall — deterministic, bounded, and comfortably inside the 40s
-    // `timeout` below. Both rcpds get the setting (`RcpdConfig::to_args` forwards
-    // `--iops-throttle`/`--chunk-size`), so the transfer cannot outrun the kill from either end.
-    const IOPS_THROTTLE: usize = 5;
-    const FILE_SIZE_MIB: usize = 50;
     let src_file = src_dir.path().join("large_file.dat");
     eprintln!("Creating {FILE_SIZE_MIB}MiB test file...");
     create_large_test_file(&src_file, FILE_SIZE_MIB);
@@ -3996,9 +3998,9 @@ fn test_remote_destination_rcpd_killed_reports_error_not_abort() {
 /// pass while proving nothing.
 #[test]
 fn test_remote_overwrite_recovers_when_destination_appears_after_classification() {
-    require_local_ssh();
     const IOPS_THROTTLE: usize = 4;
     const FILE_SIZE_MIB: usize = 20;
+    require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
     let src_file = src_dir.path().join("appears.dat");
     create_large_test_file(&src_file, FILE_SIZE_MIB);
@@ -4105,9 +4107,9 @@ fn test_remote_overwrite_recovers_when_destination_appears_after_classification(
 #[cfg(target_os = "linux")]
 #[test]
 fn test_remote_rcpd_no_zombie_processes() {
-    require_local_ssh();
     const IOPS_THROTTLE: usize = 5;
     const FILE_SIZE_MIB: usize = 10;
+    require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
     let src_file = src_dir.path().join("throttled-file.dat");
     create_large_test_file(&src_file, FILE_SIZE_MIB);
@@ -4220,12 +4222,11 @@ fn test_remote_rcpd_no_zombie_processes() {
         if remaining.is_empty() {
             break;
         }
-        if cleanup_start.elapsed() >= std::time::Duration::from_secs(5) {
-            panic!(
-                "rcpd processes owned by this test did not disappear within {:?}: {remaining:?}",
-                cleanup_start.elapsed()
-            );
-        }
+        assert!(
+            cleanup_start.elapsed() < std::time::Duration::from_secs(5),
+            "rcpd processes owned by this test did not disappear within {:?}: {remaining:?}",
+            cleanup_start.elapsed()
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     eprintln!(
@@ -4314,7 +4315,7 @@ fn test_remote_auto_deploy_rcpd() {
     let deployed_tag = semantic_version.replace('+', "-");
     // clean up any previously deployed rcpd for this version to force deployment
     let cache_dir = cache_bin_dir(home.path());
-    let deployed_rcpd = cache_dir.join(format!("rcpd-{}", deployed_tag));
+    let deployed_rcpd = cache_dir.join(format!("rcpd-{deployed_tag}"));
     if deployed_rcpd.exists() {
         eprintln!(
             "Removing existing deployed rcpd to force re-deployment: {}",
@@ -4326,8 +4327,7 @@ fn test_remote_auto_deploy_rcpd() {
     // this allows deployment to find the correct local rcpd binary (same build as rcp) to transfer.
     // we can't reliably hide all rcpd binaries (e.g., nix profile is owned by root).
     eprintln!(
-        "Testing auto-deployment with version {} (using --rcpd-path=/nonexistent/rcpd)",
-        semantic_version
+        "Testing auto-deployment with version {semantic_version} (using --rcpd-path=/nonexistent/rcpd)"
     );
     let output = run_rcp_with_args_home_and_env(
         &[
@@ -4439,7 +4439,7 @@ fn test_remote_auto_deploy_reuses_cached_binary() {
         .expect("Missing semantic version");
     let deployed_tag = semantic_version.replace('+', "-");
     let cache_dir = cache_bin_dir(home.path());
-    let deployed_rcpd = cache_dir.join(format!("rcpd-{}", deployed_tag));
+    let deployed_rcpd = cache_dir.join(format!("rcpd-{deployed_tag}"));
     let first_mtime = std::fs::metadata(&deployed_rcpd)
         .expect("deployed rcpd should exist")
         .modified()
@@ -4509,7 +4509,7 @@ fn test_remote_auto_deploy_cleanup_old_versions() {
         .rev()
         .collect();
     for (idx, version) in old_versions.iter().enumerate() {
-        let fake_binary = cache_dir.join(format!("rcpd-{}", version));
+        let fake_binary = cache_dir.join(format!("rcpd-{version}"));
         std::fs::write(&fake_binary, "fake old binary").expect("Failed to create fake binary");
         // set mtime to make them old (10 seconds apart, oldest first)
         let mtime = std::time::SystemTime::now()
@@ -4562,7 +4562,7 @@ fn test_remote_auto_deploy_cleanup_old_versions() {
     eprintln!("  {} exists: {}", &old_versions[1], old_exists);
     eprintln!("  {} exists: {}", &old_versions[2], newer_exists);
     eprintln!("  {} exists: {}", &old_versions[3], newest_old_exists);
-    eprintln!("  {} exists: {}", current_version, current_exists);
+    eprintln!("  {current_version} exists: {current_exists}");
     // verify cleanup worked: oldest 2 should be deleted, newest 3 kept
     assert!(
         !oldest_exists,
@@ -4586,12 +4586,11 @@ fn test_remote_auto_deploy_cleanup_old_versions() {
     );
     assert!(
         current_exists,
-        "Current version {} should be kept",
-        current_version
+        "Current version {current_version} should be kept"
     );
     // cleanup our fake binaries that were kept
     for version in &old_versions[2..] {
-        let _ = std::fs::remove_file(cache_dir.join(format!("rcpd-{}", version)));
+        let _ = std::fs::remove_file(cache_dir.join(format!("rcpd-{version}")));
     }
     eprintln!("✓ Cleanup of old versions works correctly");
 }
@@ -4642,7 +4641,7 @@ fn test_remote_auto_deploy_on_version_mismatch() {
     // clean up any previously deployed rcpd for this version to force deployment
     let cache_dir = cache_bin_dir(home.path());
     let deployed_tag = semantic_version.replace('+', "-");
-    let deployed_rcpd = cache_dir.join(format!("rcpd-{}", deployed_tag));
+    let deployed_rcpd = cache_dir.join(format!("rcpd-{deployed_tag}"));
     if deployed_rcpd.exists() {
         match std::fs::remove_file(&deployed_rcpd) {
             Ok(()) => {}
@@ -4657,8 +4656,7 @@ fn test_remote_auto_deploy_on_version_mismatch() {
 
     let rcpd_path_arg = format!("--rcpd-path={}", fake_rcpd_path.to_str().unwrap());
     eprintln!(
-        "Testing auto-deployment on version mismatch (fake rcpd reports 0.0.0-fake, expected {})",
-        semantic_version
+        "Testing auto-deployment on version mismatch (fake rcpd reports 0.0.0-fake, expected {semantic_version})"
     );
 
     let output = run_rcp_with_args_home_and_env(
@@ -4981,8 +4979,7 @@ fn test_remote_auto_deploy_error_permission_denied() {
             || combined_output.contains("Permission denied creating")
             || combined_output.contains("failed to deploy rcpd")
             || combined_output.contains("Broken pipe"),
-        "error message should mention permission or deployment failure: {}",
-        combined_output
+        "error message should mention permission or deployment failure: {combined_output}"
     );
     eprintln!("✓ permission denied error handling works correctly");
 }
@@ -5153,7 +5150,7 @@ fn test_remote_copy_very_deep_nesting() {
     let mut current_path = src_dir.path().join("deep");
     std::fs::create_dir(&current_path).unwrap();
     for i in 0..100 {
-        current_path = current_path.join(format!("level{}", i));
+        current_path = current_path.join(format!("level{i}"));
         std::fs::create_dir(&current_path).unwrap();
     }
     // create a file at the deepest level
@@ -5166,7 +5163,7 @@ fn test_remote_copy_very_deep_nesting() {
     // verify deepest file exists
     let mut verify_path = dst_root;
     for i in 0..100 {
-        verify_path = verify_path.join(format!("level{}", i));
+        verify_path = verify_path.join(format!("level{i}"));
     }
     assert_eq!(get_file_content(&verify_path.join("deep.txt")), "deepest");
     // verify summary
@@ -5722,8 +5719,7 @@ fn test_remote_file_failure_still_applies_parent_directory_metadata() {
     assert_eq!(
         dst_mode_after, 0o700,
         "Destination directory permissions should be updated to 0o700 from source, \
-         but got {:o}. This indicates the Directory metadata message was never sent.",
-        dst_mode_after
+         but got {dst_mode_after:o}. This indicates the Directory metadata message was never sent."
     );
 }
 
@@ -5925,8 +5921,7 @@ fn test_remote_copy_progress_reporting() {
     let dst_subdir = dst_dir.path().join("filegen").join("dir0");
     assert!(
         dst_subdir.exists(),
-        "Destination subdirectory should exist: {:?}",
-        dst_subdir
+        "Destination subdirectory should exist: {dst_subdir:?}"
     );
     // check stderr for progress output - should contain progress updates with file counts
     // the progress output includes "files:" lines showing copied file counts
@@ -5942,7 +5937,7 @@ fn test_remote_copy_progress_reporting() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("files:") {
             // parse the number after "files:"
-            rest.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false)
+            rest.trim().parse::<u64>().is_ok_and(|n| n > 0)
         } else {
             false
         }
@@ -7112,8 +7107,7 @@ fn test_remote_filter_exclude_with_nested_symlinks() {
     // symlink should exist (target.txt is excluded so link is broken — use symlink_metadata)
     assert!(
         std::fs::symlink_metadata(dst_root.join("subdir/link"))
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false),
+            .is_ok_and(|m| m.file_type().is_symlink()),
         "subdir/link symlink should exist"
     );
     // no .txt files should be copied
@@ -7648,11 +7642,11 @@ fn test_remote_preserve_settings_file_7777() {
 /// what makes the sampling deterministic instead of a race against loopback TCP.
 #[test]
 fn test_remote_copy_creates_file_owner_only_until_written() {
-    require_local_ssh();
     /// The mode a destination file is created at (`common::safedir::DST_FILE_CREATE_MODE`).
     const CREATE_MODE: u32 = 0o600;
     /// The source mode, and so the mode the destination must end at.
     const SRC_MODE: u32 = 0o4755;
+    require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
     // the reachable case: a world-searchable destination directory, i.e. any repeat or incremental
     // copy into an existing tree
@@ -7760,7 +7754,7 @@ fn test_remote_auto_meta_throttle_flags_propagate_to_rcpd() {
     create_test_file(&src_path.join("a.txt"), "a", 0o644);
     create_test_file(&src_path.join("b.txt"), "b", 0o644);
     let src_remote = format!("localhost:{}", src_path.to_str().unwrap());
-    let dst_remote = format!("localhost:{}", dst_dir.path().join("dst").to_str().unwrap(),);
+    let dst_remote = format!("localhost:{}", dst_dir.path().join("dst").to_str().unwrap());
     let output = run_rcp_and_expect_success(&[
         "--auto-meta-throttle",
         "--auto-meta-initial-cwnd=7",
@@ -8144,9 +8138,9 @@ fn test_remote_source_no_ack_subtree_over_budget_does_not_hang() {
 /// Several cursor batches, deep branches, and sibling files exercise independent progress.
 #[tokio::test]
 async fn remote_capacity_one_deep_tree_preserves_files_and_directory_metadata() {
-    require_local_ssh();
     static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
         std::sync::LazyLock::new(common::progress::Progress::new);
+    require_local_ssh();
     let fixture = tempfile::tempdir().unwrap();
     let src = fixture.path().join("source");
     std::fs::create_dir(&src).unwrap();
@@ -8287,9 +8281,9 @@ fn remote_many_small_directories_fit_the_destination_descriptor_limit() {
 /// Parallel directory traversal fits a low hard descriptor limit even with large pending capacity.
 #[tokio::test]
 async fn remote_parallel_directories_preserve_every_subtree_under_a_low_hard_limit() {
-    require_local_ssh();
     static PROGRESS: std::sync::LazyLock<common::progress::Progress> =
         std::sync::LazyLock::new(common::progress::Progress::new);
+    require_local_ssh();
     for (branches, depth, file_limit, streams, multiplier, descriptor_limit) in [
         (64, 13, "64", "64", "16", 1024),
         (20, 80, "20", "20", "4", 1024),
@@ -9986,8 +9980,7 @@ fn test_remote_sudo_strict_reuse_restores_foreign_owned_dir() {
     let sudo_ok = std::process::Command::new("sudo")
         .args(["-n", "true"])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if skip_unless(sudo_ok, "passwordless sudo") {
         return;
     }
@@ -9995,8 +9988,7 @@ fn test_remote_sudo_strict_reuse_restores_foreign_owned_dir() {
     let root_ssh_ok = std::process::Command::new("sudo")
         .args(["-n", "ssh", "-o", "BatchMode=yes", "localhost", "true"])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     if skip_unless(root_ssh_ok, "passwordless root SSH-to-localhost") {
         return;
     }
@@ -11363,10 +11355,10 @@ struct TestPrivateSshd {
 #[cfg(target_os = "linux")]
 impl TestPrivateSshd {
     fn start(bind_ip: std::net::IpAddr) -> Self {
-        Self::start_with_options(bind_ip, TestPrivateSshdOptions::default())
+        Self::start_with_options(bind_ip, &TestPrivateSshdOptions::default())
     }
 
-    fn start_with_options(bind_ip: std::net::IpAddr, options: TestPrivateSshdOptions<'_>) -> Self {
+    fn start_with_options(bind_ip: std::net::IpAddr, options: &TestPrivateSshdOptions<'_>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let host_key = match options.host_key_path {
             Some(path) => path.to_path_buf(),
@@ -11428,11 +11420,12 @@ impl TestPrivateSshd {
             .unwrap();
             std::fs::set_permissions(&forced_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
             let alt_pub = std::fs::read_to_string(alt_key.with_extension("pub")).unwrap();
-            auth_keys_contents.push_str(&format!(
+            let _ = write!(
+                auth_keys_contents,
                 "command=\"{}\" {}",
                 forced_cmd.display(),
                 alt_pub
-            ));
+            );
             Some(alt_key)
         } else {
             None
@@ -12011,7 +12004,7 @@ fn test_remote_shared_endpoint_mismatched_peers_uses_three_host_not_same_host() 
     // live peer identities (simulating a load-balanced SSH pool landing on different backends).
     let sshd = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             alt_key_fake_hostname: Some("lb-backend-b"),
             ..Default::default()
         },
@@ -12095,7 +12088,7 @@ fn test_remote_three_host_tilde_destination_honors_strict_host_key_checking_befo
     let sshd_src = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let sshd_dst = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             force_home: Some(remote_home.path()),
             ..Default::default()
         },
@@ -12336,15 +12329,15 @@ fn test_remote_ssh_transport_mixed_client_any_server_inet6() {
     };
     let sshd_local = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        v6_opts(),
+        &v6_opts(),
     );
     let sshd_src = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        v6_opts(),
+        &v6_opts(),
     );
     let sshd_dst = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        v6_opts(),
+        &v6_opts(),
     );
     // client ssh_config explicitly uses `AddressFamily any` while every server `sshd` enforces
     // `AddressFamily inet6`: source loopback target family must be chosen independently of the
@@ -12501,7 +12494,7 @@ fn test_remote_ssh_plaintext_denied_forward_fails_promptly() {
     let sshd_local = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let sshd_no_fwd = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             allow_tcp_forwarding: Some("no"),
             ..Default::default()
         },
@@ -12739,15 +12732,15 @@ fn test_remote_ssh_transport_cross_family_proxy_inet6_client_to_ipv4_sshd() {
     };
     let sshd_local = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        v4_opts(),
+        &v4_opts(),
     );
     let sshd_src = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        v4_opts(),
+        &v4_opts(),
     );
     let sshd_dst = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        v4_opts(),
+        &v4_opts(),
     );
     let python3 = find_test_program("python3", &["/usr/bin/python3", "/bin/python3"]);
     let proxy_script = home.path().join("proxy-relay.py");
@@ -13040,7 +13033,7 @@ fn test_remote_agent_forward_preauthenticates_before_source_across_host_key_alia
     // and destination `rcpd` setup.
     let sshd_src = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             force_home: Some(remote_home.path()),
             host_key_path: Some(&shared_host_key),
             ..Default::default()
@@ -13048,7 +13041,7 @@ fn test_remote_agent_forward_preauthenticates_before_source_across_host_key_alia
     );
     let sshd_dst = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             force_home: Some(remote_home.path()),
             host_key_path: Some(&shared_host_key),
             ..Default::default()
@@ -13272,7 +13265,7 @@ fn test_remote_plaintext_dry_run_retains_partial_counts_and_fails_promptly_on_de
     let sshd_dst = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let sshd_no_fwd = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             allow_tcp_forwarding: Some("no"),
             ..Default::default()
         },
@@ -13563,7 +13556,7 @@ fn test_remote_ssh_transport_upload_ipv6_session_with_ipv4_permit_listen() {
     let home = tempfile::tempdir().unwrap();
     let sshd_local = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             address_family: Some("any"),
             ..Default::default()
         },
@@ -13573,7 +13566,7 @@ fn test_remote_ssh_transport_upload_ipv6_session_with_ipv4_permit_listen() {
     // back to the alternate literal loopback (`127.0.0.1`) once rejected.
     let sshd_dst = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             address_family: Some("any"),
             permit_listen: Some("127.0.0.1:*"),
             ..Default::default()
@@ -13794,14 +13787,14 @@ fn test_remote_host_key_tofu_and_changed_key_rejection() {
     let sshd_local = TestPrivateSshd::start(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let sshd_src = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             force_home: Some(remote_home.path()),
             ..Default::default()
         },
     );
     let sshd_dst = TestPrivateSshd::start_with_options(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        TestPrivateSshdOptions {
+        &TestPrivateSshdOptions {
             force_home: Some(remote_home.path()),
             ..Default::default()
         },

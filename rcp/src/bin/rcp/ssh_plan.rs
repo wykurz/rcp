@@ -95,7 +95,9 @@ impl ResolvedMasterSshPlan {
             resolved_dst_ssh.as_ref(),
         );
         let preauthenticated_destination =
-            if dest_agent_forward_mode != remote::AgentForwardMode::Off {
+            if dest_agent_forward_mode == remote::AgentForwardMode::Off {
+                None
+            } else {
                 Some(
                     remote::PreauthenticatedDestination::connect(
                         operands.destination.session(),
@@ -107,8 +109,6 @@ impl ResolvedMasterSshPlan {
                     )
                     .await?,
                 )
-            } else {
-                None
             };
         {
             let remote_src = &mut operands.source;

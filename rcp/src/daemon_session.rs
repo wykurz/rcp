@@ -160,11 +160,9 @@ where
                 remote::protocol::MasterToRcpd::Hello(hello) => return Ok(*hello),
                 remote::protocol::MasterToRcpd::Heartbeat => {
                     // master sends periodic heartbeats from spawn while bringing up the peer daemon
-                    continue;
                 }
                 remote::protocol::MasterToRcpd::SshFallbackEndpoints { .. } => {
                     tracing::warn!("ignoring unexpected SshFallbackEndpoints before MasterHello");
-                    continue;
                 }
             },
             MasterReadOutcome::Eof => {
@@ -232,7 +230,7 @@ where
     loop {
         match master_stdin.recv_message().await {
             MasterReadOutcome::Message(message) => match *message {
-                remote::protocol::MasterToRcpd::Heartbeat => continue,
+                remote::protocol::MasterToRcpd::Heartbeat => {}
                 remote::protocol::MasterToRcpd::SshFallbackEndpoints {
                     control_addr,
                     data_addrs,
@@ -325,8 +323,8 @@ fn validate_preview_mode(
     hello: &remote::protocol::MasterHello,
 ) -> anyhow::Result<()> {
     let preview = match hello {
-        remote::protocol::MasterHello::Source { dry_run, .. } => dry_run.is_some(),
-        remote::protocol::MasterHello::Destination { dry_run, .. } => dry_run.is_some(),
+        remote::protocol::MasterHello::Source { dry_run, .. }
+        | remote::protocol::MasterHello::Destination { dry_run, .. } => dry_run.is_some(),
     };
     anyhow::ensure!(
         preview == preview_only,
@@ -416,7 +414,7 @@ where
             outcome = master_stdin.recv_message() => {
                 match outcome {
                     MasterReadOutcome::Message(message) => match *message {
-                        remote::protocol::MasterToRcpd::Heartbeat => continue,
+                        remote::protocol::MasterToRcpd::Heartbeat => {}
                         remote::protocol::MasterToRcpd::SshFallbackEndpoints { .. } => {
                             tracing::warn!(
                                 "ignoring unexpected SshFallbackEndpoints while sending result"
@@ -801,14 +799,14 @@ mod tests {
                     peer_auth: remote::protocol::PeerAuth::None,
                     filter: None,
                     dry_run: dry_run.then_some(common::DryRunMode::Brief),
-                    capture: Default::default(),
+                    capture: remote::protocol::ExtendedMetadataCapture::default(),
                     accept_timeout_sec: 15,
                 };
                 let destination = remote::protocol::MasterHello::Destination {
                     source_control_addr: "127.0.0.1:10001".parse().unwrap(),
                     source_data_addrs: vec!["127.0.0.1:10002".parse().unwrap()],
                     server_name: "source".to_owned(),
-                    preserve: Default::default(),
+                    preserve: common::preserve::Settings::default(),
                     peer_auth: remote::protocol::PeerAuth::None,
                     dry_run: dry_run.then_some(common::DryRunMode::Brief),
                     filter: None,
@@ -1164,7 +1162,7 @@ mod tests {
         let master = tokio::spawn(async move {
             let _keep_stdin_open = master_stdin_tx;
             // with keepalive disabled (0), no heartbeats are sent and reads pause for 60s
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(std::time::Duration::from_mins(1)).await;
             let mut stdout = remote::streams::RecvStream::new(master_stdout_rx);
             while let Some(frame) = stdout
                 .recv_object::<remote::protocol::RcpdToMaster>()
@@ -1193,7 +1191,7 @@ mod tests {
             &peer_connected,
         )
         .await;
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(60));
+        assert_eq!(started.elapsed(), std::time::Duration::from_mins(1));
         assert!(outcome.drain_stdout);
         drop(control_tx);
         finish_stdout_writer(writer_task, stdout_cancel).await;
@@ -1361,7 +1359,7 @@ mod tests {
         let mut send_stream = remote::streams::SendStream::new(writer);
         let mut master_stdin = MasterStdinStream::new(reader, 0);
         let sender = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            tokio::time::sleep(std::time::Duration::from_mins(10)).await;
             send_stream
                 .send_control_message(&remote::protocol::MasterToRcpd::Hello(Box::new(
                     remote::protocol::MasterHello::Source {
@@ -1370,21 +1368,21 @@ mod tests {
                         peer_auth: remote::protocol::PeerAuth::None,
                         filter: None,
                         dry_run: None,
-                        capture: Default::default(),
+                        capture: remote::protocol::ExtendedMetadataCapture::default(),
                         accept_timeout_sec: 15,
                     },
                 )))
                 .await
                 .unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            tokio::time::sleep(std::time::Duration::from_mins(10)).await;
             drop(send_stream);
         });
         let started = tokio::time::Instant::now();
         let _hello = receive_master_hello(&mut master_stdin).await.unwrap();
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(600));
+        assert_eq!(started.elapsed(), std::time::Duration::from_mins(10));
         let loss = master_stdin_watchdog(&mut master_stdin, None).await;
         sender.await.unwrap();
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1200));
+        assert_eq!(started.elapsed(), std::time::Duration::from_mins(20));
         assert_eq!(loss.cause, "master closed its stdin control channel");
         assert!(loss.drain_stdout);
     }
@@ -1403,7 +1401,7 @@ mod tests {
             peer_auth: remote::protocol::PeerAuth::None,
             filter: Some(filter),
             dry_run: None,
-            capture: Default::default(),
+            capture: remote::protocol::ExtendedMetadataCapture::default(),
             accept_timeout_sec: 15,
         };
         let mut encoded = Vec::new();
@@ -1490,7 +1488,7 @@ mod tests {
             peer_auth: remote::protocol::PeerAuth::None,
             filter: None,
             dry_run: None,
-            capture: Default::default(),
+            capture: remote::protocol::ExtendedMetadataCapture::default(),
             accept_timeout_sec: 15,
         };
         let hello_to_send = expected_hello.clone();

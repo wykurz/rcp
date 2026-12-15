@@ -197,8 +197,7 @@ fn snapshot_and_publish_units(
 fn unix_micros_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -359,7 +358,7 @@ mod tests {
         let config = LoggerConfig {
             // Long interval so the periodic tick definitely doesn't fire
             // before our cancel signal does.
-            interval: std::time::Duration::from_secs(60),
+            interval: std::time::Duration::from_mins(1),
             log_path: Some(path.clone()),
             header: header(),
             progress_source: None,

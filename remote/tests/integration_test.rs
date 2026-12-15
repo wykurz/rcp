@@ -89,8 +89,7 @@ async fn test_remote_tcp_listener_address_resolution() -> Result<()> {
     // the address should have our local IP (not 0.0.0.0)
     assert!(
         !addr.ip().is_unspecified(),
-        "Address should not be 0.0.0.0, got: {}",
-        addr
+        "Address should not be 0.0.0.0, got: {addr}"
     );
     // verify the port is within our specified range
     assert!(

@@ -950,12 +950,10 @@ fn test_protocol_version_after_separator_is_filename() {
 
     // should complain about missing paths, not print version JSON
     // error might be on stdout or stderr
-    let combined = format!("{}{}", stdout, stderr);
+    let combined = format!("{stdout}{stderr}");
     assert!(
         combined.contains("must specify") || combined.contains("required"),
-        "should complain about missing arguments, got stdout: '{}', stderr: '{}'",
-        stdout,
-        stderr
+        "should complain about missing arguments, got stdout: '{stdout}', stderr: '{stderr}'"
     );
 }
 

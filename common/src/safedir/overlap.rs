@@ -500,7 +500,7 @@ fn test_operand() -> Arc<Operand> {
         source: "source".into(),
         update: None,
         destination: "destination".into(),
-        destination_ancestors: Default::default(),
+        destination_ancestors: std::sync::OnceLock::default(),
     })
 }
 
@@ -581,14 +581,14 @@ mod tests {
 
     fn reuse_settings() -> crate::copy::Settings {
         crate::copy::Settings {
-            reflink: Default::default(),
-            sparse: Default::default(),
-            local_copy_handoff: Default::default(),
-            local_copy_buffer_retention_limit: Default::default(),
+            reflink: crate::copy_data::ReflinkMode::default(),
+            sparse: crate::copy_data::SparsePolicy::default(),
+            local_copy_handoff: crate::copy::LocalCopyHandoff::default(),
+            local_copy_buffer_retention_limit: crate::copy_data::BufferRetentionLimit::default(),
             dereference: false,
             fail_early: true,
             overwrite: true,
-            overwrite_compare: Default::default(),
+            overwrite_compare: crate::filecmp::MetadataCmpSettings::default(),
             overwrite_filter: None,
             ignore_existing: false,
             chunk_size: 0,
@@ -1168,7 +1168,8 @@ mod tests {
                                     &None,
                                     &crate::link::Settings {
                                         copy_settings: settings,
-                                        update_compare: Default::default(),
+                                        update_compare:
+                                            crate::filecmp::MetadataCmpSettings::default(),
                                         update_exclusive: false,
                                         filter: None,
                                         dry_run: Some(crate::config::DryRunMode::Brief),
@@ -1287,7 +1288,7 @@ mod tests {
             source: format!("{name}-source").into(),
             update: Some(format!("{name}-update").into()),
             destination: format!("{name}-destination").into(),
-            destination_ancestors: Default::default(),
+            destination_ancestors: std::sync::OnceLock::default(),
         })
     }
 
@@ -1579,7 +1580,7 @@ mod tests {
             source: "committed-source".into(),
             update: None,
             destination: "committed-output".into(),
-            destination_ancestors: Default::default(),
+            destination_ancestors: std::sync::OnceLock::default(),
         });
         let committed = registry.reserve(&[(InputRole::Source, &meta)], &Evidence::new(), owner)?;
         committed.output(&output)?;

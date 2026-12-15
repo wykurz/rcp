@@ -1046,6 +1046,7 @@ fn quiet_suppresses_the_root_notice() {
 
 #[test]
 fn the_notice_target_does_not_unmute_ordinary_warnings() {
+    const IGNORED: &str = "ignored when --preserve-settings";
     // The notice is visible at the default verbosity because of a directive scoped to ONE tracing
     // target, not because the global level was raised. The difference matters: 14 `warn!` sites sit
     // in per-entry paths, so a global `warn` default would print thousands of lines for one failed
@@ -1053,7 +1054,6 @@ fn the_notice_target_does_not_unmute_ordinary_warnings() {
     // which must stay hidden at the default verbosity exactly as it was before the notice existed.
     let (src_dir, dst_dir) = setup_test_env();
     let src_tree = build_aclless_source(src_dir.path());
-    const IGNORED: &str = "ignored when --preserve-settings";
     let default_dst = dst_dir.path().join("default");
     let default_log = rcp_log(&[
         "--preserve",

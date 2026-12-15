@@ -127,7 +127,7 @@ mod tests {
         // rather than panicking. HDR's `record` would otherwise return Err
         // on out-of-range values.
         let mut acc = HistogramAccumulator::new();
-        acc.record(std::time::Duration::from_secs(7200)); // 2 hours
+        acc.record(std::time::Duration::from_hours(2)); // 2 hours
         let snap = acc.snapshot_and_reset();
         assert_eq!(snap.len(), 1);
         let p50 = snap.value_at_percentile(50.0);

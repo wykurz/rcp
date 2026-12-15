@@ -122,7 +122,7 @@ pub async fn write_file(
         )
         .await
         .with_context(|| format!("Error opening {:?}", &path))
-        .map_err(|err| Error::new(err, Default::default()))?;
+        .map_err(|err| Error::new(err, Summary::default()))?;
         let mut file = file;
         let mut bytes = None;
         while filesize > 0 {
@@ -171,20 +171,20 @@ pub async fn write_file(
             })
             .await
             .with_context(|| format!("Error running file writer for {:?}", &path))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
             #[cfg(test)]
             let (write_result, _gate_visit, returned_bytes) = chunk_output;
             #[cfg(not(test))]
             let (write_result, returned_bytes) = chunk_output;
             bytes = Some(returned_bytes);
-            file = write_result.map_err(|err| Error::new(err, Default::default()))?;
+            file = write_result.map_err(|err| Error::new(err, Summary::default()))?;
             filesize -= writesize;
             prog_track.bytes_copied.add(writesize as u64);
         }
         crate::safedir::run_fd_admitted_blocking(move || crate::safedir::close_fd(file.into()))
             .await
             .with_context(|| format!("Error closing {:?}", &path))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
         prog_track.files_copied.inc();
         Ok(Summary {
             files_created: 1,
@@ -236,7 +236,7 @@ pub async fn filegen(
             )
             .await
             .with_context(|| format!("Error creating directory {:?}", &path))
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
             prog_track.directories_created.inc();
             let dir_summary = Summary {
                 directories_created: 1,
@@ -270,7 +270,7 @@ pub async fn filegen(
     let mut last_error: Option<anyhow::Error> = None;
     let mut filegen_summary = Summary::default();
     while let Some(res) = join_set.join_next().await {
-        match res.map_err(|err| Error::new(err.into(), Default::default()))? {
+        match res.map_err(|err| Error::new(err.into(), Summary::default()))? {
             Ok(summary) => filegen_summary = filegen_summary + summary,
             Err(error) => {
                 tracing::error!("filegen: {:?} failed with: {:#}", root, &error);
@@ -547,8 +547,7 @@ mod tests {
         let err_msg = format!("{:#}", err.source);
         assert!(
             err_msg.to_lowercase().contains("permission denied") || err_msg.contains("EACCES"),
-            "Error message must include permission denied text. Got: {}",
-            err_msg
+            "Error message must include permission denied text. Got: {err_msg}"
         );
         Ok(())
     }

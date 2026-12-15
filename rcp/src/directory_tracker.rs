@@ -1142,7 +1142,7 @@ impl DirectoryFinalization {
                     Err(err) => {
                         let err = err
                             .source
-                            .context(format!("failed pruning extraneous entries in {:?}", dst));
+                            .context(format!("failed pruning extraneous entries in {dst:?}"));
                         tracing::error!("{:#}", err);
                         if self.fail_early {
                             #[cfg(test)]
@@ -1271,7 +1271,7 @@ impl DirectoryFinalization {
             }
             Err(e) => {
                 let err = anyhow::Error::new(e)
-                    .context(format!("failed to set metadata on directory {:?}", dst));
+                    .context(format!("failed to set metadata on directory {dst:?}"));
                 tracing::error!("{:#}", err);
                 if self.fail_early {
                     #[cfg(test)]
@@ -1920,10 +1920,10 @@ mod tests {
     #[tokio::test]
     async fn cancelled_and_failed_reused_finalizers_restore_default_acl_on_the_held_inode() {
         use std::os::fd::AsFd as _;
+        const TEST_NAME: &str = "directory_tracker::tests::cancelled_and_failed_reused_finalizers_restore_default_acl_on_the_held_inode";
         if !common::safedir::openat2_available() {
             return;
         }
-        const TEST_NAME: &str = "directory_tracker::tests::cancelled_and_failed_reused_finalizers_restore_default_acl_on_the_held_inode";
         if crate::test_process::run_in_child(TEST_NAME) {
             return;
         }
@@ -1967,7 +1967,7 @@ mod tests {
             .unwrap();
         tracker.mark_announced(&path).await.unwrap();
         tracker.with_state(|state| {
-            state.finalization_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)))
+            state.finalization_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)));
         });
         let mut finalizing = Box::pin(tracker.seal_directory(&path, 0));
         assert!(finalizing.as_mut().now_or_never().is_none());
@@ -2315,7 +2315,7 @@ mod tests {
         tracker.mark_announced(&child).await.unwrap();
         tracker.seal_directory(tmp.path(), 1).await.unwrap();
         tracker.with_state(|state| {
-            state.finalization_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)))
+            state.finalization_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)));
         });
         let observed = TimingObservation {
             state: Some(tracker.state.clone()),
@@ -2488,7 +2488,7 @@ mod tests {
             ..Default::default()
         };
         tracing::subscriber::with_default(observed.clone(), || {
-            tracker.with_state(|state| state.observe_root()).unwrap();
+            tracker.with_state(DirectoryTracker::observe_root).unwrap();
         });
         assert_eq!(observed.counts("destination.tracker.access"), (1, 1, 0));
         assert!(tracker.with_state(|state| state.root_observed));
@@ -3175,7 +3175,7 @@ mod tests {
             .with_state(|state| state.admit_directory(std::path::Path::new("/root"), true))
             .unwrap();
         assert!(
-            t.with_state(|state| state.observe_root()).is_err(),
+            t.with_state(DirectoryTracker::observe_root).is_err(),
             "directory admission must reserve the root before filesystem work"
         );
     }
@@ -3184,9 +3184,9 @@ mod tests {
         let t = shared_tracker();
         t.with_state(|state| state.finish_discovery(true)).unwrap();
         assert!(!t.with_state(|state| state.is_done()));
-        t.with_state(|state| state.observe_root()).unwrap();
-        assert!(t.with_state(|state| state.observe_root()).is_err());
-        t.with_state(|state| state.set_root_complete());
+        t.with_state(DirectoryTracker::observe_root).unwrap();
+        assert!(t.with_state(DirectoryTracker::observe_root).is_err());
+        t.with_state(DirectoryTracker::set_root_complete);
         assert!(t.with_state(|state| state.is_done()));
     }
     #[tokio::test]
@@ -3194,7 +3194,7 @@ mod tests {
         let t = shared_tracker();
         t.with_state(|state| state.finish_discovery(false)).unwrap();
         assert!(t.with_state(|state| state.is_done()));
-        assert!(t.with_state(|state| state.observe_root()).is_err());
+        assert!(t.with_state(DirectoryTracker::observe_root).is_err());
     }
     #[tokio::test]
     async fn empty_created_directory_is_removed_only_after_seal() {

@@ -307,7 +307,7 @@ pub(crate) enum DirAction<Sum, Ctx, State> {
 }
 
 /// Requested child-name evidence for a successful directory walk.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum NameCollection {
     /// Do not retain names.
     None,
@@ -1394,7 +1394,7 @@ mod tests {
             if self.fail_leaf.as_ref() == Some(&cx.name) {
                 return Err(OperationError::new(
                     anyhow::anyhow!("injected leaf failure"),
-                    Default::default(),
+                    CountSummary::default(),
                 ));
             }
             Ok(match leaf.kind() {
@@ -1420,7 +1420,7 @@ mod tests {
                 OperationError::new(
                     anyhow::Error::new(err)
                         .context(format!("cannot open directory {:?}", &cx.real_path)),
-                    Default::default(),
+                    CountSummary::default(),
                 )
             })?;
             Ok(DirAction::Descend {
@@ -1640,7 +1640,7 @@ mod tests {
             delete_excluded: false,
         };
         assert!(matches!(
-            DeleteDecision::from_processed(&settings, None),
+            DeleteDecision::from_processed(settings, None),
             DeleteDecision::Discarded
         ));
         for collection in [
@@ -1652,7 +1652,7 @@ mod tests {
             let (_, processed) = WalkEntryFold::new(CountSummary::default(), collection)
                 .finish()
                 .unwrap();
-            let decision = DeleteDecision::from_processed(&settings, Some(&processed));
+            let decision = DeleteDecision::from_processed(settings, Some(&processed));
             assert_eq!(matches!(decision, DeleteDecision::Ready(_)), exact);
             if !exact {
                 assert!(matches!(decision, DeleteDecision::Discarded));
@@ -2474,9 +2474,8 @@ mod tests {
             let result =
                 start_leaf_lifetime_operation(LeafOutcome::Success, Some(events.clone())).await;
 
-            let error = match result {
-                Ok(_) => anyhow::bail!("the injected leaf probe capture error was not returned"),
-                Err(error) => error,
+            let Err(error) = result else {
+                anyhow::bail!("the injected leaf probe capture error was not returned");
             };
             assert!(
                 format!("{error:#}").contains("injected fd identity probe failure"),

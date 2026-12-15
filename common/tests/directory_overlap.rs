@@ -39,14 +39,14 @@ fn copy_settings(preview: bool) -> copy::Settings {
     // bound the old implementation too; an overlap must still produce its own error
     filter.add_exclude("/*/*/*/*/").unwrap();
     copy::Settings {
-        reflink: Default::default(),
-        sparse: Default::default(),
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
+        sparse: common::copy_data::SparsePolicy::default(),
+        local_copy_handoff: copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,
         overwrite: true,
-        overwrite_compare: Default::default(),
+        overwrite_compare: common::filecmp::MetadataCmpSettings::default(),
         overwrite_filter: None,
         ignore_existing: false,
         chunk_size: 0,
@@ -92,7 +92,7 @@ async fn run_with_settings(
             filter: copy_settings.filter.clone(),
             dry_run: copy_settings.dry_run,
             copy_settings,
-            update_compare: Default::default(),
+            update_compare: common::filecmp::MetadataCmpSettings::default(),
             update_exclusive: exclusive,
             preserve: preserve::preserve_none(),
         };
@@ -222,7 +222,7 @@ async fn ignored_non_directory_inside_input_is_skipped() -> anyhow::Result<()> {
                     filter: settings.filter.clone(),
                     dry_run: settings.dry_run,
                     copy_settings: settings,
-                    update_compare: Default::default(),
+                    update_compare: common::filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     preserve: preserve::preserve_none(),
                 };
@@ -682,12 +682,12 @@ async fn same_operand_overlap_identifies_source_and_update_roles() -> anyhow::Re
                 _ => unreachable!(),
             };
             assert!(message.contains(label), "{message}");
-            assert!(message.contains(&format!("{:?}", source)), "{message}");
+            assert!(message.contains(&format!("{source:?}")), "{message}");
             assert!(
                 message.contains(&format!("(update {update:?})")),
                 "{message}"
             );
-            assert!(message.contains(&format!("{:?}", destination)), "{message}");
+            assert!(message.contains(&format!("{destination:?}")), "{message}");
             assert!(!destination.exists());
         }
     }

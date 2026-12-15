@@ -23,6 +23,10 @@ pub struct MetadataCmpSettings {
 /// This checks metadata only and never reads file contents. Callers must still verify content
 /// equality whenever `settings.content` is true and this returns true.
 #[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "matches sibling metadata_equal(&MetadataCmpSettings) signature and copy.rs/link.rs callers"
+)]
 pub(crate) fn regular_file_metadata_equal<
     M1: crate::preserve::Metadata + std::fmt::Debug,
     M2: crate::preserve::Metadata + std::fmt::Debug,
@@ -115,7 +119,7 @@ fn read_full_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<u
         match reader.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
         }
     }

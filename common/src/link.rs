@@ -78,7 +78,7 @@ impl UpdateRootRequirement {
             Err(error) => Err(Error::new(
                 anyhow::Error::new(error)
                     .context(format!("failed reading metadata from {update_path:?}")),
-                Default::default(),
+                Summary::default(),
             )),
         }
     }
@@ -87,10 +87,9 @@ impl UpdateRootRequirement {
 fn missing_destructive_update_error(update_path: &std::path::Path) -> Error {
     Error::new(
         anyhow!(
-            "--update path {:?} does not exist (rejected under --delete or --update-exclusive to avoid silently pruning destination entries the update tree would otherwise have preserved)",
-            update_path
+            "--update path {update_path:?} does not exist (rejected under --delete or --update-exclusive to avoid silently pruning destination entries the update tree would otherwise have preserved)"
         ),
-        Default::default(),
+        Summary::default(),
     )
 }
 
@@ -195,7 +194,7 @@ async fn hard_link_entry_fd(
                 .child(dst_name)
                 .await
                 .with_context(|| format!("cannot read {dst_path:?} metadata"))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             // identical hard link: same file type and same (dev, ino) as the source entry. Both
             // handles pin their inodes (O_PATH), so a matching (dev, ino) genuinely proves the two
             // names already resolve to the same inode — no change needed.
@@ -278,7 +277,13 @@ pub async fn link(
     is_fresh: bool,
 ) -> Result<Summary, Error> {
     crate::task_scope::scope_tasks(link_inner(
-        prog_track, cwd, src, dst, update, settings, is_fresh,
+        prog_track,
+        cwd,
+        src,
+        dst,
+        update.as_deref(),
+        settings,
+        is_fresh,
     ))
     .await
 }
@@ -335,17 +340,10 @@ async fn link_inner(
     cwd: &std::path::Path,
     src: &std::path::Path,
     dst: &std::path::Path,
-    update: &Option<std::path::PathBuf>,
+    update: Option<&std::path::Path>,
     settings: &Settings,
     is_fresh: bool,
 ) -> Result<Summary, Error> {
-    // `cwd` is retained for API/signature parity (callers still pass it) but the fd-based walk
-    // reconstructs every path from the explicit roots, so it is no longer threaded into the walk.
-    let _ = cwd;
-    let update_root_requirement = UpdateRootRequirement::from_settings(settings);
-    // reserve root admission before any strict probe or operand-parent open, then transfer it into
-    // link_internal. an authoritative directory releases it before dual-tree descent.
-    let permit = walk::ensure_leaf_permit(PermitKind::OpenFile, None).await;
     #[expect(
         clippy::large_enum_variant,
         reason = "setup is immediately unpacked; keep held handles and admission allocation-free"
@@ -361,6 +359,13 @@ async fn link_inner(
             admission: LinkEntryAdmission,
         },
     }
+    // `cwd` is retained for API/signature parity (callers still pass it) but the fd-based walk
+    // reconstructs every path from the explicit roots, so it is no longer threaded into the walk.
+    let _ = cwd;
+    let update_root_requirement = UpdateRootRequirement::from_settings(settings);
+    // reserve root admission before any strict probe or operand-parent open, then transfer it into
+    // link_internal. an authoritative directory releases it before dual-tree descent.
+    let permit = walk::ensure_leaf_permit(PermitKind::OpenFile, None).await;
     let setup_admission = permit.as_ref().map(LeafPermit::admission);
     let setup = safedir::with_optional_fd_admission(setup_admission, async move {
         // a missing --update root is destructive under both --update-exclusive (materialized set =
@@ -374,7 +379,7 @@ async fn link_inner(
         // closing the race after this probe. Plain "--update without --delete or --update-exclusive"
         // still falls back to no-update mode, and recursive child-level "update missing" cases remain
         // ordinary no-op/source-only decisions.
-        if let Some(update_path) = update.as_ref() {
+        if let Some(update_path) = update {
             if crate::safedir::strict_operand_resolution() {
                 // under strict operand resolution, validate the update operand prefix UP FRONT
                 // (fd-relative, `openat2(RESOLVE_NO_SYMLINKS)`), unconditionally for ALL --update — so a
@@ -390,7 +395,7 @@ async fn link_inner(
                                 anyhow::Error::new(err).context(format!(
                                     "failed reading metadata from update {update_path:?}"
                                 )),
-                                Default::default(),
+                                Summary::default(),
                             )
                         })?;
                 if update_root_requirement.is_required() && kind.is_none() {
@@ -411,17 +416,16 @@ async fn link_inner(
                     Err(err) => {
                         return Err(Error::new(
                             anyhow::Error::new(err).context(format!(
-                                "failed reading metadata from update {:?}",
-                                update_path
+                                "failed reading metadata from update {update_path:?}"
                             )),
-                            Default::default(),
+                            Summary::default(),
                         ));
                     }
                 }
             }
         }
         #[cfg(test)]
-        if let Some(update_path) = update.as_ref() {
+        if let Some(update_path) = update {
             run_after_update_precheck_hook(update_path);
         }
         // source: decompose via the shared helper so `.`/`..` operands (e.g. `rlink . dst`, `rlink
@@ -429,7 +433,7 @@ async fn link_inner(
         // is still rejected. (The destination and `--update` operands keep their direct split below.)
         let src_operand = crate::walk::split_root_operand(src)
             .await
-            .map_err(|err| Error::new(err, Default::default()))?;
+            .map_err(|err| Error::new(err, Summary::default()))?;
         let src = src_operand.display.as_path();
         let src_name = src_operand.name.as_os_str();
         // under strict operand resolution (--require-toctou-safe) the parent prefix is opened BEFORE
@@ -447,7 +451,7 @@ async fn link_inner(
                         src_operand.parent
                     )
                 })
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below here).
             Some(Arc::new(parent.into_tree()))
         } else {
@@ -478,7 +482,7 @@ async fn link_inner(
                             .with_context(|| {
                                 format!("cannot open destination parent directory {path:?}")
                             })
-                            .map_err(|err| Error::new(err, Default::default()))?,
+                            .map_err(|err| Error::new(err, Summary::default()))?,
                     ),
                     None => None,
                 }
@@ -503,7 +507,7 @@ async fn link_inner(
                             anyhow::Error::new(err).context(format!(
                                 "cannot open destination parent directory {dst_parent_path:?}"
                             )),
-                            Default::default(),
+                            Summary::default(),
                         ));
                     }
                 }
@@ -518,7 +522,7 @@ async fn link_inner(
         // joint recheck below, and metadata errors also fall through so the existing parent-open /
         // authoritative-classification error precedence remains unchanged.
         if strict_src_parent.is_none()
-            && let (Some(filter), Some(update_path)) = (settings.filter.as_ref(), update.as_ref())
+            && let (Some(filter), Some(update_path)) = (settings.filter.as_ref(), update)
         {
             let src_metadata = crate::walk::run_metadata_probed(
                 congestion::Side::Source,
@@ -554,30 +558,27 @@ async fn link_inner(
         if update.is_none()
             && let Some(ref filter) = settings.filter
         {
-            let (kind, is_dir) = match &strict_src_parent {
+            let (kind, is_dir) = if let Some(parent) = &strict_src_parent {
                 // strict: classify via the held parent fd (O_NOFOLLOW), never by path
-                Some(parent) => {
-                    let root_handle = parent
-                        .child(src_name)
-                        .await
-                        .with_context(|| format!("failed reading metadata from {:?}", &src))
-                        .map_err(|err| Error::new(err, Default::default()))?;
-                    (root_handle.kind(), root_handle.kind() == EntryKind::Dir)
-                }
-                None => {
-                    let src_metadata = crate::walk::run_metadata_probed(
-                        congestion::Side::Source,
-                        congestion::MetadataOp::Stat,
-                        tokio::fs::symlink_metadata(src),
-                    )
+                let root_handle = parent
+                    .child(src_name)
                     .await
                     .with_context(|| format!("failed reading metadata from {:?}", &src))
-                    .map_err(|err| Error::new(err, Default::default()))?;
-                    (
-                        EntryKind::from_metadata(&src_metadata),
-                        src_metadata.is_dir(),
-                    )
-                }
+                    .map_err(|err| Error::new(err, Summary::default()))?;
+                (root_handle.kind(), root_handle.kind() == EntryKind::Dir)
+            } else {
+                let src_metadata = crate::walk::run_metadata_probed(
+                    congestion::Side::Source,
+                    congestion::MetadataOp::Stat,
+                    tokio::fs::symlink_metadata(src),
+                )
+                .await
+                .with_context(|| format!("failed reading metadata from {:?}", &src))
+                .map_err(|err| Error::new(err, Summary::default()))?;
+                (
+                    EntryKind::from_metadata(&src_metadata),
+                    src_metadata.is_dir(),
+                )
             };
             let result = filter.should_include_root_item(std::path::Path::new(src_name), is_dir);
             match result {
@@ -596,21 +597,20 @@ async fn link_inner(
         // fd-relative path every nested entry takes. The roots are then handed to `link_internal` by
         // their basenames, exactly like child entries. under strict operand resolution the source
         // parent was already opened and validated above, so reuse its held fd here.
-        let src_parent = match strict_src_parent {
-            Some(parent) => parent,
-            None => {
-                let parent = Dir::open_parent_dir(&src_operand.parent, congestion::Side::Source)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "cannot open source parent directory {:?}",
-                            src_operand.parent
-                        )
-                    })
-                    .map_err(|err| Error::new(err, Default::default()))?;
-                // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below here).
-                Arc::new(parent.into_tree())
-            }
+        let src_parent = if let Some(parent) = strict_src_parent {
+            parent
+        } else {
+            let parent = Dir::open_parent_dir(&src_operand.parent, congestion::Side::Source)
+                .await
+                .with_context(|| {
+                    format!(
+                        "cannot open source parent directory {:?}",
+                        src_operand.parent
+                    )
+                })
+                .map_err(|err| Error::new(err, Summary::default()))?;
+            // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below here).
+            Arc::new(parent.into_tree())
         };
         // the update tree (if present) is rooted at `update`; open its parent and remember the root
         // basename so setup can classify it via the held fd. A missing root/parent silently falls
@@ -624,7 +624,7 @@ async fn link_inner(
         // applies to that case; the parent-open merely must not ENOENT-fail before `link_internal` can
         // apply it. Under `--delete` or `--update-exclusive`, parent failure propagates and root absence
         // is rejected again by whichever authoritative root classification site retains the handle.
-        let update_parent = match update.as_ref() {
+        let update_parent = match update {
             Some(update_path) => {
                 // decompose the update operand the same way as the source: the update tree is a READ
                 // tree, so `.`/`..`/`dir/..` are meaningful and `split_root_operand` canonicalizes them
@@ -633,7 +633,7 @@ async fn link_inner(
                 // normalizes an empty parent to ".", so no `resolve_parent` is needed here.
                 let update_operand = crate::walk::split_root_operand(update_path)
                     .await
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 let update_parent_path = update_operand.parent;
                 let update_name = update_operand.name;
                 // the update tree's TRUSTED parent prefix is resolved following symlinks (see the
@@ -662,10 +662,9 @@ async fn link_inner(
                     Err(err) => {
                         return Err(Error::new(
                             anyhow::Error::new(err).context(format!(
-                                "cannot open update parent directory {:?}",
-                                update_parent_path
+                                "cannot open update parent directory {update_parent_path:?}"
                             )),
-                            Default::default(),
+                            Summary::default(),
                         ));
                     }
                 }
@@ -676,13 +675,13 @@ async fn link_inner(
         // stay bound to the exact handles that informed it. classify both roots once, select the
         // surviving side, and thread those handles into link_internal; same-class file/directory
         // payloads retain their documented by-name semantics below that authorization boundary.
-        let admission = match (settings.filter.as_ref(), update.as_ref()) {
+        let admission = match (settings.filter.as_ref(), update) {
             (Some(filter), Some(update_path)) => {
                 let src_handle = src_parent
                     .child(src_name)
                     .await
                     .with_context(|| format!("failed reading metadata from {src:?}"))
-                    .map_err(|err| Error::new(err, Default::default()))?;
+                    .map_err(|err| Error::new(err, Summary::default()))?;
                 let mut entry = AdmittedLinkEntry::new(src_handle, permit);
                 entry.update_handle = match update_parent.as_ref() {
                     Some((parent, update_name)) => update_root_requirement
@@ -690,7 +689,7 @@ async fn link_inner(
                     None => None,
                 };
                 if settings.update_exclusive && entry.update_handle.is_none() {
-                    return Ok(LinkRootSetup::Complete(Default::default()));
+                    return Ok(LinkRootSetup::Complete(Summary::default()));
                 }
                 match select_filtered_root(
                     filter,
@@ -718,11 +717,8 @@ async fn link_inner(
         // empty parent (a single-component relative path) means the current directory.
         let (Some(dst_parent_path), Some(_dst_name)) = (dst.parent(), dst.file_name()) else {
             return Err(Error::new(
-                anyhow!(
-                    "link destination {:?} has no parent directory or file name",
-                    dst
-                ),
-                Default::default(),
+                anyhow!("link destination {dst:?} has no parent directory or file name"),
+                Summary::default(),
             ));
         };
         let dst_parent_path = if dst_parent_path.as_os_str().is_empty() {
@@ -772,23 +768,17 @@ async fn link_inner(
         // dir).
         let dst_parent = if settings.dry_run.is_some() {
             None
+        } else if let Some(parent) = strict_dst_parent {
+            Some(parent)
         } else {
-            match strict_dst_parent {
-                Some(parent) => Some(parent),
-                None => {
-                    let dir = Dir::open_parent_dir(dst_parent_path, congestion::Side::Destination)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "cannot open destination parent directory {:?}",
-                                dst_parent_path
-                            )
-                        })
-                        .map_err(|err| Error::new(err, Default::default()))?;
-                    // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below).
-                    Some(Arc::new(dir.into_tree()))
-                }
-            }
+            let dir = Dir::open_parent_dir(dst_parent_path, congestion::Side::Destination)
+                .await
+                .with_context(|| {
+                    format!("cannot open destination parent directory {dst_parent_path:?}")
+                })
+                .map_err(|err| Error::new(err, Summary::default()))?;
+            // cross from the trusted parent prefix into the hardened tree (O_NOFOLLOW below).
+            Some(Arc::new(dir.into_tree()))
         };
         Ok(LinkRootSetup::Ready {
             src_operand,
@@ -834,14 +824,13 @@ async fn link_inner(
         src_name,
         src,
         dst,
-        update.as_deref(),
+        update,
         std::path::Path::new(""),
         update_root_requirement,
         &settings,
         is_fresh,
         admission,
-        copy::DestinationContext::for_operand(src, update.as_deref(), dst)
-            .with_preview_parent(preview_parent),
+        copy::DestinationContext::for_operand(src, update, dst).with_preview_parent(preview_parent),
     )
     .await
     .map(|result| result.summary)
@@ -880,6 +869,7 @@ enum LinkEntryAdmission {
 }
 
 /// One exact link-entry decision and the destination-protection bit it authorizes.
+#[derive(Copy, Clone)]
 struct LinkEntryResult {
     summary: Summary,
     protect_destination: bool,
@@ -1110,13 +1100,8 @@ async fn compare_update_file_contents(
     let mut src_file = src_handle
         .open_file_read(congestion::Side::Source)
         .await
-        .with_context(|| {
-            format!(
-                "failed opening source file {:?} for content comparison",
-                src_path
-            )
-        })
-        .map_err(|err| Error::new(err, Default::default()))?;
+        .with_context(|| format!("failed opening source file {src_path:?} for content comparison"))
+        .map_err(|err| Error::new(err, Summary::default()))?;
     let mut update_file = match update_handle.open_file_read(congestion::Side::Source).await {
         Ok(file) => file,
         Err(err) => {
@@ -1127,10 +1112,9 @@ async fn compare_update_file_contents(
             .await;
             return Err(Error::new(
                 anyhow::Error::new(err).context(format!(
-                    "failed opening update file {:?} for content comparison",
-                    update_path
+                    "failed opening update file {update_path:?} for content comparison"
                 )),
-                Default::default(),
+                Summary::default(),
             ));
         }
     };
@@ -1141,13 +1125,8 @@ async fn compare_update_file_contents(
         equal
     })
     .await
-    .with_context(|| {
-        format!(
-            "failed comparing contents of {:?} and {:?}",
-            src_path, update_path
-        )
-    })
-    .map_err(|err| Error::new(err, Default::default()))
+    .with_context(|| format!("failed comparing contents of {src_path:?} and {update_path:?}"))
+    .map_err(|err| Error::new(err, Summary::default()))
 }
 
 /// Process one entry in the dual source/update tree.
@@ -1197,7 +1176,7 @@ async fn link_internal(
         dst_root.file_name().ok_or_else(|| {
             Error::new(
                 anyhow!("link destination {:?} has no file name", &dst_path),
-                Default::default(),
+                Summary::default(),
             )
         })?
     } else {
@@ -1223,7 +1202,7 @@ async fn link_internal(
             let handle = walk::classify_entry(src_parent, name)
                 .await
                 .with_context(|| format!("failed reading metadata from {:?}", &src_path))
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             if handle.kind() == EntryKind::Dir {
                 *hinted_src_handle = Some(handle);
             } else {
@@ -1264,7 +1243,7 @@ async fn link_internal(
                     .child_for_link(name)
                     .await
                     .with_context(|| format!("failed reading metadata from {src_path:?}"))
-                    .map_err(|err| Error::new(err, Default::default()))?
+                    .map_err(|err| Error::new(err, Summary::default()))?
                 {
                     LinkChild::File(source) => {
                         return create_link(AdmittedHardLink::new(source, permit), &destination)
@@ -1278,17 +1257,14 @@ async fn link_internal(
                 admission,
                 hinted_src_handle,
             } => {
-                let src_handle = match hinted_src_handle {
-                    Some(handle) => handle,
-                    None => {
-                        tracing::debug!("classifying source entry");
-                        walk::classify_entry(src_parent, name)
-                            .await
-                            .with_context(|| {
-                                format!("failed reading metadata from {:?}", &src_path)
-                            })
-                            .map_err(|err| Error::new(err, Default::default()))?
-                    }
+                let src_handle = if let Some(handle) = hinted_src_handle {
+                    handle
+                } else {
+                    tracing::debug!("classifying source entry");
+                    walk::classify_entry(src_parent, name)
+                        .await
+                        .with_context(|| format!("failed reading metadata from {:?}", &src_path))
+                        .map_err(|err| Error::new(err, Summary::default()))?
                 };
                 let mut entry = AdmittedLinkEntry::new(src_handle, admission.into_permit());
                 // classify the update entry at this name (if an update tree is present at this
@@ -1308,7 +1284,7 @@ async fn link_internal(
                 };
                 if update.is_some() && settings.update_exclusive && entry.update_handle.is_none() {
                     return Ok(LinkDispatch::Complete(LinkEntryResult::filtered(
-                        Default::default(),
+                        Summary::default(),
                     )));
                 }
                 (entry, false)
@@ -1372,7 +1348,7 @@ async fn link_internal(
             destination
                 .record_root(src_parent, name, &entry.src_handle, &src_path)
                 .await
-                .map_err(|error| Error::new(error.into(), Default::default()))?;
+                .map_err(|error| Error::new(error.into(), Summary::default()))?;
             let mut directories = Vec::with_capacity(2);
             if entry.src_handle.kind() == EntryKind::Dir {
                 directories.push((safedir::overlap::InputRole::Source, entry.src_handle.meta()));
@@ -1383,14 +1359,14 @@ async fn link_internal(
                 destination
                     .record_root(parent, name, handle, path)
                     .await
-                    .map_err(|error| Error::new(error.into(), Default::default()))?;
+                    .map_err(|error| Error::new(error.into(), Summary::default()))?;
                 if handle.kind() == EntryKind::Dir {
                     directories.push((safedir::overlap::InputRole::Update, handle.meta()));
                 }
             }
             destination
                 .reserve_roots(&directories)
-                .map_err(|error| Error::new(error.into(), Default::default()))?;
+                .map_err(|error| Error::new(error.into(), Summary::default()))?;
         }
         // link and copy retain admission through their final fd-bearing work, including overwrite.
         // delegated copy takes the selected handle and its permit. direct directory recursion
@@ -1496,7 +1472,7 @@ async fn link_internal(
                 if let Some(mode) = settings.dry_run {
                     match mode {
                         crate::config::DryRunMode::Brief => {}
-                        crate::config::DryRunMode::All => println!("skip special {:?}", src_path),
+                        crate::config::DryRunMode::All => println!("skip special {src_path:?}"),
                         crate::config::DryRunMode::Explain => {
                             println!(
                                 "skip special {:?} (unsupported file type: {:?})",
@@ -1522,7 +1498,7 @@ async fn link_internal(
                     dst_path,
                     entry.src_handle.kind()
                 ),
-                Default::default(),
+                Summary::default(),
             ));
         }
         // directory: release before recursing the dual tree. this is rlink's direct counterpart to the
@@ -1662,8 +1638,8 @@ async fn link_dir_entry(
     let (src_dir, src_meta) = src_parent
         .open_dir_with_meta(name)
         .await
-        .with_context(|| format!("cannot open directory {:?} for reading", src_path))
-        .map_err(|err| Error::new(err, Default::default()))?;
+        .with_context(|| format!("cannot open directory {src_path:?} for reading"))
+        .map_err(|err| Error::new(err, Summary::default()))?;
     let src_dir = Arc::new(src_dir);
     // open the update directory too (it has the same file type as src here — both are dirs).
     let (update_dir, update_meta) = match update {
@@ -1673,9 +1649,9 @@ async fn link_dir_entry(
                 .open_dir_with_meta(update_name)
                 .await
                 .with_context(|| {
-                    format!("cannot open update directory {:?} for reading", update_path)
+                    format!("cannot open update directory {update_path:?} for reading")
                 })
-                .map_err(|err| Error::new(err, Default::default()))?;
+                .map_err(|err| Error::new(err, Summary::default()))?;
             (Some(Arc::new(dir)), Some((meta, update_path)))
         }
         None => (None, None),
@@ -1935,7 +1911,7 @@ async fn process_update_only_entry(
     )
     .await
     .with_context(|| format!("failed reading metadata from {update_entry_path:?}"))
-    .map_err(|err| Error::new(err, Default::default()))?;
+    .map_err(|err| Error::new(err, Summary::default()))?;
     let entry = match decision {
         UpdateOnlyDecision::Skipped { kind, result } => {
             if let Some(mode) = settings.dry_run {
@@ -2320,7 +2296,7 @@ async fn link_dir_contents_prepared(
                                         "failed checking source counterpart for update entry {:?}",
                                         walk::join_rel(&src_root, &entry_rel)
                                     )),
-                                    Default::default(),
+                                    Summary::default(),
                                 ));
                             }
                         }
@@ -2521,7 +2497,7 @@ async fn link_dir_contents_prepared(
     }
     // no child failures, so metadata error is the primary error
     metadata_result
-        .with_context(|| format!("failed setting directory metadata on {:?}", dst_path))
+        .with_context(|| format!("failed setting directory metadata on {dst_path:?}"))
         .map_err(|err| Error::new(err, link_summary))?;
     Ok(link_summary)
 }
@@ -2595,6 +2571,7 @@ async fn link_dir_contents(
 
 #[cfg(test)]
 mod link_tests {
+    use crate::copy_data::{self, BufferRetentionLimit};
     use crate::rm;
     use crate::testutils;
     use std::os::unix::fs::PermissionsExt;
@@ -2662,7 +2639,7 @@ mod link_tests {
             let mut summary = super::super::Summary::default();
             super::super::LinkTaskResult::from_link(
                 OsString::from("node"),
-                super::super::LinkEntryResult::selected(Default::default()),
+                super::super::LinkEntryResult::selected(super::super::Summary::default()),
             )
             .fold(&mut summary, &mut k);
             assert!(
@@ -2678,7 +2655,7 @@ mod link_tests {
             let mut summary = super::super::Summary::default();
             super::super::LinkTaskResult::from_link(
                 OsString::from("node"),
-                super::super::LinkEntryResult::selected(Default::default()),
+                super::super::LinkEntryResult::selected(super::super::Summary::default()),
             )
             .fold(&mut summary, &mut k);
             assert!(
@@ -2704,13 +2681,13 @@ mod link_tests {
             for name in ["keep", "pipe", "node"] {
                 super::super::LinkTaskResult::from_link(
                     OsString::from(name),
-                    super::super::LinkEntryResult::selected(Default::default()),
+                    super::super::LinkEntryResult::selected(super::super::Summary::default()),
                 )
                 .fold(&mut summary, &mut k);
             }
             super::super::LinkTaskResult::from_update(
                 OsString::from("from_upd"),
-                super::super::LinkEntryResult::selected(Default::default()),
+                super::super::LinkEntryResult::selected(super::super::Summary::default()),
             )
             .fold(&mut summary, &mut k);
 
@@ -3050,10 +3027,10 @@ mod link_tests {
     fn common_settings(dereference: bool, overwrite: bool) -> Settings {
         Settings {
             copy_settings: CopySettings {
-                reflink: Default::default(),
-                sparse: Default::default(),
-                local_copy_handoff: Default::default(),
-                local_copy_buffer_retention_limit: Default::default(),
+                reflink: copy_data::ReflinkMode::default(),
+                sparse: copy_data::SparsePolicy::default(),
+                local_copy_handoff: copy::LocalCopyHandoff::default(),
+                local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
                 dereference,
                 fail_early: false,
                 overwrite,
@@ -3368,9 +3345,8 @@ mod link_tests {
             copy::DestinationContext::new(destination),
         )
         .await;
-        let error = match result {
-            Ok(_) => panic!("invalid destination must fail"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("invalid destination must fail");
         };
         assert!(format!("{:#}", error.source).contains("has no file name"));
         assert!(!source.exists());
@@ -3674,8 +3650,7 @@ mod link_tests {
         let err_msg = format!("{:#}", err.source);
         assert!(
             err_msg.to_lowercase().contains("permission denied") || err_msg.contains("EACCES"),
-            "Error message must include permission denied text. Got: {}",
-            err_msg
+            "Error message must include permission denied text. Got: {err_msg}"
         );
         Ok(())
     }
@@ -4228,8 +4203,7 @@ mod link_tests {
         let actual_mode = dst_metadata.permissions().mode() & 0o7777;
         assert_eq!(
             actual_mode, 0o750,
-            "directory should have preserved source permissions (0o750), got {:o}",
-            actual_mode
+            "directory should have preserved source permissions (0o750), got {actual_mode:o}"
         );
         Ok(())
     }
@@ -4276,14 +4250,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -4293,7 +4267,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -4422,14 +4396,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -4439,7 +4413,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5448,14 +5422,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5465,7 +5439,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5508,14 +5482,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5525,7 +5499,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5568,14 +5542,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5585,7 +5559,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5638,14 +5612,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5655,7 +5629,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5710,14 +5684,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: copy::Settings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5727,7 +5701,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5788,14 +5762,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: copy::Settings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5805,7 +5779,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -5863,14 +5837,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: copy::Settings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5880,7 +5854,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: Some(crate::config::DryRunMode::Explain),
@@ -5938,14 +5912,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: copy::Settings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: true, // enable overwrite mode
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -5955,7 +5929,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: Some(filter),
                     dry_run: None,
@@ -6647,14 +6621,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -6664,7 +6638,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: None,
                     dry_run: Some(crate::config::DryRunMode::Brief),
@@ -6702,14 +6676,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -6719,7 +6693,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: None,
                     dry_run: Some(crate::config::DryRunMode::Brief),
@@ -6762,14 +6736,14 @@ mod link_tests {
                 &None,
                 &Settings {
                     copy_settings: CopySettings {
-                        reflink: Default::default(),
-                        sparse: Default::default(),
-                        local_copy_handoff: Default::default(),
-                        local_copy_buffer_retention_limit: Default::default(),
+                        reflink: copy_data::ReflinkMode::default(),
+                        sparse: copy_data::SparsePolicy::default(),
+                        local_copy_handoff: copy::LocalCopyHandoff::default(),
+                        local_copy_buffer_retention_limit: BufferRetentionLimit::default(),
                         dereference: false,
                         fail_early: false,
                         overwrite: false,
-                        overwrite_compare: Default::default(),
+                        overwrite_compare: filecmp::MetadataCmpSettings::default(),
                         overwrite_filter: None,
                         ignore_existing: false,
                         chunk_size: 0,
@@ -6779,7 +6753,7 @@ mod link_tests {
                         dry_run: None,
                         delete: None,
                     },
-                    update_compare: Default::default(),
+                    update_compare: filecmp::MetadataCmpSettings::default(),
                     update_exclusive: false,
                     filter: None,
                     dry_run: Some(crate::config::DryRunMode::Brief),
@@ -7598,12 +7572,12 @@ mod link_tests {
                 tokio::fs::create_dir_all(&dir).await?;
                 for f in 0..files_per_level {
                     tokio::fs::write(
-                        dir.join(format!("f{}_{}.txt", level, f)),
-                        format!("L{}F{}", level, f),
+                        dir.join(format!("f{level}_{f}.txt")),
+                        format!("L{level}F{f}"),
                     )
                     .await?;
                 }
-                dir = dir.join(format!("d{}", level));
+                dir = dir.join(format!("d{level}"));
             }
             let admission = testutils::AdmissionLimit::new().await;
             admission.set_files_in_flight(limit);
@@ -7629,9 +7603,9 @@ mod link_tests {
             let mut check_dir = dst.clone();
             for level in 0..depth {
                 let content =
-                    tokio::fs::read_to_string(check_dir.join(format!("f{}_0.txt", level))).await?;
-                assert_eq!(content, format!("L{}F0", level));
-                check_dir = check_dir.join(format!("d{}", level));
+                    tokio::fs::read_to_string(check_dir.join(format!("f{level}_0.txt"))).await?;
+                assert_eq!(content, format!("L{level}F0"));
+                check_dir = check_dir.join(format!("d{level}"));
             }
             Ok(())
         }
@@ -7710,13 +7684,13 @@ mod link_tests {
             // file types differ -> link takes the !is_file_type_same branch
             // -> calls copy::copy(update/eN, dst/eN).
             for i in 0..n {
-                tokio::fs::write(src.join(format!("e{}", i)), format!("src-{}", i)).await?;
-                let upd_subdir = update.join(format!("e{}", i));
+                tokio::fs::write(src.join(format!("e{i}")), format!("src-{i}")).await?;
+                let upd_subdir = update.join(format!("e{i}"));
                 tokio::fs::create_dir(&upd_subdir).await?;
                 for j in 0..3 {
                     tokio::fs::write(
-                        upd_subdir.join(format!("inner_{}.txt", j)),
-                        format!("upd-{}-{}", i, j),
+                        upd_subdir.join(format!("inner_{j}.txt")),
+                        format!("upd-{i}-{j}"),
                     )
                     .await?;
                 }
@@ -7750,9 +7724,8 @@ mod link_tests {
             for i in 0..n {
                 for j in 0..3 {
                     let content =
-                        tokio::fs::read_to_string(dst.join(format!("e{}/inner_{}.txt", i, j)))
-                            .await?;
-                    assert_eq!(content, format!("upd-{}-{}", i, j));
+                        tokio::fs::read_to_string(dst.join(format!("e{i}/inner_{j}.txt"))).await?;
+                    assert_eq!(content, format!("upd-{i}-{j}"));
                 }
             }
             Ok(())
@@ -8786,7 +8759,7 @@ mod link_tests {
             // is "missing in src" -> hits the site-3 spawn loop.
             let n = 50;
             for i in 0..n {
-                tokio::fs::write(update.join(format!("u{}", i)), format!("upd-{}", i)).await?;
+                tokio::fs::write(update.join(format!("u{i}")), format!("upd-{i}")).await?;
             }
             let admission = testutils::AdmissionLimit::new().await;
             admission.set_files_in_flight(2);
@@ -8810,8 +8783,8 @@ mod link_tests {
             assert_eq!(summary.copy_summary.directories_created, 1);
             assert_eq!(summary.copy_summary.files_copied, n);
             for i in 0..n {
-                let content = tokio::fs::read_to_string(dst.join(format!("u{}", i))).await?;
-                assert_eq!(content, format!("upd-{}", i));
+                let content = tokio::fs::read_to_string(dst.join(format!("u{i}"))).await?;
+                assert_eq!(content, format!("upd-{i}"));
             }
             Ok(())
         }
@@ -8838,16 +8811,16 @@ mod link_tests {
             let n = 12;
             for i in 0..n {
                 // update/uN is a regular file (site 3 will copy it).
-                tokio::fs::write(update.join(format!("u{}", i)), format!("upd-{}", i)).await?;
+                tokio::fs::write(update.join(format!("u{i}")), format!("upd-{i}")).await?;
                 // dst/uN is a preexisting directory with inner files. With
                 // --overwrite, `remove_existing` invokes `rm_child` to wipe it, which recurses under
                 // PendingMeta admission
-                let dst_subdir = dst.join(format!("u{}", i));
+                let dst_subdir = dst.join(format!("u{i}"));
                 tokio::fs::create_dir(&dst_subdir).await?;
                 for j in 0..3 {
                     tokio::fs::write(
-                        dst_subdir.join(format!("inner_{}.txt", j)),
-                        format!("old-{}-{}", i, j),
+                        dst_subdir.join(format!("inner_{j}.txt")),
+                        format!("old-{i}-{j}"),
                     )
                     .await?;
                 }
@@ -8878,8 +8851,8 @@ mod link_tests {
             assert_eq!(summary.copy_summary.rm_summary.directories_removed, n);
             // verify content came from update
             for i in 0..n {
-                let content = tokio::fs::read_to_string(dst.join(format!("u{}", i))).await?;
-                assert_eq!(content, format!("upd-{}", i));
+                let content = tokio::fs::read_to_string(dst.join(format!("u{i}"))).await?;
+                assert_eq!(content, format!("upd-{i}"));
             }
             Ok(())
         }

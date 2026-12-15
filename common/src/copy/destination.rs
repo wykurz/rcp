@@ -18,7 +18,7 @@ pub(crate) struct DestinationContext {
     // a delegated copy keeps the selected input's role through descendants and dereference
     pub(super) input_role: InputRole,
     // explicit root participation stays tentative until ordinary admission/mutation commits it
-    _root_claim: Option<safedir::overlap::Reservation>,
+    root_claim: Option<safedir::overlap::Reservation>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +82,7 @@ impl PreparedDestination {
             protection: Arc::clone(&self.protection),
             operand: Arc::clone(&self.operand),
             input_role: self.input_role,
-            _root_claim: None,
+            root_claim: None,
         }
     }
 }
@@ -174,10 +174,10 @@ impl DestinationContext {
                 source: source.to_owned(),
                 update: None,
                 destination: named_root.to_owned(),
-                destination_ancestors: Default::default(),
+                destination_ancestors: std::sync::OnceLock::default(),
             }),
             input_role: InputRole::Source,
-            _root_claim: None,
+            root_claim: None,
         }
     }
 
@@ -209,7 +209,7 @@ impl DestinationContext {
         inputs: &[(InputRole, &FileMeta)],
     ) -> std::io::Result<()> {
         if !inputs.is_empty() {
-            self._root_claim = Some(self.registry.reserve(
+            self.root_claim = Some(self.registry.reserve(
                 inputs,
                 &Evidence::new(),
                 Arc::clone(&self.operand),
@@ -489,7 +489,7 @@ impl DestinationContext {
                 source: "test source".into(),
                 update: None,
                 destination: "test destination".into(),
-                destination_ancestors: Default::default(),
+                destination_ancestors: std::sync::OnceLock::default(),
             }),
             input_role: InputRole::Source,
         }
@@ -526,7 +526,7 @@ fn skip_summary(
         Some(crate::config::DryRunMode::Brief) => {}
         Some(crate::config::DryRunMode::All) => println!("skip dir {path:?}"),
         Some(crate::config::DryRunMode::Explain) => {
-            println!("skip dir {path:?} (destination exists, not a directory)")
+            println!("skip dir {path:?} (destination exists, not a directory)");
         }
     }
     Summary {

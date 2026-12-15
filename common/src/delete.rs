@@ -87,12 +87,12 @@ impl<'a> DeleteKeepSet<&'a [OsString]> {
     /// Borrow evidence that only a successful delete-collecting walk can produce. Ordinary
     /// collected names and successful non-collecting walks cannot authorize pruning.
     fn from_processed(
-        settings: &DeleteSettings,
+        settings: DeleteSettings,
         processed: &'a crate::walk_driver::ProcessedChildren,
     ) -> Option<Self> {
         processed
             .delete_names()
-            .map(|names| Self::from_complete(*settings, names))
+            .map(|names| Self::from_complete(settings, names))
     }
     /// Hash borrowed names only once a destination exists to prune.
     pub(crate) fn hashed(&self) -> DeleteKeepSet<std::collections::HashSet<&'a std::ffi::OsStr>> {
@@ -130,7 +130,7 @@ impl<'a> DeleteDecision<&'a [OsString]> {
     /// Only a successful exact collection can authorize pruning. An exact empty collection is
     /// valid evidence; failed traversal, ordinary names, and omitted collection are not.
     pub(crate) fn from_processed(
-        settings: &DeleteSettings,
+        settings: DeleteSettings,
         processed: Option<&'a crate::walk_driver::ProcessedChildren>,
     ) -> Self {
         match processed.and_then(|processed| DeleteKeepSet::from_processed(settings, processed)) {
@@ -279,11 +279,11 @@ where
     clippy::too_many_arguments,
     reason = "remote destination pruning receives separate keep-set, filter, and policy arguments"
 )]
-pub async fn prune_remote_directory<K>(
+pub async fn prune_remote_directory<K, S>(
     prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,
     relative_dir: &std::path::Path,
-    keep: &std::collections::HashSet<K>,
+    keep: &std::collections::HashSet<K, S>,
     delete_settings: DeleteSettings,
     filter: Option<&crate::filter::FilterSettings>,
     fail_early: bool,
@@ -291,6 +291,7 @@ pub async fn prune_remote_directory<K>(
 ) -> Result<crate::rm::Summary, crate::rm::Error>
 where
     K: std::borrow::Borrow<std::ffi::OsStr> + Eq + std::hash::Hash + Sync,
+    S: std::hash::BuildHasher + Sync,
 {
     let entries = dst_dir
         .read_entries()
@@ -382,12 +383,12 @@ where
     clippy::too_many_arguments,
     reason = "internal helper taking pre-enumerated entries alongside prune policy arguments"
 )]
-async fn prune_entries<K>(
+async fn prune_entries<K, S>(
     prog_track: impl Into<crate::ProgressRef>,
     dst_dir: &Arc<Dir>,
     sources: DeleteSources<'_>,
     relative_dir: &std::path::Path,
-    keep: &std::collections::HashSet<K>,
+    keep: &std::collections::HashSet<K, S>,
     filter: Option<&crate::filter::FilterSettings>,
     delete_settings: &DeleteSettings,
     fail_early: bool,
@@ -397,6 +398,7 @@ async fn prune_entries<K>(
 ) -> Result<crate::rm::Summary, crate::rm::Error>
 where
     K: std::borrow::Borrow<std::ffi::OsStr> + Eq + std::hash::Hash + Sync,
+    S: std::hash::BuildHasher + Sync,
 {
     let prog_track = prog_track.into();
     let mut summary = crate::rm::Summary::default();
@@ -404,7 +406,7 @@ where
     for (name, hint) in entries {
         let result: Result<crate::rm::Summary, crate::rm::Error> = async {
             if keep.contains(name.as_os_str()) {
-                return Ok(Default::default());
+                return Ok(crate::rm::Summary::default());
             }
             // the entry's path relative to the destination (mirror) root: anchors filter matching
             // and reconstructs the display path inside `rm_child`. Computed once and reused below.
@@ -424,7 +426,9 @@ where
                     crate::walk::classify_admitted_entry(dst_dir, &name, admission.into_permit())
                         .await
                         .with_context(|| format!("failed reading metadata from {rel:?}"))
-                        .map_err(|error| crate::rm::Error::new(error, Default::default()))?;
+                        .map_err(|error| {
+                            crate::rm::Error::new(error, crate::rm::Summary::default())
+                        })?;
                 let is_dir = entry.kind() == crate::walk::EntryKind::Dir;
                 admitted_entry = Some(entry);
                 is_dir
@@ -441,7 +445,7 @@ where
                 )
             {
                 tracing::debug!("protecting excluded destination entry {:?}", rel);
-                return Ok(Default::default());
+                return Ok(crate::rm::Summary::default());
             }
             // enumeration can omit a live name (notably after rename replacement on btrfs).
             // this stat-only snapshot creates no fd or second admission while a destination
@@ -452,13 +456,13 @@ where
                 .with_context(|| {
                     format!("failed checking source counterpart for deletion at {rel:?}")
                 })
-                .map_err(|error| crate::rm::Error::new(error, Default::default()))?
+                .map_err(|error| crate::rm::Error::new(error, crate::rm::Summary::default()))?
             {
                 tracing::debug!(
                     "keeping destination entry with a live source counterpart {:?}",
                     rel
                 );
-                return Ok(Default::default());
+                return Ok(crate::rm::Summary::default());
             }
             // Protect excluded descendants when removing an extraneous directory: rm::rm_child
             // applies the filter recursively (skipping excluded entries), so an extra dir containing
@@ -478,36 +482,33 @@ where
                 time_filter: None,
                 dry_run,
             };
-            match admitted_entry {
-                Some(entry) => {
-                    crate::rm::rm_child_admitted_entry(
-                        prog_track.clone(),
-                        dst_dir,
-                        &name,
-                        &rel,
-                        &rm_settings,
-                        entry,
-                        protection.cloned(),
-                    )
-                    .await
-                }
-                None => {
-                    let admission = crate::walk::ensure_entry_admission(
-                        crate::walk::PermitKind::PendingMeta,
-                        crate::walk::EntryAdmission::from_hint(hint),
-                    )
-                    .await;
-                    crate::rm::rm_child_admitted(
-                        prog_track.clone(),
-                        dst_dir,
-                        &name,
-                        &rel,
-                        &rm_settings,
-                        admission,
-                        protection.cloned(),
-                    )
-                    .await
-                }
+            if let Some(entry) = admitted_entry {
+                crate::rm::rm_child_admitted_entry(
+                    prog_track.clone(),
+                    dst_dir,
+                    &name,
+                    &rel,
+                    &rm_settings,
+                    entry,
+                    protection.cloned(),
+                )
+                .await
+            } else {
+                let admission = crate::walk::ensure_entry_admission(
+                    crate::walk::PermitKind::PendingMeta,
+                    crate::walk::EntryAdmission::from_hint(hint),
+                )
+                .await;
+                crate::rm::rm_child_admitted(
+                    prog_track.clone(),
+                    dst_dir,
+                    &name,
+                    &rel,
+                    &rm_settings,
+                    admission,
+                    protection.cloned(),
+                )
+                .await
             }
         }
         .await;

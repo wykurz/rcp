@@ -48,7 +48,7 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
             let done_trace = endpoint.trace.clone();
             let hooks = Arc::new(Hooks {
                 observe_directory_lifetimes: false,
-                events: Default::default(),
+                events: std::sync::Mutex::default(),
                 callback: Box::new(move |event, _, _| {
                     if event == "destination_done" {
                         done_trace.record_source_recv_done();
@@ -131,10 +131,10 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
     assert_eq!(snapshot["config"]["scan_limit"], 1);
     assert_eq!(snapshot["config"]["normal_limit"], pending + 1);
     assert_eq!(snapshot["config"]["reserve_limit"], pending + 1);
-    let registered = trace.event_position(json!({"op": "SourceRegisterBegin", "dir": PARENT}));
+    let registered = trace.event_position(&json!({"op": "SourceRegisterBegin", "dir": PARENT}));
     let begun =
-        trace.event_position(json!({"op": "DestRecvBegin", "dir": PARENT, "class": "Reserve"}));
-    let ready = trace.event_position(json!({"op": "SourceRecvReady", "dir": PARENT}));
+        trace.event_position(&json!({"op": "DestRecvBegin", "dir": PARENT, "class": "Reserve"}));
+    let ready = trace.event_position(&json!({"op": "SourceRecvReady", "dir": PARENT}));
     assert!(
         registered < begun && begun < ready,
         "reserved parent must be registered before Ready"
@@ -147,7 +147,7 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
             json!({"op": "SourceJobResult", "file": file, "ok": true}),
             json!({"op": "SourceOutcome", "ok": true}),
         ]
-        .map(|event| trace.event_position(event));
+        .map(|event| trace.event_position(&event));
         assert!(
             positions.windows(2).all(|pair| pair[0] < pair[1]),
             "ownership order for {file}: {positions:?}"
@@ -157,8 +157,8 @@ fn run_bounded(scenario: &str, pending: usize, soft_limit: u64) -> turmoil::Resu
             "stream borrowed before parent Ready for {file}"
         );
     }
-    trace.event_position(json!({"op": "SourceRecvDone"}));
-    trace.event_position(json!({"op": "DestOutcome", "ok": true}));
+    trace.event_position(&json!({"op": "SourceRecvDone"}));
+    trace.event_position(&json!({"op": "DestOutcome", "ok": true}));
     trace.write_if_enabled(scenario);
     Ok(())
 }

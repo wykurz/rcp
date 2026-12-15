@@ -17,19 +17,19 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn print_command_output(output: &Output, context: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    eprintln!("\n=== RCP COMMAND OUTPUT ({}) ===", context);
+    eprintln!("\n=== RCP COMMAND OUTPUT ({context}) ===");
     if let Some(code) = output.status.code() {
-        eprintln!("Exit status: {}", code);
+        eprintln!("Exit status: {code}");
     } else {
         eprintln!("Exit status: terminated by signal");
     }
     if !stdout.is_empty() {
         eprintln!("--- STDOUT ---");
-        eprintln!("{}", stdout);
+        eprintln!("{stdout}");
     }
     if !stderr.is_empty() {
         eprintln!("--- STDERR ---");
-        eprintln!("{}", stderr);
+        eprintln!("{stderr}");
     }
     eprintln!("=== END RCP OUTPUT ===\n");
 }
@@ -179,13 +179,14 @@ impl DockerEnv {
     }
 
     /// Execute arbitrary command in a container
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn exec(
         &self,
         container: &str,
         user: Option<&str>,
         args: &[&str],
     ) -> Result<Output> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let mut cmd = Command::new("docker");
         cmd.arg("exec");
         if let Some(u) = user {
@@ -198,8 +199,9 @@ impl DockerEnv {
     }
 
     /// Write a file to a container
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn write_file(&self, container: &str, path: &str, content: &[u8]) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         // a file supplies arbitrary bytes without argument limits or a pipe writer to manage
         let mut input = tempfile::tempfile()?;
         std::io::Write::write_all(&mut input, content)?;
@@ -229,8 +231,9 @@ impl DockerEnv {
     }
 
     /// Read a file from a container
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn read_file(&self, container: &str, path: &str) -> Result<Vec<u8>> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args([
                 "exec",
@@ -253,8 +256,9 @@ impl DockerEnv {
     }
 
     /// Check if a file exists in a container
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn file_exists(&self, container: &str, path: &str) -> Result<bool> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         // absence is a successful query; Docker failures must remain errors
         let output = Command::new("docker")
             .args([
@@ -287,8 +291,9 @@ impl DockerEnv {
     }
 
     /// Remove a file from a container
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn remove_file(&self, container: &str, path: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "rm", "-f", "--", path])
             .output()?;
@@ -312,22 +317,23 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-a")
     /// * `path` - Path to create the file at
     /// * `size_kb` - Size in kilobytes
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn create_file_with_size(
         &self,
         container: &str,
         path: &str,
         size_kb: u32,
     ) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args([
                 "exec",
                 &container_name,
                 "dd",
                 "if=/dev/zero",
-                &format!("of={}", path),
+                &format!("of={path}"),
                 "bs=1024",
-                &format!("count={}", size_kb),
+                &format!("count={size_kb}"),
             ])
             .output()?;
         if !output.status.success() {
@@ -341,8 +347,9 @@ impl DockerEnv {
     }
 
     /// Get the size of a file in a container.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn file_size(&self, container: &str, path: &str) -> Result<u64> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "stat", "-c", "%s", path])
             .output()?;
@@ -357,7 +364,7 @@ impl DockerEnv {
         let size = size_str
             .trim()
             .parse::<u64>()
-            .map_err(|e| format!("failed to parse file size: {}", e))?;
+            .map_err(|e| format!("failed to parse file size: {e}"))?;
         Ok(size)
     }
 
@@ -369,26 +376,24 @@ impl DockerEnv {
     ///
     /// `wrapper_path` allows creating wrappers at the same path on multiple hosts.
     fn create_delayed_rcpd_wrapper_at_path(
-        &self,
         container: &str,
         delay_ms: u64,
-        wrapper_path: String,
+        wrapper_path: &str,
     ) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         // create wrapper script using a heredoc to avoid stdin issues
         let delay_sec = delay_ms as f64 / 1000.0;
         let create_script = format!(
-            r#"cat > {} <<'WRAPPER_EOF'
+            r#"cat > {wrapper_path} <<'WRAPPER_EOF'
 #!/bin/sh
 # delayed rcpd wrapper for source-first startup tests
 if [ "$1" != "--protocol-version" ]; then
-    sleep {}
+    sleep {delay_sec}
 fi
 # call the real rcpd binary (absolute path to avoid recursion)
 exec /home/testuser/.local/bin/rcpd "$@"
 WRAPPER_EOF
-chmod +x {}"#,
-            wrapper_path, delay_sec, wrapper_path
+chmod +x {wrapper_path}"#
         );
         // execute the script creation command
         let output = Command::new("docker")
@@ -424,11 +429,11 @@ chmod +x {}"#,
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let wrapper_path = format!("/tmp/rcpd-delayed-{}", timestamp);
+        let wrapper_path = format!("/tmp/rcpd-delayed-{timestamp}");
         // create delayed wrapper on source host
-        self.create_delayed_rcpd_wrapper_at_path(source_host, delay_ms, wrapper_path.clone())?;
+        Self::create_delayed_rcpd_wrapper_at_path(source_host, delay_ms, &wrapper_path)?;
         // create non-delayed wrapper on destination host (same path)
-        self.create_delayed_rcpd_wrapper_at_path(dest_host, 0, wrapper_path.clone())?;
+        Self::create_delayed_rcpd_wrapper_at_path(dest_host, 0, &wrapper_path)?;
         // build rcp args with custom rcpd path
         let mut rcp_args = vec!["--rcpd-path".to_string(), wrapper_path];
         // add original args
@@ -436,12 +441,12 @@ chmod +x {}"#,
             rcp_args.push(arg.to_string());
         }
         // convert to &str refs
-        let rcp_args_refs: Vec<&str> = rcp_args.iter().map(|s| s.as_str()).collect();
+        let rcp_args_refs: Vec<&str> = rcp_args.iter().map(std::string::String::as_str).collect();
         self.exec_rcp(&rcp_args_refs)
     }
 
     /// Clean up test files from all containers
-    pub(crate) fn cleanup(&self) -> Result<()> {
+    pub(crate) fn cleanup(&self) {
         for container in &["master", "host-a", "host-b"] {
             // remove common test file patterns
             let patterns = &[
@@ -452,14 +457,9 @@ chmod +x {}"#,
                 "/tmp/rcpd-delayed*",
             ];
             for pattern in patterns {
-                let _ = self.exec(
-                    container,
-                    None,
-                    &["sh", "-c", &format!("rm -rf {}", pattern)],
-                );
+                let _ = self.exec(container, None, &["sh", "-c", &format!("rm -rf {pattern}")]);
             }
         }
-        Ok(())
     }
 }
 
@@ -485,16 +485,17 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-a")
     /// * `delay_ms` - Delay in milliseconds to add to each packet
     /// * `jitter_ms` - Optional jitter (variation) in milliseconds
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn add_latency(
         &self,
         container: &str,
         delay_ms: u32,
         jitter_ms: Option<u32>,
     ) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let delay_spec = match jitter_ms {
-            Some(jitter) => format!("{}ms {}ms", delay_ms, jitter),
-            None => format!("{}ms", delay_ms),
+            Some(jitter) => format!("{delay_ms}ms {jitter}ms"),
+            None => format!("{delay_ms}ms"),
         };
         let output = Command::new("docker")
             .args([
@@ -530,9 +531,10 @@ impl DockerEnv {
     /// # Arguments
     /// * `container` - Container name (e.g., "host-a")
     /// * `loss_percent` - Percentage of packets to drop (0.0 to 100.0)
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn add_packet_loss(&self, container: &str, loss_percent: f32) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
-        let loss_spec = format!("{}%", loss_percent);
+        let container_name = format!("rcp-test-{container}");
+        let loss_spec = format!("{loss_percent}%");
         let output = Command::new("docker")
             .args([
                 "exec",
@@ -566,16 +568,17 @@ impl DockerEnv {
     /// # Arguments
     /// * `container` - Container name (e.g., "host-a")
     /// * `rate_kbit` - Maximum rate in kilobits per second
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn add_bandwidth_limit(&self, container: &str, rate_kbit: u32) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
-        let rate_spec = format!("{}kbit", rate_kbit);
+        let container_name = format!("rcp-test-{container}");
+        let rate_spec = format!("{rate_kbit}kbit");
         // tbf requires a burst and a queue, given as a latency or as a limit in bytes.
         // burst must be at least rate/HZ where HZ is the kernel timer frequency (typically 250-1000).
         // using rate/8 provides a safe margin that works across different kernel configs while
         // keeping burst small enough for effective rate limiting. minimum 32kbit ensures the
         // bucket can hold at least a few packets.
         let burst = std::cmp::max(rate_kbit / 8, 32);
-        let burst_spec = format!("{}kbit", burst);
+        let burst_spec = format!("{burst}kbit");
         // the queue holds what the rate sends in 400 ms plus one burst, and never less than
         // `SHAPER_QUEUE_FLOOR_BYTES`. Without the floor it is 7,200 bytes at 64 kbit: two packets
         // of a bulk transfer fill it, and every full-size packet of another connection of the
@@ -623,8 +626,9 @@ impl DockerEnv {
     /// A bandwidth limit is meant to make a host slow, not to lose its packets. A queue that
     /// refuses a packet of one of the host's own TCP connections leaves that connection retrying
     /// every half second, and Linux aborts it after `tcp_retries2` refusals in a row.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn refused_packets(&self, container: &str) -> Result<u64> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args([
                 "exec",
@@ -663,15 +667,16 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-a")
     /// * `delay_ms` - Delay in milliseconds
     /// * `loss_percent` - Percentage of packets to drop
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn add_network_conditions(
         &self,
         container: &str,
         delay_ms: u32,
         loss_percent: f32,
     ) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
-        let delay_spec = format!("{}ms", delay_ms);
-        let loss_spec = format!("{}%", loss_percent);
+        let container_name = format!("rcp-test-{container}");
+        let delay_spec = format!("{delay_ms}ms");
+        let loss_spec = format!("{loss_percent}%");
         let output = Command::new("docker")
             .args([
                 "exec",
@@ -703,8 +708,9 @@ impl DockerEnv {
     ///
     /// This removes any tc qdisc rules, returning the interface to normal operation.
     /// Safe to call even if no conditions were previously set (ignores "not found" errors).
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn clear_network_conditions(&self, container: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args([
                 "exec",
@@ -723,7 +729,7 @@ impl DockerEnv {
             if !stderr.contains("No such file or directory")
                 && !stderr.contains("Cannot delete qdisc")
             {
-                return Err(format!("failed to clear network conditions: {}", stderr).into());
+                return Err(format!("failed to clear network conditions: {stderr}").into());
             }
         }
         Ok(())
@@ -739,8 +745,9 @@ impl DockerEnv {
     ///
     /// Uses pkill to send SIGKILL to all processes named "rcpd".
     /// Returns Ok even if no rcpd process was running.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn kill_rcpd(&self, container: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "pkill", "-9", "rcpd"])
             .output()?;
@@ -759,8 +766,9 @@ impl DockerEnv {
     ///
     /// The process will be frozen until resumed with `resume_rcpd`.
     /// This simulates a hung process.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn pause_rcpd(&self, container: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "pkill", "-STOP", "rcpd"])
             .output()?;
@@ -775,8 +783,9 @@ impl DockerEnv {
     }
 
     /// Resume all paused rcpd processes in a container (SIGCONT).
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn resume_rcpd(&self, container: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "pkill", "-CONT", "rcpd"])
             .output()?;
@@ -791,8 +800,9 @@ impl DockerEnv {
     }
 
     /// Check if any rcpd process is running in a container.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn is_rcpd_running(&self, container: &str) -> Result<bool> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "pgrep", "rcpd"])
             .output()?;
@@ -800,8 +810,9 @@ impl DockerEnv {
     }
 
     /// Get PIDs of all rcpd processes in a container.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn get_rcpd_pids(&self, container: &str) -> Result<Vec<u32>> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "pgrep", "rcpd"])
             .output()?;
@@ -832,8 +843,9 @@ impl DockerEnv {
     /// * `container` - Container name (e.g., "host-b")
     /// * `path` - Mount point path (will be created if it doesn't exist)
     /// * `size_kb` - Size limit in kilobytes
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn mount_tmpfs(&self, container: &str, path: &str, size_kb: u32) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         // create mount point if it doesn't exist (as root)
         let mkdir_output = Command::new("docker")
             .args(["exec", &container_name, "mkdir", "-p", path])
@@ -846,7 +858,7 @@ impl DockerEnv {
             .into());
         }
         // mount tmpfs with size limit (as root - mount requires elevated privileges)
-        let size_spec = format!("size={}k", size_kb);
+        let size_spec = format!("size={size_kb}k");
         let output = Command::new("docker")
             .args([
                 "exec",
@@ -884,8 +896,9 @@ impl DockerEnv {
     /// Unmount a tmpfs filesystem.
     ///
     /// Safe to call even if nothing is mounted (ignores "not mounted" errors).
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn unmount_tmpfs(&self, container: &str, path: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "umount", path])
             .output()?;
@@ -893,15 +906,16 @@ impl DockerEnv {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if !stderr.contains("not mounted") && !stderr.contains("no mount point") {
-                return Err(format!("failed to unmount tmpfs: {}", stderr).into());
+                return Err(format!("failed to unmount tmpfs: {stderr}").into());
             }
         }
         Ok(())
     }
 
     /// Get available space in bytes at a path in a container.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn available_space(&self, container: &str, path: &str) -> Result<u64> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         // use df to get available space in bytes
         let output = Command::new("docker")
             .args(["exec", &container_name, "df", "--output=avail", "-B1", path])
@@ -921,13 +935,14 @@ impl DockerEnv {
             .ok_or("no output from df")?
             .trim()
             .parse::<u64>()
-            .map_err(|e| format!("failed to parse df output: {}", e))?;
+            .map_err(|e| format!("failed to parse df output: {e}"))?;
         Ok(avail)
     }
 
     /// Change file permissions in a container.
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn chmod(&self, container: &str, path: &str, mode: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "chmod", mode, path])
             .output()?;
@@ -942,8 +957,9 @@ impl DockerEnv {
     }
 
     /// Change file ownership in a container (requires root).
+    #[expect(clippy::unused_self, reason = "requires a validated DockerEnv handle")]
     pub(crate) fn chown(&self, container: &str, path: &str, owner: &str) -> Result<()> {
-        let container_name = format!("rcp-test-{}", container);
+        let container_name = format!("rcp-test-{container}");
         let output = Command::new("docker")
             .args(["exec", &container_name, "chown", owner, path])
             .output()?;

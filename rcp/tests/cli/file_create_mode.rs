@@ -50,7 +50,7 @@ fn rcp_with_umask(umask: libc::mode_t) -> std::process::Command {
 
 /// Wait for `path` to appear while `child` runs, failing rather than hanging if it never does.
 fn wait_for_creation(child: &mut std::process::Child, path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_mins(2);
     while std::fs::symlink_metadata(path).is_err() {
         assert!(
             child.try_wait().unwrap().is_none(),

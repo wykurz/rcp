@@ -74,7 +74,7 @@ mod tests {
         let start = std::time::Instant::now();
         controller.on_sample(&Sample {
             started_at: start,
-            completed_at: start + std::time::Duration::from_secs(60),
+            completed_at: start + std::time::Duration::from_mins(1),
             bytes: 0,
             outcome: Outcome::Backpressure,
         });

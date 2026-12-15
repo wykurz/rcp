@@ -332,7 +332,7 @@ impl ThrottleConfig {
         }
         if histogram_active {
             let min = std::time::Duration::from_millis(100);
-            let max = std::time::Duration::from_secs(60);
+            let max = std::time::Duration::from_mins(1);
             if self.histogram_interval < min || self.histogram_interval > max {
                 return Err(format!(
                     "--auto-meta-histogram-interval must be in [{}ms, {}s]",
@@ -920,7 +920,7 @@ mod auto_meta_validation_tests {
     fn histogram_interval_above_ceiling_is_rejected() {
         let mut config = config_with(valid_auto_meta());
         config.histogram_enabled = true;
-        config.histogram_interval = std::time::Duration::from_secs(120);
+        config.histogram_interval = std::time::Duration::from_mins(2);
         let err = config.validate().unwrap_err();
         assert!(err.contains("histogram-interval"), "got: {err}");
     }

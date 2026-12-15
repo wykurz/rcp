@@ -501,7 +501,7 @@ mod tests {
         /// adapter / unit join handles. Tests run a single resource at a
         /// time; the wired probes and observed cwnd are scoped to that
         /// resource.
-        async fn wire_adapter<C: congestion::Controller + 'static>(
+        fn wire_adapter<C: congestion::Controller + 'static>(
             side: Side,
             op: congestion::MetadataOp,
             resource: throttle::Resource,
@@ -536,8 +536,7 @@ mod tests {
                 resource,
                 FixedController::with_concurrency(42),
                 std::time::Duration::from_millis(10),
-            )
-            .await;
+            );
             // poll for up to 500ms; adapter runs on another task and the
             // watch's initial value must be consumed before we can observe.
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
@@ -606,7 +605,7 @@ mod tests {
                 ],
                 idx: 0,
             };
-            let (unit, adapter) = wire_adapter(side, op, resource, controller, tick).await;
+            let (unit, adapter) = wire_adapter(side, op, resource, controller, tick);
             // Observe each target cwnd in sequence. The controller's
             // on_tick produces one per tick, so after ~N ticks each value
             // in the script should land. Allow slack for interleaving.
@@ -652,7 +651,7 @@ mod tests {
                 script: vec![Decision::with_concurrency(15), Decision::UNLIMITED],
                 idx: 0,
             };
-            let (unit, adapter) = wire_adapter(side, op, resource, controller, tick).await;
+            let (unit, adapter) = wire_adapter(side, op, resource, controller, tick);
             // First, observe 15 land.
             let deadline = std::time::Instant::now() + tick * 10;
             let reached_cap = loop {

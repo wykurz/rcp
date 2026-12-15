@@ -182,7 +182,7 @@ impl tokio::io::AsyncRead for StdioReader {
         match &mut self.0 {
             StdioReaderInner::NonBlocking(async_fd) => loop {
                 let mut guard = std::task::ready!(async_fd.poll_read_ready(cx))?;
-                match guard.try_io(|inner| {
+                if let Ok(result) = guard.try_io(|inner| {
                     let slice = buf.initialize_unfilled();
                     loop {
                         // SAFETY: `inner` holds a live descriptor and `slice` is valid writable
@@ -203,12 +203,13 @@ impl tokio::io::AsyncRead for StdioReader {
                         }
                     }
                 }) {
-                    Ok(Ok(count)) => {
-                        buf.advance(count);
-                        return std::task::Poll::Ready(Ok(()));
-                    }
-                    Ok(Err(error)) => return std::task::Poll::Ready(Err(error)),
-                    Err(_would_block) => continue,
+                    return match result {
+                        Ok(count) => {
+                            buf.advance(count);
+                            std::task::Poll::Ready(Ok(()))
+                        }
+                        Err(error) => std::task::Poll::Ready(Err(error)),
+                    };
                 }
             },
             StdioReaderInner::File(file) => std::pin::Pin::new(file).poll_read(cx, buf),
@@ -266,7 +267,7 @@ impl tokio::io::AsyncWrite for StdioWriter {
                 };
                 loop {
                     let mut guard = std::task::ready!(async_fd.poll_write_ready(cx))?;
-                    match guard.try_io(|inner| {
+                    if let Ok(result) = guard.try_io(|inner| {
                         loop {
                             // SAFETY: `inner` holds a live descriptor and `buf` is valid readable
                             // memory for `buf.len()` bytes.
@@ -286,9 +287,7 @@ impl tokio::io::AsyncWrite for StdioWriter {
                             }
                         }
                     }) {
-                        Ok(Ok(count)) => return std::task::Poll::Ready(Ok(count)),
-                        Ok(Err(error)) => return std::task::Poll::Ready(Err(error)),
-                        Err(_would_block) => continue,
+                        return std::task::Poll::Ready(result);
                     }
                 }
             }
@@ -308,9 +307,10 @@ impl tokio::io::AsyncWrite for StdioWriter {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut self.0 {
-            StdioWriterInner::NonBlocking { .. } => std::task::Poll::Ready(Ok(())),
+            StdioWriterInner::NonBlocking { .. } | StdioWriterInner::File(None) => {
+                std::task::Poll::Ready(Ok(()))
+            }
             StdioWriterInner::File(Some(file)) => std::pin::Pin::new(file).poll_flush(cx),
-            StdioWriterInner::File(None) => std::task::Poll::Ready(Ok(())),
         }
     }
 
@@ -482,25 +482,19 @@ pub async fn run_daemon_stdout_writer<W: tokio::io::AsyncWrite + Unpin + Send>(
     while control_open || tracing_open {
         let next = tokio::select! {
             biased;
-            _ = shutdown.cancelled(), if !closing => {
+            () = shutdown.cancelled(), if !closing => {
                 control.rx.close();
                 tracing_rx.close();
                 closing = true;
                 continue;
             }
-            msg = control.rx.recv(), if control_open => match msg {
-                Some(outbound) => NextOutbound::Control(outbound),
-                None => {
-                    control_open = false;
-                    continue;
-                }
+            msg = control.rx.recv(), if control_open => if let Some(outbound) = msg { NextOutbound::Control(outbound) } else {
+                control_open = false;
+                continue;
             },
-            msg = tracing_rx.recv(), if tracing_open => match msg {
-                Some(tracing_msg) => NextOutbound::Tracing(tracing_msg),
-                None => {
-                    tracing_open = false;
-                    continue;
-                }
+            msg = tracing_rx.recv(), if tracing_open => if let Some(tracing_msg) = msg { NextOutbound::Tracing(tracing_msg) } else {
+                tracing_open = false;
+                continue;
             },
         };
         match next {
@@ -1025,7 +1019,7 @@ mod tests {
             assert!(tracing_tx.send(preview("too-late.txt")).is_err());
             receive_messages(reader).await
         };
-        let (_, messages) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let ((), messages) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::try_join!(send, receive)
         })
         .await
@@ -1060,7 +1054,7 @@ mod tests {
         tokio::pin!(send);
         assert!(futures::poll!(&mut send).is_pending());
         shutdown.cancel();
-        let (_, messages) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let ((), messages) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::try_join!(send, receive_messages(reader))
         })
         .await
@@ -1150,7 +1144,7 @@ mod tests {
                 peer_auth: crate::protocol::PeerAuth::None,
                 filter: None,
                 dry_run: None,
-                capture: Default::default(),
+                capture: crate::protocol::ExtendedMetadataCapture::default(),
                 accept_timeout_sec: 15,
             })
             .await?;
@@ -1223,8 +1217,8 @@ mod tests {
         send.send_control_message(&crate::protocol::RcpdToMaster::Result(
             crate::protocol::RcpdResult::Failure {
                 error: "port range exhausted".to_owned(),
-                summary: Default::default(),
-                runtime_stats: Default::default(),
+                summary: common::copy::Summary::default(),
+                runtime_stats: common::RuntimeStats::default(),
                 peer_connected: false,
             },
         ))
@@ -1293,8 +1287,8 @@ mod tests {
         control_tx
             .send_result(crate::protocol::RcpdResult::Success {
                 message: "copy ok".to_owned(),
-                summary: Default::default(),
-                runtime_stats: Default::default(),
+                summary: common::copy::Summary::default(),
+                runtime_stats: common::RuntimeStats::default(),
             })
             .await?;
         drop(control_tx);
@@ -1370,8 +1364,8 @@ mod tests {
                 message: crate::protocol::RcpdToMaster::Result(
                     crate::protocol::RcpdResult::Success {
                         message: "stale".to_owned(),
-                        summary: Default::default(),
-                        runtime_stats: Default::default(),
+                        summary: common::copy::Summary::default(),
+                        runtime_stats: common::RuntimeStats::default(),
                     },
                 ),
                 ack: ack_tx,
@@ -1424,8 +1418,8 @@ mod tests {
         control_tx
             .send_result(crate::protocol::RcpdResult::Success {
                 message: "copied via ssh".to_owned(),
-                summary: Default::default(),
-                runtime_stats: Default::default(),
+                summary: common::copy::Summary::default(),
+                runtime_stats: common::RuntimeStats::default(),
             })
             .await?;
         drop(control_tx);
@@ -1435,7 +1429,9 @@ mod tests {
                 crate::protocol::RcpdResult::Success { message, .. } => {
                     assert_eq!(message, "copied via ssh");
                 }
-                other => panic!("expected Success result, got {other:?}"),
+                other @ crate::protocol::RcpdResult::Failure { .. } => {
+                    panic!("expected Success result, got {other:?}")
+                }
             },
             other => panic!("expected Result event, got {other:?}"),
         }

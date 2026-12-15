@@ -80,7 +80,7 @@ impl tracing::field::Visit for MessageVisitor {
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
-            self.0 = value.to_owned();
+            value.clone_into(&mut self.0);
         }
     }
 }
@@ -476,11 +476,11 @@ impl TransportListener for ThreeHostListener {
         })
     }
 
-    fn accept_data<'a>(
-        &'a self,
+    fn accept_data(
+        &self,
         _profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
+    ) -> BoxFuture<'_, std::io::Result<(BoxedTransportStream, std::net::SocketAddr)>> {
         Box::pin(async move {
             let idle =
                 (keepalive_sec > 0).then(|| Duration::from_secs(keepalive_sec.saturating_mul(2)));
@@ -588,12 +588,12 @@ impl Transport for ThreeHostTransport {
         })
     }
 
-    fn connect_data<'a>(
-        &'a self,
+    fn connect_data(
+        &self,
         addr: std::net::SocketAddr,
         _profile: remote::NetworkProfile,
         keepalive_sec: u64,
-    ) -> BoxFuture<'a, std::io::Result<BoxedTransportStream>> {
+    ) -> BoxFuture<'_, std::io::Result<BoxedTransportStream>> {
         Box::pin(async move {
             let stream = TcpStream::connect(addr).await?;
             let master_ip = turmoil::lookup(MASTER_HOST);
@@ -905,10 +905,10 @@ fn build_daemon_session_config(
     };
     let overwrite_compare = common::parse_metadata_cmp_settings(&config.overwrite_compare)?;
     let copy_settings_base = common::copy::Settings {
-        reflink: Default::default(),
+        reflink: common::copy_data::ReflinkMode::default(),
         sparse: config.sparse,
-        local_copy_handoff: Default::default(),
-        local_copy_buffer_retention_limit: Default::default(),
+        local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+        local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: config.dereference,
         fail_early: config.fail_early,
         overwrite: config.overwrite || config.delete,
@@ -1383,7 +1383,7 @@ impl TurmoilBackend {
             let mut relays = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
+                    () = cancel.cancelled() => break,
                     accepted = listener.accept() => {
                         let Ok((inbound, _)) = accepted else {
                             break;
@@ -1396,7 +1396,7 @@ impl TurmoilBackend {
                                 target_port,
                             );
                             let outbound = tokio::select! {
-                                _ = relay_cancel.cancelled() => return,
+                                () = relay_cancel.cancelled() => return,
                                 res = tokio::time::timeout(
                                     connect_timeout,
                                     TcpStream::connect(target),
@@ -1422,7 +1422,7 @@ impl TurmoilBackend {
                                 None,
                             );
                             tokio::select! {
-                                _ = relay_cancel.cancelled() => {}
+                                () = relay_cancel.cancelled() => {}
                                 _ = tokio::io::copy_bidirectional(&mut in_stream, &mut out_stream) => {}
                             }
                         });
@@ -2001,7 +2001,7 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
             .unwrap()
             .map(|e| e.unwrap())
             .collect();
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let path = entry.path();
             let rel = path.strip_prefix(base).unwrap().to_path_buf();
@@ -2068,7 +2068,7 @@ impl ThreeHostConfig {
             source_peer: Ok((default_peer_identity(SOURCE_HOST), None)),
             dest_peer: Ok((default_peer_identity(DEST_HOST), None)),
             tunnel_behavior: TunnelBehavior::Normal,
-            sim_duration: Duration::from_secs(120),
+            sim_duration: Duration::from_mins(2),
             seed: Some(42),
             min_latency: Duration::from_millis(1),
             max_latency: Duration::from_millis(5),
@@ -3637,7 +3637,7 @@ fn three_host_bandwidth_limit_paces_transfer_and_keeps_control_alive() {
         pb.keepalive_sec = 2;
         pb.bandwidth_limit = Some(NonZeroU64::new(64 * 1024).unwrap());
         let mut cfg = ThreeHostConfig::new(pb.build());
-        cfg.sim_duration = Duration::from_secs(60);
+        cfg.sim_duration = Duration::from_mins(1);
         let run = run_three_host_sim(cfg, |_, _, _| {});
         assert_eq!(
             run.active_daemons, 0,

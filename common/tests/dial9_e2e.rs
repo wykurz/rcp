@@ -26,8 +26,7 @@ fn find_trace_segments(parent: &std::path::Path, prefix_name: &str) -> Vec<std::
     assert_eq!(
         dirs.len(),
         1,
-        "expected exactly one dial9 trace directory matching '{prefix_name}' in {:?}, found {dirs:?}",
-        parent
+        "expected exactly one dial9 trace directory matching '{prefix_name}' in {parent:?}, found {dirs:?}"
     );
     let mut segments: Vec<_> = std::fs::read_dir(&dirs[0])
         .unwrap()
@@ -37,7 +36,12 @@ fn find_trace_segments(parent: &std::path::Path, prefix_name: &str) -> Vec<std::
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".bin") || name.ends_with(".bin.gz"))
+                    .is_some_and(|name| {
+                        std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+                            || name.ends_with(".bin.gz")
+                    })
         })
         .collect();
     segments.sort();
@@ -142,9 +146,9 @@ fn records_tokio_cpu_process_and_tracing_events_and_symbolizes() {
             for i in 0..4 {
                 handles.push(tokio::spawn(async move {
                     let span = tracing::info_span!("dial9_e2e_work", worker = i);
-                    let _entered = span.enter();
+                    let entered = span.enter();
                     let _ = burn_thread_cpu_ms(60);
-                    drop(_entered);
+                    drop(entered);
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 }));
             }

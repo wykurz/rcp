@@ -98,19 +98,15 @@ fn wait_with_timeout(
 ) -> Result<std::process::ExitStatus> {
     let start = Instant::now();
     loop {
-        match child.try_wait()? {
-            Some(status) => {
-                return Ok(status);
-            }
-            None => {
-                if start.elapsed() > timeout {
-                    child.kill()?;
-                    let _ = child.wait(); // reap zombie
-                    return Err(format!("process did not exit within {:?}", timeout).into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
         }
+        if start.elapsed() > timeout {
+            child.kill()?;
+            let _ = child.wait(); // reap zombie
+            return Err(format!("process did not exit within {timeout:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -147,8 +143,8 @@ fn test_chaos_kill_rcpd_early() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-kill-early-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-kill-early-{}-dst.bin", timestamp);
+    let src_path = format!("/tmp/chaos-kill-early-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-kill-early-{timestamp}-dst.bin");
     // set up cleanup guard before any operations that might fail
     let _guard = TestCleanupGuard::new(&env)
         .clear_network_on(vec!["host-a", "host-b"])
@@ -160,10 +156,8 @@ fn test_chaos_kill_rcpd_early() -> Result<()> {
     env.add_latency("host-a", 200, None)?;
     env.add_latency("host-b", 200, None)?;
     // spawn rcp in background
-    let (child, stdout_file, stderr_file) = env.spawn_rcp_capturing(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let (child, stdout_file, stderr_file) =
+        env.spawn_rcp_capturing(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     // wait for rcpd to start on both hosts
     let rcpd_a_started = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
     let rcpd_b_started = wait_for_rcpd(&env, "host-b", Duration::from_secs(10))?;
@@ -198,8 +192,8 @@ fn test_chaos_kill_rcpd_mid_transfer() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-kill-mid-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-kill-mid-{}-dst.bin", timestamp);
+    let src_path = format!("/tmp/chaos-kill-mid-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-kill-mid-{timestamp}-dst.bin");
     // set up cleanup guard before any operations that might fail
     let _guard = TestCleanupGuard::new(&env)
         .clear_network_on(vec!["host-a", "host-b"])
@@ -213,8 +207,8 @@ fn test_chaos_kill_rcpd_mid_transfer() -> Result<()> {
     // spawn rcp with shorter connection timeout to speed up failure detection
     let (child, stdout_file, stderr_file) = env.spawn_rcp_capturing(&[
         "--remote-copy-conn-timeout-sec=5",
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
+        &format!("host-a:{src_path}"),
+        &format!("host-b:{dst_path}"),
     ])?;
     // wait for rcpd to start on both hosts
     let rcpd_a_started = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
@@ -228,7 +222,7 @@ fn test_chaos_kill_rcpd_mid_transfer() -> Result<()> {
     env.kill_rcpd("host-b")?;
     eprintln!("killed rcpd on both hosts (mid-transfer)");
     // longer timeout - TCP may take a while to detect dead peer
-    let status = wait_with_timeout(child, Duration::from_secs(120))?;
+    let status = wait_with_timeout(child, Duration::from_mins(2))?;
     assert_clean_failure(
         status,
         stdout_file.path(),
@@ -253,8 +247,8 @@ fn test_chaos_post_start_source_blackhole_causes_timeout() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-blackhole-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-blackhole-{}-dst.bin", timestamp);
+    let src_path = format!("/tmp/chaos-blackhole-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-blackhole-{timestamp}-dst.bin");
     // set up cleanup guard before any operations that might fail
     let _guard = TestCleanupGuard::new(&env)
         .kill_rcpd_on(vec!["host-a", "host-b"])
@@ -266,8 +260,8 @@ fn test_chaos_post_start_source_blackhole_causes_timeout() -> Result<()> {
     env.add_bandwidth_limit("host-a", 1000)?;
     let (mut child, stdout_file, stderr_file) = env.spawn_rcp_capturing(&[
         "--remote-keepalive-sec=5",
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
+        &format!("host-a:{src_path}"),
+        &format!("host-b:{dst_path}"),
     ])?;
     // wait for both daemons before blackholing the already-established source side
     let rcpd_a_started = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
@@ -304,8 +298,8 @@ fn test_chaos_master_killed_rcpd_cleanup() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-master-{}.bin", timestamp);
-    let dst_path = format!("/tmp/chaos-master-{}-dst.bin", timestamp);
+    let src_path = format!("/tmp/chaos-master-{timestamp}.bin");
+    let dst_path = format!("/tmp/chaos-master-{timestamp}-dst.bin");
     // set up cleanup guard before any operations that might fail
     let _guard = TestCleanupGuard::new(&env)
         .kill_rcpd_on(vec!["host-a", "host-b"])
@@ -317,10 +311,8 @@ fn test_chaos_master_killed_rcpd_cleanup() -> Result<()> {
     env.add_latency("host-a", 200, None)?;
     env.add_latency("host-b", 200, None)?;
     // spawn rcp in background
-    let mut child = env.spawn_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ])?;
+    let mut child =
+        env.spawn_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")])?;
     // wait for rcpd to start on both hosts
     let rcpd_a = wait_for_rcpd(&env, "host-a", Duration::from_secs(10))?;
     let rcpd_b = wait_for_rcpd(&env, "host-b", Duration::from_secs(10))?;
@@ -370,8 +362,8 @@ fn test_chaos_process_helpers_work() -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let src_path = format!("/tmp/chaos-helper-{}.txt", timestamp);
-    let dst_path = format!("/tmp/chaos-helper-{}-dst.txt", timestamp);
+    let src_path = format!("/tmp/chaos-helper-{timestamp}.txt");
+    let dst_path = format!("/tmp/chaos-helper-{timestamp}-dst.txt");
     // set up cleanup guard before any operations that might fail
     let _guard = TestCleanupGuard::new(&env)
         .kill_rcpd_on(vec!["host-a", "host-b"])
@@ -379,10 +371,7 @@ fn test_chaos_process_helpers_work() -> Result<()> {
         .remove_file("host-b", dst_path.clone());
     env.write_file("host-a", &src_path, b"test")?;
     // this will spawn rcpd briefly
-    let _ = env.exec_rcp(&[
-        &format!("host-a:{}", src_path),
-        &format!("host-b:{}", dst_path),
-    ]);
+    let _ = env.exec_rcp(&[&format!("host-a:{src_path}"), &format!("host-b:{dst_path}")]);
     // after copy completes, rcpd should be gone - poll to avoid flakiness
     let rcpd_exited = wait_for_rcpd_exit(&env, "host-a", Duration::from_secs(5))?;
     assert!(rcpd_exited, "rcpd should exit after copy completes");
