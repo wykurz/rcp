@@ -29,17 +29,12 @@ struct Args {
     #[arg(short, long, help_heading = "Linking options")]
     overwrite: bool,
 
-    /// File attributes to compare when deciding if files are identical (used with --overwrite)
+    /// Attributes to compare for files copied during --update with --overwrite (defaults to size,mtime)
     ///
     /// Comma-separated list. Available: uid, gid, mode, size, mtime, ctime, content
     /// (`content` implies a size pre-check and compares file bytes).
-    #[arg(
-        long,
-        default_value = "size,mtime",
-        value_name = "OPTIONS",
-        help_heading = "Linking options"
-    )]
-    overwrite_compare: String,
+    #[arg(long, value_name = "OPTIONS", help_heading = "Linking options")]
+    overwrite_compare: Option<String>,
 
     /// Exit on first error
     #[arg(short = 'e', long = "fail-early", help_heading = "Linking options")]
@@ -383,7 +378,11 @@ async fn async_main(
             dereference: false, // currently not supported
             fail_early: args.fail_early,
             overwrite: args.overwrite || args.delete,
-            overwrite_compare: common::parse_metadata_cmp_settings(&args.overwrite_compare)?,
+            overwrite_compare: common::parse_metadata_cmp_settings(
+                args.overwrite_compare
+                    .as_deref()
+                    .unwrap_or(common::cli::DEFAULT_OVERWRITE_COMPARE),
+            )?,
             overwrite_filter: None,
             ignore_existing: false,
             chunk_size: args.chunk_size,
@@ -400,15 +399,28 @@ async fn async_main(
         preserve,
     };
     tracing::debug!("link settings: {:?}", &settings);
-    let result = common::link(&args.src, &dst, &args.update, &settings).await;
+    let result = common::link(&args.src, &dst, args.update.as_deref(), &settings).await;
     match result {
         Ok(summary) => Ok(summary),
-        Err(error) => {
+        Err(failure) => {
+            let (error, dispatched) = match failure {
+                common::link::Failure::Setup(error) => (error, false),
+                common::link::Failure::Linking(error) => (error, true),
+            };
             tracing::error!("{:#}", &error);
-            Err(common::RunError::new(
+            let mut failure = common::RunError::new(
                 anyhow!("rlink encountered errors"),
                 args.summary.then_some(error.summary),
-            ))
+            );
+            if dispatched && settings.dry_run.is_none() {
+                failure.hint = Some(common::cli::overwrite_retry_hint(
+                    settings.copy_settings.overwrite,
+                    (args.update.is_some() && args.overwrite_compare.is_none())
+                        .then_some(preserve.file),
+                    None,
+                ));
+            }
+            Err(failure)
         }
     }
 }

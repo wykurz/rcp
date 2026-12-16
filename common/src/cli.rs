@@ -429,6 +429,55 @@ impl CommonArgs {
     }
 }
 
+/// Default attributes used to compare copied files with an existing destination.
+pub const DEFAULT_OVERWRITE_COMPARE: &str = "size,mtime";
+
+/// Suggest missing flags for retrying a failed copy or link with the original operands.
+///
+/// Pass the effective file settings only when the run can copy regular files and the
+/// user left `--overwrite-compare` unspecified. Hard links already compare inode identity.
+#[must_use]
+pub fn overwrite_retry_hint(
+    overwrite: bool,
+    compare_files: Option<crate::preserve::FileSettings>,
+    overwrite_filter: Option<crate::copy::OverwriteFilter>,
+) -> String {
+    let mut flags = Vec::new();
+    if !overwrite {
+        flags.push("--overwrite".to_owned());
+    }
+    if let Some(file) = compare_files {
+        let attrs = file.user_and_time;
+        let mut compare = if attrs.time { "size,mtime" } else { "content" }.to_owned();
+        // the last chmod can fail after all the bytes and timestamps have landed.
+        // comparing the full mode is meaningful only when it was preserved in full.
+        if file.mode_mask & 0o7777 == 0o7777 {
+            compare.push_str(",mode");
+        }
+        if attrs.uid {
+            compare.push_str(",uid");
+        }
+        if attrs.gid {
+            compare.push_str(",gid");
+        }
+        flags.push(format!("--overwrite-compare={compare}"));
+    }
+    let options = if flags.is_empty() {
+        "the current overwrite settings.".to_owned()
+    } else {
+        flags.join(" ")
+    };
+    match overwrite_filter {
+        Some(filter) => format!(
+            "--overwrite-filter={filter} can skip partial files. Rerun the same command with {options}"
+        ),
+        None if flags.is_empty() => format!("Rerun the same command with {options}"),
+        None => {
+            format!("To update differing destination files, rerun the same command with {options}")
+        }
+    }
+}
+
 /// Parses a strictly positive `usize` CLI argument.
 ///
 /// # Errors

@@ -576,15 +576,21 @@ examples, and how the controller stays robust to load it generates itself), see
   start/cancel race cannot be interrupted and may contain later filesystem operations, so process
   shutdown gives blocking workers a bounded grace period instead of waiting forever on dead storage
 
-If a local or remote copy fails, check the last line of the `rcp` error for retry advice. Fix the
-cause, then rerun the same command with the suggested flags. **`--overwrite` can replace files that
-were there before the failed run.** It skips matches and recopies differing files from the start.
+If `rcp` or `rlink` fails partway through a run, check the last line of the error for retry advice.
+Fix the cause, then rerun the same command with the suggested flags. **`--overwrite` can replace
+files that were there before the failed run.** It skips matches and recopies differing files from
+the start.
 
-By default the hint suggests `--overwrite --overwrite-compare=content`, which checks size first. If
-you preserve file timestamps, it suggests comparing size and modification time instead, plus the
-full mode, owner and group when preserved. Files with matching size and timestamps can still have
+By default `rcp` suggests `--overwrite --overwrite-compare=content`, which checks size first. If you
+preserve file timestamps, it suggests comparing size and modification time instead, plus the full
+mode, owner and group when preserved. Files with matching size and timestamps can still have
 different contents. Choose `content` to check the bytes. Skipped files keep their existing metadata,
 including [ACLs](docs/acls.md). The hint respects explicit comparison and skip options.
+
+For hard links, `rlink --overwrite` skips paths that already point to the source inode. With
+`--update`, `rlink` also suggests how to compare copied files using the same rules as `rcp`. `rlink`
+preserves file timestamps by default. The retry keeps your `--update-compare` setting, which decides
+whether to link from the source or copy from the update tree.
 
 ## Remote copy configuration
 

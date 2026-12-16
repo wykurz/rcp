@@ -20,6 +20,15 @@ use crate::walk::{self, AdmittedEntry, EntryAdmission, EntryKind, LeafPermit, Pe
 /// logging conventions and rationale.
 pub type Error = crate::error::OperationError<Summary>;
 
+/// Identifies whether a link failure occurred before the walk could change the destination.
+#[derive(Debug)]
+pub enum Failure {
+    /// The root operands could not be prepared.
+    Setup(Error),
+    /// The walk started and may have left partial output.
+    Linking(Error),
+}
+
 /// Configuration for a [`link`] operation.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -284,7 +293,6 @@ async fn hard_link_entry_fd(
 /// Returns [`Error`] containing the partial [`Summary`] if resolving roots, reading source or
 /// update entries, creating hard links or copied files, overwriting/pruning destinations, or
 /// preserving metadata fails.
-#[instrument(skip(prog_track, settings))]
 pub async fn link(
     prog_track: &'static progress::Progress,
     cwd: &std::path::Path,
@@ -294,7 +302,7 @@ pub async fn link(
     settings: &Settings,
     is_fresh: bool,
 ) -> Result<Summary, Error> {
-    crate::task_scope::scope_tasks(link_inner(
+    run(
         prog_track,
         cwd,
         src,
@@ -302,6 +310,25 @@ pub async fn link(
         update.as_deref(),
         settings,
         is_fresh,
+    )
+    .await
+    .map_err(|failure| match failure {
+        Failure::Setup(error) | Failure::Linking(error) => error,
+    })
+}
+
+#[instrument(name = "link", skip(prog_track, settings))]
+pub(crate) async fn run(
+    prog_track: &'static progress::Progress,
+    cwd: &std::path::Path,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    update: Option<&std::path::Path>,
+    settings: &Settings,
+    is_fresh: bool,
+) -> Result<Summary, Failure> {
+    crate::task_scope::scope_tasks(link_inner(
+        prog_track, cwd, src, dst, update, settings, is_fresh,
     ))
     .await
 }
@@ -365,7 +392,7 @@ async fn link_inner(
     update: Option<&std::path::Path>,
     settings: &Settings,
     is_fresh: bool,
-) -> Result<Summary, Error> {
+) -> Result<Summary, Failure> {
     #[expect(
         clippy::large_enum_variant,
         reason = "setup is immediately unpacked; keep held handles and admission allocation-free"
@@ -811,7 +838,8 @@ async fn link_inner(
             admission,
         })
     })
-    .await?;
+    .await
+    .map_err(Failure::Setup)?;
     let (src_operand, src_parent, dst_parent, preview_parent, update_parent, admission) =
         match setup {
             LinkRootSetup::Complete(summary) => return Ok(summary),
@@ -856,6 +884,7 @@ async fn link_inner(
     )
     .await
     .map(|result| result.summary)
+    .map_err(Failure::Linking)
 }
 /// Keeps both comparison handles structurally ahead of their shared admission permit.
 struct AdmittedLinkEntry<S = Handle, U = Handle, P = LeafPermit> {

@@ -726,18 +726,17 @@ pub async fn chmod(
 ///
 /// # Errors
 ///
-/// Returns [`link::Error`] containing the partial summary if determining the current working
-/// directory or linking entries fails.
+/// Returns [`link::Failure`] with the failure phase and partial summary.
 pub async fn link(
     src: &std::path::Path,
     dst: &std::path::Path,
-    update: &Option<std::path::PathBuf>,
+    update: Option<&std::path::Path>,
     settings: &link::Settings,
-) -> Result<link::Summary, link::Error> {
+) -> Result<link::Summary, link::Failure> {
     let cwd = std::env::current_dir()
         .with_context(|| "failed to get current working directory")
-        .map_err(|err| link::Error::new(err, link::Summary::default()))?;
-    link::link(&PROGRESS, &cwd, src, dst, update, settings, false).await
+        .map_err(|err| link::Failure::Setup(link::Error::new(err, link::Summary::default())))?;
+    link::run(&PROGRESS, &cwd, src, dst, update, settings, false).await
 }
 
 fn render_panel_from_registry() -> String {

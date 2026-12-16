@@ -2,6 +2,8 @@
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+const RETRY: &str = "To update differing destination files, rerun the same command with ";
+
 #[test]
 fn check_rlink_help() {
     let mut cmd = assert_cmd::Command::cargo_bin("rlink").unwrap();
@@ -228,7 +230,9 @@ fn test_overwrite_fail_without_flag() {
     let mut cmd = assert_cmd::Command::cargo_bin("rlink").unwrap();
     cmd.args([src_file.to_str().unwrap(), dst_file.to_str().unwrap()])
         .assert()
-        .failure();
+        .failure()
+        .stdout(predicates::str::contains("already exists"))
+        .stdout(predicates::str::contains(RETRY).count(0));
 }
 
 /// Runs rlink on a tree with two files and a directory that cannot be read: the two files are
@@ -270,6 +274,7 @@ fn a_failed_link_prints_the_summary_it_was_asked_for_under_quiet() {
     assert!(stdout.contains("\nwalltime : "), "{stdout}");
     // --quiet hides the error, and nothing else
     assert!(!stdout.contains("rlink encountered errors"), "{stdout}");
+    assert!(!stdout.contains(RETRY), "{stdout}");
     assert!(output.stderr.is_empty());
 }
 
@@ -277,15 +282,111 @@ fn a_failed_link_prints_the_summary_it_was_asked_for_under_quiet() {
 fn a_failed_link_prints_its_error_and_then_the_summary() {
     let output = failed_link(&["--summary"]);
     let stdout = String::from_utf8(output.stdout).unwrap();
-    // the error, an empty line and the summary: one after the other
+    assert_eq!(stdout.matches(RETRY).count(), 1, "{stdout}");
     assert!(
-        stdout.contains("rlink encountered errors\n\ncopy:\n-----\n"),
+        stdout.contains(&format!(
+            "rlink encountered errors\n{RETRY}--overwrite\n\ncopy:\n-----\n"
+        )),
         "{stdout}"
     );
     assert!(
         stdout.contains("\nlink:\n-----\nhard-links created: 2\n"),
         "{stdout}"
     );
+}
+
+#[test]
+fn retry_hint_keeps_existing_link_options_and_skips_previews() {
+    let stdout = String::from_utf8(failed_link(&["--fail-early"]).stdout).unwrap();
+    assert!(
+        stdout.ends_with(&format!("{RETRY}--overwrite\n")),
+        "{stdout}"
+    );
+    for flag in ["--overwrite", "--delete"] {
+        let stdout = String::from_utf8(failed_link(&[flag]).stdout).unwrap();
+        assert!(
+            stdout.ends_with("Rerun the same command with the current overwrite settings.\n"),
+            "{stdout}"
+        );
+    }
+    let stdout = String::from_utf8(failed_link(&["--dry-run=brief"]).stdout).unwrap();
+    assert!(!stdout.contains(RETRY), "{stdout}");
+}
+
+#[test]
+fn suggested_retry_reuses_links_and_repairs_copied_updates() {
+    for (extra, expected) in [
+        (
+            &[][..],
+            "--overwrite --overwrite-compare=size,mtime,mode,uid,gid",
+        ),
+        (
+            &[
+                "--preserve-settings=none",
+                "--update-compare=content",
+                "--overwrite",
+            ],
+            "--overwrite-compare=content",
+        ),
+        (&["--overwrite-compare=content"], "--overwrite"),
+    ] {
+        let (src, root, update) = setup_test_env();
+        let dst = root.path().join("links");
+        let linked = src.path().join("linked");
+        let copied = dst.join("copied");
+        let closed = src.path().join("closed");
+        create_test_file(&linked, "original", 0o644);
+        create_test_file(&update.path().join("copied"), "new", 0o644);
+        std::fs::create_dir(&closed).unwrap();
+        create_test_file(&closed.join("missing"), "late", 0o644);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let run = |flags: &[&str]| {
+            assert_cmd::Command::cargo_bin("rlink")
+                .unwrap()
+                .arg("--update")
+                .arg(update.path())
+                .args(extra)
+                .args(flags)
+                .arg(src.path())
+                .arg(&dst)
+                .output()
+                .unwrap()
+        };
+        let failed = run(&[]);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stdout = String::from_utf8(failed.stdout).unwrap();
+        assert_eq!(failed.status.code(), Some(1), "{stdout}");
+        let flags = stdout
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix(RETRY)
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert_eq!(flags, expected);
+        assert!(are_files_hardlinked(&linked, &dst.join("linked")));
+        if extra.is_empty() {
+            // simulate a copy interrupted after setting timestamps but before the final chmod
+            std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o600)).unwrap();
+        } else {
+            // an equal-sized file with the original timestamp still needs a content check
+            std::fs::write(&copied, "bad").unwrap();
+            copy_file_times(&update.path().join("copied"), &copied);
+        }
+        let mut retry: Vec<_> = flags.split_whitespace().collect();
+        retry.push("--summary");
+        let retried = run(&retry);
+        let stdout = String::from_utf8(retried.stdout).unwrap();
+        assert!(retried.status.success(), "{stdout}");
+        assert!(stdout.contains("hard links unchanged: 1\n"), "{stdout}");
+        assert!(!stdout.contains(RETRY), "{stdout}");
+        assert!(are_files_hardlinked(&linked, &dst.join("linked")));
+        assert!(are_files_hardlinked(
+            &closed.join("missing"),
+            &dst.join("closed/missing")
+        ));
+        assert_eq!(get_file_content(&copied), "new");
+        assert_eq!(get_file_mode(&copied), 0o644);
+    }
 }
 
 #[test]
