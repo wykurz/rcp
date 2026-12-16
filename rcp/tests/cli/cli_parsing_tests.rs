@@ -173,7 +173,8 @@ async fn real_run_refuses_existing_destination_without_overwrite() {
             .args([&source, &destination])
             .assert()
             .failure()
-            .stdout(predicates::str::contains("already exists"));
+            .stdout(predicates::str::contains("already exists"))
+            .stdout(predicates::str::contains("rerun the same command").not());
         assert_eq!(std::fs::read(source.join("file0")).unwrap(), source_bytes);
         assert_eq!(
             std::fs::read(destination.join("file0")).unwrap(),
