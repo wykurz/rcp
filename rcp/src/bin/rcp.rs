@@ -631,7 +631,9 @@ impl Args {
     }
 
     fn overwrite_compare(&self) -> &str {
-        self.overwrite_compare.as_deref().unwrap_or("size,mtime")
+        self.overwrite_compare
+            .as_deref()
+            .unwrap_or(common::cli::DEFAULT_OVERWRITE_COMPARE)
     }
 
     // suggest only missing flags so the original operands, filters and explicit comparison
@@ -645,40 +647,11 @@ impl Args {
                 "Retry missing paths individually. --ignore-existing skips partial files.".into(),
             );
         }
-        let mut flags = Vec::new();
-        if !self.overwrite_enabled() {
-            flags.push("--overwrite".to_owned());
-        }
-        if self.overwrite_compare.is_none() {
-            let attrs = file.user_and_time;
-            let mut compare = if attrs.time { "size,mtime" } else { "content" }.to_owned();
-            // the last chmod can fail after all the bytes and timestamps have landed.
-            // comparing the full mode is meaningful only when it was preserved in full.
-            if file.mode_mask & 0o7777 == 0o7777 {
-                compare.push_str(",mode");
-            }
-            if attrs.uid {
-                compare.push_str(",uid");
-            }
-            if attrs.gid {
-                compare.push_str(",gid");
-            }
-            flags.push(format!("--overwrite-compare={compare}"));
-        }
-        let options = if flags.is_empty() {
-            "the current overwrite settings.".to_owned()
-        } else {
-            flags.join(" ")
-        };
-        Some(match self.overwrite_filter {
-            Some(filter) => format!(
-                "--overwrite-filter={filter} can skip partial files. Rerun the same command with {options}"
-            ),
-            None if flags.is_empty() => format!("Rerun the same command with {options}"),
-            None => format!(
-                "To update differing destination files, rerun the same command with {options}"
-            ),
-        })
+        Some(common::cli::overwrite_retry_hint(
+            self.overwrite_enabled(),
+            self.overwrite_compare.is_none().then_some(file),
+            self.overwrite_filter,
+        ))
     }
 }
 

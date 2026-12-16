@@ -529,6 +529,8 @@ fn delete_missing_update_path_errors_even_without_exclusive() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("rerun the same command"), "{stdout}");
     // dst entries are left intact (we erred before any prune).
     assert!(dst.join("update_only.txt").exists());
 }

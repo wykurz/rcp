@@ -9,9 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- After a failed local or remote copy, `rcp` suggests how to rerun the command and skip matching
-  files. The hint accounts for preservation and overwrite options. `--quiet` hides it with the
-  error.
+- After a failed copy or link, `rcp` and `rlink` suggest how to rerun the command and skip matching
+  files. The hint respects preservation and overwrite options. `--quiet` hides it.
 
 ## [0.44.0] - 2026-12-05
 
