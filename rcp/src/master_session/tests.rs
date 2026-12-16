@@ -687,7 +687,7 @@ async fn await_daemon_results_preserves_source_failure_when_dest_sends_direct_co
     src_d.join().await.unwrap();
     dst_d.join().await.unwrap();
     let opener: Option<TestFallbackOpener> = None;
-    let err = await_daemon_results_with_fallback(
+    let err = await_daemon_ends_with_fallback(
         &mut src_rx,
         &mut dst_rx,
         &mut src_stdin,
@@ -698,6 +698,7 @@ async fn await_daemon_results_preserves_source_failure_when_dest_sends_direct_co
         std::time::Duration::from_millis(100),
     )
     .await
+    .and_then(settle_daemon_ends)
     .expect_err("source failure must return Err");
     let copy_err = err
         .downcast_ref::<common::copy::Error>()
@@ -741,7 +742,7 @@ async fn await_daemon_results_applies_grace_on_source_failure_without_master_fal
     let opener: Option<TestFallbackOpener> = None;
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut src_rx,
             &mut dst_rx,
             &mut src_stdin,
@@ -754,6 +755,7 @@ async fn await_daemon_results_applies_grace_on_source_failure_without_master_fal
     )
     .await
     .expect("source failure must bound waiting on stalled destination even without master fallback")
+    .and_then(settle_daemon_ends)
     .expect_err("source failure must return Err");
     let copy_err = err
         .downcast_ref::<common::copy::Error>()
@@ -815,7 +817,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_source_fails() {
     });
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut src_rx,
             &mut dst_rx,
             &mut src_stdin,
@@ -828,6 +830,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_source_fails() {
     )
     .await
     .expect("source failure must interrupt pending fallback tunnel setup")
+    .and_then(settle_daemon_ends)
     .expect_err("source failure must return Err");
     source_sender.await.unwrap();
     assert!(
@@ -903,7 +906,7 @@ async fn await_daemon_results_delivers_fallback_endpoints_and_completes() {
         src_stop.cancel();
         dst_stop.cancel();
     });
-    let (src_res, dst_res) = await_daemon_results_with_fallback(
+    let (src_res, dst_res) = await_daemon_ends_with_fallback(
         &mut src_rx,
         &mut dst_rx,
         &mut src_stdin,
@@ -917,6 +920,7 @@ async fn await_daemon_results_delivers_fallback_endpoints_and_completes() {
         std::time::Duration::from_millis(80),
     )
     .await
+    .and_then(settle_daemon_ends)
     .unwrap();
     driver.await.unwrap();
     assert!(matches!(
@@ -979,7 +983,7 @@ async fn await_daemon_results_preserves_destination_partial_summary_on_establish
     let opener: Option<TestFallbackOpener> = None;
     let (src_res, dst_res) = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut src_rx,
             &mut dst_rx,
             &mut src_stdin,
@@ -992,6 +996,7 @@ async fn await_daemon_results_preserves_destination_partial_summary_on_establish
     )
     .await
     .expect("established source failure must wait for destination terminal result")
+    .and_then(settle_daemon_ends)
     .expect("established failure must return both results for summary merging");
     delayed_dest.await.unwrap();
     match src_res {
@@ -1065,7 +1070,7 @@ async fn verify_established_destination_failure_waits_for_source(grace: std::tim
     let opener: Option<TestFallbackOpener> = None;
     let (src_res, dst_res) = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut src_rx,
             &mut dst_rx,
             &mut src_stdin,
@@ -1078,6 +1083,7 @@ async fn verify_established_destination_failure_waits_for_source(grace: std::tim
     )
     .await
     .expect("established destination failure must wait for source terminal result")
+    .and_then(settle_daemon_ends)
     .expect("established failure must return both results for summary merging");
     delayed_src.await.unwrap();
     match src_res {
@@ -1122,7 +1128,7 @@ async fn verify_pre_connect_destination_failure_cancels_source(grace: std::time:
     let opener: Option<TestFallbackOpener> = None;
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut src_rx,
             &mut dst_rx,
             &mut src_stdin,
@@ -1135,6 +1141,7 @@ async fn verify_pre_connect_destination_failure_cancels_source(grace: std::time:
     )
     .await
     .expect("pre-connection destination failure must time out after peer_failure_grace")
+    .and_then(settle_daemon_ends)
     .expect_err("pre-connection destination failure must return destination error");
     assert!(format!("{err:#}").contains("could not establish 3-host SSH tunnel"));
     assert!(
@@ -1201,7 +1208,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_dest_dies() {
     });
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut src_rx,
             &mut dst_rx,
             &mut src_stdin,
@@ -1214,6 +1221,7 @@ async fn await_daemon_results_cancels_in_flight_fallback_when_dest_dies() {
     )
     .await
     .expect("destination death must interrupt pending fallback tunnel setup")
+    .and_then(settle_daemon_ends)
     .expect_err("destination death must return Err");
     dest_crasher.await.unwrap();
     assert!(
@@ -1354,7 +1362,7 @@ async fn report_when_first(first: Role, source: Ending, dest: Ending) -> anyhow:
     // a grace far beyond the late ending, so that it is never what ends a wait here
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        await_daemon_results_with_fallback(
+        await_daemon_ends_with_fallback(
             &mut source_daemon.control_rx,
             &mut dest_daemon.control_rx,
             &mut source_daemon.stdin,
@@ -1366,7 +1374,8 @@ async fn report_when_first(first: Role, source: Ending, dest: Ending) -> anyhow:
         ),
     )
     .await
-    .expect("the master must settle once both daemons have ended");
+    .expect("the master must settle once both daemons have ended")
+    .and_then(settle_daemon_ends);
     late_ending.await.unwrap();
     result.expect_err("a daemon that ended without a result fails the copy")
 }
@@ -1483,7 +1492,7 @@ async fn await_daemon_results_gives_the_peer_of_a_lost_daemon_the_grace_and_no_m
         gone.stdout.shutdown().await.unwrap();
         let opener: Option<TestFallbackOpener> = None;
         let started = tokio::time::Instant::now();
-        let error = await_daemon_results_with_fallback(
+        let error = await_daemon_ends_with_fallback(
             &mut source.control_rx,
             &mut dest.control_rx,
             &mut source.stdin,
@@ -1494,6 +1503,7 @@ async fn await_daemon_results_gives_the_peer_of_a_lost_daemon_the_grace_and_no_m
             grace,
         )
         .await
+        .and_then(settle_daemon_ends)
         .expect_err("a daemon that ended without a result fails the copy");
         assert_eq!(
             started.elapsed(),

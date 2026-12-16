@@ -2061,6 +2061,7 @@ fn test_remote_source_listener_failure_before_hello_reports_exact_error() {
         combined.contains("Source rcpd failed:") && combined.contains("Failed to bind TCP"),
         "expected exact source listener bind error, got:\n{combined}"
     );
+    assert!(!combined.contains("rerun the same command"), "{combined}");
     assert!(
         !combined.contains("the process likely died"),
         "early source RcpdResult::Failure must not be misreported as a crash/OOM:\n{combined}"
@@ -2629,6 +2630,14 @@ fn test_remote_copy_directory_with_unreadable_files_continue() {
     let dst_remote = format!("localhost:{}", dst_subdir.to_str().unwrap());
     // without --fail-early, should continue copying readable files
     let output = run_rcp_and_expect_failure(&["--summary", &src_remote, &dst_remote]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout
+            .matches("rerun the same command with --overwrite --overwrite-compare=content\n")
+            .count(),
+        1,
+        "{stdout}"
+    );
     // verify readable files were copied
     assert!(dst_subdir.join("file1.txt").exists());
     assert!(dst_subdir.join("file2.txt").exists());
@@ -2677,6 +2686,7 @@ fn remote_copy_that_fails_prints_the_summary_it_was_asked_for_under_quiet() {
     // --quiet hides the error, and nothing else
     assert!(stdout.starts_with("copy:\n-----\n"), "{stdout}");
     assert!(!stdout.contains("Permission denied"), "{stdout}");
+    assert!(!stdout.contains("rerun the same command"), "{stdout}");
     let summary = parse_summary_from_output(&output).expect("Failed to parse summary");
     assert_eq!(summary.files_copied, 1);
     assert_eq!(summary.directories_created, 1);
@@ -3962,6 +3972,11 @@ fn test_remote_destination_rcpd_killed_reports_error_not_abort() {
                 .contains("closed its control connection cleanly but did not report a result"),
         "expected the clean-EOF diagnostic naming the dead destination rcpd (not the RST-path \
          wording, which exercises an already-correct branch); got:\n{combined}"
+    );
+    assert_eq!(
+        combined.matches("rerun the same command").count(),
+        1,
+        "{combined}"
     );
     eprintln!("✓ master reported a clean error (exit 1) instead of aborting");
     // source EOF before DestinationDone is now fatal. Check its own role-marked log so the
@@ -12613,6 +12628,7 @@ fn test_remote_ssh_plaintext_denied_forward_fails_promptly() {
             combined.contains("AllowTcpForwarding"),
             "expected AllowTcpForwarding diagnostic on denied forward (no_encryption={no_encryption}):\n{combined}"
         );
+        assert!(!combined.contains("rerun the same command"), "{combined}");
         assert!(
             elapsed < std::time::Duration::from_secs(12),
             "denied forward must fail promptly without waiting for source accept_timeout_sec (no_encryption={no_encryption}, elapsed={elapsed:?}):\n{combined}"

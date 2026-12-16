@@ -964,8 +964,7 @@ impl DaemonEnd {
 /// a control channel that ended without a result. A daemon that reported success, or that was not
 /// waited for, adds nothing.
 fn settle_daemon_ends(
-    source: DaemonEnd,
-    dest: DaemonEnd,
+    (source, dest): (DaemonEnd, DaemonEnd),
 ) -> anyhow::Result<(remote::protocol::RcpdResult, remote::protocol::RcpdResult)> {
     let (source, dest) = match (source, dest) {
         (DaemonEnd::Reported(source), DaemonEnd::Reported(dest)) => return Ok((*source, *dest)),
@@ -1015,14 +1014,14 @@ fn settle_daemon_ends(
     })
 }
 
-/// Wait out the source once the destination has ended, and settle.
+/// Wait out the source once the destination has ended.
 async fn finish_after_dest_terminal<W, SourceFut>(
     dest: DaemonEnd,
     source_fut: std::pin::Pin<&mut SourceFut>,
     source_stdin: &mut Option<remote::stdio::MasterStdinSender<W>>,
     source_host: &str,
     peer_failure_grace: std::time::Duration,
-) -> anyhow::Result<(remote::protocol::RcpdResult, remote::protocol::RcpdResult)>
+) -> (DaemonEnd, DaemonEnd)
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     SourceFut: std::future::Future<Output = anyhow::Result<Option<remote::protocol::RcpdResult>>>,
@@ -1044,7 +1043,7 @@ where
     {
         stdin.close().await;
     }
-    settle_daemon_ends(source, dest)
+    (source, dest)
 }
 
 /// Wait out the destination once the source has ended.
@@ -1095,7 +1094,7 @@ async fn dest_end_after_source(
     clippy::too_many_lines,
     reason = "flat protocol select loop coordinates source/destination results and SSH fallback race"
 )]
-async fn await_daemon_results_with_fallback<W, FallbackOpener, FallbackFut>(
+async fn await_daemon_ends_with_fallback<W, FallbackOpener, FallbackFut>(
     source_control_rx: &mut remote::stdio::MasterControlReceiver,
     dest_control_rx: &mut remote::stdio::MasterControlReceiver,
     source_stdin: &mut Option<remote::stdio::MasterStdinSender<W>>,
@@ -1104,7 +1103,7 @@ async fn await_daemon_results_with_fallback<W, FallbackOpener, FallbackFut>(
     source_host: &str,
     dest_host: &str,
     peer_failure_grace: std::time::Duration,
-) -> anyhow::Result<(remote::protocol::RcpdResult, remote::protocol::RcpdResult)>
+) -> anyhow::Result<(DaemonEnd, DaemonEnd)>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     FallbackOpener: FnOnce(String) -> FallbackFut,
@@ -1137,7 +1136,7 @@ where
                 {
                     stdin.close().await;
                 }
-                return settle_daemon_ends(source, dest);
+                return Ok((source, dest));
             }
             dst_event = dest_control_rx.recv_destination_event() => {
                 match decode_destination_event(dst_event, dest_host) {
@@ -1179,7 +1178,7 @@ where
                                         "source rcpd on '{source_host}' completed while destination on '{dest_host}' had not connected ({reason})"
                                     );
                                 }
-                                return settle_daemon_ends(source, DaemonEnd::Abandoned);
+                                return Ok((source, DaemonEnd::Abandoned));
                             }
                             FallbackSelect::DestEvent(dst_event) => {
                                 let dest = match decode_destination_event(dst_event, dest_host) {
@@ -1195,14 +1194,14 @@ where
                                     )),
                                     Err(diagnostic) => DaemonEnd::Lost(diagnostic),
                                 };
-                                return finish_after_dest_terminal(
+                                return Ok(finish_after_dest_terminal(
                                     dest,
                                     source_fut.as_mut(),
                                     source_stdin,
                                     source_host,
                                     peer_failure_grace,
                                 )
-                                .await;
+                                .await);
                             }
                             FallbackSelect::Opened(endpoints) => endpoints?,
                         };
@@ -1214,24 +1213,24 @@ where
                             .context("failed to send SSH fallback endpoints to destination rcpd")?;
                     }
                     Ok(remote::stdio::DestinationControlEvent::Result(dest_result)) => {
-                        return finish_after_dest_terminal(
+                        return Ok(finish_after_dest_terminal(
                             DaemonEnd::Reported(dest_result),
                             source_fut.as_mut(),
                             source_stdin,
                             source_host,
                             peer_failure_grace,
                         )
-                        .await;
+                        .await);
                     }
                     Err(diagnostic) => {
-                        return finish_after_dest_terminal(
+                        return Ok(finish_after_dest_terminal(
                             DaemonEnd::Lost(diagnostic),
                             source_fut.as_mut(),
                             source_stdin,
                             source_host,
                             peer_failure_grace,
                         )
-                        .await;
+                        .await);
                     }
                 }
             }
@@ -1383,6 +1382,8 @@ pub struct MasterSessionOutcome {
     pub result: anyhow::Result<common::copy::Summary>,
     /// Optional process resource-usage statistics reported by the source and destination daemons.
     pub runtime_stats: Option<common::RemoteRuntimeStats>,
+    /// The destination may have written data, even if neither daemon returned a summary.
+    pub copy_may_have_started: bool,
 }
 
 impl MasterSessionOutcome {
@@ -1390,6 +1391,7 @@ impl MasterSessionOutcome {
         Self {
             result: Err(error),
             runtime_stats: None,
+            copy_may_have_started: false,
         }
     }
 }
@@ -1769,7 +1771,7 @@ async fn execute_master_operation(
     channels: &mut ActiveDaemonChannels,
     backend: &dyn RemoteBackend,
     teardown: &mut SessionTeardown,
-) -> anyhow::Result<(remote::protocol::RcpdResult, remote::protocol::RcpdResult)> {
+) -> anyhow::Result<(DaemonEnd, DaemonEnd)> {
     let (source_peer_auth, destination_peer_auth) = plan_peer_auth(
         ctx.no_encryption,
         ctx.transport,
@@ -1854,7 +1856,7 @@ async fn execute_master_operation(
             anyhow::Ok((control_addr, data_addrs))
         }
     });
-    await_daemon_results_with_fallback(
+    await_daemon_ends_with_fallback(
         &mut channels.source_control_rx,
         &mut channels.dest_control_rx,
         &mut channels.source_stdin,
@@ -1874,6 +1876,7 @@ fn finalize_master_outcome(
     dst_host: String,
     is_dry_run: bool,
     teardown_result: anyhow::Result<()>,
+    copy_may_have_started: bool,
 ) -> MasterSessionOutcome {
     tracing::debug!("Received RcpdResult from both source and destination rcpds");
     // check for failures and collect error details + runtime stats
@@ -1943,6 +1946,7 @@ fn finalize_master_outcome(
             )
             .into()),
             runtime_stats: Some(runtime_stats),
+            copy_may_have_started,
         };
     }
     let result = match teardown_result {
@@ -1952,6 +1956,7 @@ fn finalize_master_outcome(
     MasterSessionOutcome {
         result,
         runtime_stats: Some(runtime_stats),
+        copy_may_have_started,
     }
 }
 
@@ -2150,7 +2155,7 @@ pub async fn run_master_session(
     } else {
         None
     };
-    let operation_result = execute_master_operation(
+    let daemon_ends = execute_master_operation(
         MasterOperationContext {
             src_host: &src_host,
             dst_host: &dst_host,
@@ -2179,6 +2184,20 @@ pub async fn run_master_session(
         &mut teardown,
     )
     .await;
+    // a lost daemon can leave partial files without reporting a summary. Suppress retry
+    // advice when setup failed or either daemon reported that the peers never connected.
+    let copy_may_have_started = daemon_ends.as_ref().is_ok_and(|(source, dest)| {
+        ![source, dest].into_iter().any(|end| {
+            matches!(
+                end.reported(),
+                Some(remote::protocol::RcpdResult::Failure {
+                    peer_connected: false,
+                    ..
+                })
+            )
+        })
+    });
+    let operation_result = daemon_ends.and_then(settle_daemon_ends);
     if let Some(stdin) = channels.source_stdin.take() {
         stdin.close().await;
     }
@@ -2190,7 +2209,12 @@ pub async fn run_master_session(
     let teardown_result = teardown.finish(operation_result.is_ok()).await;
     let (source_result, dest_result) = match operation_result {
         Ok(results) => results,
-        Err(error) => return MasterSessionOutcome::err(error),
+        Err(error) => {
+            return MasterSessionOutcome {
+                copy_may_have_started,
+                ..MasterSessionOutcome::err(error)
+            };
+        }
     };
     finalize_master_outcome(
         source_result,
@@ -2199,6 +2223,7 @@ pub async fn run_master_session(
         dst_host,
         dry_run.is_some(),
         teardown_result,
+        copy_may_have_started,
     )
 }
 

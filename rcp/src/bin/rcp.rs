@@ -147,17 +147,12 @@ struct Args {
     )]
     local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit,
 
-    /// File attributes to compare when deciding if files are identical (used with --overwrite)
+    /// File attributes to compare with --overwrite (defaults to size,mtime)
     ///
     /// Comma-separated list. Available: uid, gid, mode, size, mtime, ctime, content
     /// (`content` implies a size pre-check and compares bytes locally or BLAKE3 digests remotely).
-    #[arg(
-        long,
-        default_value = "size,mtime",
-        value_name = "OPTIONS",
-        help_heading = "Copy options"
-    )]
-    overwrite_compare: String,
+    #[arg(long, value_name = "OPTIONS", help_heading = "Copy options")]
+    overwrite_compare: Option<String>,
 
     /// Max pre-existing destination entries per directory eligible for skip-without-transfer
     /// (remote --overwrite/--ignore-existing). Above this, that directory transfers normally.
@@ -630,6 +625,63 @@ struct Args {
     paths: Vec<String>,
 }
 
+impl Args {
+    fn overwrite_enabled(&self) -> bool {
+        self.overwrite || self.delete
+    }
+
+    fn overwrite_compare(&self) -> &str {
+        self.overwrite_compare.as_deref().unwrap_or("size,mtime")
+    }
+
+    // suggest only missing flags so the original operands, filters and explicit comparison
+    // still apply. In particular, repeating a clap option can make the retry fail to parse.
+    fn retry_hint(&self, file: common::preserve::FileSettings) -> Option<String> {
+        if self.dry_run.is_some() {
+            return None;
+        }
+        if self.ignore_existing {
+            return Some(
+                "Retry missing paths individually. --ignore-existing skips partial files.".into(),
+            );
+        }
+        let mut flags = Vec::new();
+        if !self.overwrite_enabled() {
+            flags.push("--overwrite".to_owned());
+        }
+        if self.overwrite_compare.is_none() {
+            let attrs = file.user_and_time;
+            let mut compare = if attrs.time { "size,mtime" } else { "content" }.to_owned();
+            // the last chmod can fail after all the bytes and timestamps have landed.
+            // comparing the full mode is meaningful only when it was preserved in full.
+            if file.mode_mask & 0o7777 == 0o7777 {
+                compare.push_str(",mode");
+            }
+            if attrs.uid {
+                compare.push_str(",uid");
+            }
+            if attrs.gid {
+                compare.push_str(",gid");
+            }
+            flags.push(format!("--overwrite-compare={compare}"));
+        }
+        let options = if flags.is_empty() {
+            "the current overwrite settings.".to_owned()
+        } else {
+            flags.join(" ")
+        };
+        Some(match self.overwrite_filter {
+            Some(filter) => format!(
+                "--overwrite-filter={filter} can skip partial files. Rerun the same command with {options}"
+            ),
+            None if flags.is_empty() => format!("Rerun the same command with {options}"),
+            None => format!(
+                "To update differing destination files, rerun the same command with {options}"
+            ),
+        })
+    }
+}
+
 fn remote_buffer_size_for_host(size: u64, host_max: usize) -> anyhow::Result<usize> {
     anyhow::ensure!(
         size <= host_max as u64,
@@ -733,8 +785,8 @@ fn build_rcpd_config(
             .resolve(args.sparse_min_size, args.sparse_zero_block_size),
         dereference: args.dereference,
         require_toctou_safe: args.require_toctou_safe,
-        overwrite: args.overwrite || args.delete,
-        overwrite_compare: args.overwrite_compare.clone(),
+        overwrite: args.overwrite_enabled(),
+        overwrite_compare: args.overwrite_compare().to_owned(),
         overwrite_manifest_max_entries: args.overwrite_manifest_max_entries,
         overwrite_filter: args.overwrite_filter.map(|f| f.to_string()),
         ignore_existing: args.ignore_existing,
@@ -782,7 +834,7 @@ fn build_master_remote_request(
     .context("invalid filter configuration")?;
     // rcpd still receives the version-sensitive CLI spelling, but syntax owned entirely by the
     // initiating host must fail before remote HOME expansion, SSH, discovery, or deployment.
-    common::parse_metadata_cmp_settings(&args.overwrite_compare)
+    common::parse_metadata_cmp_settings(args.overwrite_compare())
         .context("invalid --overwrite-compare configuration")?;
     if let Some(ranges) = args.port_ranges.as_deref() {
         remote::port_ranges::PortRanges::parse(ranges)
@@ -945,7 +997,7 @@ async fn run_rcpd_master(
     request: MasterRemoteRequest,
     ssh_plan: ResolvedMasterSshPlan,
     cleanup: &remote::RemoteCleanup,
-) -> anyhow::Result<common::copy::Summary> {
+) -> Result<common::copy::Summary, common::RunError<common::copy::Summary>> {
     let bootstrap_timeout = std::time::Duration::from_secs(request.tcp.conn_timeout_sec);
     let keepalive_sec = request.tcp.keepalive_sec;
     let ResolvedMasterSshPlan {
@@ -1000,7 +1052,18 @@ async fn run_rcpd_master(
     if let Some(stats) = outcome.runtime_stats {
         common::set_remote_runtime_stats(stats);
     }
-    outcome.result
+    outcome.result.map_err(|error| {
+        let mut failure = match error.downcast_ref::<common::copy::Error>() {
+            Some(copy_error) if args.summary => {
+                common::RunError::new(anyhow!("{copy_error}"), Some(copy_error.summary))
+            }
+            _ => error.into(),
+        };
+        if outcome.copy_may_have_started {
+            failure.hint = args.retry_hint(preserve.file);
+        }
+        failure
+    })
 }
 
 async fn run_remote_copy(
@@ -1028,20 +1091,7 @@ async fn run_remote_copy(
         cleanup,
     )
     .await?;
-    match run_rcpd_master(args, preserve, &operands, request, ssh_plan, cleanup).await {
-        Ok(summary) => Ok(summary),
-        Err(error) => {
-            if let Some(copy_error) = error.downcast_ref::<common::copy::Error>()
-                && args.summary
-            {
-                return Err(common::RunError::new(
-                    anyhow!("{copy_error}"),
-                    Some(copy_error.summary),
-                ));
-            }
-            Err(error.into())
-        }
-    }
+    run_rcpd_master(args, preserve, &operands, request, ssh_plan, cleanup).await
 }
 
 async fn resolve_local_copy_pairs(
@@ -1104,7 +1154,7 @@ async fn resolve_local_copy_pairs(
         if args.dry_run.is_none()
             && src_strings.len() == 1
             && !dst_string.ends_with('/')
-            && !(args.overwrite || args.delete)
+            && !args.overwrite_enabled()
         {
             // under strict operand resolution, probe the destination fd-relative (parent opened
             // openat2 RESOLVE_NO_SYMLINKS) so a symlinked destination prefix fails closed instead
@@ -1172,8 +1222,8 @@ fn build_local_copy_settings(args: &Args) -> anyhow::Result<common::copy::Settin
         local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
         dereference: args.dereference,
         fail_early: args.fail_early,
-        overwrite: args.overwrite || args.delete,
-        overwrite_compare: common::parse_metadata_cmp_settings(&args.overwrite_compare)?,
+        overwrite: args.overwrite_enabled(),
+        overwrite_compare: common::parse_metadata_cmp_settings(args.overwrite_compare())?,
         overwrite_filter: args.overwrite_filter,
         ignore_existing: args.ignore_existing,
         chunk_size: args.chunk_size.0,
@@ -1192,9 +1242,6 @@ async fn run_local_copy(
     src_dst: &[(std::path::PathBuf, std::path::PathBuf)],
     settings: &common::copy::Settings,
 ) -> Result<common::copy::Summary, common::RunError<common::copy::Summary>> {
-    let fail_early = settings.fail_early;
-    let error_collector = common::error_collector::ErrorCollector::default();
-    let mut copy_summary = common::copy::Summary::default();
     let session = common::copy::CopySession::default();
     // only explicit roots are inspected here: no directory listing or recursive input inventory
     // retain each tentative claim until that operand finishes admission or fails
@@ -1202,35 +1249,51 @@ async fn run_local_copy(
     for (src, dst) in src_dst {
         prepared.push(session.prepare(src, dst, settings).await);
     }
+    // the sequential fail-early path may stop before reaching a prepared operand
+    let mut copy_dispatched = false;
+    let copies = prepared.into_iter().map(|operand| {
+        copy_dispatched |= operand.is_ok();
+        async move { common::copy_prepared(operand?, &preserve).await }
+    });
+    dispatch_local_copies(copies, settings.fail_early, args.summary)
+        .await
+        .map_err(|mut failure| {
+            if copy_dispatched {
+                failure.hint = args.retry_hint(preserve.file);
+            }
+            failure
+        })
+}
+
+async fn dispatch_local_copies(
+    copies: impl ExactSizeIterator<
+        Item = impl Future<Output = Result<common::copy::Summary, common::copy::Error>> + Send + 'static,
+    >,
+    fail_early: bool,
+    want_summary: bool,
+) -> Result<common::copy::Summary, common::RunError<common::copy::Summary>> {
+    let error_collector = common::error_collector::ErrorCollector::default();
+    let mut copy_summary = common::copy::Summary::default();
     // under --require-toctou-safe, run multi-source copies SEQUENTIALLY instead of concurrently, so
     // two sources that alias to the same destination directory (see the duplicate check above)
     // cannot run overlapping reused-directory lockdown/restore lifecycles against it. Strict
     // multi-source is the paranoid, uncommon path, so the sequential cost is acceptable.
-    if common::safedir::strict_operand_resolution() && src_dst.len() > 1 {
-        for operand in prepared {
-            let result = match operand {
-                Ok(operand) => common::copy_prepared(operand, &preserve).await,
-                Err(error) => Err(error),
-            };
+    if common::safedir::strict_operand_resolution() && copies.len() > 1 {
+        for copy in copies {
             if let Some(err) = fold_copy_result(
-                result,
+                copy.await,
                 &mut copy_summary,
                 &error_collector,
                 fail_early,
-                args.summary,
+                want_summary,
             ) {
                 return Err(err);
             }
         }
     } else {
         let mut join_set = tokio::task::JoinSet::new();
-        for operand in prepared {
-            join_set.spawn(async move {
-                match operand {
-                    Ok(operand) => common::copy_prepared(operand, &preserve).await,
-                    Err(error) => Err(error),
-                }
-            });
+        for copy in copies {
+            join_set.spawn(copy);
         }
         while let Some(res) = join_set.join_next().await {
             match res {
@@ -1240,7 +1303,7 @@ async fn run_local_copy(
                         &mut copy_summary,
                         &error_collector,
                         fail_early,
-                        args.summary,
+                        want_summary,
                     ) {
                         return Err(err);
                     }
@@ -1249,7 +1312,7 @@ async fn run_local_copy(
                     if fail_early {
                         return Err(common::RunError::new(
                             anyhow!("{error}"),
-                            args.summary.then_some(copy_summary),
+                            want_summary.then_some(copy_summary),
                         ));
                     }
                     error_collector.push(error.into());
@@ -1258,7 +1321,7 @@ async fn run_local_copy(
         }
     }
     if let Some(err) = error_collector.into_error() {
-        if args.summary {
+        if want_summary {
             // beside a summary the error is its chain on one line, as it always was
             return Err(common::RunError::new(
                 anyhow!("{err:#}"),
@@ -1292,7 +1355,7 @@ async fn async_main(
         )
         .into());
     }
-    if args.overwrite_filter.is_some() && !(args.overwrite || args.delete) {
+    if args.overwrite_filter.is_some() && !args.overwrite_enabled() {
         return Err(anyhow!(
             "--overwrite-filter requires --overwrite (or --delete, which implies it)"
         )

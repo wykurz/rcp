@@ -969,7 +969,7 @@ where
                     // --quiet hides the error and nothing else: a summary that was asked
                     // for follows it, or stands alone
                     if !quiet {
-                        println!("{:?}", failure.error);
+                        println!("{failure}");
                     }
                     if let Some(summary) = &failure.summary {
                         if !quiet {
@@ -990,7 +990,7 @@ where
             {
                 // ignore broken pipe if the parent SSH channel already closed stderr during teardown
                 use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "{:?}", failure.error);
+                let _ = writeln!(std::io::stderr(), "{failure}");
             }
         }
     }

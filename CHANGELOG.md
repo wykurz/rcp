@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- After a failed local or remote copy, `rcp` suggests how to rerun the command and skip matching
+  files. The hint accounts for preservation and overwrite options. `--quiet` hides it with the
+  error.
+
 ## [0.44.0] - 2026-12-05
 
 ### Added
