@@ -285,6 +285,10 @@ benchmark-loopback-smoke *ARGS:
 aws-benchmark-test:
     python3 -m unittest discover -s infra/aws_benchmark -t . -p 'test_*.py'
 
+# Request the weekly AWS suite for a reviewed PR or commit (owner only). Preview with --dry-run.
+aws-compare PR_NUMBER_OR_FULL_SHA *ARGS:
+    @python3 -m infra.aws_benchmark.compare "$@"
+
 # Ingest bounded AWS evidence without credentials, extraction or network publication.
 aws-benchmark-report *ARGS:
     python3 -m infra.aws_benchmark.results "$@"
