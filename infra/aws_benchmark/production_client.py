@@ -33,6 +33,19 @@ SUBMISSION_SECONDS = 600
 RETRY_DELAYS = (5, 15, 45)
 MAX_INVOKE_ATTEMPTS = len(RETRY_DELAYS) + 1
 ACTIVE_SUBMISSION_STATES = frozenset({"armed", "launching", "uncertain", "requested"})
+MANUAL_REFUSALS = {
+    "scheduled_time_protected": "Manual run conflicts with a scheduled benchmark. Choose another UTC day "
+                                "with enough time for the run and cleanup before the next scheduled slot.",
+    "scheduled_budget_protected": "Manual run would leave too little budget for scheduled benchmarks. "
+                                  "Ask the operator to check the monthly and cumulative reservation limits.",
+}
+
+
+class ManualRefusal(ValueError):
+    """A known pre-reservation refusal with a fixed message suitable for the workflow log."""
+
+    def __init__(self, code):
+        super().__init__(MANUAL_REFUSALS[code])
 
 
 class AdmissionRetryable(ValueError):
@@ -130,6 +143,10 @@ def invoke(api, function, value):
         stream.close()
     require(len(body) <= MAX_RESPONSE, "admission response exceeds bound")
     envelope = parse_json(body.decode("utf-8"))
+    if (value.get("action") == "begin" and isinstance(envelope, dict) and set(envelope) == {"ok", "error"}
+            and envelope["ok"] is False and isinstance(envelope["error"], str)
+            and envelope["error"] in MANUAL_REFUSALS):
+        raise ManualRefusal(envelope["error"])
     if isinstance(envelope, dict) and envelope.get("ok") is False and envelope.get("error") == "admission_retryable":
         delay = envelope.get("retry_after_seconds")
         require(set(envelope) == {"ok", "error", "retry_after_seconds"}
@@ -282,6 +299,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except ManualRefusal as refusal:
+        raise SystemExit(str(refusal)) from None
     except Exception as error:
         print("Production submission failed or is held for reconciliation (" + type(error).__name__ + ").")
         raise SystemExit(1) from None

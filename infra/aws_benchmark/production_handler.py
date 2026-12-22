@@ -32,13 +32,16 @@ from .production_admission import Admission
 from .production_auth import GitHubIdentityError, GitHubIdentityVerifier, MAX_TOKEN_BYTES
 from .production_github import GitHubRunError, GitHubRateLimitError, GitHubRunReader
 from .production_github_app import GitHubAppConfig, cached_provider
-from .production_policy import MAX_MANUAL_SUITES, Policy, canonical, launch_pins_sha256, manifest
+from .production_policy import (MAX_MANUAL_SUITES, Policy, ScheduledBudgetConflict, ScheduledTimeConflict,
+                                canonical, launch_pins_sha256, manifest)
 from .production_errors import transient
 
 
 MAX_EVENT_BYTES = 32 * 1024
 MAX_POLICY_BYTES = 16 * 1024
 SUBMIT_WORKFLOW_PATH = ".github/workflows/aws-benchmark-production.yml"
+_MANUAL_REFUSALS = {ScheduledTimeConflict: "scheduled_time_protected",
+                    ScheduledBudgetConflict: "scheduled_budget_protected"}
 _POLICY_FIELDS = frozenset(field.name for field in fields(Policy))
 # frozen pre-file-set envelope; future dataclass fields must not redefine its keys
 _LEGACY_POLICY_FIELDS = frozenset({"version", "owner_id", "enabled", "manual_actor_ids", "schedule_slots",
@@ -238,11 +241,12 @@ def lambda_handler(event, context):
     except Exception as error:
         # log fixed categories only, never bearer input, capabilities or raw exception text.
         retryable = transient(error)
+        refusal = _MANUAL_REFUSALS.get(type(error)) if action == "begin" else None
         category = "github_rate_limit" if isinstance(error, GitHubRateLimitError) else \
             "github_identity" if isinstance(error, GitHubIdentityError) else \
             "github_metadata" if isinstance(error, GitHubRunError) else \
             "transient_service" if retryable else "validation_or_service"
-        detail = dict(event="admission_failure", action=action, category=category, retryable=retryable)
+        detail = dict(event="admission_failure", action=action, category=refusal or category, retryable=retryable)
         request_id = getattr(context, "aws_request_id", None)
         if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9-]{1,80}", request_id):
             detail["request_id"] = request_id
@@ -250,5 +254,5 @@ def lambda_handler(event, context):
         if retryable:
             return {"ok": False, "error": "admission_retryable",
                     "retry_after_seconds": getattr(error, "retry_after_seconds", 5)}
-        # failures may hide a reservation; only same-attempt reconciliation is permitted.
-        return {"ok": False, "error": "admission_unavailable"}
+        # only the known pre-write refusals are safe to distinguish
+        return {"ok": False, "error": refusal or "admission_unavailable"}

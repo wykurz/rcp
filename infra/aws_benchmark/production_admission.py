@@ -14,10 +14,9 @@ import re
 from . import durable
 from .common import KNOWN_BINARIES, require, timestamp, utc, error_code, retryable_io
 from .durable_client import execution_arn
-from .production_policy import authorize, canonical, manifest, Policy, MAX_RUN_AGE_SECONDS
+from .production_policy import (MAX_RUN_AGE_SECONDS, UPLOAD_SECONDS, Policy, ScheduledAllowance,
+                                authorize, canonical, manifest)
 from .production_store import AdmissionDecision, RunStore
-
-UPLOAD_SECONDS = 600
 
 
 def run_key(identity):
@@ -107,11 +106,11 @@ class Admission:
         quote = policy.quote(checked_at, suite=checked["suite"], scheduled=scheduled)
         policy.check_admission_time(checked_at, runtime_seconds=quote["runtime_seconds"], scheduled=scheduled)
         observed = self.run_reader.read(identity)
-        approved = authorize(policy, identity, observed, checked, self.now())
+        # the daily and monthly keys must share the timestamp that anchors the allocation
+        created = self.now()
+        approved = authorize(policy, identity, observed, checked, created)
         require((self.now() - utc(observed.created_at)).total_seconds() + UPLOAD_SECONDS < MAX_RUN_AGE_SECONDS,
                 "workflow run has insufficient time for input upload")
-        created = self.now()
-        policy.check_admission_time(created, runtime_seconds=approved["runtime_seconds"], scheduled=scheduled)
         producer = dict(run=identity.run_id + "-" + identity.run_attempt,
             baseline=checked["baseline"], candidate=checked["candidate"], suite=checked["suite"],
             controller=identity.workflow_sha)
@@ -129,7 +128,9 @@ class Admission:
             policy_version=policy.version, total_cap_microusd=policy.total_cap_microusd,
             monthly_cap_microusd=policy.monthly_cap_microusd, daily_run_limit=policy.daily_run_limit,
             initial_payload=payload)
-        record = store.admit(decision)
+        allowance = ScheduledAllowance() if scheduled else policy.scheduled_allowance(request)
+        policy.check_admission_time(self.now(), runtime_seconds=approved["runtime_seconds"], scheduled=scheduled)
+        record = store.admit(decision, allowance=allowance)
         # no EC2 or Step Functions operation precedes all six immutable input uploads
         return self.upload_urls(identity, record)
 

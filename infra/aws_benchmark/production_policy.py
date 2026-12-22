@@ -4,6 +4,7 @@ Money is integer micro-USD. Reservations accumulate until an explicitly reviewed
 accounting operation reconciles them; successful work does not refund a reservation.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -14,6 +15,7 @@ from .common import MAX_BINARY, DURABLE_SUITES, durable_plan_for_suite, durable_
 from . import durable
 
 MAX_RUN_AGE_SECONDS = 7200
+UPLOAD_SECONDS = 600
 # a year plus slack: the price is confirmed yearly, and a recurring allowance needs no monthly
 # visit. A reservation is bounded by its runtime, not by how recent this evidence is.
 MAX_PRICE_AGE_SECONDS = 400 * 86400
@@ -39,6 +41,22 @@ def launch_pins_sha256(pins):
 def integer(value, minimum, maximum, message):
     require(type(value) is int and minimum <= value <= maximum, message)
     return value
+
+
+class ScheduledTimeConflict(ValueError):
+    """The manual request would occupy a scheduled time or its daily allowance."""
+
+
+class ScheduledBudgetConflict(ValueError):
+    """The manual reservation would leave too little for scheduled work."""
+
+
+@dataclass(frozen=True)
+class ScheduledAllowance:
+    """Capacity to leave unused in a new manual admission transaction."""
+
+    microusd: int = 0
+    runs_today: int = 0
 
 
 @dataclass(frozen=True)
@@ -170,8 +188,56 @@ class Policy:
     def reservation(self, now, *, suite="bulk-1g-metadata", scheduled=False):
         return self.quote(now, suite=suite, scheduled=scheduled)["reserve_microusd"]
 
+    def scheduled_allowance(self, request):
+        """Protect scheduled work from a manual request with its final UTC deadlines.
+
+        A slot can still arrive after midnight. Look back through its admission window
+        and ahead through the manual run's earliest possible retirement, even across
+        month boundaries. Only future slots this month need money set aside.
+        """
+        if not self.schedule_slots:
+            return ScheduledAllowance()
+        start = utc(request["created_at"])
+        window = timedelta(seconds=self.schedule_delay_seconds + MAX_RUN_AGE_SECONDS - UPLOAD_SECONDS)
+        earliest = start - window
+        drain = durable_plan_contract(request["plan"])["delivery_drain_seconds"]
+        retirement = utc(request["outer_deadline"]) + timedelta(seconds=drain)
+        today = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        day = earliest.replace(hour=0, minute=0, second=0, microsecond=0)
+        admissions = Counter()
+        while day.month == start.month or day <= retirement:
+            tomorrow = day + timedelta(days=1)
+            slots = sorted(day.replace(hour=h, minute=m) for w, h, m in self.schedule_slots if day.weekday() == w)
+            if any(earliest < slot <= retirement for slot in slots):
+                raise ScheduledTimeConflict("manual allocation overlaps a scheduled time")
+            # each slot takes the earliest available admission date. A late slot can
+            # use tomorrow's limit if there is still time for upload after midnight.
+            for slot in slots:
+                if slot <= start:
+                    continue
+                for admission in (day, tomorrow):
+                    if (admission.month == start.month and admission < slot + window
+                            and admissions[admission] < self.daily_run_limit):
+                        admissions[admission] += 1
+                        break
+            if slots and day == today and (self.daily_run_limit == 1 or admissions[today] == self.daily_run_limit):
+                raise ScheduledTimeConflict("daily allowance protects a scheduled time")
+            day = tomorrow
+        count = admissions.total()
+        if not count:
+            return ScheduledAllowance()
+        # the store checks whether this entire amount plus the manual quote fits
+        amount = self._priced_execution(start, self.scheduled_suite, scheduled=True)["reserve_microusd"]
+        return ScheduledAllowance(count * amount, admissions[today])
+
     def quote(self, now, *, suite="bulk-1g-metadata", scheduled=False):
         """Bind the reservation to the same normalized execution parameters."""
+        quote = self._priced_execution(now, suite, scheduled=scheduled)
+        require(quote["reserve_microusd"] <= min(self.total_cap_microusd, self.monthly_cap_microusd),
+                "full possible allocation does not fit policy allowances")
+        return quote
+
+    def _priced_execution(self, now, suite, *, scheduled):
         require(self.enabled, "production admission is disabled")
         require(0 <= (utc(now) - utc(self.priced_at)).total_seconds() <= MAX_PRICE_AGE_SECONDS,
                 "server price evidence is stale")
@@ -187,8 +253,6 @@ class Policy:
             require(type(fixed) is int and 0 < amount <= fixed,
                     "price exceeds the fixed qualification reservation")
             amount = fixed
-        require(amount <= min(self.total_cap_microusd, self.monthly_cap_microusd),
-                "full possible allocation does not fit policy allowances")
         return dict(runtime_seconds=runtime, capacity_seconds=capacity, reserve_microusd=amount)
 
 
