@@ -96,6 +96,41 @@
           '';
         });
 
+        # upstream replaced the v1.8.0 GitHub prerelease asset, breaking nixpkgs's
+        # `tlaplus18` fixed-output download. Fetch the content-addressed archive from
+        # tarballs.nixos.org so `nix develop` and `.depot/actions/setup-tlc` share one pin.
+        tlcSha256 = "397829775c6ecaf86f7ae9e5c9b062fcdea39f1b69fc9f0a9a9f0f617dde499e";
+        tlaplus = pkgs.stdenvNoCC.mkDerivation {
+          pname = "tlaplus";
+          version = "1.8.0";
+
+          src = pkgs.fetchurl {
+            name = "tla2tools.jar";
+            url = "https://tarballs.nixos.org/sha256/${tlcSha256}";
+            sha256 = tlcSha256;
+          };
+
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          dontUnpack = true;
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/share/java" "$out/bin"
+            cp "$src" "$out/share/java/tla2tools.jar"
+            makeWrapper ${pkgs.jre_headless}/bin/java "$out/bin/tlc" \
+              --add-flags "-XX:+UseParallelGC -cp $out/share/java/tla2tools.jar tlc2.TLC"
+            makeWrapper ${pkgs.jre_headless}/bin/java "$out/bin/tlasany" \
+              --add-flags "-XX:+UseParallelGC -cp $out/share/java/tla2tools.jar tla2sany.SANY"
+            makeWrapper ${pkgs.jre_headless}/bin/java "$out/bin/pcal" \
+              --add-flags "-XX:+UseParallelGC -cp $out/share/java/tla2tools.jar pcal.trans"
+            makeWrapper ${pkgs.jre_headless}/bin/java "$out/bin/tlatex" \
+              --add-flags "-XX:+UseParallelGC -cp $out/share/java/tla2tools.jar tla2tex.TLA"
+            makeWrapper ${pkgs.jre_headless}/bin/java "$out/bin/tlarepl" \
+              --add-flags "-XX:+UseParallelGC -cp $out/share/java/tla2tools.jar tlc2.REPL"
+            runHook postInstall
+          '';
+        };
+
         # MSRV toolchain — used only by the `msrv-check` wrapper (and CI's `msrv`
         # job) to verify the workspace still compiles on the minimum supported
         # Rust version. Kept separate from `rustToolchain` (latest stable) so
@@ -383,7 +418,6 @@
         mkDevShell = platform:
           let
             toolchain = mkRustToolchain platform;
-            tlaplus = pkgs.tlaplus18.override { jre = pkgs.jre_headless; };
           in
           pkgs.mkShell ({
             buildInputs =

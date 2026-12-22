@@ -20,7 +20,7 @@ runs:
       tlc_dir=$(mktemp -d "$RUNNER_TEMP/tlc.XXXXXX")
       mkdir -p "$tlc_dir/bin"
       # upstream replaces the v1.8.0 prerelease asset. Use the content-addressed copy of the
-      # tla2tools.jar selected by the development shell's nixpkgs tlaplus18 package.
+      # pinned 1.8.0 tla2tools.jar shared with the development shell in flake.nix.
       tlc_sha256=397829775c6ecaf86f7ae9e5c9b062fcdea39f1b69fc9f0a9a9f0f617dde499e
       curl -fsSL --retry 3 -o "$tlc_dir/tla2tools.jar" \
         "https://tarballs.nixos.org/sha256/$tlc_sha256"
