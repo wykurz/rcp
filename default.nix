@@ -1,5 +1,10 @@
 let
-  rust_overlay = import (builtins.fetchTarball https://github.com/oxalica/rust-overlay/archive/master.tar.gz);
+  flakeLock = builtins.fromJSON (builtins.readFile ./flake.lock);
+  rustOverlayLock = flakeLock.nodes.${flakeLock.nodes.root.inputs.rust-overlay}.locked;
+  rust_overlay = import (builtins.fetchTarball {
+    url = "https://github.com/${rustOverlayLock.owner}/${rustOverlayLock.repo}/archive/${rustOverlayLock.rev}.tar.gz";
+    sha256 = rustOverlayLock.narHash;
+  });
   nixpkgs = import <nixpkgs> { overlays = [ rust_overlay ]; };
   cargoNextest = nixpkgs.callPackage ./nix/cargo-nextest.nix { };
   targetPlatform = import ./nix/target-platform.nix {
