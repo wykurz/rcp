@@ -17,6 +17,7 @@ from benchmarks.strict_json import parse_json
 from . import durable
 from .common import error_code, require, retryable_io, utc
 from .production_errors import RevisionConflict
+from .production_policy import ScheduledAllowance, ScheduledBudgetConflict, ScheduledTimeConflict
 
 MAX_INTEGER = 2 ** 63 - 1
 # 720 capacity receipts, bounded version IDs and a 16 KiB base64 status commitment fit;
@@ -92,6 +93,13 @@ def _key(value):
 
 def _number(value):
     return {"N": str(value)}
+
+
+def _counter(item, field):
+    value = item.get(field) if isinstance(item, dict) else None
+    require(isinstance(value, dict) and set(value) == {"N"} and
+            re.fullmatch(r"0|[1-9][0-9]*", value["N"]) is not None, "admitted accounting proof is missing")
+    return _integer(int(value["N"]))
 
 
 def _string(value):
@@ -257,7 +265,10 @@ class RunStore:
             "ExpressionAttributeNames": {"#version": "version", "#enabled": "enabled"},
             "ExpressionAttributeValues": {":version": _string(version), ":enabled": {"BOOL": True}}}
 
-    def _counter_update(self, key, field, increment, limit, *, existing=False):
+    def _counter_update(self, key, field, increment, limit, *, existing=False, protected=0):
+        remaining = limit - increment - _integer(protected)
+        # an absent month or day counter bypasses BETWEEN, so even zero must fit
+        require(remaining >= 0, "insufficient allowance for this reservation")
         condition = "#counter BETWEEN :zero AND :remaining"
         if not existing:
             condition = "attribute_not_exists(pk) OR (" + condition + ")"
@@ -265,9 +276,9 @@ class RunStore:
             "UpdateExpression": "ADD #counter :increment",
             "ConditionExpression": condition,
             "ExpressionAttributeNames": {"#counter": field}, "ExpressionAttributeValues": {
-                ":increment": _number(increment), ":zero": _number(0), ":remaining": _number(limit - increment)}}}
+                ":increment": _number(increment), ":zero": _number(0), ":remaining": _number(remaining)}}}
 
-    def _admission_items(self, decision):
+    def _admission_items(self, decision, allowance=ScheduledAllowance()):
         immutable = decision.immutable_json()
         state = _state(decision.initial_payload["state"])
         record = dict(_key(self.pk), epoch=_string(self.epoch), fingerprint=_string(decision.fingerprint),
@@ -279,20 +290,32 @@ class RunStore:
         result += [{"Put": {"TableName": self.table, "Item": item,
                             "ConditionExpression": "attribute_not_exists(pk)"}} for item in (record, owner)]
         result += [self._counter_update("budget#total", "reserved", decision.reserve_microusd,
-                                       decision.total_cap_microusd, existing=True),
+                                       decision.total_cap_microusd, existing=True, protected=allowance.microusd),
                    self._counter_update("budget#month#" + decision.month, "reserved", decision.reserve_microusd,
-                                       decision.monthly_cap_microusd),
-                   self._counter_update("rate#day#" + decision.day, "runs", 1, decision.daily_run_limit)]
+                                       decision.monthly_cap_microusd, protected=allowance.microusd),
+                   self._counter_update("rate#day#" + decision.day, "runs", 1, decision.daily_run_limit,
+                                       protected=allowance.runs_today)]
         if decision.schedule_slot is not None:
             result.append({"Put": {"TableName": self.table,
                 "Item": dict(_key("schedule#" + decision.schedule_slot), run_key=_string(self.run_key),
                              epoch=_string(self.epoch)), "ConditionExpression": "attribute_not_exists(pk)"}})
         return result
 
-    def _admitted(self, decision):
+    def _admitted(self, decision, allowance=ScheduledAllowance()):
         values = self._read_items([self.pk, "active"] + decision.accounting_keys())
         record, owner = self._record(values[0]), values[1]
         if record is None:
+            # explain a known refusal before writing. The update conditions enforce
+            # these limits even if the counters change after this snapshot.
+            if allowance.microusd:
+                total = _counter(values[2], "reserved")
+                monthly = _counter(values[3], "reserved") if values[3] is not None else 0
+                runs = _counter(values[4], "runs") if values[4] is not None else 0
+                needed = decision.reserve_microusd + allowance.microusd
+                if total + needed > decision.total_cap_microusd or monthly + needed > decision.monthly_cap_microusd:
+                    raise ScheduledBudgetConflict("insufficient room for the scheduled budget")
+                if allowance.runs_today and runs + allowance.runs_today >= decision.daily_run_limit:
+                    raise ScheduledTimeConflict("daily allowance protects a scheduled time")
             return None
         require(_encoded(record.admission, MAX_ADMISSION_BYTES) == decision.immutable_json(),
                 "existing run differs from the complete admission decision")
@@ -300,28 +323,28 @@ class RunStore:
                 "existing run and active slot disagree")
         for item, field, minimum in zip(values[2:5], ("reserved", "reserved", "runs"),
                                         (decision.reserve_microusd, decision.reserve_microusd, 1)):
-            require(isinstance(item, dict) and field in item and
-                    re.fullmatch(r"0|[1-9][0-9]*", item[field].get("N", "")) is not None and
-                    _integer(int(item[field]["N"])) >= minimum, "admitted accounting proof is missing")
+            require(_counter(item, field) >= minimum, "admitted accounting proof is missing")
         if decision.schedule_slot is not None:
             require(values[5] == dict(_key("schedule#" + decision.schedule_slot), run_key=_string(self.run_key),
                                      epoch=_string(self.epoch)), "schedule slot ownership differs")
         return record
 
-    def admit(self, decision):
+    def admit(self, decision, *, allowance=ScheduledAllowance()):
         """Reserve and own one durable run, or return its exact existing outcome."""
         require(isinstance(decision, AdmissionDecision) and decision.run_key == self.run_key and
                 decision.epoch == self.epoch, "decision differs from store identity")
         # revalidate mutable dictionaries before constructing any transaction
         AdmissionDecision(**parse_json(decision.immutable_json()))
         try:
-            existing = self._admitted(decision)
+            existing = self._admitted(decision, allowance)
             if existing is not None:
                 return existing
+        except (ScheduledBudgetConflict, ScheduledTimeConflict):
+            raise
         except Exception as error:
             _unresolved("cannot reconcile the existing admission", error)
         try:
-            self._write(self._admission_items(decision))
+            self._write(self._admission_items(decision, allowance))
         except Exception as error:
             try:
                 recorded = self._admitted(decision)
