@@ -87,6 +87,14 @@ else
     echo -e "${GREEN}  ✓ a hollowed-out funnel fails instead of passing vacuously${NC}"
 fi
 
+# ── filenames containing spaces: NUL-delimited collection must preserve them ────────────────────
+space_root=$(mktemp -d)
+trap 'rm -rf "$space_root"' EXIT
+mkdir -p "$space_root/dir with spaces"
+cp "$FIXTURES/clean/lib.rs" "$space_root/dir with spaces/lib.rs"
+cp "$FIXTURES/violations-outside/user.rs" "$space_root/dir with spaces/file with spaces.rs"
+run_violation_fixture "$space_root/dir with spaces" "file with spaces.rs"
+
 if [ "$FAILED" -ne 0 ]; then
     echo -e "${RED}❌ check-tcp-socket-config.sh behaviour has drifted from its fixtures${NC}"
     exit 1

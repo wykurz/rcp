@@ -180,6 +180,7 @@ RCP_NIX_TEST_ROOT="$REPO_ROOT" "$NIX_BIN" eval --impure --raw --expr '
       (isTrue "${label} includes actionlint" (hasPackage "actionlint" inputs))
       (isTrue "${label} includes depot" (hasPackage "depot" inputs))
       (isTrue "${label} includes jq" (hasPackage "jq" inputs))
+      (isTrue "${label} includes shellcheck" (hasPackage "shellcheck" inputs))
     ];
     checkYamlValidatorTool = label: inputs: [
       (isTrue "${label} includes Python with PyYAML"
@@ -309,6 +310,7 @@ RCP_NIX_TEST_ROOT="$REPO_ROOT" "$NIX_BIN" eval --impure --raw --expr '
       ]
       ++ checkToolPair "default.nix" legacyTarget legacy.buildInputs
       ++ checkYamlValidatorTool "default.nix" legacy.buildInputs
+      ++ [ (isTrue "default.nix includes shellcheck" (hasPackage "shellcheck" legacy.buildInputs)) ]
       ++ checkNoGenericTargetTools "default.nix" legacy;
 
     checks =

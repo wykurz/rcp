@@ -1,0 +1,21 @@
+name: Install ShellCheck
+description: Install the pinned ShellCheck linter on Linux x86_64 CI runners
+
+# shared by GitHub and Depot; Depot remaps local .github action paths to .depot
+runs:
+  using: composite
+  steps:
+  - name: Install ShellCheck
+    shell: bash
+    run: |
+      if [[ "$RUNNER_OS" != Linux || "$RUNNER_ARCH" != X64 ]]; then
+        echo "ShellCheck installation requires a Linux x86_64 runner" >&2
+        exit 1
+      fi
+      shellcheck_dir=$(mktemp -d "$RUNNER_TEMP/shellcheck.XXXXXX")
+      curl -fsSL --retry 3 -o "$shellcheck_dir/shellcheck.tar.xz" \
+        https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+      echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $shellcheck_dir/shellcheck.tar.xz" | sha256sum -c -
+      tar -xJf "$shellcheck_dir/shellcheck.tar.xz" -C "$shellcheck_dir" --strip-components=1 shellcheck-v0.11.0/shellcheck
+      "$shellcheck_dir/shellcheck" --version
+      echo "$shellcheck_dir" >> "$GITHUB_PATH"

@@ -405,6 +405,16 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(check["run"], "just workflow-lint-test lint-workflows")
                 self.assertLess(steps.index(setup), steps.index(check))
 
+    def test_shell_lint_runs_for_every_unpinned_validation_scope(self):
+        for mode in ("docs", "version", "full"):
+            with self.subTest(mode=mode):
+                steps = self.steps(mode)
+                setup = next(s for s in steps if s.get("name") == "Install ShellCheck")
+                check = next(s for s in steps if s.get("name") == "Check shell scripts")
+                self.assertEqual(setup["uses"], "./.depot/actions/setup-shellcheck")
+                self.assertEqual(check["run"], "just shell-lint-test lint-shell")
+                self.assertLess(steps.index(setup), steps.index(check))
+
     def test_changed_dependency_candidate_passes_ci_clippy_before_publication(self):
         update = REFS.workflow("cargo-update.yml")
         steps = update["jobs"]["build"]["steps"]
@@ -433,6 +443,8 @@ class WorkflowTests(unittest.TestCase):
             "full", event="workflow_dispatch", ref="older-release-commit")}
         self.assertNotIn("Install actionlint", names)
         self.assertNotIn("Check GitHub workflows", names)
+        self.assertNotIn("Install ShellCheck", names)
+        self.assertNotIn("Check shell scripts", names)
 
     def test_pinned_validation_does_not_require_multi_fs_helpers(self):
         pinned_lint = {s.get("name") for s in self.steps(
