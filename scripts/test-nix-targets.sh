@@ -187,6 +187,28 @@ RCP_NIX_TEST_ROOT="$REPO_ROOT" "$NIX_BIN" eval --impure --raw --expr '
           (name: builtins.match "python3-.*-env" name != null)
           (namesOf inputs)))
     ];
+    setupTlcMatch = builtins.match
+      ".*tlc_sha256=([0-9a-f]{64}).*"
+      (builtins.readFile (root + "/.depot/actions/setup-tlc/action.yml"));
+    setupTlcSha256 =
+      if setupTlcMatch != null then builtins.head setupTlcMatch
+      else throw "could not read tlc_sha256 from .depot/actions/setup-tlc/action.yml";
+    checkTlcPin = label: inputs:
+      let
+        tlaplus = singleInputMatching label "tlaplus"
+          (input: (input.pname or "") == "tlaplus") inputs;
+        expectedUrl = "https://tarballs.nixos.org/sha256/${setupTlcSha256}";
+      in
+        [
+          (equals "${label} tlaplus archive URL matches CI setup-tlc"
+            [ expectedUrl ] (tlaplus.src.urls or [ ]))
+          (equals "${label} tlaplus archive SHA-256 matches CI setup-tlc"
+            setupTlcSha256 (tlaplus.src.outputHash or null))
+          (equals "${label} tlaplus archive hash algorithm"
+            "sha256" (tlaplus.src.outputHashAlgo or null))
+          (equals "${label} tlaplus archive name"
+            "tla2tools.jar" (tlaplus.src.name or null))
+        ];
     checkLinuxShell = system: shellName: target:
       let
         shell = flake.devShells.${system}.${shellName};
@@ -207,6 +229,7 @@ RCP_NIX_TEST_ROOT="$REPO_ROOT" "$NIX_BIN" eval --impure --raw --expr '
         ++ checkToolPair label target shell.buildInputs
         ++ checkCommonDevTools label shell.buildInputs
         ++ checkYamlValidatorTool label shell.buildInputs
+        ++ checkTlcPin label shell.buildInputs
         ++ checkNoGenericTargetTools label shell;
 
     checkLinuxPackage = system: packageName:
@@ -375,6 +398,10 @@ check_realized_linux_shell() { # $1 = shell name, $2 = expected target
             fail "AR_FOR_TARGET resolves to mismatched $resolved_ar"
         python3 -c '"'"'import yaml, markdown_it'"'"' ||
             fail "Python cannot import PyYAML and markdown-it-py"
+
+        tlc_help="$(tlc -h 2>&1 || true)"
+        grep -Fq "TLC - provides model checking" <<< "$tlc_help" ||
+            fail "tlc -h did not report TLC help output"
 
         # keep the probe local and read-only if a future build accidentally enables self-update
         nextest_status=0
