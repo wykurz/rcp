@@ -445,6 +445,7 @@
                 pkgs.just
                 pkgs.llvmPackages.bintools
                 pythonForChecks
+                pkgs.shellcheck
                 pkgs.time
                 tlaplus
                 pkgs.tokio-console

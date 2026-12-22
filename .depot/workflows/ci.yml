@@ -33,6 +33,7 @@ jobs:
       with:
         aws-benchmark-tests: "true"
     - uses: ./.depot/actions/setup-actionlint
+    - uses: ./.depot/actions/setup-shellcheck
     - uses: ./.depot/actions/setup-tlc
     - name: Identify Nix nextest output
       id: nextest

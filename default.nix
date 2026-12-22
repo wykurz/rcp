@@ -74,6 +74,7 @@ in
             gdb
             llvmPackages.bintools
             pythonWithPyYAML
+            shellcheck
             tokio-console
           ]
           ++ targetPlatform.buildTools;

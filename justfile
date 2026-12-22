@@ -37,7 +37,7 @@ _lint-targets:
     fi
 
 # Run all lints (formatting, clippy, policy checks, and helper behavior tests)
-lint: workflow-lint-test lint-workflows _lint-build _lint-targets
+lint: workflow-lint-test lint-workflows shell-lint-test lint-shell _lint-build _lint-targets
     just aws-benchmark-test
     @echo "🔍 Testing the benchmark harness..."
     just benchmark-test
@@ -103,6 +103,14 @@ lint-workflows *FILES:
 # Test the workflow lint compatibility exception against the real actionlint binary
 workflow-lint-test:
     python3 scripts/test-check-workflows.py
+
+# Check active repository shell scripts with warning-level ShellCheck (all active scripts by default)
+lint-shell *FILES:
+    ./scripts/check-shell.sh "$@"
+
+# Test the ShellCheck wrapper against the real shellcheck binary
+shell-lint-test:
+    ./scripts/test-check-shell.sh
 
 # Format code and markdown docs
 fmt:

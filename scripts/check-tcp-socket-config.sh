@@ -91,9 +91,9 @@ NC='\033[0m' # No Color
 echo "🔍 Checking that every TCP connection is configured through configure_tcp_socket..."
 
 if [ "$#" -gt 0 ]; then
-    SEARCH_DIRS="$*"
+    SEARCH_DIRS=("$@")
 else
-    SEARCH_DIRS="common/src rcp/src rlink/src rrm/src rcmp/src filegen/src remote/src"
+    SEARCH_DIRS=(common/src rcp/src rlink/src rrm/src rcmp/src filegen/src remote/src)
 fi
 FUNNEL_FILE="${TCP_CHECK_FUNNEL_FILE:-remote/src/lib.rs}"
 FUNNEL_FN="configure_tcp_socket"
@@ -119,10 +119,22 @@ if [ ! -f "$FUNNEL_FILE" ]; then
     exit 1
 fi
 
-EXISTING_DIRS=""
-for dir in $SEARCH_DIRS; do
-    [ -d "$dir" ] && EXISTING_DIRS="$EXISTING_DIRS $dir"
+EXISTING_DIRS=()
+for dir in "${SEARCH_DIRS[@]}"; do
+    [ -d "$dir" ] && EXISTING_DIRS+=("$dir")
 done
+
+RS_FILES=()
+if [ "${#EXISTING_DIRS[@]}" -gt 0 ]; then
+    while IFS= read -r -d '' file; do
+        RS_FILES+=("$file")
+    done < <(find "${EXISTING_DIRS[@]}" -name "*.rs" -type f -print0 | LC_ALL=C sort -z)
+fi
+
+if [ "${#RS_FILES[@]}" -eq 0 ]; then
+    echo -e "${RED}ERROR: no Rust source files found under search directories${NC}"
+    exit 1
+fi
 
 # ── Rule 1 ──────────────────────────────────────────────────────────────────────────────────────
 # Report every option-setter match outside the funnel's body, every alias spelling anywhere, and
@@ -150,7 +162,7 @@ END {
     for (i = 1; i <= n; i++)
         if (!(pat[i] in seen)) printf "missing:0::%s\n", pat[i]
 }
-' $(find $EXISTING_DIRS -name "*.rs" -type f | sort)) || {
+' "${RS_FILES[@]}") || {
     # awk's own failure — a syntax error in the program above, an unreadable file — produces empty
     # output, which is indistinguishable from a clean scan, so the check would report success for a
     # scan that never ran. Fatal rather than counted as a violation: a linter that did not run is not a
@@ -175,7 +187,7 @@ fi
 # ── Rule 2a ─────────────────────────────────────────────────────────────────────────────────────
 # Outside the funnel file (and the tls.rs exemption), raw connects/accepts are forbidden
 # entirely. Line comments are stripped first, so prose naming a connect is fine.
-while IFS= read -r file; do
+for file in "${RS_FILES[@]}"; do
     case " $CONNECT_EXEMPT " in
         *" $file "*) continue ;;
     esac
@@ -194,7 +206,7 @@ while IFS= read -r file; do
         echo -e "  Line $line_num: ${YELLOW}$line_content${NC}"
     done <<< "$all_hits"
     VIOLATIONS_FOUND=1
-done < <(find $EXISTING_DIRS -name "*.rs" -type f | sort)
+done
 
 # ── Rule 2b ─────────────────────────────────────────────────────────────────────────────────────
 # Inside the funnel file, every top-level production fn containing a connect/accept must call one

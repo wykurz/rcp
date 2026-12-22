@@ -109,6 +109,15 @@ jobs:
       if: inputs.ref == ''
       run: just workflow-lint-test lint-workflows
 
+    # pinned release sources can predate this helper and its local installer
+    - name: Install ShellCheck
+      if: inputs.ref == ''
+      uses: ./.depot/actions/setup-shellcheck
+
+    - name: Check shell scripts
+      if: inputs.ref == ''
+      run: just shell-lint-test lint-shell
+
     - name: Format
       if: needs.scope.outputs.mode == 'full'
       run: ./scripts/cargo-host.sh fmt --check

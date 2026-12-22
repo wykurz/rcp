@@ -36,7 +36,6 @@ fi
 # Function to check a single file for violations
 check_file() {
     local file="$1"
-    local violations=0
 
     # Read the file and check for problematic patterns
     # We need to handle both single-line and multi-line tracing::(error|warn|info|debug|trace)! calls

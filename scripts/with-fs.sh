@@ -158,8 +158,7 @@ fuse_pid_alive() {
 
 stop_fuse_daemon() {
     [[ -n "$fuse_pid" ]] || return 0
-    local i
-    for i in $(seq 1 30); do
+    for _ in $(seq 1 30); do
         if ! fuse_pid_alive; then
             wait "$fuse_pid" 2>/dev/null || true
             fuse_pid=""
@@ -392,6 +391,8 @@ case "$profile" in
         )
         # detach daemon stdio from caller pipes so an unmount failure cannot hang downstream tee
         if [[ "${RCP_TEST_FUSE_SUDO:-0}" == "1" ]]; then
+            # invoking user owns $fixture and opens the diagnostic log so it stays readable and removable
+            # shellcheck disable=SC2024
             sudo -n "$RCP_TEST_FUSE_BIN" --uid "$uid" --gid "$gid" "${fuse_args[@]}" \
                 >"$fuse_log" 2>&1 </dev/null &
         else
