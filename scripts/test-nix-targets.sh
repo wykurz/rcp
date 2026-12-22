@@ -3,8 +3,8 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 NIX_BIN="${NIX:-nix}"
 EVALUATE_ONLY=no
 if [ "$#" -gt 0 ]; then
@@ -117,13 +117,20 @@ RCP_NIX_TEST_ROOT="$REPO_ROOT" "$NIX_BIN" eval --impure --raw --expr '
       || name == "auditable-rust-default-1.95.0";
     stringLines = value:
       builtins.filter builtins.isString (builtins.split "\n" value);
-    hookHasTargetLinker = target: hook:
-      builtins.any
-        (line:
-          builtins.match
-            ".*CARGO_TARGET_[A-Z0-9_]+_LINKER=/nix/store/[^/]*-${target}-gcc-wrapper-[^/]*/bin/${target}-(cc|gcc).*"
-            line != null)
-        (stringLines hook.setEnv);
+    escapeRegex = builtins.replaceStrings
+      [ "\\" "." "+" "*" "?" "(" ")" "[" "]" "{" "}" "^" "$" "|" ]
+      [ "\\\\" "\\." "\\+" "\\*" "\\?" "\\(" "\\)" "\\[" "\\]" "\\{" "\\}" "\\^" "\\$" "\\|" ];
+    hookHasTargetLinkerIn = storeDir: target: hook:
+      let
+        storeDirPattern = escapeRegex storeDir;
+      in
+        builtins.any
+          (line:
+            builtins.match
+              ".*CARGO_TARGET_[A-Z0-9_]+_LINKER=${storeDirPattern}/[^/]*-${target}-gcc-wrapper-[^/]*/bin/${target}-(cc|gcc).*"
+              line != null)
+          (stringLines hook.setEnv);
+    hookHasTargetLinker = hookHasTargetLinkerIn builtins.storeDir;
     muslToolsOf = inputs:
       builtins.filter
         (name: builtins.match ".*-unknown-linux-musl-(gcc|binutils)-wrapper-.*" name != null)
@@ -318,6 +325,14 @@ RCP_NIX_TEST_ROOT="$REPO_ROOT" "$NIX_BIN" eval --impure --raw --expr '
         (equals "devShells.x86_64-linux.default Cargo target default"
           expectedTargets.x86_64-linux
           (flake.devShells.x86_64-linux.default.cargoTarget or null))
+        (isTrue "linker assertion accepts relocated storeDir"
+          (hookHasTargetLinkerIn "/alt/nix.store" "x86_64-unknown-linux-musl" {
+            setEnv = "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/alt/nix.store/hash-x86_64-unknown-linux-musl-gcc-wrapper-1/bin/x86_64-unknown-linux-musl-cc\n";
+          }))
+        (equals "linker assertion rejects mismatched storeDir" false
+          (hookHasTargetLinkerIn "/alt/nix.store" "x86_64-unknown-linux-musl" {
+            setEnv = "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/nix/store/hash-x86_64-unknown-linux-musl-gcc-wrapper-1/bin/x86_64-unknown-linux-musl-cc\n";
+          }))
       ]
       ++ builtins.concatMap
         (system: checkLinuxShell system "default" expectedTargets.${system})
