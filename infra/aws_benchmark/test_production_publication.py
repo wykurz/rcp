@@ -161,11 +161,41 @@ class PublicationTests(unittest.TestCase):
         value = self.reader.observe_public(self.key)
         self.assertEqual((value["state"], value["retired"]), ("ready", True))
         self.assertEqual(value["record"]["run_key"], "repo-123-run-123")
+        self.assertNotIn("weekly_event", value)
         self.item["closed"] = {"BOOL": False}
         del self.item["retirement_sha256"]
         with patch.object(self.s3, "get_object", side_effect=AssertionError("must not read")):
             value = self.reader.observe_public(self.key)
         self.assertEqual((value["state"], value["retired"]), ("pending", False))
+
+    def test_only_the_admitted_trigger_distinguishes_weekly_runs_of_the_same_main_commit(self):
+        from .test_matrix_results import matrix_record
+        from .test_results import binding
+        for suite, event in (("matrix-weekly-3", "workflow_dispatch"), ("matrix-weekly-3", "schedule"),
+                             ("matrix-weekly-2", "workflow_dispatch")):
+            with self.subTest(suite=suite, event=event), tempfile.TemporaryDirectory() as root:
+                main = dict(binding(suite), controller="a" * 40, workflow_sha="a" * 40)
+                with patch("infra.aws_benchmark.test_production_collection.binding", return_value=main):
+                    fx = Fixture(root, suite=suite, record=matrix_record(suite), runtime_seconds=28800,
+                                 capacity_seconds=7200)
+                old = fx.store.record
+                initial = old.admission["initial_payload"]
+                initial["producer"]["event_name"] = event
+                for name in ("attempt", "current"):
+                    fx.documents[name]["event"] = event
+                decision = AdmissionDecision(old.run_key, old.epoch, old.fingerprint, "v1", 1, 3, 2, 1,
+                    "2026-10", "2026-10-22", initial, "2026-10-22T01:00Z" if event == "schedule" else None)
+                fx.store.record = replace(old, admission=json.loads(decision.immutable_json()))
+                result = fx.collector.collect(retire=True)
+                self.assertEqual(result["state"], "success", result)
+                self.item = stored(fx.store.record)
+                reader = publication.Reader(ReadOnlyS3(fx.s3), self.db, bucket="bucket", table="runs",
+                                            repository_id="123")
+                value = reader.observe_public(result["retention"]["key"])
+                self.assertEqual(value["state"], "ready", value)
+                self.assertEqual(value["record"]["identity"]["candidate"], value["record"]["identity"]["controller"])
+                self.assertNotIn("weekly_event", value["record"])
+                self.assertEqual(value.get("weekly_event"), event if suite == "matrix-weekly-3" else None)
 
     def test_public_record_rejects_cross_run_before_any_read(self):
         for key in (self.key.replace("repo-123", "repo-124"), self.key + "/x"):

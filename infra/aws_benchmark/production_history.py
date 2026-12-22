@@ -221,6 +221,13 @@ def time_html(text):
     return "<time datetime='" + escape(text) + "'>" + escape(moment(utc(text))) + "</time>"
 
 
+def commit_html(identity, revision):
+    """Link a validated revision to its commit in the repository that ran the workflow."""
+    repository = identity["run_url"].split("/actions/")[0]
+    return ("<a href='" + escape(repository + "/commit/" + revision) + "'><code>" +
+            escape(revision[:7]) + "</code></a>")
+
+
 def cells(trend):
     """The cell scenarios whose runs a trend holds: a kind of copy its own, a tool its cells after every kind."""
     return tuple(copies + "-" + trend for copies in COPIES) if trend in TOOLS else (trend,)
@@ -290,6 +297,34 @@ def generation(records):
     return current
 
 
+def metrics(items, extra):
+    """Summarize one cell, or the cells pooled for a single history point."""
+    # a record without scenarios predates the matrix
+    key = lambda item: (item["case_id"], item.get("scenario", LOCAL), item["variant_id"])
+    counts = {key(item): len(item["samples"]) for item in items}
+    trials = [] if extra is None else [row for row in extra["trials"] if key(row) in counts]
+    # resources count only when every plotted copy has them
+    # the diagnostics validator already requires distinct positive iteration numbers per cell
+    counted = len(trials) == sum(counts.values()) and all(row["iteration"] <= counts[key(row)] for row in trials)
+    complete = counted and all(row["status"] == "complete" and row["metrics"] is not None for row in trials)
+    figures = dict(
+        duration=_summary([x for item in items for x in item["samples"]],
+                          frozen=items[0]["median"] if len(items) == 1 else None),
+        cpu=_summary([row["metrics"]["user_seconds"] + row["metrics"]["system_seconds"]
+                      for row in trials]) if complete else None,
+        memory=_summary([row["metrics"]["max_rss_kib"] / 1024 for row in trials]) if complete else None)
+    if items[0].get("scenario") == REMOTE:
+        # each daemon is measured on its own, and has a value only when every plotted copy has it
+        for role in diagnostics.ROLES:
+            values = [(row.get("roles") or {}).get(role) for row in trials]
+            ready = complete and all(item is not None for item in values)
+            figures[role + "_cpu"] = _summary(
+                [item["user_seconds"] + item["system_seconds"] for item in values]) if ready else None
+            figures[role + "_memory"] = _summary(
+                [item["max_rss_kib"] / 1024 for item in values]) if ready else None
+    return figures
+
+
 def _points(value, extra, scenario, sets):
     """Summarize the build under test for each file set of one generation in one qualified record, on one trend."""
     started, identity = utc(value["timestamp"]), value["identity"]
@@ -300,8 +335,6 @@ def _points(value, extra, scenario, sets):
         # a tool cell is measured under what its tool ran, as its record names it
         variants = projection.PUBLIC_CONTRACTS[projection.EBS_SCHEMA]["tool_variants"]
         roles = tuple({variants[cell] for cell in pooled})
-    # which cell a measurement or a trial is of: a record without scenarios predates the matrix
-    of = lambda item: (item.get("scenario", LOCAL), item["variant_id"])
     selected, outside, seen = {}, 0, set()
     for measurement in value["measurements"]:
         # a record without scenarios predates the matrix: all of its copies are local
@@ -320,11 +353,6 @@ def _points(value, extra, scenario, sets):
             outside += 1
     points = {}
     for case, items in selected.items():
-        trials = [] if extra is None else [row for row in extra["trials"] if row["case_id"] == case and
-                                           any(of(row) == of(item) for item in items)]
-        # resources count only when every plotted copy has them; a subset would cherry-pick repeats
-        counted = all(sum(of(row) == of(item) for row in trials) == len(item["samples"]) for item in items)
-        complete = counted and all(row["status"] == "complete" and row["metrics"] is not None for row in trials)
         points[case] = dict(
             run_key=value["run_key"], run=identity["run"], revision=identity["candidate"],
             timestamp=started.isoformat().replace("+00:00", "Z"), at=started.timestamp(),
@@ -336,20 +364,7 @@ def _points(value, extra, scenario, sets):
                          **(dict(cell=item["scenario"]) if scenario in TOOLS else {})) for item in items],
             setup=None if extra is None else extra["setup"],
             setup_id=None if extra is None else extra["setup_id"],
-            duration=_summary([x for item in items for x in item["samples"]],
-                              frozen=items[0]["median"] if len(items) == 1 else None),
-            cpu=_summary([row["metrics"]["user_seconds"] + row["metrics"]["system_seconds"]
-                          for row in trials]) if complete else None,
-            memory=_summary([row["metrics"]["max_rss_kib"] / 1024 for row in trials]) if complete else None)
-        if scenario == REMOTE:
-            # each daemon is measured on its own, and has a value only when every plotted copy has it
-            for role in diagnostics.ROLES:
-                figures = [(row.get("roles") or {}).get(role) for row in trials]
-                ready = complete and all(item is not None for item in figures)
-                points[case][role + "_cpu"] = _summary(
-                    [item["user_seconds"] + item["system_seconds"] for item in figures]) if ready else None
-                points[case][role + "_memory"] = _summary(
-                    [item["max_rss_kib"] / 1024 for item in figures]) if ready else None
+            **metrics(items, extra))
     return points, outside
 
 
@@ -461,7 +476,7 @@ def _other_tools(case, scenario, shown):
             "<a href='setups.html#reference'>How these were measured</a>.</p></div>")
 
 
-def _link(points):
+def link(points):
     """Assign trend segments and the recorded setup changes between runs, in time order.
 
     A value is compared only with the last recorded value of the same field, so
@@ -486,7 +501,8 @@ def _link(points):
             known = {}
         known.update({name: text for name, (text, _) in recorded.items()})
         contract = point["series_contract"]
-        point.update(segment=segment, changes=changes, starts_segment=starts)
+        point.update(segment=segment, changes=changes, starts_segment=starts,
+                     hardware_fields=tuple(name for name, (_, kind) in recorded.items() if kind == "hardware"))
 
 
 def model(records, companions, scenario=LOCAL, sets=None):
@@ -516,7 +532,7 @@ def model(records, companions, scenario=LOCAL, sets=None):
             cases[case].append(item)
     for points in cases.values():
         points.sort(key=lambda item: (item["at"], item["run_key"]))
-        _link(points)
+        link(points)
     return cases, outside
 
 
@@ -920,7 +936,7 @@ def _fit(models, build):
         for cases in windows.values():
             for points in cases.values():
                 # markers and breaks always relate two plotted runs
-                _link(points)
+                link(points)
         cut = any(len(points) > limit for cases in models.values() for points in cases.values())
         html = build(windows, limit if cut else None)
         if len(html.encode()) <= projection.MAX_PUBLIC_HTML:

@@ -16,6 +16,7 @@ import tempfile
 from . import production_collection as collection, results
 from . import production_diagnostics as resource_diagnostics
 from . import production_history as history
+from . import production_comparisons as comparisons
 from .common import require
 
 from . import production_projection as projection
@@ -178,13 +179,6 @@ def reference_html(value):
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
-def commit_html(identity, revision):
-    """Link a validated revision to its commit in the repository that ran the workflow."""
-    repository = identity["run_url"].split("/actions/")[0]
-    return ("<a href='" + escape(repository + "/commit/" + revision) + "'><code>" +
-            escape(revision[:7]) + "</code></a>")
-
-
 def collected_html(value):
     """Show the trusted collection time readably while keeping its exact form in the markup."""
     if "collected_at" not in value:
@@ -192,7 +186,7 @@ def collected_html(value):
     return history.time_html(value["collected_at"])
 
 
-def render(value, *, diagnostics=None):
+def render(value, *, diagnostics=None, comparison=None):
     """Escaped script-free page body from allowlisted fields, never retained HTML.
 
     The caller supplies the document shell, so nothing here depends on where the page is served.
@@ -201,24 +195,29 @@ def render(value, *, diagnostics=None):
     if diagnostics is not None:
         resource_diagnostics.validate(diagnostics, value)
     identity = value["identity"]
-    # a matrix run measures one build: it has cells, and nothing to compare
+    # a matrix run measures one build. A manual comparison gets its references from earlier runs
     matrix = "cells" in value
-    commit = lambda revision: commit_html(identity, revision)
+    commit = lambda revision: history.commit_html(identity, revision)
     facts = ([("Commit", commit(identity["candidate"]))] if identity["baseline"] == identity["candidate"] else
              [("Candidate", commit(identity["candidate"])), ("Baseline", commit(identity["baseline"]))])
     facts += [("Controller", commit(identity["controller"])),
         ("Suite", "<code>" + escape(identity["suite"]) + "</code>")]
     if not matrix:
         facts.append(("Comparison", escape(value["comparison"])))
+    if comparison is not None and "timestamp" in value:
+        facts.append(("Started", history.time_html(value["timestamp"])))
     facts += [("Collected at", collected_html(value)), ("Cleanup", "resource termination verified"),
         ("Validation", escape(value["validation"])),
         ("Workflow", "<a href='" + escape(identity["run_url"]) + "'>Workflow attempt</a>")]
-    html = ("<h1>Run " + escape(identity["run"]) + " " + badge(value) + "</h1><dl class='facts'>" +
+    title = "Run " if comparison is None else "Comparison "
+    html = ("<h1>" + title + escape(identity["run"]) + " " + badge(value) + "</h1><dl class='facts'>" +
         "".join("<div><dt>" + name + "</dt><dd>" + item + "</dd></div>" for name, item in facts) +
         "</dl><aside class='note'><p>" + escape(value["note"]) + "</p></aside>")
     if matrix and value["diagnostics"]:
         html += ("<section aria-labelledby='run-notes'><h2 id='run-notes'>Run notes</h2><ul>" +
                  "".join("<li>" + escape(item) + "</li>" for item in value["diagnostics"]) + "</ul></section>")
+    if comparison is not None:
+        html += comparisons.render(value, comparison)
     html += "<section aria-labelledby='results'><h2 id='results'>Results</h2>"
     if not value["measurements"]:
         html += "<p>This run has no performance measurements.</p>"
@@ -226,13 +225,15 @@ def render(value, *, diagnostics=None):
         html += cells_html(value) + reference_html(value)
     # a run that measured more than local copies names the scenario of each summary
     several = matrix and any(cell["scenario"] != history.LOCAL for cell in value["cells"])
-    points = {scenario: history.point(value, diagnostics, scenario) for scenario in history.TRENDS}
+    # a comparison shows each cell above, including the two separate sets of rrm trials
+    points = {scenario: history.point(value, diagnostics, scenario) for scenario in history.TRENDS} \
+        if comparison is None else {}
     # what a summary is of: a kind of copy by its cell's name, a tool by its own
     names = dict(history.SCENARIOS, **history.TOOL_TITLES)
     # in the order the record measured its file sets, a file set's trends next to each other
     measured = list(dict.fromkeys(item["case_id"] for item in value["measurements"]))
     for scenario, case, item in ((scenario, case, points[scenario][case]) for case in measured
-                                 for scenario in history.TRENDS if case in points[scenario]):
+                                 for scenario in points if case in points[scenario]):
         # a tool's point holds its runs after both kinds of copy when the run timed it after both
         counted = ("runs of the tool by the build under test" +
                    (", after its local and its remote copies" if item["pooled"] else "")

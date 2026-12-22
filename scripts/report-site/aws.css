@@ -14,6 +14,7 @@
 .aws .dataset { margin-top: -.4rem; }
 .aws .changes { padding-left: 1.2rem; }
 .aws small { color: var(--muted); }
+footer code { overflow-wrap: anywhere; }
 
 /* a stat tile on top of its trend; three tiles per file set */
 .aws .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin: 1.2rem 0 .9rem; }
@@ -131,6 +132,15 @@
    at the same edge as its neighbours', level with its row's text */
 .aws th.number, .aws td.number { text-align: right; }
 .aws th.number { white-space: nowrap; }
+/* the median and its range stay together, as do a change in percent and the same change in seconds */
+.aws .comparison table { width: 100%; }
+.aws .comparison th, .aws .comparison td { vertical-align: middle; }
+.aws .comparison small { display: block; font-size: .79rem; font-weight: 400; white-space: nowrap; }
+.aws .comparison th[scope="row"] a { color: var(--text); text-decoration-color: var(--muted); }
+.aws .comparison th[scope="row"] a:hover { color: var(--link); }
+.aws .comparison .less { color: var(--success-text); }
+.aws .comparison .more { color: var(--error-text); }
+.aws .comparison .table-scroll { scroll-margin-top: 4rem; }
 .aws .share { display: block; margin-top: .36rem; }
 .aws .share .bar { fill: var(--series); }
 /* key and value rows read as a list; only group headings carry the heavy rule */
