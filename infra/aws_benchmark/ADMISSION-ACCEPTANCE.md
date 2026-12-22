@@ -20,8 +20,9 @@ disabled/stale policy, synthetic actor/event rejection, a stale captured policy 
 response loss after an acknowledged fixture commit.
 
 Separate operator seeds keep an existing owner from masking money/day limits. The contention fixture
-permits four requests by its daily and money limits. TransactionConflict losers alone do not prove
-the owner condition; the following serial request must fail exactly at that condition.
+uses a different synthetic UTC day for each contender, starting at `fixture_at`. All four fit under
+the spending limits. This isolates the active owner condition from the manual daily limit. The
+serial request after contention must fail exactly at the owner condition.
 
 Expected service rejections require ordered TransactionCanceledException CancellationReasons, with
 ConditionalCheckFailed at the intended item and None at unrelated items. Permission denial,
@@ -32,7 +33,9 @@ the reason check to make a canary pass.
 The policy-fence phase deliberately injects an older validated Policy. The response-loss phase
 injects an exception after an acknowledged write. Neither reproduces a genuine control-plane or
 network failure. No retirement, real GitHub identity, upload or physical-cleanup claim is made.
-Known-key transactional snapshots cover nine keys, not a complete table inventory.
+Known-key transactional snapshots cover the policy, owner, cumulative ledger and four synthetic runs
+with their day counters, manual claims and one or two monthly ledgers (16 or 17 keys). Verify the
+complete table inventory separately.
 
 The fixture's $68.21 seed, $350/$80 caps and daily limit of four are synthetic data. They neither
 change the operational ledger nor approve a monthly allowance. Never copy them into production.
@@ -155,8 +158,9 @@ production-disabled preflight.
 The fixture role needs only:
 
 - GetItem on exact fixture/claim keys and ConditionCheckItem on policy/active.
-- Transactional PutItem on synthetic run/active keys; standalone PutItem only on fixed claim keys.
-  Use separate exact LeadingKeys and appropriate EnclosingOperation conditions.
+- Transactional PutItem on synthetic run, active and `schedule#manual/YYYY-MM-DD` keys. Standalone
+  PutItem only on fixed probe claim keys. Use separate exact LeadingKeys and appropriate
+  EnclosingOperation conditions.
 - Transactional UpdateItem on known budget/rate keys with production attribute conditions.
 - DescribeTable on the fixture, and log-stream/event writes on its dedicated group.
 - Explicit denial of other service actions, including EC2, Step Functions, S3, Secrets Manager,

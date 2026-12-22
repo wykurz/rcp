@@ -106,7 +106,20 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one competing"):
             candidate.run_phase(model, TABLE, "competing-runs", NOW)
         self.assertEqual(len([key for key in model.items if key.startswith("run#")]), 4)
-        self.assertEqual(model.items["rate#day#2026-11-03"]["runs"], {"N": "4"})
+        self.assertEqual([item["runs"] for key, item in model.items.items() if key.startswith("rate#day#")],
+                         [{"N": "1"}] * 4)
+
+    def test_race_checks_the_winning_manual_day_even_across_months(self):
+        now = NOW.replace(day=30)
+        model = ShapedTransactions("competing-runs")
+        model.items = candidate.fixture_items("competing-runs", now)
+        candidate.run_phase(model, TABLE, "competing-runs", now)
+        winner = model.items["active"]["run_key"]
+        claimed = [key for key in model.items if key.startswith("schedule#manual/")]
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(model.items[claimed[0]]["run_key"], winner)
+        self.assertIn("rate#day#" + claimed[0][-10:], model.items)
+        self.assertIn("budget#month#" + claimed[0][-10:-3], model.items)
 
     def test_race_corrupt_committed_winner_is_not_accepted_from_partial_manual_snapshot(self):
         model = ShapedTransactions("competing-runs")
@@ -135,7 +148,7 @@ class CandidateTests(unittest.TestCase):
             if 2 <= selected <= 4:
                 raise ClientError({"Error": {"Code": "TransactionCanceledException"},
                     "CancellationReasons": [{"Code": "TransactionConflict"}] +
-                        [{"Code": "None"}] * 5}, "TransactWriteItems")
+                        [{"Code": "None"}] * 6}, "TransactWriteItems")
             return original_write(**request)
         model.transact_write_items = conflicts
         with self.assertRaisesRegex(AssertionError, "expected admission rejection"):
@@ -155,14 +168,14 @@ class CandidateTests(unittest.TestCase):
             if 2 <= selected <= 4:
                 raise ClientError({"Error": {"Code": "TransactionCanceledException"},
                     "CancellationReasons": [{"Code": "TransactionConflict"}] +
-                        [{"Code": "None"}] * 5}, "TransactWriteItems")
+                        [{"Code": "None"}] * 6}, "TransactWriteItems")
             return original_write(**request)
         model.transact_write_items = conflicts
         result = candidate.run_phase(model, TABLE, "competing-runs", NOW)
         self.assertTrue(result["ok"])
         self.assertEqual(count, 5)
         self.assertEqual(result["write_outcomes"][-1]["reasons"],
-            ["None", "None", "ConditionalCheckFailed", "None", "None", "None"])
+            ["None", "None", "ConditionalCheckFailed", "None", "None", "None", "None"])
 
     def test_removed_counter_guard_cannot_pass_a_limit_case(self):
         for phase, counter in (("total-cap", "budget#total"),
@@ -278,7 +291,7 @@ class CandidateTests(unittest.TestCase):
                     model = ShapedTransactions(phase)
                     def fail(**request):
                         raise ClientError({"Error": {"Code": code},
-                            "CancellationReasons": [{"Code": "None"}] * 6}, "TransactWriteItems")
+                            "CancellationReasons": [{"Code": "None"}] * 7}, "TransactWriteItems")
                     model.transact_write_items = fail
                     with self.assertRaises((ValueError, ReconciliationRequired, ClientError)):
                         candidate.run_phase(model, TABLE, phase, NOW)

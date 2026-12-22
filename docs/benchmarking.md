@@ -77,9 +77,13 @@ just aws-compare 123
 The preview looks up the commit on GitHub without starting a workflow. Each invocation resolves a PR
 to its current head. To run exactly what you reviewed, use the printed SHA in the second command.
 The workflow runs from `main` and builds that one revision. Opening or updating a PR starts no paid
-work. You need no local AWS login. Choose a different UTC day from the weekly run (Monday) and allow
-time for cleanup before the next one. The current weekly allocation holds the only slot for at least
-10 hours and 15 minutes, even when the measurements finish early.
+work. You need no local AWS login.
+
+AWS accepts one manual start per UTC day across all suites. With the combined daily limit set to
+two, Monday's scheduled run counts separately. Wait for Monday's run to finish cleanup before
+starting a comparison that day. Both share one worker slot and the same monthly budget. The weekly
+suite holds the slot for at least 10 hours and 15 minutes, even when measurements finish early.
+Allow that much time before the next Monday 08:17 UTC start, plus time for cleanup.
 
 The command requests a
 [GitHub workflow](https://github.com/wykurz/rcp/actions/workflows/aws-benchmark-production.yml). Its

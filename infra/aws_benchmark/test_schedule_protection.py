@@ -141,6 +141,64 @@ class ScheduleProtectionTests(unittest.TestCase):
             begin(cloud)
         self.assertNotIn("active", cloud.ddb.items)
 
+    def test_monday_allows_one_schedule_and_one_manual_run_after_retirement(self):
+        cloud = configured("2026-11-02T08:17:00Z", daily_run_limit=2)
+        cloud.who = identity(event_name="schedule")
+        begin(cloud)
+        scheduled = cloud.service.store(cloud.who)
+        cloud.now = datetime.fromisoformat("2026-11-02T19:00:00Z")
+        cloud.who = identity(run_id="101")
+        with self.assertRaises(ReconciliationRequired):
+            begin(cloud)
+        self.assertEqual(cloud.ddb.items[MONTH]["reserved"]["N"], "50000000")
+        close_run(scheduled)
+        first = begin(cloud)
+        self.assertEqual(begin(cloud), first)
+        self.assertEqual(cloud.ddb.items[MONTH]["reserved"]["N"], "100000000")
+        self.assertEqual(cloud.ddb.items["rate#day#2026-11-02"]["runs"]["N"], "2")
+        self.assertIn("schedule#2026-11-02T08:17Z", cloud.ddb.items)
+        self.assertIn("schedule#manual/2026-11-02", cloud.ddb.items)
+
+    def test_manual_start_leaves_the_later_schedule_both_time_and_a_start(self):
+        settings = dict(schedule_slots=((0, 18, 0),), daily_run_limit=2)
+        self.refused(configured("2026-11-02T08:00:00Z", **settings), "scheduled time")
+        cloud = configured("2026-11-02T01:00:00Z", **settings)
+        begin(cloud)
+        close_run(cloud.service.store(cloud.who))
+        cloud.now = datetime.fromisoformat("2026-11-02T18:00:00Z")
+        cloud.who = identity(run_id="101", event_name="schedule")
+        begin(cloud)
+        self.assertEqual(cloud.ddb.items["rate#day#2026-11-02"]["runs"]["N"], "2")
+
+    def test_manual_start_survives_retirement_and_suite_changes_until_midnight_utc(self):
+        cloud = configured("2026-11-03T12:00:00Z", daily_run_limit=2)
+        begin(cloud)
+        close_run(cloud.service.store(cloud.who))
+        cloud.who = identity(run_id="101")
+        cloud.now = datetime.fromisoformat("2026-11-03T23:59:59Z")
+        cloud.ddb.writes.clear()
+        cloud.api["s3"].reset_mock()
+        self.refused(cloud, "manual.*UTC day", ORDINARY)
+        cloud.now += timedelta(seconds=1)
+        begin(cloud, ORDINARY)
+        self.assertEqual(cloud.ddb.items[MONTH]["reserved"]["N"], "70000000")
+
+    def test_racing_manual_start_cannot_spend_the_spare_start_even_if_the_owner_retires(self):
+        cloud = configured("2026-11-03T12:00:00Z", daily_run_limit=2, schedule_slots=())
+        def win_and_retire():
+            cloud.ddb.before_write = None
+            cloud.who = identity(run_id="101")
+            begin(cloud)
+            close_run(cloud.service.store(cloud.who))
+            cloud.who = identity()
+        cloud.ddb.before_write = win_and_retire
+        with self.assertRaises(ReconciliationRequired):
+            begin(cloud)
+        self.assertIsNone(cloud.service.store(cloud.who).read())
+        self.assertNotIn("active", cloud.ddb.items)
+        self.assertEqual(cloud.ddb.items[MONTH]["reserved"]["N"], "50000000")
+        self.assertEqual(cloud.ddb.items["rate#day#2026-11-03"]["runs"]["N"], "1")
+
     def test_accounting_and_protection_use_the_day_of_the_final_request(self):
         for before_midnight in (1, 2, 3):
             with self.subTest(before_midnight=before_midnight):
@@ -151,6 +209,7 @@ class ScheduleProtectionTests(unittest.TestCase):
                 request = cloud.service.store(cloud.who).read().state["request"]
                 self.assertIn("budget#month#" + request["created_at"][:7], cloud.ddb.items)
                 self.assertIn("rate#day#" + request["created_at"][:10], cloud.ddb.items)
+                self.assertIn("schedule#manual/" + request["created_at"][:10], cloud.ddb.items)
 
     def test_run_must_still_have_upload_time_at_request_creation(self):
         cloud = configured()
@@ -225,7 +284,13 @@ class SubmissionRefusalTests(unittest.TestCase):
         return envelope
 
     def test_only_known_protection_refusals_give_actionable_guidance_before_any_write(self):
+        used = configured("2026-11-03T12:00:00Z", daily_run_limit=2)
+        begin(used)
+        close_run(used.service.store(used.who))
+        used.who = identity(run_id="101")
+        used.ddb.writes.clear()
         for cloud, suite, code, hint in (
+                (used, WEEKLY, "manual_day_used", "next UTC day"),
                 (configured("2026-11-02T09:00:00Z"), WEEKLY, "scheduled_time_protected", "another UTC"),
                 (configured(total_cap_microusd=363_999_999), WEEKLY, "scheduled_budget_protected", "monthly"),
                 (configured(monthly_cap_microusd=40_000_000), ORDINARY, "scheduled_budget_protected", "monthly")):
@@ -247,6 +312,13 @@ class SubmissionRefusalTests(unittest.TestCase):
     def test_uncertain_outcomes_keep_the_reconciliation_response(self):
         cloud = configured()
         cloud.ddb.before_write = Mock(side_effect=RuntimeError(TOKEN))
+        self.assertEqual(self.request(cloud, WEEKLY), {"ok": False, "error": "admission_unavailable"})
+        self.assertEqual(len(cloud.ddb.writes), 1)
+
+    def test_a_claim_missing_its_own_run_is_not_a_daily_refusal(self):
+        cloud = configured(daily_run_limit=2)
+        begin(cloud)
+        del cloud.ddb.items["run#repo-123-run-100"]
         self.assertEqual(self.request(cloud, WEEKLY), {"ok": False, "error": "admission_unavailable"})
         self.assertEqual(len(cloud.ddb.writes), 1)
 

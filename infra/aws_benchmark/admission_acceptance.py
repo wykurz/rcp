@@ -18,7 +18,7 @@ from .common import BINARIES, ValidationError, error_code, require, timestamp
 from .durable_aws import Configuration
 from .production_admission import Admission, epoch_for, run_key
 from .production_handler import read_policy
-from .production_policy import MAX_PRICE_AGE_SECONDS, Policy, WorkflowRun, canonical
+from .production_policy import MAX_PRICE_AGE_SECONDS, Policy, WorkflowRun, canonical, manual_slot
 from .production_store import ReconciliationRequired
 
 FIXTURE_SOURCE = "92829601e1a4d806465a9c393a7411de7309b78b"
@@ -33,6 +33,8 @@ RUN_IDS = tuple(str(9000000000000000000 + i) for i in range(4))
 BASE_RESERVED = 68_210_000  # synthetic fixture seed, not a live accounting write
 CALL_LIMIT = 160
 MAX_WORKERS = 4
+MAX_SNAPSHOT_KEYS = 3 + 2 + 3 * MAX_WORKERS  # policy, active, total, up to two months, run/day/claim per contender
+OWNER_REJECTION = ["None", "None", "ConditionalCheckFailed", "None", "None", "None", "None"]
 
 
 def table_name(value):
@@ -87,10 +89,19 @@ def fixture_items(phase, now):
     return items
 
 
+def fixture_time(now, run_id):
+    # a separate synthetic UTC day for each contender keeps the manual limit
+    # from masking a broken active-owner condition, even after the race
+    return now + timedelta(days=RUN_IDS.index(run_id))
+
+
 def fixture_keys(now):
-    return frozenset({"policy", "active", "budget#total",
-        "budget#month#" + now.strftime("%Y-%m"), "rate#day#" + now.strftime("%Y-%m-%d"),
-        *("run#repo-" + REPOSITORY_ID + "-run-" + run_id for run_id in RUN_IDS)})
+    keys = {"policy", "active", "budget#total"}
+    for run_id in RUN_IDS:
+        day = fixture_time(now, run_id).date().isoformat()
+        keys.update({"run#repo-" + REPOSITORY_ID + "-run-" + run_id,
+            "budget#month#" + day[:7], "rate#day#" + day, "schedule#" + manual_slot(day)})
+    return frozenset(keys)
 
 
 class FixtureDynamo:
@@ -133,7 +144,7 @@ class FixtureDynamo:
 
     def transact_get_items(self, **request):
         require(set(request) == {"TransactItems"} and type(request["TransactItems"]) is list
-            and 1 <= len(request["TransactItems"]) <= 10, "fixture read transaction differs")
+            and 1 <= len(request["TransactItems"]) <= len(self.keys), "fixture read transaction differs")
         for action in request["TransactItems"]:
             require(type(action) is dict and set(action) == {"Get"}, "fixture read action differs")
             self._operation(action["Get"])
@@ -227,6 +238,7 @@ def manifest(source_commit=FIXTURE_SOURCE):
 
 def service(ddb, table, now, who, phase, source_commit=FIXTURE_SOURCE):
     who = SimpleNamespace(**(vars(who) | dict(sha=source_commit, workflow_sha=source_commit)))
+    now = fixture_time(now, who.run_id)
     # fabricated EC2 pins are inert request-format fixtures and cannot be deployed
     pins = dict(region="us-east-1", account=ACCOUNT, namespace="acceptance-fixture",
         bucket="rcp-inert-no-upload", lt_id="lt-" + "a" * 17, lt_version="1",
@@ -305,7 +317,7 @@ def run_phase(client, table, phase, now, *, source_commit=FIXTURE_SOURCE, before
                 reasons = response.get("CancellationReasons")
                 codes = [reason.get("Code") for reason in reasons if type(reason) is dict] \
                     if type(reasons) is list else []
-                require(error_code(error) == "TransactionCanceledException" and len(codes) == 6
+                require(error_code(error) == "TransactionCanceledException" and len(codes) == len(OWNER_REJECTION)
                     and set(codes) <= {"None", "TransactionConflict"} and "TransactionConflict" in codes,
                     "unexpected contender failure")
                 return None
@@ -316,13 +328,12 @@ def run_phase(client, table, phase, now, *, source_commit=FIXTURE_SOURCE, before
         require(len(ddb.write_outcomes) == MAX_WORKERS
             and sum(outcome["code"] == "success" for outcome in ddb.write_outcomes) == 1,
             "race requires four forwarded writes and exactly one acknowledged commit")
-        owner_codes = ["None", "None", "ConditionalCheckFailed", "None", "None", "None"]
         for outcome in ddb.write_outcomes:
             if outcome["code"] == "success":
                 continue
             codes = outcome["reasons"]
             require(outcome["code"] == "TransactionCanceledException" and type(codes) is list
-                and len(codes) == 6 and (codes == owner_codes or
+                and len(codes) == len(OWNER_REJECTION) and (codes == OWNER_REJECTION or
                     set(codes) <= {"None", "TransactionConflict"} and "TransactionConflict" in codes),
                 "race did not prove owner-condition rejection or transaction contention")
         ddb.write_gate = None
@@ -331,7 +342,7 @@ def run_phase(client, table, phase, now, *, source_commit=FIXTURE_SOURCE, before
         # conflicts alone can mask a missing owner condition; isolate it after contention
         must_reject(lambda: service(ddb, table, now, identity(loser_id), phase, source_commit).begin(token, value))
         require(len(ddb.write_outcomes) == MAX_WORKERS + 1 and ddb.write_outcomes[-1] ==
-            dict(code="TransactionCanceledException", reasons=owner_codes),
+            dict(code="TransactionCanceledException", reasons=OWNER_REJECTION),
             "serial losing request did not isolate the active-owner fence")
     elif accepted:
         ddb.inject_lost_write = phase == "lost-write-response"
@@ -349,8 +360,7 @@ def run_phase(client, table, phase, now, *, source_commit=FIXTURE_SOURCE, before
         if phase in {"dedup", "lost-write-response"}:
             must_reject(lambda: service(ddb, table, now, identity(RUN_IDS[1]), phase, source_commit).begin(token, value))
             require(ddb.write_outcomes == [dict(code="success", reasons=None),
-                dict(code="TransactionCanceledException",
-                    reasons=["None", "None", "ConditionalCheckFailed", "None", "None", "None"])],
+                dict(code="TransactionCanceledException", reasons=OWNER_REJECTION)],
                 "other-run rejection did not isolate the active-owner fence")
         else:
             require(ddb.write_outcomes == [dict(code="success", reasons=None)],
@@ -360,7 +370,7 @@ def run_phase(client, table, phase, now, *, source_commit=FIXTURE_SOURCE, before
         expected_index = {"total-cap": 3, "monthly-cap": 4, "daily-cap": 5,
             "missing-ledger": 3, "policy-fence": 0}.get(phase)
         if expected_index is not None:
-            codes = ["None"] * 6
+            codes = ["None"] * len(OWNER_REJECTION)
             codes[expected_index] = "ConditionalCheckFailed"
             require(ddb.write_outcomes == [
                 dict(code="TransactionCanceledException", reasons=codes)],
@@ -386,16 +396,17 @@ def run_phase(client, table, phase, now, *, source_commit=FIXTURE_SOURCE, before
             and run_items[0]["terminal"] == {"BOOL": False}
             and json.loads(run_items[0]["state"]["S"])["phase"] == "awaiting-inputs",
             "fixture owner or initial phase differs")
-        initial_day = int(before.get("rate#day#" + now.strftime("%Y-%m-%d"),
-            {"runs": {"N": "0"}})["runs"]["N"])
+        day = fixture_time(now, stored["initial_payload"]["producer"]["run_id"]).date().isoformat()
+        claim = "schedule#" + manual_slot(day)
+        require(after.get(claim) == dict(owner, pk={"S": claim}), "manual day claim differs")
+        initial_day = int(before.get("rate#day#" + day, {"runs": {"N": "0"}})["runs"]["N"])
         initial_total = int(before["budget#total"]["reserved"]["N"])
-        initial_month = int(before.get("budget#month#" + now.strftime("%Y-%m"),
-            {"reserved": {"N": "0"}})["reserved"]["N"])
+        initial_month = int(before.get("budget#month#" + day[:7], {"reserved": {"N": "0"}})["reserved"]["N"])
         require(after["budget#total"]["reserved"] == {"N": str(initial_total + amount)}
-            and after["budget#month#" + now.strftime("%Y-%m")]["reserved"] == {"N": str(initial_month + amount)}
-            and after["rate#day#" + now.strftime("%Y-%m-%d")]["runs"] == {"N": str(initial_day + 1)},
+            and after["budget#month#" + day[:7]]["reserved"] == {"N": str(initial_month + amount)}
+            and after["rate#day#" + day]["runs"] == {"N": str(initial_day + 1)},
             "reservation or daily counter was not charged exactly once")
-        require(after["policy"] == before["policy"] and len(after) == 6,
+        require(after["policy"] == before["policy"] and len(after) == 7,
             "fixture policy changed or unexpected fixture keys appeared")
     else:
         require(after == before, "rejection changed ownership or accounting")

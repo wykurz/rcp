@@ -263,9 +263,8 @@ Before a separately approved paid qualification:
    image and launch-pin update, verify exact compatibility, then restore the approved admission
    state. Keep native cleanup guards intact and do not displace a scheduled run.
 3. Approve one manual 100 MB A/A qualification, its exact runtime/budget allowance, narrowly scoped
-   `manual_suites` update and cleanup. Use a day other than Monday: the existing daily-one and
-   single-owner controls must not be bypassed to squeeze another run beside the regular suite. Keep
-   the live scheduled suite unchanged during this stage.
+   `manual_suites` update and cleanup. Use a day other than Monday for this qualification. Keep the
+   daily manual limit, single-owner controls and live scheduled suite unchanged during this stage.
 4. Inspect actual generation, four-copy, metadata-walk, cleanup and resource-use evidence. Record
    failures and partial output honestly. Successful completion would qualify this bounded workload;
    it would not establish broad variance, content integrity or small-file scalability.

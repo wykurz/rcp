@@ -17,7 +17,8 @@ from benchmarks.strict_json import parse_json
 from . import durable
 from .common import error_code, require, retryable_io, utc
 from .production_errors import RevisionConflict
-from .production_policy import ScheduledAllowance, ScheduledBudgetConflict, ScheduledTimeConflict
+from .production_policy import (ManualDayConflict, ScheduledAllowance, ScheduledBudgetConflict,
+                                ScheduledTimeConflict, manual_slot)
 
 MAX_INTEGER = 2 ** 63 - 1
 # 720 capacity receipts, bounded version IDs and a 16 KiB base64 status commitment fit;
@@ -226,14 +227,14 @@ class RunStore:
         return RunRecord(self.run_key, self.epoch, decision.fingerprint, admission, state, revision,
                          closed, terminal, retirement)
 
-    def _owner(self, item):
+    def _owner(self, item, key="active"):
         if item is None:
             return False
-        require(set(item) == {"pk", "run_key", "epoch"} and item["pk"] == _string("active"),
-                "invalid active owner record")
-        _text(item["run_key"]["S"], r"repo-[1-9][0-9]{0,19}-run-[1-9][0-9]{0,19}", "invalid active run key")
-        _text(item["epoch"]["S"], r"[0-9a-f]{64}", "invalid active epoch")
-        return item == dict(_key("active"), run_key=_string(self.run_key), epoch=_string(self.epoch))
+        require(set(item) == {"pk", "run_key", "epoch"} and item["pk"] == _string(key),
+                "invalid slot owner record")
+        _text(item["run_key"]["S"], r"repo-[1-9][0-9]{0,19}-run-[1-9][0-9]{0,19}", "invalid slot run key")
+        _text(item["epoch"]["S"], r"[0-9a-f]{64}", "invalid slot epoch")
+        return item == dict(_key(key), run_key=_string(self.run_key), epoch=_string(self.epoch))
 
     def read(self):
         """Read the retained record without requiring it still owns the active slot."""
@@ -307,6 +308,10 @@ class RunStore:
         if record is None:
             # explain a known refusal before writing. The update conditions enforce
             # these limits even if the counters change after this snapshot.
+            if decision.schedule_slot == manual_slot(decision.day) and values[5] is not None:
+                require(not self._owner(values[5], "schedule#" + decision.schedule_slot)
+                        and _counter(values[4], "runs") > 0, "inconsistent manual day claim")
+                raise ManualDayConflict("another manual run already claimed this UTC day")
             if allowance.microusd:
                 total = _counter(values[2], "reserved")
                 monthly = _counter(values[3], "reserved") if values[3] is not None else 0
@@ -325,8 +330,7 @@ class RunStore:
                                         (decision.reserve_microusd, decision.reserve_microusd, 1)):
             require(_counter(item, field) >= minimum, "admitted accounting proof is missing")
         if decision.schedule_slot is not None:
-            require(values[5] == dict(_key("schedule#" + decision.schedule_slot), run_key=_string(self.run_key),
-                                     epoch=_string(self.epoch)), "schedule slot ownership differs")
+            require(self._owner(values[5], "schedule#" + decision.schedule_slot), "schedule slot ownership differs")
         return record
 
     def admit(self, decision, *, allowance=ScheduledAllowance()):
@@ -339,7 +343,7 @@ class RunStore:
             existing = self._admitted(decision, allowance)
             if existing is not None:
                 return existing
-        except (ScheduledBudgetConflict, ScheduledTimeConflict):
+        except (ManualDayConflict, ScheduledBudgetConflict, ScheduledTimeConflict):
             raise
         except Exception as error:
             _unresolved("cannot reconcile the existing admission", error)
