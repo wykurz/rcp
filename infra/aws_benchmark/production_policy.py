@@ -43,6 +43,10 @@ def integer(value, minimum, maximum, message):
     return value
 
 
+class ManualDayConflict(ValueError):
+    """A different manual request has already claimed this UTC day."""
+
+
 class ScheduledTimeConflict(ValueError):
     """The manual request would occupy a scheduled time or its daily allowance."""
 
@@ -318,6 +322,11 @@ def manifest(value):
     return json.loads(canonical(value))
 
 
+def manual_slot(day):
+    """Share one daily claim across manual suites, distinct from every cron timestamp."""
+    return "manual/" + day
+
+
 def schedule_slot(policy, created, now):
     created, now = utc(created), utc(now)
     candidates = []
@@ -341,11 +350,12 @@ def authorize(policy, identity, run, value, now):
             "workflow run observation is stale")
     require(identity.repository_owner_id == policy.owner_id, "policy owner differs from repository owner")
     checked = manifest(value)
-    slot = None
+    day = utc(now).date().isoformat()
     scheduled = identity.event_name == "schedule"
     if identity.event_name == "workflow_dispatch":
         require(identity.actor_id in (policy.owner_id, *policy.manual_actor_ids), "manual requester is not approved")
         require(checked["suite"] in policy.manual_suites, "manual file set is not explicitly approved")
+        slot = manual_slot(day)
     elif scheduled:
         require(checked["suite"] == policy.scheduled_suite, "scheduled file set is not approved")
         slot = schedule_slot(policy, run.created_at, now)
@@ -367,4 +377,4 @@ def authorize(policy, identity, run, value, now):
     intent = dict(producer=producer, manifest=checked, policy_version=policy.version)
     return dict(run_key=run_key, epoch=epoch, fingerprint=hashlib.sha256(canonical(intent)).hexdigest(),
         producer=producer, manifest=checked, schedule_slot=slot, **quote,
-        month=utc(now).strftime("%Y-%m"), day=utc(now).strftime("%Y-%m-%d"))
+        month=day[:7], day=day)

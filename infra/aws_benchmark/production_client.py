@@ -34,8 +34,10 @@ RETRY_DELAYS = (5, 15, 45)
 MAX_INVOKE_ATTEMPTS = len(RETRY_DELAYS) + 1
 ACTIVE_SUBMISSION_STATES = frozenset({"armed", "launching", "uncertain", "requested"})
 MANUAL_REFUSALS = {
-    "scheduled_time_protected": "Manual run conflicts with a scheduled benchmark. Choose another UTC day "
-                                "with enough time for the run and cleanup before the next scheduled slot.",
+    "manual_day_used": "A manual benchmark already started today. Wait until the next UTC day "
+                       "and for the active benchmark to finish cleanup.",
+    "scheduled_time_protected": "Manual run conflicts with a scheduled benchmark. Wait until cleanup finishes "
+                                "or choose another UTC day with enough time before the next scheduled slot.",
     "scheduled_budget_protected": "Manual run would leave too little budget for scheduled benchmarks. "
                                   "Ask the operator to check the monthly and cumulative reservation limits.",
 }

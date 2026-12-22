@@ -634,17 +634,23 @@ revision. Its historical comparison is computed when the site is rendered. The p
 admitted trigger to distinguish manual weekly runs from scheduled ones, even when both measured the
 same SHA. The frozen measurement records and their URLs stay the same.
 
+All manual suites share one start per UTC day. Admission claims that day in the same transaction as
+the reservation. Retirement releases the active worker slot and leaves the day claimed. Scheduled
+runs keep their own claims. With `daily_run_limit=2`, a scheduled run and one manual run can start
+on Monday, one at a time. A combined limit of one still protects the entire scheduled day.
+
 For a manual request, admission leaves room under both the monthly and cumulative limits for the
-remaining scheduled slots this UTC month. It also protects the scheduled UTC day and checks whether
-the manual run's capacity search, runtime and delivery drain could reach the next slot, including
-one in a new month. The ordinary daily limit and single active run still apply. Cleanup can take
-longer than the planned window. A run holding the active slot still needs verified retirement before
-the next run can start.
+remaining scheduled slots this UTC month. It rejects a manual run if its capacity search, runtime
+and delivery drain could reach a scheduled slot, including one in a new month. Cleanup can take
+longer than the planned window. Each run needs verified retirement before the next run can start.
 
 For rollout, follow the [deployment cutover](#bind-admission-to-a-deployment-during-cutover) for the
-admission code. Merging the CLI and site changes alone does not update AWS admission. The existing
-suite needs no new worker image, IAM grant or schedule. Keep the manual suite approval and expiry,
-owner identity, daily limit, cumulative ceiling and accounting records intact.
+admission code. Merging alone does not update AWS admission. The existing suite needs no new worker
+image, IAM grant or schedule. Keep the manual suite approval and expiry, owner identity, spending
+limits and accounting records intact. Raise the combined limit to two only after verifying that the
+deployed code claims manual days. If the previous code admitted a manual run today, keep the limit
+at one until the next UTC day. Older runs have no manual day claim. Restore the combined limit to
+one before reopening on any deployment without that protection.
 
 Size the standing monthly allowance from the number of runs and their **reservations**. At $50 each,
 five Mondays and ten manual comparisons need $750. Additional suites draw from the same allowance.
@@ -934,7 +940,7 @@ credential or access setting.
 See [incremental 100 MB qualification](LARGE_WORKLOADS.md#incremental-100-mb-metadata-qualification)
 for the fixed, explicitly unmeasured qualification budget, image/controller compatibility, live
 approval sequence and the separate million-file readiness limits. Qualify on a non-scheduled day;
-keep the existing daily-one, single-owner and cumulative-reservation controls intact.
+keep the daily manual limit, single active owner and cumulative reservation limit intact.
 
 ### Extended full-file-set commissioning
 

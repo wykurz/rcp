@@ -32,15 +32,16 @@ from .production_admission import Admission
 from .production_auth import GitHubIdentityError, GitHubIdentityVerifier, MAX_TOKEN_BYTES
 from .production_github import GitHubRunError, GitHubRateLimitError, GitHubRunReader
 from .production_github_app import GitHubAppConfig, cached_provider
-from .production_policy import (MAX_MANUAL_SUITES, Policy, ScheduledBudgetConflict, ScheduledTimeConflict,
-                                canonical, launch_pins_sha256, manifest)
+from .production_policy import (MAX_MANUAL_SUITES, ManualDayConflict, Policy, ScheduledBudgetConflict,
+                                ScheduledTimeConflict, canonical, launch_pins_sha256, manifest)
 from .production_errors import transient
 
 
 MAX_EVENT_BYTES = 32 * 1024
 MAX_POLICY_BYTES = 16 * 1024
 SUBMIT_WORKFLOW_PATH = ".github/workflows/aws-benchmark-production.yml"
-_MANUAL_REFUSALS = {ScheduledTimeConflict: "scheduled_time_protected",
+_MANUAL_REFUSALS = {ManualDayConflict: "manual_day_used",
+                    ScheduledTimeConflict: "scheduled_time_protected",
                     ScheduledBudgetConflict: "scheduled_budget_protected"}
 _POLICY_FIELDS = frozenset(field.name for field in fields(Policy))
 # frozen pre-file-set envelope; future dataclass fields must not redefine its keys

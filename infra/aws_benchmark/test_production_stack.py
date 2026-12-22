@@ -255,7 +255,7 @@ class ProductionStackTests(unittest.TestCase):
         self.assertNotIn("collect", str(env).lower())
 
     def test_admission_reservation_writes_are_transaction_only_and_policy_is_read_only(self):
-        for key in ("active", RUN_PK, "schedule#2026-10-22T03:00Z"):
+        for key in ("active", RUN_PK, "schedule#2026-10-22T03:00Z", "schedule#manual/2026-10-22"):
             self.assertTrue(permits("AdmissionRole", "dynamodb:PutItem", TABLE, db_context(key)), key)
             self.assertFalse(permits("AdmissionRole", "dynamodb:PutItem", TABLE,
                                     db_context(key, transaction=False)), key)

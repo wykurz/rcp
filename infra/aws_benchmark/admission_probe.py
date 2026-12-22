@@ -122,7 +122,8 @@ class DynamoGate:
                            "transact_get_items", "transact_write_items"}, "unsupported probe API")
         if method.startswith("transact_"):
             operations = request.get("TransactItems")
-            require(type(operations) is list and 1 <= len(operations) <= 10, "invalid probe transaction")
+            limit = cases.MAX_SNAPSHOT_KEYS if method == "transact_get_items" else 10
+            require(type(operations) is list and 1 <= len(operations) <= limit, "invalid probe transaction")
             targets = [next(iter(action.values())) for action in operations
                        if type(action) is dict and len(action) == 1]
             require(len(targets) == len(operations), "invalid probe transaction action")

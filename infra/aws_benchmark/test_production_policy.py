@@ -57,7 +57,7 @@ class ProductionPolicyTests(unittest.TestCase):
         self.assertEqual(result["run_key"], "repo-123-run-100")
         self.assertEqual(result["month"], "2026-10")
         self.assertEqual(result["day"], "2026-10-22")
-        self.assertIsNone(result["schedule_slot"])
+        self.assertEqual(result["schedule_slot"], "manual/2026-10-22")
 
     def test_price_rounds_up_sub_micro_dollars(self):
         self.assertEqual(policy(hourly_microusd=1).reservation(NOW), 1_000_004)
