@@ -625,6 +625,33 @@ References:
    legacy writer/canary flags false. Broader comparisons, operating allowances and recurring paid
    activation are separate decisions; a reporting success is not paid-run acceptance.
 
+### Owner-requested weekly comparisons
+
+[Compare a PR with weekly AWS results](../../docs/benchmarking.md#compare-a-pr-with-weekly-aws-results)
+uses the existing manual dispatch of `matrix-weekly-3`. It shares the scheduled worker, file sets,
+three repetitions, traces, collector and publication path. The manual run measures a single
+revision. Its historical comparison is computed when the site is rendered. The publisher uses the
+admitted trigger to distinguish manual weekly runs from scheduled ones, even when both measured the
+same SHA. The frozen measurement records and their URLs stay the same.
+
+For a manual request, admission leaves room under both the monthly and cumulative limits for the
+remaining scheduled slots this UTC month. It also protects the scheduled UTC day and checks whether
+the manual run's capacity search, runtime and delivery drain could reach the next slot, including
+one in a new month. The ordinary daily limit and single active run still apply. Cleanup can take
+longer than the planned window. A run holding the active slot still needs verified retirement before
+the next run can start.
+
+For rollout, follow the [deployment cutover](#bind-admission-to-a-deployment-during-cutover) for the
+admission code. Merging the CLI and site changes alone does not update AWS admission. The existing
+suite needs no new worker image, IAM grant or schedule. Keep the manual suite approval and expiry,
+owner identity, daily limit, cumulative ceiling and accounting records intact.
+
+Size the standing monthly allowance from the number of runs and their **reservations**. At $50 each,
+five Mondays and ten manual comparisons need $750. Additional suites draw from the same allowance.
+Set the separate AWS Budgets alert from expected **billing**. For example, an estimated $136 monthly
+bill with a 50% margin gives an alert around $205. Only the operator changes these settings. The
+command cannot raise either limit.
+
 ### Recurring orchestration
 
 The benchmark cron is Monday at 08:17 UTC, once a week. It does not select approved operating slots
@@ -897,12 +924,12 @@ References:
 
 ## Additional file-set coverage
 
-The recurring schedule remains 1 GB-file metadata A/A. Manual 100 MB qualification support is
-prepared separately; it is not enabled by merging the workflow choice. The server's `manual_suites`
-allowlist defaults to 1 GB only, including when reading existing policy payloads that predate that
-field. Scheduled admission independently requires the policy's `scheduled_suite`, which is the 1 GB
-suite unless a policy version names another one (see [Benchmark matrix](#benchmark-matrix)). No
-runtime, budget, credential or access setting changes automatically when this code lands.
+The server's `manual_suites` allowlist defaults to the 1 GB-file metadata A/A suite
+(`bulk-1g-metadata`) alone. The independent `scheduled_suite` field has the same default. Older
+policies that predate these fields keep those defaults. See
+[the weekly schedule](#the-weekly-schedule) for the suite the workflow currently requests. Adding
+the 100 MB workflow choice does not enable manual qualification or change any runtime, budget,
+credential or access setting.
 
 See [incremental 100 MB qualification](LARGE_WORKLOADS.md#incremental-100-mb-metadata-qualification)
 for the fixed, explicitly unmeasured qualification budget, image/controller compatibility, live
@@ -911,13 +938,13 @@ keep the existing daily-one, single-owner and cumulative-reservation controls in
 
 ### Extended full-file-set commissioning
 
-The manual workflow also recognizes 1 MB, 1 KB and all-filesets metadata profiles. Default server
-authority and scheduled requests remain 1 GB only. The combined profile needs both its explicit
-manual_suites opt-in and manual_runtime_seconds=28800; absent extended-runtime fields in recorded
-policies mean zero, not an automatic upgrade. It is immutable-owner-only even when ordinary manual
+The manual workflow also recognizes 1 MB, 1 KB and all-filesets metadata profiles. Each requires
+explicit approval beyond the 1 GB default. The combined profile needs both a `manual_suites` opt-in
+and `manual_runtime_seconds=28800`. Missing extended-runtime fields in recorded policies default to
+zero. Only the immutable owner can request the combined profile, even when ordinary manual
 maintainers are configured. Ordinary runtime, capacity, schedule slots and reservations stay
 unchanged. Full-set admission derives its two-hour capacity, eight-hour allocation and fixed $50
-reservation from the selected immutable contract; a price above that reservation is rejected.
+reservation from the selected immutable contract. It rejects a price above that reservation.
 
 Before any live attempt, review the rebuilt worker, startup/hash/launch bindings and exact
 instance-only runtime-profile tag permission. The tag carries a bounded runtime profile, not
@@ -1507,10 +1534,10 @@ passed, not until its work is done: the capacity-search window, plus the runtime
 minutes, counted from admission; collection follows. With the default twelve-hour capacity window
 that is about 15 h 15 min for a three-hour suite, however briefly it ran, about 10 h 15 min for
 `matrix-all-local`, whose plan caps the search at two hours, and about 14 h 15 min for every file
-set with the tools. The run's public page appears only after that. A dispatch before then is refused
-before any reservation, and a run admitted within that horizon before a scheduled slot displaces the
-scheduled run. A lower `capacity_seconds` in the commissioning policy version shortens the horizon.
-Size `extended_manual_not_after` for the full run and its repeat from these numbers.
+set with the tools. The run's public page appears only after that. Admission refuses a new request
+while the active slot is held. It also refuses a manual request whose horizon reaches a scheduled
+slot. A lower `capacity_seconds` in the commissioning policy version shortens the horizon. Size
+`extended_manual_not_after` for the full run and its repeat from these numbers.
 
 1. `matrix-commission-local+remote`: a few minutes of work that exercises every step of both
    scenarios, including the public pages. Expect four of four measurements, and on the run page the

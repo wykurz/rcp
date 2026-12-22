@@ -9,6 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The repository owner can run `just aws-compare` on a PR or commit and view the results alongside
+  earlier weekly AWS measurements on a separate comparisons page.
 - After a failed copy or link, `rcp` and `rlink` suggest how to rerun the command and skip matching
   files. The hint respects preservation and overwrite options. `--quiet` hides it.
 

@@ -63,6 +63,40 @@ results made before scoped timing collection remain readable and are labeled as 
 
 ## Run a benchmark
 
+### Compare a PR with weekly AWS results
+
+The repository owner can run the weekly AWS suite on one GitHub commit. From a trusted checkout of
+`main` with `gh` signed in to GitHub, preview the selection for an open PR, then submit it with the
+second command. Replace `123` with the PR number or a full lowercase 40-character commit SHA.
+
+```sh
+just aws-compare 123 --dry-run
+just aws-compare 123
+```
+
+The preview looks up the commit on GitHub without starting a workflow. Each invocation resolves a PR
+to its current head. To run exactly what you reviewed, use the printed SHA in the second command.
+The workflow runs from `main` and builds that one revision. Opening or updating a PR starts no paid
+work. You need no local AWS login. Choose a different UTC day from the weekly run (Monday) and allow
+time for cleanup before the next one. The current weekly allocation holds the only slot for at least
+10 hours and 15 minutes, even when the measurements finish early.
+
+The command requests a
+[GitHub workflow](https://github.com/wykurz/rcp/actions/workflows/aws-benchmark-production.yml). Its
+`submit` job reports whether AWS accepted the request and reserved the weekly allowance. When `gh`
+returns the run URL, the command also prints a direct link to the future report. Wait for
+collection, cleanup verification and the next report refresh before reading the result. If
+submission is uncertain, check the workflow and the
+[collection status](https://www.wykurz.org/rcp/aws-benchmarks/#collection-status) before requesting
+another run.
+
+Open [Comparisons](https://www.wykurz.org/rcp/aws-benchmarks/comparisons.html) and follow the run
+number for your commit. Each row shows the change in median elapsed time from the latest compatible
+weekly run of `main`. Select the workload to see earlier measurements, CPU time and peak memory. The
+runs use separate EC2 instances. Check the repeat ranges and setup changes when interpreting a
+difference. The public comparison stays out of the regular dashboard and future baselines. The same
+90-day retention policy applies to both.
+
 ### Weekly full-preservation coverage
 
 After a successful weekly AWS submission, a separate GitHub Actions job reuses the already-built
