@@ -156,6 +156,34 @@ class ReportsTests(unittest.TestCase):
         self.assertTrue(reports.deployable(index))
         self.assertEqual(json.loads(found["repo-123-run-123"]), self.reader.public_record(self.key))
 
+    def test_ready_weekly_trigger_survives_the_snapshot_without_altering_the_frozen_record(self):
+        from .test_matrix_pages import matrix_example
+        record, _ = matrix_example("matrix-weekly-3", run="123")
+        record["identity"]["controller"] = record["identity"]["candidate"]
+        for event in ("workflow_dispatch", "schedule"):
+            with self.subTest(event=event):
+                ready = dict(state="ready", retired=True, record=record, weekly_event=event)
+                output, proof = self.batch(self.fake_reader({RUN_KEY: ready}))
+                found, index = reports.public_batch(output, REVISION, proof)
+                self.assertEqual(found[RUN_KEY], reports.collection.encoded(record))
+                self.assertEqual(index["observations"], [
+                    dict(state="ready", retired=True, run_key=RUN_KEY, weekly_event=event)])
+                self.assertTrue(reports.deployable(index))
+
+    def test_only_ready_weekly_records_can_carry_a_known_trigger(self):
+        from .test_matrix_pages import matrix_example
+        for suite, event in (("matrix-weekly-2", "workflow_dispatch"), ("matrix-weekly-3", "push"),
+                             ("matrix-weekly-3", True), ("matrix-weekly-3", None)):
+            record, _ = matrix_example(suite, run="123")
+            ready = dict(state="ready", retired=True, record=record)
+            output, _ = self.batch(self.fake_reader({RUN_KEY: ready}))
+            proof = self.change_index(output, lambda value: value["observations"][0].update(weekly_event=event))
+            with self.subTest(suite=suite, event=event), self.assertRaises(ValueError):
+                reports.public_batch(output, REVISION, proof)
+        for state in ("held", "deferred", "pending", "idle"):
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                reports.observation(dict(state=state, retired=False, run_key=RUN_KEY, weekly_event="schedule"))
+
     def test_download_main_uses_one_bounded_read_only_session_and_emits_inventory(self):
         output, github_output = self.root / "download-cli", self.root / "download-output"
         session, config = Mock(), Mock()

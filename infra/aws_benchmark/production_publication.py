@@ -18,6 +18,8 @@ PAGE_SIZE = 500
 MAX_RUNS = 500
 MAX_DISCOVERY_SECONDS = 120
 MAX_BUNDLE_BYTES = MAX_RESULT + 8 * 1024 * 1024
+# keep comparisons tied to this suite even when the scheduled workload changes
+COMPARISON_SUITE = "matrix-weekly-3"
 LIMITS = {"durable.json": collection.MAX_RECEIPT, "status.json": collection.MAX_DOCUMENT,
           "results.zip": MAX_RESULT, "controller.json": collection.MAX_DOCUMENT,
           "report.json": collection.MAX_REPORT, "summary.html": collection.MAX_REPORT}
@@ -272,7 +274,7 @@ class Reader:
         require(self.record(run_key) == (record, item), "retirement record changed during download")
         return bundle
 
-    def public_record(self, key):
+    def _ready_public(self, key):
         """Read only the retirement-bound frozen projection and its controller context.
 
         This authenticates collector-produced public bytes. It deliberately does not
@@ -288,7 +290,18 @@ class Reader:
             collection.results.json_value(payloads["report.json"], collection.MAX_REPORT),
             collection.results.json_value(payloads["controller.json"], collection.MAX_DOCUMENT))
         require(self.record(record.run_key) == (record, item), "retirement record changed during download")
-        return value
+        ready = dict(state="ready", retired=True, record=value)
+        # _public_manifest bound this identity to the admission, including the producer's event.
+        # a manual run can build the very same commit as the scheduled run
+        identity = manifest["identity"]
+        if identity["suite"] == COMPARISON_SUITE:
+            require(identity["event"] in ("workflow_dispatch", "schedule"), "unexpected weekly trigger")
+            ready["weekly_event"] = identity["event"]
+        return ready
+
+    def public_record(self, key):
+        """Return only the frozen record, without the observation's trigger."""
+        return self._ready_public(key)["record"]
 
     def public_diagnostics(self, key, public_record, *, maximum_bytes):
         """Read an optional retirement-bound archive without changing its frozen verdict.
@@ -338,7 +351,7 @@ class Reader:
             retired = record.closed
             if not retired:
                 return dict(state="pending", retired=False, reason="manifest exists but ownership is not retired")
-            return dict(state="ready", retired=True, record=self.public_record(key))
+            return self._ready_public(key)
         except Exception as error:
             return dict(state="held", retired=retired, reason=collection.results.diagnostic(error))
 

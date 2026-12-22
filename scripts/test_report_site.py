@@ -414,6 +414,113 @@ class ReportSiteTests(unittest.TestCase):
         self.assertIn('<td>idle</td>', page)
         self.assertNotIn('History commit', page)
         self.assertIn('AWS benchmarks', (self.output / 'reports/index.html').read_text())
+        self.assertIn('No manual', (self.output / 'aws-benchmarks/comparisons.html').read_text())
+        self.assert_site_links_resolve()
+
+    def weekly_pair(self):
+        from infra.aws_benchmark.test_matrix_pages import matrix_example
+        records = [matrix_example('matrix-weekly-3', run=run, at=date + 'T08:30:00+00:00')[0]
+                   for run, date in [('445', '2026-12-07'), ('446', '2026-12-08')]]
+        for value in records:
+            value['identity']['controller'] = value['identity']['candidate']
+        return records
+
+    def test_retained_weekly_comparison_of_main_has_its_own_index_but_keeps_its_urls(self):
+        weekly, experiment = self.weekly_pair()
+        active = dict(state='pending', retired=False, run_key='repo-655073755-run-450', phase='closing')
+        observations = [dict(run_key=weekly['run_key'], retired=True, state='ready', weekly_event='schedule'),
+                        dict(run_key=experiment['run_key'], retired=True, state='ready',
+                             weekly_event='workflow_dispatch'),
+                        dict(run_key='repo-655073755-run-447', retired=True, state='held', reason='needs review')]
+        batch = self.retained_batch([weekly, experiment], observations=observations, active=active)
+        result = self.build_retained(batch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root = self.output / 'aws-benchmarks'
+        dashboard = (root / 'index.html').read_text()
+        self.assertIn('href="comparisons.html"', dashboard)
+        self.assertIn('repo-655073755-run-450', dashboard)
+        self.assertIn('needs review', dashboard)
+        self.assertIn('445-1', dashboard)
+        for page in root.glob('*.html'):
+            if page.name != 'comparisons.html':
+                with self.subTest(page=page.name):
+                    self.assertNotIn(experiment['run_key'], page.read_text())
+                    self.assertNotIn('446-1', page.read_text())
+        index = (root / 'comparisons.html').read_text()
+        route = 'runs/' + experiment['run_key'] + '.html'
+        self.assertIn('href="' + route + '"', index)
+        self.assertNotIn('445-1', index)
+        detail = (root / route).read_text()
+        self.assertIn('href="#comparison"', detail)
+        self.assertIn('href="../comparisons.html"', detail)
+        self.assertIn('445-1', detail)
+        self.assertIn('7 Dec 2026', detail)
+        self.assertIn('Peak RSS', detail)
+        self.assertIn('unavailable', detail)
+        self.assertNotIn('This run as one history point', detail)
+        self.assertIn('Frozen measurements', detail)
+        self.assertLess(detail.index("id='comparison'"), detail.index("id='results'"))
+        name = experiment['run_key'] + '.json'
+        self.assertEqual((root / 'records' / name).read_bytes(), (batch[0] / name).read_bytes())
+        self.assertEqual(detail.count('<script'), 1)
+        self.assert_site_links_resolve()
+
+    def test_manual_run_alone_does_not_create_weekly_plots_or_change_the_shared_setup(self):
+        from infra.aws_benchmark.test_matrix_pages import matrix_example
+        from infra.aws_benchmark.production_publish import inventory
+        record, extra = matrix_example('matrix-weekly-3')
+        key = record['run_key']
+        directory, revision, _ = self.retained_batch([record], observations=[
+            dict(run_key=key, retired=True, state='ready', weekly_event='workflow_dispatch')])
+        raw = json.dumps(extra).encode()
+        (directory / (key + '.diagnostics.json')).write_bytes(raw)
+        index = json.loads((directory / 'index.json').read_text())
+        index.update(schema='rcp-production-retained-reports-v2', diagnostics=[
+            dict(run_key=key, sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))])
+        (directory / 'index.json').write_text(json.dumps(index))
+        result = self.build_retained((directory, revision, inventory(directory)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root = self.output / 'aws-benchmarks'
+        self.assertFalse((root / 'remote.html').exists())
+        self.assertFalse((root / 'rrm.html').exists())
+        self.assertNotIn('8275CL', (root / 'setups.html').read_text())
+        self.assertNotIn(key, (root / 'index.html').read_text())
+        self.assertIn('8275CL', (root / 'runs' / (key + '.html')).read_text())
+        self.assertIn('No earlier', (root / 'runs' / (key + '.html')).read_text())
+        self.assert_site_links_resolve()
+
+    def test_unmarked_weekly_history_is_visible_but_never_used_as_a_scheduled_baseline(self):
+        earlier, later = self.weekly_pair()
+        observations = [dict(run_key=earlier['run_key'], retired=True, state='ready'),
+                        dict(run_key=later['run_key'], retired=True, state='ready', weekly_event='workflow_dispatch')]
+        result = self.build_retained(self.retained_batch([earlier, later], observations=observations))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root = self.output / 'aws-benchmarks'
+        self.assertIn('445-1', (root / 'index.html').read_text())
+        detail = (root / 'runs' / (later['run_key'] + '.html')).read_text()
+        self.assertIn('No earlier', detail)
+        self.assertNotIn('445-1', detail)
+        self.assert_site_links_resolve()
+
+    def test_manual_runs_cannot_become_baselines_and_failed_comparisons_keep_their_evidence(self):
+        from infra.aws_benchmark.test_matrix_pages import FAILED, matrix_example
+        earlier, later = self.weekly_pair()
+        failed, _ = matrix_example('matrix-weekly-3', run='447', outcomes={n: FAILED for n in range(14)})
+        records = [earlier, later, failed]
+        observations = [dict(run_key=run['run_key'], retired=True, state='ready', weekly_event='workflow_dispatch')
+                        for run in records]
+        result = self.build_retained(self.retained_batch(records, observations=observations))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root = self.output / 'aws-benchmarks'
+        detail = (root / 'runs' / (later['run_key'] + '.html')).read_text()
+        self.assertIn('No earlier', detail)
+        self.assertNotIn('445-1', detail)
+        self.assertIn('447-1', (root / 'comparisons.html').read_text())
+        self.assertNotIn('447-1', (root / 'index.html').read_text())
+        failure = (root / 'runs' / (failed['run_key'] + '.html')).read_text()
+        self.assertIn('No completed measurements', failure)
+        self.assertIn('&lt;b&gt;bold&lt;/b&gt;', failure)
+        self.assertNotIn('<b>bold</b>', failure)
         self.assert_site_links_resolve()
 
     def test_retained_page_surfaces_recorded_progress_without_final_measurements(self):

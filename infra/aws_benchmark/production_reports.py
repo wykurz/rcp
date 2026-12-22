@@ -90,11 +90,15 @@ def site_gate(environment, *, observe=None):
 
 
 def observation(value, *, active=False):
-    require(isinstance(value, dict) and set(value) <= {"state", "retired", "run_key", "phase", "reason", "progress"} and
+    require(isinstance(value, dict) and set(value) <= {
+                "state", "retired", "run_key", "phase", "reason", "progress", "weekly_event"} and
             value.get("state") in {"idle", "pending", "held", "ready", "published", "deferred"} and
             type(value.get("retired")) is bool, "invalid retained reporting observation")
     if "run_key" in value:
         require(isinstance(value["run_key"], str) and RUN.fullmatch(value["run_key"]), "invalid observed run")
+    if "weekly_event" in value:
+        require(value["state"] == "ready" and value["retired"] and "run_key" in value and
+                value["weekly_event"] in ("workflow_dispatch", "schedule"), "invalid weekly trigger")
     for key in ("phase", "reason"):
         if key in value:
             require(isinstance(value[key], str) and len(value[key]) <= 512, "unbounded reporting observation")
@@ -136,6 +140,8 @@ def snapshot(reader, output, reader_revision, *, clock=time.monotonic, now=None)
         source_budget += MAX_SOURCE_PER_RECORD
         try:
             value = reader.observe_public(key)
+            status = {name: item for name, item in value.items() if name != "record"}
+            checked = observation(dict(status, run_key=run_key))
             if value["state"] == "ready":
                 record = public.validate_public(value["record"])
                 require(record["run_key"] == run_key, "frozen public record identity differs")
@@ -145,8 +151,7 @@ def snapshot(reader, output, reader_revision, *, clock=time.monotonic, now=None)
                 records.append(dict(run_key=run_key, sha256=digest(raw), bytes=len(raw)))
                 total += len(raw)
                 diagnostic_candidates.append((key, record))
-            status = {name: item for name, item in value.items() if name != "record"}
-            observations.append(observation(dict(status, run_key=run_key)))
+            observations.append(checked)
         except Exception as error:
             observations.append(dict(run_key=run_key, state="held", retired=False,
                 reason=collection.results.diagnostic(error)))
@@ -226,6 +231,9 @@ def public_batch(source, reader_revision, expected):
                 "retained public record reference differs")
         record = public.validate_public(collection.results.json_value(raw, public.MAX_PUBLIC_RECORD))
         require(record["run_key"] == ref["run_key"], "retained public record identity differs")
+        if "weekly_event" in observed.get(record["run_key"], {}):
+            require("cells" in record and record["identity"]["suite"] == publication.COMPARISON_SUITE,
+                    "weekly trigger belongs to a different suite")
         found[ref["run_key"]] = raw
     extra = public_diagnostics(source, index, records=found)
     require(set(found) == {name for name, item in observed.items() if item["state"] == "ready"} and

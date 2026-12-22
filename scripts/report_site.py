@@ -261,7 +261,7 @@ def aws_link(label, target, *, nested=False, current=False):
             (' aria-current="page"' if current else '') + '>' + html.escape(label) + '</a></li>')
 
 
-def aws_navigation(route, *, status, remote=False, others=(), tools=()):
+def aws_navigation(route, *, status, remote=False, others=(), tools=(), comparisons=False):
     """List the AWS section pages; links into the current page stay within the document.
 
     The first page shows every trend; each kind of copy and each other tool has a page with all of
@@ -279,6 +279,8 @@ def aws_navigation(route, *, status, remote=False, others=(), tools=()):
         items.append(page('Remote copies', far))
     items += [page(title, Path('aws-benchmarks') / name) for title, name in (*others, *tools)]
     items.append(aws_link('Runs', index + '#runs'))
+    if comparisons:
+        items.append(page('Comparisons', Path('aws-benchmarks/comparisons.html')))
     if status:
         items.append(aws_link('Collection status', index + '#collection-status'))
     return items + [page('Test setup', setup)]
@@ -310,8 +312,13 @@ def retained_aws_benchmark_pages(directory, reader_revision, inventory_sha256):
     """Consume a bounded, proof-bound directory without consulting Git history."""
     from infra.aws_benchmark import production_reports
     records, index = production_reports.public_batch(directory, reader_revision, inventory_sha256)
-    rows = []
+    rows, events = [], {}
     for observation in [index['active'], *index['observations']]:
+        if 'weekly_event' in observation:
+            events[observation['run_key']] = observation['weekly_event']
+            # only ready records have a trigger. Keep pending ownership and any failures visible
+            if observation['weekly_event'] == 'workflow_dispatch':
+                continue
         fields = (observation.get('run_key', '—'), observation['state'],
                   observation.get('phase', '—'), observation.get('reason', '—') +
                   (' ' + ' '.join(production_reports.publication.progress.lines(observation['progress']))
@@ -339,29 +346,51 @@ def retained_aws_benchmark_pages(directory, reader_revision, inventory_sha256):
         if index['processing_complete'] and not index['observations'] and index['active']['state'] == 'idle'
         else 'No public records are available to display in this snapshot. See the observations below.')
     diagnostics = production_reports.public_diagnostics(directory, index, records=records)
-    return render_aws_benchmarks(records, diagnostics=diagnostics, retained=True, status=status, empty=empty, footer=(
+    return render_aws_benchmarks(records, diagnostics=diagnostics, retained=True, weekly_events=events,
+        status=status, empty=empty, footer=(
         '<p>Reader revision: <code>' + html.escape(reader_revision) + '</code><br>'
         'Snapshot inventory SHA256: <code>' + html.escape(inventory_sha256) + '</code></p>'))
 
 
-def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='', empty='', footer=''):
+def aws_run_table(rows):
+    return ('<div class="table-scroll"><table class="data"><thead><tr><th>Run</th><th>Result</th>'
+            '<th>Suite</th><th>Commit</th><th>Took</th><th>Collected</th></tr></thead><tbody>' +
+            ''.join(rows) + '</tbody></table></div>')
+
+
+def render_aws_benchmarks(records, *, diagnostics=None, retained=False, weekly_events=None,
+                          status='', empty='', footer=''):
     """Render frozen public JSON and numeric companions; never retained HTML or binaries.
 
     Record-derived content comes from script-free renderers; the shared shell adds
     only the generator's own static theme script.
     """
-    from infra.aws_benchmark import production_export, production_history
+    from infra.aws_benchmark import production_comparisons, production_export, production_history
     home, setup = Path('aws-benchmarks/index.html'), Path('aws-benchmarks/setups.html')
     near, far = Path('aws-benchmarks/local.html'), Path('aws-benchmarks/remote.html')
     retention = ('<p>Still-retained records under the 90-day AWS lifecycle; deletion timing can vary. '
                  'This view is not permanent history.</p>' if retained else '')
-    pages, rows, observed, normalized, storage = {}, [], [], {}, ''
-    diagnostics = diagnostics or {}
-    if not set(diagnostics) <= set(records):
+    pages, rows, manual_rows, observed, normalized, storage = {}, [], [], [], {}, ''
+    companions, weekly_events = diagnostics or {}, weekly_events or {}
+    if not set(companions) <= set(records):
         raise ValueError('Resource diagnostics have no frozen public record')
+    # split before deciding which plots, file sets and observed setups belong on the dashboard.
+    # old snapshots have no trigger and cannot establish that a run was scheduled
+    manual, scheduled = {}, {}
     for run_key, raw in records.items():
-        normalized[run_key] = production_export.validate_public(production_export.results.json_value(
+        value = production_export.validate_public(production_export.results.json_value(
             raw, production_export.MAX_PUBLIC_RECORD))
+        if value['run_key'] != run_key:
+            raise ValueError('AWS record identity differs')
+        if run_key in companions:
+            production_export.resource_diagnostics.validate(companions[run_key], value)
+        if weekly_events.get(run_key) == 'workflow_dispatch':
+            manual[run_key] = value
+        else:
+            normalized[run_key] = value
+            if weekly_events.get(run_key) == 'schedule':
+                scheduled[run_key] = value
+    diagnostics = {key: extra for key, extra in companions.items() if key in normalized}
     # remote copies get their row and their page, and every page its link there, with the first run that has
     # such a cell
     remote = production_history.has_remote(normalized)
@@ -373,31 +402,33 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
     # how cp and rsync are measured is said with the first run that has a cell of one
     reference = any(cell['scenario'] in production_history.REFERENCE_CELLS
                     for value in normalized.values() for cell in value.get('cells', ()))
-    navigation = lambda route: aws_navigation(route, status=status, remote=remote, others=[
+    navigation = lambda route: aws_navigation(route, status=status, remote=remote, comparisons=retained, others=[
         production_history.ROWS[other][:2] for other in others], tools=[
         production_history.ROWS[tool][:2] for tool in tools])
     # the file sets that the pages show as the current ones: those of the weekly suite, once a run of it has
     # measured something
     file_sets = production_history.generation(normalized)
     for run_key, raw in sorted(records.items(), key=lambda item: int(item[0].rsplit('-', 1)[1]), reverse=True):
-        value = normalized[run_key]
+        value = manual[run_key] if run_key in manual else normalized[run_key]
         identity = value['identity']
         report = Path('aws-benchmarks/runs') / (run_key + '.html')
         pages[Path('aws-benchmarks/records') / (run_key + '.json')] = raw.decode('utf-8')
-        extra = diagnostics.get(run_key)
+        extra = companions.get(run_key)
         if extra is None:
             extra = production_export.resource_diagnostics.unavailable(value)
-        production_export.resource_diagnostics.validate(extra, value)
-        if extra['setup'] is not None:
-            observed.append(dict(run=identity['run'], href='runs/' + run_key + '.html', setup=extra['setup']))
-        # runs come newest first: the first with figures of its arrays for the current file sets is the
-        # one the setup page shows
-        storage = storage or production_history.storage_html(
-            identity['run'], 'runs/' + run_key + '.html',
-            production_export.resource_diagnostics.storage_use(extra, value), file_sets)
+        comparison = None
+        if run_key in manual:
+            comparison = production_comparisons.model(value, scheduled, companions)
+        else:
+            if extra['setup'] is not None:
+                observed.append(dict(run=identity['run'], href='runs/' + run_key + '.html', setup=extra['setup']))
+            # the setup page shows the newest run with figures for the current file sets
+            storage = storage or production_history.storage_html(
+                identity['run'], 'runs/' + run_key + '.html',
+                production_export.resource_diagnostics.storage_use(extra, value), file_sets)
         pages[Path('aws-benchmarks/diagnostics') / (run_key + '.json')] = (
             production_export.collection.encoded(extra).decode('utf-8'))
-        body = production_export.render(value, diagnostics=extra) + (
+        body = production_export.render(value, diagnostics=extra, comparison=comparison) + (
             '<section aria-labelledby="raw-data"><h2 id="raw-data">Raw data</h2><ul>'
             f'<li><a href="../records/{run_key}.json">Public JSON record</a>: '
             'the frozen record this page is rendered from.</li>'
@@ -407,22 +438,35 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
             ('' if production_export.evidence_html(value) is None else
              '<li>Worker evidence (not public): ' + production_export.evidence_html(value) + '.</li>') +
             '</ul>' + retention + '</section>')
-        name = 'Run ' + identity['run']
+        name = ('Run ' if comparison is None else 'Comparison ') + identity['run']
         # where the run's time went has a section on its page, and its total a place in the list of runs
         use = production_export.resource_diagnostics.time_use(extra, value)
         pages[report] = aws_page(report, name + ' · AWS benchmarks', body, navigation(report) + [
-            aws_link(name, '#report-content', current=True), aws_link('Results', '#results', nested=True),
+            aws_link(name, '#report-content', current=True),
+            *([aws_link('Compared with main', '#comparison', nested=True)] if comparison is not None else []),
+            aws_link('Results', '#results', nested=True),
             *([aws_link('Where the time went', '#time-use', nested=True)] if use else []),
             aws_link('Resource diagnostics', '#resource-diagnostics', nested=True),
             aws_link('Observed setup', '#observed-setup', nested=True), aws_link('Raw data', '#raw-data', nested=True)])
-        rows.append('<tr><td><a href="runs/' + run_key + '.html">' + html.escape(identity['run']) + '</a></td><td>' +
+        listing = rows if comparison is None else manual_rows
+        listing.append('<tr><td><a href="runs/' + run_key + '.html">' + html.escape(identity['run']) + '</a></td><td>' +
                     # the name of a suite may wrap after each of its parts, and nowhere else
                     production_export.badge(value) + '</td><td class="suite"><code>' +
                     html.escape(identity['suite']).replace('+', '+<wbr>') +
-                    '</code></td><td>' + production_export.commit_html(identity, identity['candidate']) +
+                    '</code></td><td>' + production_history.commit_html(identity, identity['candidate']) +
                     '</td><td>' + ('<a href="runs/' + run_key + '.html#time-use">' +
                                    production_history.span(use['total']) + '</a>' if use else '—') +
                     '</td><td>' + production_export.collected_html(value) + '</td></tr>')
+    if retained:
+        route = Path('aws-benchmarks/comparisons.html')
+        body = ('<h1>Comparisons</h1><p class="lede">Manual runs of <code>matrix-weekly-3</code> use the same '
+                'workloads as the weekly run. Open a run to compare its revision with earlier scheduled runs of '
+                '<code>main</code>. Manual results stay out of the history plots.</p>' +
+                (aws_run_table(manual_rows) if manual_rows else
+                 '<p class="empty">No manual comparisons in this snapshot.</p>') + retention)
+        if len(body.encode()) > production_export.MAX_PUBLIC_HTML:
+            raise ValueError('AWS comparison index exceeds public HTML bound')
+        pages[route] = aws_page(route, 'Comparisons · AWS benchmarks', body, navigation(route), footer)
     setup_content = (
         '<h1>Test setup</h1><p class="lede">Every run uses the same machine type and storage layout, the '
         'datasets below and one of two methods, so they are described here once. What an individual run '
@@ -448,11 +492,9 @@ def render_aws_benchmarks(records, *, diagnostics=None, retained=False, status='
         '<body><p>The history plots are on the <a href="index.html#history">AWS benchmarks</a> page.</p></body></html>\n')
     runs = ('<p>Retired AWS runs with verified resource termination, newest first. Failed and unavailable runs '
             'stay listed and are excluded from the plots. These records are separate from historical Depot '
-            'measurements.</p><div class="table-scroll"><table class="data"><thead><tr><th>Run</th><th>Result</th>'
-            '<th>Suite</th>'
-            '<th>Commit</th><th>Took</th><th>Collected</th></tr></thead><tbody>' + ''.join(rows) +
-            '</tbody></table></div>'
-            if rows else '<p>' + html.escape(empty or 'No public records are listed.') + '</p>')
+            'measurements.</p>' + aws_run_table(rows)
+            if rows else '<p>This snapshot contains only <a href="comparisons.html">manual comparisons</a>.</p>'
+            if manual else '<p>' + html.escape(empty or 'No public records are listed.') + '</p>')
     # the kinds of copy on other storage that the weekly suite measures: one that it has left out keeps its
     # page and its plots, and is not named among what is tracked
     tracked = [other for other in others if production_history.weekly(other)]
