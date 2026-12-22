@@ -645,12 +645,18 @@ and delivery drain could reach a scheduled slot, including one in a new month. C
 longer than the planned window. Each run needs verified retirement before the next run can start.
 
 For rollout, follow the [deployment cutover](#bind-admission-to-a-deployment-during-cutover) for the
-admission code. Merging alone does not update AWS admission. The existing suite needs no new worker
-image, IAM grant or schedule. Keep the manual suite approval and expiry, owner identity, spending
-limits and accounting records intact. Raise the combined limit to two only after verifying that the
-deployed code claims manual days. If the previous code admitted a manual run today, keep the limit
-at one until the next UTC day. Older runs have no manual day claim. Restore the combined limit to
-one before reopening on any deployment without that protection.
+admission code. Merging alone does not update AWS admission. Keep the manual suite approval and
+expiry, owner identity, spending limits and accounting records intact.
+
+1. With admission closed, deploy and verify the new code first. Then switch to a fresh numeric
+   launch-template version with identical launch data. This changes the policy binding without
+   changing the worker, IAM permissions or schedule. Separate the updates because
+   [Lambda can run between CloudFormation updates](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-lambda-function.html).
+   An old invocation must never have the new pins.
+2. Verify that the old pins cannot read the new policy. Raise the combined limit to two only after
+   verifying that the deployed code claims manual days. If the previous code admitted a manual run
+   today, keep the limit at one until the next UTC day. Older runs have no manual day claim.
+3. Restore the combined limit to one before reopening on any deployment without that protection.
 
 Size the standing monthly allowance from the number of runs and their **reservations**. At $50 each,
 five Mondays and ten manual comparisons need $750. Additional suites draw from the same allowance.
