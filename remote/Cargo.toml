@@ -58,11 +58,11 @@ socket2 = { version = "0.6", features = ["all"] }
 strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 throttle = { workspace = true }
-tokio = { version = "1.54", features = ["full", "parking_lot", "tracing"] }
+tokio = { version = "1.55", features = ["full", "parking_lot", "tracing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["full", "parking_lot", "tracing", "test-util"] }
+tokio = { version = "1.55", features = ["full", "parking_lot", "tracing", "test-util"] }
 turmoil = "0.7.2"

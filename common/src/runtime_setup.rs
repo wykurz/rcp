@@ -1186,6 +1186,11 @@ pub(crate) fn build_tokio_runtime(
         .transpose()?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
+    // shard the blocking queue to reduce contention between filesystem workers.
+    // Tokio already applied any explicit environment override when creating the builder
+    if std::env::var_os("TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE").is_none() {
+        builder.enable_sharded_blocking_queue();
+    }
     if runtime.max_workers > 0 {
         builder.worker_threads(runtime.max_workers);
     }
