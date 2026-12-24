@@ -279,9 +279,9 @@ Comparisons already in flight can still contribute differences to the log and su
 
 # Installation
 
-RCP supports Linux on x86_64 and AArch64. Musl is the primary build, test, and distribution target;
-CI additionally checks an x86_64 GNU/glibc release build. Native macOS, BSD, and Windows builds are
-unsupported.
+RCP supports Linux on x86_64 and AArch64. Building from source requires Rust 1.95.0 or newer. Musl
+is the primary build, test, and distribution target. CI additionally checks an x86_64 GNU/glibc
+release build. Native macOS, BSD, and Windows builds are unsupported.
 
 <img src="https://raw.githubusercontent.com/NixOS/nixos-artwork/master/logo/nix-snowflake-colours.svg" height="64" alt="Nix">
 
@@ -466,6 +466,14 @@ rcp --local-copy-handoff=never SOURCE DESTINATION
   `~` is literal, so `host:~/~/file` is `HOME/~/file`. `.` and `..` are left as written.
 - `localhost:/path` is the local path `/path`, and so is a path under `127.0.0.1:` or `[::1]:`,
   unless `--force-remote` is given. This is how to name a local path that contains a colon.
+
+## Blocking worker queue
+
+The tools use Tokio's sharded blocking queue by default to reduce contention when many workers
+submit filesystem operations. To compare with the single queue, run
+`TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE=0 rcp SOURCE DESTINATION`. Each process reads its own
+environment, so for remote copies set the variable on each host where you want `rcpd` to use the
+single queue. Sharding leaves `--max-blocking-threads` and the file concurrency limit unchanged.
 
 ## Throttling
 

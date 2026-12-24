@@ -135,7 +135,7 @@
         # job) to verify the workspace still compiles on the minimum supported
         # Rust version. Kept separate from `rustToolchain` (latest stable) so
         # everyday dev work uses the newest compiler.
-        msrvToolchain = pkgs.rust-bin.stable."1.91.1".minimal.override {
+        msrvToolchain = pkgs.rust-bin.stable."1.95.0".minimal.override {
           targets = [ "x86_64-unknown-linux-gnu" "x86_64-unknown-linux-musl" ];
         };
         # `cargo` resolves `rustc` from PATH -- NOT from beside its own binary, the way a rustup

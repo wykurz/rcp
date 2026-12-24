@@ -16,7 +16,7 @@ let
     targets = targetPlatform.rustTargets;
   };
   pythonWithPyYAML = nixpkgs.python3.withPackages (pythonPackages: [ pythonPackages.pyyaml ]);
-  msrvToolchain = nixpkgs.rust-bin.stable."1.91.1".minimal.override {
+  msrvToolchain = nixpkgs.rust-bin.stable."1.95.0".minimal.override {
     targets = [ "x86_64-unknown-linux-gnu" "x86_64-unknown-linux-musl" ];
   };
   # Pin the compiler, not just cargo. `cargo` resolves `rustc` from PATH, so without this the MSRV

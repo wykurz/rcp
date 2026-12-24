@@ -281,7 +281,7 @@ jobs:
     - name: Setup Rust (MSRV)
       uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
-        toolchain: "1.91.1"
+        toolchain: "1.95.0"
         target: x86_64-unknown-linux-musl
 
     - name: Install musl toolchain deps
@@ -293,7 +293,7 @@ jobs:
     - name: Verify the MSRV toolchain is active
       run: |
         rustc --version
-        rustc --version | grep -q "1.91.1" || { echo "::error::expected rustc 1.91.1"; exit 1; }
+        rustc --version | grep -q "1.95.0" || { echo "::error::expected rustc 1.95.0"; exit 1; }
 
     # Check both shipped targets: musl (default in .cargo/config.toml) and gnu
     # (build-glibc). Each compiles a different side of the target_env = "musl"

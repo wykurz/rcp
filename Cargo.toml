@@ -1,6 +1,6 @@
 [workspace]
 # Resolver 3 is resolver 2 plus MSRV-aware version selection: it will not pick a dependency whose
-# `rust-version` exceeds ours (1.91.1) unless there is no other choice. Feature unification is
+# `rust-version` exceeds ours unless there is no other choice. Feature unification is
 # unchanged from resolver 2. This is what keeps a *transitive* dependency from raising the MSRV --
 # `cargo upgrade` only sees the direct dependencies written in the manifests, so without this the
 # lockfile half of `just update-deps` would be unguarded.
@@ -25,7 +25,7 @@ authors = ["Mateusz Wykurz <wykurz@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/wykurz/rcp"
 edition = "2024"
-rust-version = "1.91.1"
+rust-version = "1.95.0"
 
 [workspace.dependencies]
 # Internal library crates (use local names as keys)

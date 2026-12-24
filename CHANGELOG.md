@@ -15,6 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After a failed copy or link, `rcp` and `rlink` suggest how to rerun the command and skip matching
   files. The hint respects preservation and overwrite options. `--quiet` hides it.
 
+### Changed
+
+- Enable Tokio 1.55's sharded blocking queue by default to reduce contention on small-file
+  workloads. Set `TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE=0` to use the single queue.
+- Building from source now requires Rust 1.95.0 or newer.
+
 ## [0.44.0] - 2026-12-05
 
 ### Added
