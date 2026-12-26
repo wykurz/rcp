@@ -7,19 +7,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-26
+
 ### Added
 
 - The repository owner can run `just aws-compare` on a PR or commit and view the results alongside
   earlier weekly AWS measurements on a separate comparisons page. One manual start per UTC day can
-  run alongside the weekly schedule, with one active benchmark at a time.
+  run alongside the weekly schedule, with one active benchmark at a time (#575, #576).
 - After a failed copy or link, `rcp` and `rlink` suggest how to rerun the command and skip matching
-  files. The hint respects preservation and overwrite options. `--quiet` hides it.
+  files. The hint respects preservation and overwrite options. `--quiet` hides it (#571).
 
 ### Changed
 
 - Enable Tokio 1.55's sharded blocking queue by default to reduce contention on small-file
-  workloads. Set `TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE=0` to use the single queue.
-- Building from source now requires Rust 1.95.0 or newer.
+  workloads. On a 96-vCPU AWS instance, copying 2,048,000 small files took 24.2 s instead of 41.5 s
+  over loopback (42% less) and 100 s instead of 128 s on local ext4 (22% less, with wide variation
+  between trials); bulk and NFS copies were unchanged. Set `TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE=0`
+  to use the single queue (#577).
+- Building from source now requires Rust 1.95.0 or newer (#577).
 
 ## [0.44.0] - 2026-12-05
 
@@ -1542,7 +1547,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 See git history for changes in previous versions.
 
-[Unreleased]: https://github.com/wykurz/rcp/compare/v0.44.0...HEAD
+[Unreleased]: https://github.com/wykurz/rcp/compare/v0.45.0...HEAD
+[0.45.0]: https://github.com/wykurz/rcp/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/wykurz/rcp/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/wykurz/rcp/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/wykurz/rcp/compare/v0.41.0...v0.42.0
