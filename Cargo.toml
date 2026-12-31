@@ -18,6 +18,7 @@ members = [
   "rrm",
   "throttle",
 ]
+exclude = ["vendor/tokio"]
 
 [workspace.package]
 version = "0.46.0"
@@ -141,3 +142,7 @@ panic = "abort"
 codegen-units = 8 # default 16
 debug = 1
 lto = "thin"
+
+# Benchmark only: Tokio 1.55.0 as published, with its locks on parking_lot 0.12.5
+[patch.crates-io]
+tokio = { path = "vendor/tokio" }
