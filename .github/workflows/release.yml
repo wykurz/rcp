@@ -84,7 +84,7 @@ jobs:
           fi
 
       - name: Create Draft Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.resolve-release.outputs.tag }}
           draft: true
@@ -426,7 +426,7 @@ jobs:
         run: python3 -I "$GITHUB_WORKSPACE/controller/scripts/stage-release-assets.py"
 
       - name: Upload validated bundles without executing their contents
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.resolve-release.outputs.tag }}
           draft: true
@@ -521,7 +521,7 @@ jobs:
       contents: write
     steps:
       - name: Publish Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.resolve-release.outputs.tag }}
           draft: false
