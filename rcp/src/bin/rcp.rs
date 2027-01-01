@@ -73,6 +73,19 @@ struct Args {
     )]
     reflink: common::copy_data::ReflinkMode,
 
+    /// Ask Linux to discard newly cached file data after reading or writing
+    ///
+    /// Applies to remote transfers and local userspace copies. Kernel copies including
+    /// reflinks still take precedence. Unsupported filesystems use normal caching.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "SIDE",
+        help_heading = "Copy options"
+    )]
+    no_cache: common::copy_data::NoCache,
+
     /// Control detection and preservation of sparse file holes
     ///
     /// In auto mode (default), preserve holes detected in sparse source files of at least
@@ -753,6 +766,7 @@ fn build_rcpd_config(
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         auto_meta_histogram_interval: args.common.auto_meta_histogram_interval.into(),
+        no_cache: args.no_cache,
         sparse: args
             .sparse
             .resolve(args.sparse_min_size, args.sparse_zero_block_size),
@@ -1188,6 +1202,7 @@ fn build_local_copy_settings(args: &Args) -> anyhow::Result<common::copy::Settin
     });
     Ok(common::copy::Settings {
         reflink: args.reflink,
+        no_cache: args.no_cache,
         sparse: args
             .sparse
             .resolve(args.sparse_min_size, args.sparse_zero_block_size),
@@ -2237,6 +2252,23 @@ mod tests {
         )
         .unwrap();
         assert!(auto_req.rcpd.encryption);
+    }
+
+    #[test]
+    fn master_passes_no_cache_policy_to_both_roles() {
+        let files =
+            common::ResolvedFilesInFlight::explicit(std::num::NonZeroUsize::new(4).unwrap());
+        for mode in ["none", "read", "write", "both"] {
+            let option = format!("--no-cache={mode}");
+            let args = master_args(&[&option]);
+            let request = build_master_remote_request(&args, files).unwrap();
+            let source = build_source_remote_config(&request);
+            let destination =
+                build_destination_remote_config(&request, &readiness(files.limit(), 4)).unwrap();
+            for config in [&source, &destination] {
+                assert!(config.to_args().contains(&option));
+            }
+        }
     }
 
     #[test]

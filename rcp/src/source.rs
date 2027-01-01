@@ -615,7 +615,7 @@ async fn open_source_file_for_send(
 async fn send_opened_file_payload(
     pooled_stream: &mut PooledAcceptedSendStream,
     file_header: &remote::protocol::File,
-    file: std::fs::File,
+    file: common::copy_data::PayloadFile,
     payload_plan: SourcePayloadPlan,
     remote_copy_buffer_size: usize,
     file_guard: &throttle::OpenFileGuard,
@@ -772,7 +772,7 @@ async fn send_file_tcp(
         send_opened_file_payload(
             &mut pooled_stream,
             &file_header,
-            file,
+            settings.no_cache.reader(file),
             payload_plan,
             settings.remote_copy_buffer_size,
             &file_guard,

@@ -148,7 +148,7 @@ async fn throttled_sparse_send_paces_only_transmitted_extents_not_holes() -> any
     stream
         .send_message_with_sparse_file(
             &"sparse-file".to_string(),
-            file,
+            common::copy_data::NoCache::Read.reader(file),
             logical_size,
             16 * 1024 * 1024,
             SparseReadPlan::Extents {
@@ -246,7 +246,7 @@ async fn throttled_sparse_zero_scan_omits_zero_runs_and_decodes_cleanly() -> any
     stream
         .send_message_with_sparse_file(
             &"zero-scan".to_string(),
-            file,
+            common::copy_data::NoCache::Read.reader(file),
             dense.len() as u64,
             1024 * 1024,
             SparseReadPlan::Dense,
@@ -293,7 +293,7 @@ async fn throttled_sparse_hole_only_sends_terminator_without_charging_logical_si
     stream
         .send_message_with_sparse_file(
             &"hole-only".to_string(),
-            file,
+            common::copy_data::NoCache::Read.reader(file),
             logical_size,
             64 * 1024,
             SparseReadPlan::HoleOnly,
@@ -384,7 +384,7 @@ async fn throttled_write_error_discards_payload_buffer_without_retaining() -> an
     let sparse_err = sparse_stream
         .send_message_with_sparse_file(
             &"fail-sparse".to_string(),
-            file,
+            common::copy_data::NoCache::Read.reader(file),
             256 * 1024,
             256 * 1024,
             SparseReadPlan::Dense,

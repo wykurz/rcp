@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `rcp` and `rlink --update` accept `--no-cache=none|read|write|both` for remote transfers and local
+  userspace copies. By default they ask Linux to discard newly cached source data after reading it.
+  Kernel copies including reflinks still take precedence.
+
 ## [0.45.0] - 2026-12-26
 
 ### Added

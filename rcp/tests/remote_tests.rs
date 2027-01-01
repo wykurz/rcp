@@ -10432,22 +10432,19 @@ fn strace_binary() -> String {
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     assert!(
         output.status.success() && !path.is_empty(),
-        "cannot find strace. This test asserts on syscall COUNT rather than outcome, because the \
-         whole point of putting a capture flag on the wire is that a copy without `acl` does not \
-         pay the per-entry probe — an outcome-only check cannot see that regress. Install strace."
+        "cannot find strace. The copied data alone cannot establish syscall usage. Install strace."
     );
     path
 }
 
-/// Run a remote copy with both rcpd processes under `strace`, and return the ACL-probe syscall
-/// lines they issued.
+/// Run a remote copy with both rcpd processes under `strace` for the given syscalls.
 ///
 /// `strace` on `rcp` cannot see this: the source and destination rcpds are started by sshd, not by
 /// rcp, so they are in a different process tree entirely. `--rcpd-path` is the seam — it points
 /// both spawns at a wrapper that execs the real rcpd under strace. One trace file per pid
 /// (`rcpd.$$`) keeps the two rcpds, and the separate `--protocol-version` probe, from clobbering
 /// each other's output.
-fn count_rcpd_xattr_syscalls(args: &[&str]) -> Vec<String> {
+fn trace_rcpd_syscalls(args: &[&str], syscalls: &str) -> Vec<String> {
     let strace = strace_binary();
     let scratch = tempfile::tempdir().unwrap();
     let traces = scratch.path().join("traces");
@@ -10457,8 +10454,8 @@ fn count_rcpd_xattr_syscalls(args: &[&str]) -> Vec<String> {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexec {} -f -o \"{}/rcpd.$$\" \
-             -e trace=getxattr,fgetxattr,lgetxattr,listxattr,flistxattr,llistxattr {} \"$@\"\n",
+            "#!/bin/sh\nexec {} -f -y -o \"{}/rcpd.$$\" \
+             -e trace={syscalls} {} \"$@\"\n",
             strace,
             traces.display(),
             rcpd.display(),
@@ -10473,13 +10470,61 @@ fn count_rcpd_xattr_syscalls(args: &[&str]) -> Vec<String> {
     let mut lines = Vec::new();
     for entry in std::fs::read_dir(&traces).unwrap() {
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-        lines.extend(
-            text.lines()
-                .filter(|l| l.contains("getxattr(") || l.contains("listxattr("))
-                .map(str::to_string),
-        );
+        lines.extend(text.lines().filter(|l| l.contains('(')).map(str::to_string));
     }
     lines
+}
+
+fn count_rcpd_xattr_syscalls(args: &[&str]) -> Vec<String> {
+    trace_rcpd_syscalls(
+        args,
+        "getxattr,fgetxattr,lgetxattr,listxattr,flistxattr,llistxattr",
+    )
+    .into_iter()
+    .filter(|line| line.contains("getxattr(") || line.contains("listxattr("))
+    .collect()
+}
+
+#[test]
+fn remote_no_cache_hints_cover_raw_and_sparse_payloads() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
+    let src = src_dir.path().join("tree");
+    std::fs::create_dir(&src).unwrap();
+    for (name, size) in [("tiny", 1000), ("large", 256 * 1024 + 17)] {
+        create_test_file(&src.join(name), &"x".repeat(size), 0o644);
+    }
+    for (mode, sparse, read, write) in [
+        ("read", "never", true, false),
+        ("write", "never", false, true),
+        ("both", "always", true, true),
+        ("none", "always", false, false),
+    ] {
+        let dst = dst_dir.path().join(mode);
+        let lines = trace_rcpd_syscalls(
+            &[
+                &format!("--no-cache={mode}"),
+                &format!("--sparse={sparse}"),
+                "--remote-copy-buffer-size=64KiB",
+                &format!("localhost:{}", src.display()),
+                &format!("localhost:{}", dst.display()),
+            ],
+            "preadv2,pwritev2",
+        );
+        for name in ["tiny", "large"] {
+            let suffix = format!("/{name}>");
+            for (syscall, enabled) in [("preadv2(", read), ("pwritev2(", write)] {
+                let seen = lines
+                    .iter()
+                    .any(|line| line.contains(syscall) && line.contains(&suffix));
+                assert_eq!(seen, enabled, "{mode} {name} {syscall}: {lines:?}");
+            }
+            assert_eq!(
+                std::fs::read(dst.join(name)).unwrap(),
+                std::fs::read(src.join(name)).unwrap()
+            );
+        }
+    }
 }
 
 /// `--preserve-settings=all` must cost the SOURCE nothing in ACL probes on a remote copy.

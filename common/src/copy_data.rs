@@ -27,7 +27,9 @@
 //! - [`SparsePolicy::Never`] copies densely without skipping holes.
 //!
 //! Remote transfers reuse the same `SEEK_DATA`/`SEEK_HOLE` extent discovery, zero-block scanning,
-//! and positioned I/O primitives exposed by this module.
+//! and positioned I/O primitives exposed by this module. [`PayloadFile`] applies
+//! [`NoCache`] only when issuing userspace reads and writes. It leaves a successful
+//! kernel copy alone, even when only a prefix was copied that way.
 //!
 //! Tiers 2 and 3 are also what a copy between two different filesystems usually
 //! takes: current kernels refuse `copy_file_range` across filesystems unless the
@@ -60,6 +62,9 @@
 //! kernel. This function deliberately does **not** `fsync`/`flush` — durability
 //! is out of scope here. mtime correctness is the caller's responsibility (it
 //! sets times after this returns).
+mod cache;
+
+pub use cache::{NoCache, PayloadFile};
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
@@ -437,7 +442,7 @@ pub enum InitialSparseProbe {
 /// Returns an [`std::io::Error`] if `off` cannot fit in `off_t` or if `lseek` fails with an
 /// unexpected error other than unsupported sparse-seek `errno` values (`EINVAL`, `EOPNOTSUPP`,
 /// `ENOSYS`, `ESPIPE`, `ENXIO`).
-pub fn next_sparse_extent(src: &File, off: u64, len: u64) -> std::io::Result<SparseExtent> {
+pub fn next_sparse_extent(src: &impl AsFd, off: u64, len: u64) -> std::io::Result<SparseExtent> {
     next_copy_extent(
         &mut |offset, whence| nix::unistd::lseek(src.as_fd(), offset, whence),
         off,
@@ -498,7 +503,7 @@ pub fn probe_initial_sparse_extent(src: &File, size: u64) -> std::io::Result<Ini
 /// # Errors
 ///
 /// Returns an [`std::io::Error`] if `lseek(SEEK_END)` fails or yields a negative offset.
-pub fn seek_end(file: &File) -> std::io::Result<u64> {
+pub fn seek_end(file: &impl AsFd) -> std::io::Result<u64> {
     let end = nix::unistd::lseek(file.as_fd(), 0, nix::unistd::Whence::SeekEnd)
         .map_err(std::io::Error::from)?;
     u64::try_from(end).map_err(|err| {
@@ -554,7 +559,7 @@ pub fn write_all_at(dst: &impl FileExt, offset: u64, data: &[u8]) -> std::io::Re
 ///
 /// Returns an [`std::io::Error`] if `len` cannot fit in `off_t` or if `ftruncate` fails with a
 /// non-`EINTR` error.
-pub fn set_len_fd(dst: &File, len: u64) -> std::io::Result<()> {
+pub fn set_len_fd(dst: &impl AsFd, len: u64) -> std::io::Result<()> {
     let len = to_off_t(len)?;
     loop {
         match nix::unistd::ftruncate(dst.as_fd(), len) {
@@ -657,8 +662,8 @@ pub fn split_nonzero_runs(
 /// Returns an [`std::io::Error`] if `copy_file_range` fails with a non-fallback error, or if
 /// seeking, reading `src`, writing `dst`, or finalizing `dst`'s size via `ftruncate` fails.
 pub fn copy_file_data(
-    src: &File,
-    dst: &File,
+    src: &(impl FileExt + AsFd),
+    dst: &(impl FileExt + AsFd),
     len: u64,
     src_blocks: u64,
     reflink: ReflinkMode,
@@ -684,8 +689,8 @@ pub fn copy_file_data(
 ///
 /// See the module docs for snapshot-size and durability semantics.
 fn copy_file_range_all(
-    src: &File,
-    dst: &File,
+    src: &(impl FileExt + AsFd),
+    dst: &(impl FileExt + AsFd),
     len: u64,
     src_blocks: u64,
     sparse: SparsePolicy,
@@ -716,8 +721,8 @@ fn copy_file_range_all(
 /// Mutated offset arguments are discarded; only an accepted byte count advances
 /// the prefix used to initialize both offsets on the next attempt.
 fn copy_file_range_all_with(
-    src: &File,
-    dst: &File,
+    src: &(impl FileExt + AsFd),
+    dst: &(impl FileExt + AsFd),
     len: u64,
     src_blocks: u64,
     sparse: SparsePolicy,
@@ -829,8 +834,8 @@ fn classify_seek_data(result: nix::Result<libc::off_t>) -> std::io::Result<Spars
 /// The destination must contain only the already-copied prefix `[0, start)`
 /// and remain exclusively owned by this copy operation. `start` must not exceed `len`.
 fn copy_sparse_fallback(
-    src: &File,
-    dst: &File,
+    src: &(impl FileExt + AsFd),
+    dst: &(impl FileExt + AsFd),
     start: u64,
     len: u64,
     src_blocks: u64,
@@ -848,8 +853,8 @@ fn copy_sparse_fallback(
 }
 
 fn copy_sparse_fallback_with_seek(
-    src: &File,
-    dst: &File,
+    src: &(impl FileExt + AsFd),
+    dst: &(impl FileExt + AsFd),
     start: u64,
     len: u64,
     src_blocks: u64,

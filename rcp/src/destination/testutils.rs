@@ -4,6 +4,7 @@ pub(super) fn copy_settings() -> common::copy::Settings {
         reflink: common::copy_data::ReflinkMode::default(),
         sparse: common::copy_data::SparsePolicy::default(),
         local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+        no_cache: common::copy_data::NoCache::default(),
         local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,

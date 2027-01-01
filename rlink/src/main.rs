@@ -89,6 +89,19 @@ struct Args {
     )]
     reflink: common::copy_data::ReflinkMode,
 
+    /// Ask Linux to discard newly cached file data for files copied during --update
+    ///
+    /// Applies only to userspace copies. Hard links and kernel copies are unchanged.
+    /// Unsupported filesystems use normal caching.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "SIDE",
+        help_heading = "Copy options"
+    )]
+    no_cache: common::copy_data::NoCache,
+
     /// Control detection and preservation of sparse file holes for files copied during --update
     ///
     /// In auto mode (default), preserve holes detected in sparse source files of at least
@@ -311,6 +324,66 @@ fn resolve_dst_root(src: &std::path::Path, dst: &str) -> Result<std::path::PathB
     }
 }
 
+fn build_link_settings(args: &Args) -> anyhow::Result<common::link::Settings> {
+    // parse preserve settings
+    let preserve = if let Some(ref settings_str) = args.preserve_settings {
+        common::parse_preserve_settings(settings_str)
+            .context(format!("parsing --preserve-settings: {settings_str}"))?
+    } else {
+        common::preserve::preserve_all()
+    };
+    let update_compare = common::parse_metadata_cmp_settings(&args.update_compare)?;
+    // validate --update comparison attributes against preserve settings
+    if args.update.is_some()
+        && let Err(msg) = common::validate_update_compare_vs_preserve(&update_compare, &preserve)
+    {
+        if !args.allow_lossy_update {
+            return Err(anyhow!("{msg}"));
+        }
+        tracing::warn!("{msg}");
+    }
+    let filter = common::filter::FilterSettings::from_args(
+        args.filter_file.as_deref(),
+        &args.include,
+        &args.exclude,
+    )?;
+    let delete = args.delete.then_some(common::copy::DeleteSettings {
+        delete_excluded: args.delete_excluded,
+    });
+    Ok(common::link::Settings {
+        copy_settings: common::copy::Settings {
+            reflink: args.reflink,
+            no_cache: args.no_cache,
+            sparse: args
+                .sparse
+                .resolve(args.sparse_min_size, args.sparse_zero_block_size),
+            local_copy_handoff: args.local_copy_handoff,
+            local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
+            dereference: false, // currently not supported
+            fail_early: args.fail_early,
+            overwrite: args.overwrite || args.delete,
+            overwrite_compare: common::parse_metadata_cmp_settings(
+                args.overwrite_compare
+                    .as_deref()
+                    .unwrap_or(common::cli::DEFAULT_OVERWRITE_COMPARE),
+            )?,
+            overwrite_filter: None,
+            ignore_existing: false,
+            chunk_size: args.chunk_size,
+            skip_specials: args.skip_specials,
+            remote_copy_buffer_size: 0, // not used for local operations
+            filter: filter.clone(),
+            dry_run: args.dry_run,
+            delete,
+        },
+        update_compare,
+        update_exclusive: args.update_exclusive,
+        filter,
+        dry_run: args.dry_run,
+        preserve,
+    })
+}
+
 async fn async_main(
     args: Args,
 ) -> Result<common::link::Summary, common::RunError<common::link::Summary>> {
@@ -342,62 +415,7 @@ async fn async_main(
             .into());
         }
     }
-    // parse preserve settings
-    let preserve = if let Some(ref settings_str) = args.preserve_settings {
-        common::parse_preserve_settings(settings_str)
-            .context(format!("parsing --preserve-settings: {settings_str}"))?
-    } else {
-        common::preserve::preserve_all()
-    };
-    let update_compare = common::parse_metadata_cmp_settings(&args.update_compare)?;
-    // validate --update comparison attributes against preserve settings
-    if args.update.is_some()
-        && let Err(msg) = common::validate_update_compare_vs_preserve(&update_compare, &preserve)
-    {
-        if !args.allow_lossy_update {
-            return Err(anyhow!("{msg}").into());
-        }
-        tracing::warn!("{msg}");
-    }
-    let filter = common::filter::FilterSettings::from_args(
-        args.filter_file.as_deref(),
-        &args.include,
-        &args.exclude,
-    )?;
-    let delete = args.delete.then_some(common::copy::DeleteSettings {
-        delete_excluded: args.delete_excluded,
-    });
-    let settings = common::link::Settings {
-        copy_settings: common::copy::Settings {
-            reflink: args.reflink,
-            sparse: args
-                .sparse
-                .resolve(args.sparse_min_size, args.sparse_zero_block_size),
-            local_copy_handoff: args.local_copy_handoff,
-            local_copy_buffer_retention_limit: args.local_copy_buffer_retention_limit,
-            dereference: false, // currently not supported
-            fail_early: args.fail_early,
-            overwrite: args.overwrite || args.delete,
-            overwrite_compare: common::parse_metadata_cmp_settings(
-                args.overwrite_compare
-                    .as_deref()
-                    .unwrap_or(common::cli::DEFAULT_OVERWRITE_COMPARE),
-            )?,
-            overwrite_filter: None,
-            ignore_existing: false,
-            chunk_size: args.chunk_size,
-            skip_specials: args.skip_specials,
-            remote_copy_buffer_size: 0, // not used for local operations
-            filter: filter.clone(),
-            dry_run: args.dry_run,
-            delete,
-        },
-        update_compare,
-        update_exclusive: args.update_exclusive,
-        filter,
-        dry_run: args.dry_run,
-        preserve,
-    };
+    let settings = build_link_settings(&args)?;
     tracing::debug!("link settings: {:?}", &settings);
     let result = common::link(&args.src, &dst, args.update.as_deref(), &settings).await;
     match result {
@@ -416,7 +434,7 @@ async fn async_main(
                 failure.hint = Some(common::cli::overwrite_retry_hint(
                     settings.copy_settings.overwrite,
                     (args.update.is_some() && args.overwrite_compare.is_none())
-                        .then_some(preserve.file),
+                        .then_some(settings.preserve.file),
                     None,
                 ));
             }

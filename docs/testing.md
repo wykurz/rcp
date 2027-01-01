@@ -439,9 +439,10 @@ hand for reading an ACL by eye while debugging, but nothing in the suite uses it
 **Syscall-tracing tests** in `rcp/tests/cli/acls.rs`, `rcp/tests/cli/reflink.rs`,
 `rcp/tests/cli/overlap_cost.rs`, and `rlink/tests/reflink.rs` require `strace(1)`, which is included
 in the dev shell. The ACL tests check opt-in probe costs, and the reflink tests verify that the
-selected policy controls `copy_file_range` use, including copies during `rlink --update`. Checking
-copied bytes alone cannot verify either property. The overlap tests independently bound ancestry
-opens, metadata reads, and mount-ID samples along known fixture directories for single and
+selected policy controls `copy_file_range` use, including copies during `rlink --update`. They also
+trace `preadv2` and `pwritev2` to check page cache hints and fallback on unsupported filesystems.
+The remote tests trace both daemons to check the same policy. The overlap tests independently bound
+ancestry opens, metadata reads, and mount-ID samples along known fixture directories for single and
 concurrent copy/preview operands. They also verify output bytes or preview actions, and detect
 repeated walks during child traversal. Native test runs fail when `strace` is unavailable. These
 tests carry source-owned `rcp_nix_sandbox` exemptions because the Nix sandbox cannot provide

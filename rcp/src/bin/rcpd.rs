@@ -101,6 +101,16 @@ struct Args {
     #[arg(short = 'L', long, help_heading = "Copy options")]
     dereference: bool,
 
+    /// Select page cache hints for payload reads and writes
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "SIDE",
+        help_heading = "Copy options"
+    )]
+    no_cache: common::copy_data::NoCache,
+
     /// Control detection and preservation of sparse file holes
     #[arg(
         long,
@@ -421,6 +431,7 @@ impl Args {
                 .sparse
                 .resolve(self.sparse_min_size, self.sparse_zero_block_size),
             local_copy_handoff: common::copy::LocalCopyHandoff::default(),
+            no_cache: self.no_cache,
             local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
             dereference: self.dereference,
             fail_early: self.fail_early,
@@ -992,6 +1003,7 @@ mod tests {
             overwrite_filter: None,
             overwrite_manifest_max_entries:
                 remote::protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
+            no_cache: common::copy_data::NoCache::Write,
             sparse: common::copy_data::SparsePolicy::default(),
             ignore_existing: false,
             delete: false,
@@ -1024,6 +1036,13 @@ mod tests {
         argv.extend(config.to_args());
         let parsed = Args::try_parse_from(&argv).expect("rcpd must parse RcpdConfig::to_args()");
         assert_eq!(parsed.common.dial9_config(), Some(dial9));
+        let compare = common::parse_metadata_cmp_settings(&parsed.overwrite_compare).unwrap();
+        assert_eq!(
+            parsed
+                .to_copy_settings_base(compare, &parsed.to_tcp_config())
+                .no_cache,
+            common::copy_data::NoCache::Write
+        );
         assert_eq!(parsed.profile_level, "info");
         assert_eq!(
             parsed.to_tcp_config().bandwidth_limit,
@@ -1055,6 +1074,7 @@ mod tests {
                 overwrite_filter: None,
                 overwrite_manifest_max_entries:
                     remote::protocol::DEFAULT_OVERWRITE_MANIFEST_MAX_ENTRIES,
+                no_cache: common::copy_data::NoCache::default(),
                 sparse: common::copy_data::SparsePolicy::default(),
                 ignore_existing: false,
                 delete,

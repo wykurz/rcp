@@ -59,6 +59,7 @@
 //! let settings = common::copy::Settings {
 //!     reflink: Default::default(),
 //!     sparse: Default::default(),
+//!     no_cache: Default::default(),
 //!     local_copy_handoff: Default::default(),
 //!     local_copy_buffer_retention_limit: Default::default(),
 //!     dereference: false,

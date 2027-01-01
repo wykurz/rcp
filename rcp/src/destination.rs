@@ -374,7 +374,7 @@ async fn retry_create_after_conflict(
 
 async fn receive_file_payload(
     file_recv_stream: &mut remote::streams::BoxedRecvStream,
-    std_file: std::fs::File,
+    std_file: common::copy_data::PayloadFile,
     file_header: &remote::protocol::File,
     buffer_size: usize,
     admission: &throttle::OpenFileGuard,
@@ -416,6 +416,7 @@ async fn receive_file_payload(
             )),
         )
         .await
+        .map(common::copy_data::PayloadFile::into_inner)
         .map_err(ProcessFileError::payload)
 }
 
@@ -443,7 +444,7 @@ async fn create_destination_file(
         && let Some(payload) = file_recv_stream.buffered_file(file_header.size, buffer_size)
     {
         match common::timing_scope!(trace, "destination.file.create_and_write_buffered")
-            .measure(payload.create_at(dst_parent, dst_name, admission))
+            .measure(payload.create_at(dst_parent, dst_name, settings.no_cache, admission))
             .await
             .map_err(ProcessFileError::payload)?
         {
@@ -583,7 +584,7 @@ async fn process_single_file(
         DestinationCreateOutcome::Created(std_file) => {
             receive_file_payload(
                 file_recv_stream,
-                std_file,
+                settings.no_cache.writer(std_file),
                 file_header,
                 buffer_size,
                 admission,

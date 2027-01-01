@@ -58,8 +58,9 @@ async fn copies_without_copy_file_range_when_reflink_is_disabled() {
     for (name, policy_arg) in REFLINK_POLICIES {
         let dst = tmp.path().join(name);
         let mut cmd = std::process::Command::new("strace");
-        cmd.args(["-f", "-e", "trace=copy_file_range"])
-            .arg(assert_cmd::cargo::cargo_bin("rcp"));
+        cmd.args(["-f", "-e", "trace=copy_file_range,preadv2,pwritev2"])
+            .arg(assert_cmd::cargo::cargo_bin("rcp"))
+            .arg("--no-cache=both");
         let output = cmd
             .args(policy_arg)
             .arg(&src)
@@ -84,7 +85,93 @@ async fn copies_without_copy_file_range_when_reflink_is_disabled() {
             name != "never",
             "unexpected copy_file_range use with {name} reflink policy:\n{trace}"
         );
+        if trace.lines().any(|line| {
+            line.contains("copy_file_range(") && line.ends_with(&format!("= {}", expected.len()))
+        }) {
+            assert!(!trace.contains("preadv2("), "{trace}");
+            assert!(!trace.contains("pwritev2("), "{trace}");
+        }
         assert_eq!(std::fs::read(dst).unwrap(), expected);
+    }
+}
+
+#[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox cannot provide strace")]
+#[tokio::test]
+async fn no_cache_selects_only_the_requested_payload_syscalls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = source_file(tmp.path()).await;
+    let expected = std::fs::read(&src).unwrap();
+    for (name, policy, read, write) in [
+        ("default", None, true, false),
+        ("none", Some("--no-cache=none"), false, false),
+        ("read", Some("--no-cache=read"), true, false),
+        ("write", Some("--no-cache=write"), false, true),
+        ("both", Some("--no-cache=both"), true, true),
+    ] {
+        let dst = tmp.path().join(name);
+        let output = std::process::Command::new("strace")
+            .args([
+                "-f",
+                "-e",
+                "trace=preadv2,pwritev2",
+                "-e",
+                "raw=preadv2,pwritev2",
+            ])
+            .arg(assert_cmd::cargo::cargo_bin("rcp"))
+            .arg("--reflink=never")
+            .args(policy)
+            .arg(&src)
+            .arg(&dst)
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {trace}");
+        for (call, enabled) in [("preadv2(", read), ("pwritev2(", write)] {
+            let calls = trace.lines().filter(|line| line.contains(call));
+            assert_eq!(calls.clone().count() > 0, enabled, "{name}: {trace}");
+            for line in calls {
+                // raw flags work with strace versions that predate RWF_DONTCACHE
+                assert!(line.contains(", 0x80)"), "{name}: {line}");
+            }
+        }
+        assert_eq!(std::fs::read(dst).unwrap(), expected);
+    }
+}
+
+#[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox cannot provide strace")]
+#[tokio::test]
+async fn no_cache_retries_unsupported_hints_once_per_file_and_preserves_io_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = source_file(tmp.path()).await;
+    let expected = std::fs::read(&src).unwrap().repeat(17);
+    std::fs::write(&src, &expected).unwrap();
+    for (name, read, write, success) in [
+        ("unsupported", "ENOSYS", "EOPNOTSUPP", true),
+        ("read_error", "EIO", "EOPNOTSUPP", false),
+        ("write_error", "EOPNOTSUPP", "ENOSPC", false),
+    ] {
+        let dst = tmp.path().join(name);
+        let output = std::process::Command::new("strace")
+            .args(["-f", "-e", "trace=preadv2,pwritev2"])
+            .arg(format!("--inject=preadv2:error={read}"))
+            .arg(format!("--inject=pwritev2:error={write}"))
+            .arg(assert_cmd::cargo::cargo_bin("rcp"))
+            .args(["--reflink=never", "--no-cache=both"])
+            .arg(&src)
+            .arg(&dst)
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{name}: {trace}");
+        assert_eq!(trace.matches("preadv2(").count(), 1, "{trace}");
+        assert_eq!(
+            trace.matches("pwritev2(").count(),
+            usize::from(read != "EIO"),
+            "{trace}"
+        );
+        if success {
+            assert_eq!(std::fs::read(dst).unwrap(), expected);
+        }
     }
 }
 
