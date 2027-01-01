@@ -4,7 +4,8 @@
 //! descriptor or a separate eviction request. Linux can still use existing cached data.
 //! Only newly cached pages are candidates for eviction, after writeback for writes.
 //! Support varies between filesystems in the same walk, so a rejected hint disables
-//! further attempts for this open file alone. The file travels with its blocking job.
+//! further attempts for this open file alone. As with `copy_file_range`, only an
+//! initial `EPERM` can indicate a blocked syscall. The file travels with its blocking job.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -49,26 +50,27 @@ impl std::fmt::Display for NoCache {
 impl NoCache {
     /// Apply the source policy to a borrowed local file or an owned remote file.
     pub fn reader<F>(self, file: F) -> PayloadFile<F> {
-        PayloadFile {
-            file,
-            hint: std::cell::Cell::new(matches!(self, Self::Read | Self::Both)),
-        }
+        PayloadFile::new(file, matches!(self, Self::Read | Self::Both))
     }
 
     /// Apply the destination policy to a borrowed local file or an owned remote file.
     pub fn writer<F>(self, file: F) -> PayloadFile<F> {
-        PayloadFile {
-            file,
-            hint: std::cell::Cell::new(matches!(self, Self::Write | Self::Both)),
-        }
+        PayloadFile::new(file, matches!(self, Self::Write | Self::Both))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hint {
+    Off,
+    Requested,
+    Accepted,
 }
 
 /// A file and its remaining cache hint, reused across chunks and sparse extents.
 #[derive(Debug)]
 pub struct PayloadFile<F = File> {
     file: F,
-    hint: std::cell::Cell<bool>,
+    hint: std::cell::Cell<Hint>,
 }
 
 // rustix accepts kernel flags it does not yet name.
@@ -81,34 +83,58 @@ impl<F: AsFd> AsFd for PayloadFile<F> {
     }
 }
 
-impl<F: AsFd> PayloadFile<F> {
+impl<F> PayloadFile<F> {
+    fn new(file: F, requested: bool) -> Self {
+        let hint = if requested {
+            Hint::Requested
+        } else {
+            Hint::Off
+        };
+        Self {
+            file,
+            hint: std::cell::Cell::new(hint),
+        }
+    }
+
     /// Return the same descriptor for metadata and checked close.
     pub fn into_inner(self) -> F {
         self.file
     }
 
-    fn attempt(&self, result: rustix::io::Result<usize>) -> Option<std::io::Result<usize>> {
-        match result {
-            Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {
-                self.hint.set(false);
-                None
-            }
-            result => Some(result.map_err(Into::into)),
+    fn attempt(
+        &self,
+        op: impl FnOnce() -> rustix::io::Result<usize>,
+    ) -> Option<std::io::Result<usize>> {
+        use rustix::io::Errno;
+        let hint = self.hint.get();
+        if hint == Hint::Off {
+            return None;
         }
+        match op() {
+            Ok(n) => {
+                self.hint.set(Hint::Accepted);
+                return Some(Ok(n));
+            }
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) => {}
+            Err(Errno::PERM) if hint == Hint::Requested => {}
+            Err(error) => return Some(Err(error.into())),
+        }
+        self.hint.set(Hint::Off);
+        None
     }
 }
 
 impl<F: std::borrow::Borrow<File> + AsFd> PayloadFile<F> {
     // preadv2 and pwritev2 use offset -1 to advance the file cursor like read and write.
     fn read_chunk(&self, buf: &mut [u8], offset: Option<u64>) -> std::io::Result<usize> {
-        if self.hint.get()
-            && let Some(result) = self.attempt(rustix::io::preadv2(
+        if let Some(result) = self.attempt(|| {
+            rustix::io::preadv2(
                 self,
                 &mut [std::io::IoSliceMut::new(buf)],
                 offset.unwrap_or(u64::MAX),
                 DONT_CACHE,
-            ))
-        {
+            )
+        }) {
             return result;
         }
         match offset {
@@ -118,14 +144,14 @@ impl<F: std::borrow::Borrow<File> + AsFd> PayloadFile<F> {
     }
 
     fn write_chunk(&self, buf: &[u8], offset: Option<u64>) -> std::io::Result<usize> {
-        if self.hint.get()
-            && let Some(result) = self.attempt(rustix::io::pwritev2(
+        if let Some(result) = self.attempt(|| {
+            rustix::io::pwritev2(
                 self,
                 &[std::io::IoSlice::new(buf)],
                 offset.unwrap_or(u64::MAX),
                 DONT_CACHE,
-            ))
-        {
+            )
+        }) {
             return result;
         }
         match offset {
@@ -158,5 +184,19 @@ impl Write for PayloadFile {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn permission_error_after_a_successful_hint_is_fatal() {
+        let file = super::NoCache::Read.reader(());
+        assert_eq!(file.attempt(|| Ok(1)).unwrap().unwrap(), 1);
+        let error = file
+            .attempt(|| Err(rustix::io::Errno::PERM))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
     }
 }
