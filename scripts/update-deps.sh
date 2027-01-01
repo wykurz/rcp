@@ -16,6 +16,9 @@
 #                     Dependabot, which rewrites a requirement only when forced to. The trade is
 #                     that our published crates get a rising minimum-version floor; `--compatible
 #                     ignore` is the knob if that ever becomes a problem for a downstream user.
+#                     `--recursive false` leaves recursive lockfile updates to the next step.
+#                     cargo-edit otherwise resolves them offline and can fail on yanked crates
+#                     when the replacement is not already downloaded.
 #   cargo update   -- refreshes the lockfile; MSRV-aware because the workspace sets resolver = "3".
 #                     This is the half that keeps a *transitive* dependency from raising the floor,
 #                     which `cargo upgrade` cannot see.
@@ -221,7 +224,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 
     echo "🔍 Dependency updates available (dry run, nothing will be written):"
     echo ""
-    cargo upgrade --dry-run --incompatible allow
+    cargo upgrade --dry-run --recursive false --incompatible allow
     echo ""
     # These two previews are independent, not composed: --dry-run leaves the manifests alone, so
     # the lockfile preview below resolves the requirements as they are on disk today rather than
@@ -233,7 +236,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     cargo update --dry-run
 else
     echo "⬆️  Upgrading manifest requirements..."
-    cargo upgrade --incompatible allow
+    cargo upgrade --recursive false --incompatible allow
     echo ""
     echo "🔒 Refreshing the lockfile..."
     cargo update
