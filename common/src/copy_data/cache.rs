@@ -26,9 +26,9 @@ use std::os::unix::fs::FileExt;
 )]
 pub enum NoCache {
     /// Use normal caching on both sides.
+    #[default]
     None,
     /// Avoid caching newly read source data.
-    #[default]
     Read,
     /// Avoid retaining destination data after writeback.
     Write,

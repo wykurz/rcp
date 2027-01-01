@@ -416,10 +416,10 @@ other workloads during a one-pass backup.
 
 | `--no-cache`     | When to use it                                                                  |
 | ---------------- | ------------------------------------------------------------------------------- |
-| `read` (default) | You expect to use the destination soon but read the source only once.           |
+| `none` (default) | You want normal caching on both sides, for example for repeated copies.         |
+| `read`           | You expect to use the destination soon but read the source only once.           |
 | `write`          | You plan to reread the source and can discard destination data after writeback. |
 | `both`           | You expect to reuse neither side soon.                                          |
-| `none`           | You want normal caching on both sides, for example for repeated copies.         |
 
 This applies to all file sizes in remote transfers and local userspace copies. Local copies still
 try `copy_file_range` first with `--reflink=auto`. The hint applies only to bytes read or written in

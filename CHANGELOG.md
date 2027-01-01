@@ -9,9 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `rcp` and `rlink --update` accept `--no-cache=none|read|write|both` for remote transfers and local
-  userspace copies. By default they ask Linux to discard newly cached source data after reading it.
-  Kernel copies including reflinks still take precedence.
+- `rcp` and `rlink --update` can ask Linux to discard newly cached file data on reads, writes or
+  both with `--no-cache=none|read|write|both`. Normal caching remains the default. Local copies
+  still try `copy_file_range` first when enabled.
 
 ## [0.45.0] - 2026-12-26
 
