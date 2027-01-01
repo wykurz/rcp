@@ -147,6 +147,7 @@ async fn no_cache_retries_unsupported_hints_once_per_file_and_preserves_io_error
     std::fs::write(&src, &expected).unwrap();
     for (name, read, write, success) in [
         ("unsupported", "ENOSYS", "EOPNOTSUPP", true),
+        ("denied", "EPERM", "EPERM", true),
         ("read_error", "EIO", "EOPNOTSUPP", false),
         ("write_error", "EOPNOTSUPP", "ENOSPC", false),
     ] {
