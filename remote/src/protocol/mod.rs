@@ -642,6 +642,8 @@ pub struct RcpdConfig {
     /// Mirror of master's `--auto-meta-histogram-interval`.
     pub auto_meta_histogram_interval: std::time::Duration,
     // common::copy::Settings
+    /// File payload cache hints passed to both daemons.
+    pub no_cache: common::copy_data::NoCache,
     /// Sparse file detection and transmission policy (`--sparse`).
     pub sparse: common::copy_data::SparsePolicy,
     /// Follow symlinks on the source instead of copying them as symlinks (`--dereference`).
@@ -727,6 +729,7 @@ impl RcpdConfig {
             format!("--ops-throttle={}", self.ops_throttle),
             format!("--iops-throttle={}", self.iops_throttle),
             format!("--chunk-size={}", self.chunk_size),
+            format!("--no-cache={}", self.no_cache),
             format!("--overwrite-compare={}", self.overwrite_compare),
             format!(
                 "--overwrite-manifest-max-entries={}",
@@ -1698,6 +1701,7 @@ mod tests {
             auto_meta_histogram: false,
             auto_meta_histogram_log: None,
             auto_meta_histogram_interval: std::time::Duration::from_secs(1),
+            no_cache: common::copy_data::NoCache::default(),
             sparse: common::copy_data::SparsePolicy::default(),
             dereference: false,
             require_toctou_safe: false,

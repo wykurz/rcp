@@ -408,6 +408,28 @@ It can be revisited when a concrete requirement exists.
 Remote transfers already stream file bytes between `rcpd` processes, so `auto` and `never` have the
 same effect for remote copies. The option does not change the remote wire protocol.
 
+### Page cache (`--no-cache`)
+
+`rcp` and `rlink --update` can ask Linux to discard file data brought into the page cache by the
+copy. For example, `rcp --no-cache=both host:/archive /backup` can leave more memory available for
+other workloads during a one-pass backup.
+
+| `--no-cache`     | When to use it                                                                  |
+| ---------------- | ------------------------------------------------------------------------------- |
+| `read` (default) | You expect to use the destination soon but read the source only once.           |
+| `write`          | You plan to reread the source and can discard destination data after writeback. |
+| `both`           | You expect to reuse neither side soon.                                          |
+| `none`           | You want normal caching on both sides, for example for repeated copies.         |
+
+This applies to all file sizes in remote transfers and local userspace copies. Local copies still
+try `copy_file_range` first with `--reflink=auto`. The hint applies only to bytes read or written in
+userspace, including when the kernel copy falls back partway through a file.
+
+The hint (`RWF_DONTCACHE`) needs Linux 6.14 or later and filesystem support on the selected side. It
+allows reuse of data already cached. An unsupported hint costs one failed request per open file on
+that side before normal I/O resumes. Writes can start writeback sooner. This option provides no
+durability guarantee.
+
 ### Sparse files (`--sparse`)
 
 `--sparse=auto|always|never` controls sparse hole detection and preservation in `rcp` (both remote

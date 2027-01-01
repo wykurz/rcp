@@ -20,7 +20,9 @@
 //! files of 1 MB.
 //!
 //! File I/O runs as blocking jobs that take the file and the buffer and hand both back, so there is
-//! one copy of the payload on each side and no buffering in between.
+//! one copy of the payload on each side and no buffering in between. The [`PayloadFile`]
+//! carries its cache policy across jobs, including positioned sparse I/O. A complete
+//! payload already in the decoder uses the same policy in [`BufferedFile::create_at`].
 //!
 //! When a session configures `--remote-bandwidth-limit`, source data connections share one
 //! [`throttle::BandwidthLimiter`] attached via [`SendStream::with_bandwidth_limiter`]. Enabled
@@ -30,6 +32,7 @@
 
 use anyhow::Context as _;
 use bytes::Buf;
+use common::copy_data::PayloadFile;
 use futures::SinkExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -79,12 +82,12 @@ enum SparseReadStep {
     Chunk {
         offset: u64,
         len: usize,
-        next: Option<(std::fs::File, SparseReadState)>,
+        next: Option<(PayloadFile, SparseReadState)>,
     },
     Done,
 }
 
-fn verify_sparse_eof(file: std::fs::File, size: u64) -> std::io::Result<()> {
+fn verify_sparse_eof(file: PayloadFile, size: u64) -> std::io::Result<()> {
     let end_result = common::copy_data::seek_end(&file);
     drop(file);
     match end_result {
@@ -98,7 +101,7 @@ fn verify_sparse_eof(file: std::fs::File, size: u64) -> std::io::Result<()> {
 }
 
 fn read_sparse_extent_step(
-    file: std::fs::File,
+    file: PayloadFile,
     current: std::ops::Range<u64>,
     pos: u64,
     size: u64,
@@ -176,7 +179,7 @@ fn read_sparse_extent_step(
 }
 
 fn read_sparse_dense_step(
-    file: std::fs::File,
+    file: PayloadFile,
     pos: u64,
     size: u64,
     buffer: &mut [u8],
@@ -211,7 +214,7 @@ fn read_sparse_dense_step(
 }
 
 fn read_sparse_step(
-    file: std::fs::File,
+    file: PayloadFile,
     state: SparseReadState,
     size: u64,
     buffer: &mut [u8],
@@ -610,7 +613,7 @@ impl<W: AsyncWrite + Unpin> SendStream<W> {
     pub async fn send_message_with_sparse_file<T: serde::Serialize>(
         &mut self,
         obj: &T,
-        mut file: std::fs::File,
+        mut file: PayloadFile,
         size: u64,
         configured: usize,
         plan: SparseReadPlan,
@@ -803,13 +806,17 @@ impl BufferedFile<'_> {
         self,
         parent: &common::safedir::Dir,
         name: &std::ffi::OsStr,
+        no_cache: common::copy_data::NoCache,
         admission: &throttle::OpenFileGuard,
     ) -> anyhow::Result<std::io::Result<std::fs::File>> {
         use std::io::Write as _;
 
         let payload = self.buffer.split_to(self.len);
         let create = parent.create_file_and_then(name, move |created| match created {
-            Ok(mut file) => Ok(file.write_all(&payload).map(|()| file)),
+            Ok(file) => {
+                let mut writer = no_cache.writer(file);
+                Ok(writer.write_all(&payload).map(|()| writer.into_inner()))
+            }
             Err(error) => Err((error, payload)),
         });
         match common::safedir::with_fd_admission(admission.admission(), create)
@@ -1152,13 +1159,16 @@ impl<R: AsyncRead + Unpin> RecvStream<R> {
     /// positioned write or blocking job fails, or the trailing `ftruncate` fails (tagged with
     /// [`PayloadConsumedOnWriteError`]).
     #[instrument(level = "trace", skip(self, file, admission))]
-    pub async fn copy_sparse_extents_to_blocking_file(
+    pub async fn copy_sparse_extents_to_blocking_file<F>(
         &mut self,
-        mut file: std::fs::File,
+        mut file: F,
         logical_size: u64,
         buffer_size: usize,
         admission: &throttle::OpenFileGuard,
-    ) -> anyhow::Result<std::fs::File> {
+    ) -> anyhow::Result<F>
+    where
+        F: std::os::unix::fs::FileExt + std::os::fd::AsFd + Send + 'static,
+    {
         let max_chunk = file_buffer_size(logical_size, buffer_size);
         let mut scratch: Box<[u8]> = Box::default();
         let mut prev_end: u64 = 0;

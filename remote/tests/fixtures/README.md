@@ -1,7 +1,7 @@
 # Remote wire fixtures
 
-`wire-v20.txt` records named, fixed bitcode payloads (hexadecimal, one message per line) for
-`remote::version::WIRE_REVISION = 20`. `wire_compatibility.rs` selects the fixture set by revision;
+`wire-v21.txt` records named, fixed bitcode payloads (hexadecimal, one message per line) for
+`remote::version::WIRE_REVISION = 21`. `wire_compatibility.rs` selects the fixture set by revision;
 an unrecognized revision fails even if its bytes have not changed. The tests encode deterministic
 values to those bytes and separately decode the stored bytes to named field values, compared through
 Serde JSON values. They never regenerate fixtures while testing.

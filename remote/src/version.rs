@@ -69,7 +69,8 @@ pub struct ProtocolVersion {
 /// Revision 20 adds remote content comparison (`SourceMessage::ContentHashRequest`,
 /// `DestinationMessage::ContentHashResponse`, `ContentHashOutcome`), `is_root` on
 /// `SourceMessage::FileUnchanged`, and `manifest_complete` on `DestinationMessage::DirectoryReady`.
-pub const WIRE_REVISION: u32 = 20;
+/// Revision 21 adds the `--no-cache` daemon spawn argument. Serialized payloads are unchanged.
+pub const WIRE_REVISION: u32 = 21;
 
 impl ProtocolVersion {
     /// Get the current protocol version

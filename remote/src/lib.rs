@@ -5238,6 +5238,7 @@ mod tests {
                 auto_meta_histogram: false,
                 auto_meta_histogram_log: None,
                 auto_meta_histogram_interval: std::time::Duration::from_secs(1),
+                no_cache: common::copy_data::NoCache::default(),
                 sparse: common::copy_data::SparsePolicy::default(),
                 dereference: false,
                 require_toctou_safe: false,

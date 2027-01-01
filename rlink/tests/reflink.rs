@@ -95,8 +95,9 @@ async fn copies_updates_without_copy_file_range_when_reflink_is_disabled() {
         let dst = tmp.path().join(name);
         let cmd = update_command(&src, &update, &dst, policy_arg);
         let output = std::process::Command::new("strace")
-            .args(["-f", "-e", "trace=copy_file_range"])
+            .args(["-f", "-e", "trace=copy_file_range,preadv2,pwritev2"])
             .arg(cmd.get_program())
+            .arg("--no-cache=write")
             .args(cmd.get_args())
             .output()
             .unwrap_or_else(|err| {
@@ -118,6 +119,10 @@ async fn copies_updates_without_copy_file_range_when_reflink_is_disabled() {
             name != "never",
             "unexpected copy_file_range use with {name} reflink policy:\n{trace}"
         );
+        if name == "never" {
+            assert!(trace.contains("pwritev2("), "{trace}");
+            assert!(!trace.contains("preadv2("), "{trace}");
+        }
         assert_updated_tree(&src, &update, &dst);
     }
 }

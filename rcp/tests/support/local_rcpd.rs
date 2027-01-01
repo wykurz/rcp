@@ -215,6 +215,7 @@ pub(crate) async fn run_remote_copy_with_options(
         auto_meta_histogram: false,
         auto_meta_histogram_log: None,
         auto_meta_histogram_interval: Duration::from_mins(1),
+        no_cache: common::copy_data::NoCache::default(),
         sparse: options.sparse,
         dereference: false,
         require_toctou_safe: false,
