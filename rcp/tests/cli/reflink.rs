@@ -102,7 +102,7 @@ async fn no_cache_selects_only_the_requested_payload_syscalls() {
     let src = source_file(tmp.path()).await;
     let expected = std::fs::read(&src).unwrap();
     for (name, policy, read, write) in [
-        ("default", None, true, false),
+        ("default", None, false, false),
         ("none", Some("--no-cache=none"), false, false),
         ("read", Some("--no-cache=read"), true, false),
         ("write", Some("--no-cache=write"), false, true),
