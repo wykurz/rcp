@@ -151,6 +151,11 @@ setup_mock() { # $1 = canned `cargo update --verbose` output
 echo "\$*" >> "$mock_root/calls.txt"
 pwd >> "$mock_root/cwds.txt"
 if [ "\$1" = "upgrade" ]; then
+    # A recursive upgrade would invoke cargo update offline before the explicit online update.
+    if [[ " \$* " != *" --recursive false "* ]]; then
+        echo "unexpected offline recursive resolution" >&2
+        exit 1
+    fi
     # cargo-edit resolves workspace metadata before honouring --dry-run, and that rewrites a stale
     # lockfile. Reproduce that here: it is the whole reason the guard exists.
     echo "mutated by cargo upgrade" >> "\$PWD/Cargo.lock"
@@ -274,6 +279,21 @@ if [ "$(cat "$mock_root/repo/Cargo.lock")" != "original lockfile" ]; then
     echo -e "${RED}FAIL: the lockfile was not restored when the run failed${NC}"
     FAILED=1
 fi
+cleanup_mock
+
+# 4. the real update delegates recursive resolution to the following online cargo update.
+setup_mock "$HELD"
+printf 'original lockfile\n' > "$mock_root/repo/Cargo.lock"
+out=$(run_mock) || {
+    echo -e "${RED}FAIL: real update exited nonzero${NC}"; echo "$out" | sed 's/^/    /'; FAILED=1
+}
+expected_calls=$(printf '%s\n' 'upgrade --recursive false --incompatible allow' 'update' 'update --dry-run --verbose --color never')
+if [ "$(cat "$mock_root/calls.txt")" != "$expected_calls" ]; then
+    echo -e "${RED}FAIL: wrong lockfile resolution sequence${NC}"
+    sed 's/^/    /' "$mock_root/calls.txt"
+    FAILED=1
+fi
+assert_mock_ran_in_repo
 cleanup_mock
 
 if [ "$FAILED" -ne 0 ]; then
