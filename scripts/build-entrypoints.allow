@@ -20,8 +20,8 @@ scripts/check-crates-published.sh	metadata="$(cargo metadata --no-deps --format-
 scripts/update-deps.sh	Reads `cargo update --verbose` output; used by the tests.
 scripts/update-deps.sh	cargo update
 scripts/update-deps.sh	cargo update --dry-run
-scripts/update-deps.sh	cargo upgrade --dry-run --incompatible allow
-scripts/update-deps.sh	cargo upgrade --incompatible allow
+scripts/update-deps.sh	cargo upgrade --dry-run --recursive false --incompatible allow
+scripts/update-deps.sh	cargo upgrade --recursive false --incompatible allow
 scripts/update-deps.sh	echo "cargo reported $raw_holdbacks package(s) held back for Rust-version reasons," >&2
 scripts/update-deps.sh	echo -e "${RED}ERROR: the MSRV report does not match cargo's output.${NC}" >&2
 scripts/update-deps.sh	for tool in cargo cargo-upgrade; do
