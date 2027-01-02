@@ -772,7 +772,7 @@ async fn send_file_tcp(
         send_opened_file_payload(
             &mut pooled_stream,
             &file_header,
-            settings.no_cache.reader(file),
+            settings.cache_hints.read.clone().attach(file),
             payload_plan,
             settings.remote_copy_buffer_size,
             &file_guard,

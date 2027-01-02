@@ -76,7 +76,8 @@ struct Args {
     /// Ask Linux to discard newly cached file data after reading or writing
     ///
     /// Applies to remote transfers and local userspace copies. Kernel copies including
-    /// reflinks still take precedence. Unsupported filesystems use normal caching.
+    /// reflinks still take precedence. An unsupported hint turns off hints on that side
+    /// for the rest of the tree, including other mounts.
     #[arg(
         long,
         value_enum,
@@ -1202,7 +1203,7 @@ fn build_local_copy_settings(args: &Args) -> anyhow::Result<common::copy::Settin
     });
     Ok(common::copy::Settings {
         reflink: args.reflink,
-        no_cache: args.no_cache,
+        cache_hints: args.no_cache.hints(),
         sparse: args
             .sparse
             .resolve(args.sparse_min_size, args.sparse_zero_block_size),

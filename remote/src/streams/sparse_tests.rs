@@ -44,7 +44,10 @@ async fn round_trip_sparse_all_hole_and_multi_extent_preserves_holes_and_framing
         // send all-hole file: must allocate zero payload buffer
         send.send_message_with_sparse_file(
             &(1u32, hole_size),
-            common::copy_data::NoCache::Read.reader(src_hole),
+            common::copy_data::NoCache::Read
+                .hints()
+                .read
+                .attach(src_hole),
             hole_size,
             8 * 1024,
             SparseReadPlan::HoleOnly,
@@ -64,7 +67,10 @@ async fn round_trip_sparse_all_hole_and_multi_extent_preserves_holes_and_framing
         };
         send.send_message_with_sparse_file(
             &(2u32, mixed_size),
-            common::copy_data::NoCache::Read.reader(src_mixed),
+            common::copy_data::NoCache::Read
+                .hints()
+                .read
+                .attach(src_mixed),
             mixed_size,
             8 * 1024,
             SparseReadPlan::Extents { current: initial },
@@ -146,7 +152,10 @@ async fn zero_block_scan_makes_dense_zero_file_sparse_over_the_wire() -> anyhow:
             let mut send = SendStream::new(&mut wire);
             send.send_message_with_sparse_file(
                 &(logical as u64),
-                common::copy_data::NoCache::Read.reader(src_handle),
+                common::copy_data::NoCache::Read
+                    .hints()
+                    .read
+                    .attach(src_handle),
                 logical as u64,
                 64 * 1024,
                 plan,
@@ -222,7 +231,10 @@ async fn zero_block_scan_granularity_controls_wire_extent_fragmentation() -> any
             let mut send = SendStream::new(&mut wire);
             send.send_message_with_sparse_file(
                 &(logical as u64),
-                common::copy_data::NoCache::Read.reader(src_handle),
+                common::copy_data::NoCache::Read
+                    .hints()
+                    .read
+                    .attach(src_handle),
                 logical as u64,
                 128 * 1024,
                 SparseReadPlan::Dense,
@@ -266,7 +278,7 @@ async fn sparse_buffer_retention_respects_configured_limits() -> anyhow::Result<
         let mut send = SendStream::new(&mut wire).with_payload_buffer_retention_limit(limit);
         send.send_message_with_sparse_file(
             &logical,
-            common::copy_data::NoCache::Read.reader(src),
+            common::copy_data::NoCache::Read.hints().read.attach(src),
             logical,
             32 * 1024,
             SparseReadPlan::Extents {
@@ -327,7 +339,10 @@ async fn sender_detects_concurrent_truncation_in_all_hole_and_trailing_hole_file
     let err = send
         .send_message_with_sparse_file(
             &8192u64,
-            common::copy_data::NoCache::Read.reader(src_hole),
+            common::copy_data::NoCache::Read
+                .hints()
+                .read
+                .attach(src_hole),
             8192,
             4096,
             SparseReadPlan::HoleOnly,
@@ -356,7 +371,10 @@ async fn sender_detects_concurrent_truncation_in_all_hole_and_trailing_hole_file
     let err2 = send2
         .send_message_with_sparse_file(
             &(64 * 1024u64),
-            common::copy_data::NoCache::Read.reader(src_trailing),
+            common::copy_data::NoCache::Read
+                .hints()
+                .read
+                .attach(src_trailing),
             64 * 1024,
             4096,
             SparseReadPlan::Extents { current: initial },
@@ -519,7 +537,10 @@ async fn retained_buffer_larger_than_configured_still_bounds_sparse_chunks() -> 
     sparse_src.write_all_at(&vec![0x22; 20 * 1024], 0)?;
     send.send_message_with_sparse_file(
         &1u32,
-        common::copy_data::NoCache::Read.reader(sparse_src),
+        common::copy_data::NoCache::Read
+            .hints()
+            .read
+            .attach(sparse_src),
         20 * 1024,
         8 * 1024,
         SparseReadPlan::Extents {
@@ -573,7 +594,7 @@ async fn mixed_size_sparse_extents_preserve_prior_retained_buffers() -> anyhow::
         send.framed.get_mut().clear();
         send.send_message_with_sparse_file(
             &logical,
-            common::copy_data::NoCache::Read.reader(src),
+            common::copy_data::NoCache::Read.hints().read.attach(src),
             logical,
             32 * 1024,
             SparseReadPlan::Extents {
@@ -626,7 +647,7 @@ async fn invalid_initial_sparse_extent_is_rejected_before_sending_header() -> an
         let err = send
             .send_message_with_sparse_file(
                 &8192u64,
-                common::copy_data::NoCache::Read.reader(src),
+                common::copy_data::NoCache::Read.hints().read.attach(src),
                 8192,
                 4096,
                 SparseReadPlan::Extents { current: bad_range },

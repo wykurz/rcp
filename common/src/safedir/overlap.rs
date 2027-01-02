@@ -584,7 +584,7 @@ mod tests {
             reflink: crate::copy_data::ReflinkMode::default(),
             sparse: crate::copy_data::SparsePolicy::default(),
             local_copy_handoff: crate::copy::LocalCopyHandoff::default(),
-            no_cache: crate::copy_data::NoCache::default(),
+            cache_hints: crate::copy_data::CacheHints::default(),
             local_copy_buffer_retention_limit: crate::copy_data::BufferRetentionLimit::default(),
             dereference: false,
             fail_early: true,

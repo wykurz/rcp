@@ -426,9 +426,13 @@ try `copy_file_range` first with `--reflink=auto`. The hint applies only to byte
 userspace, including when the kernel copy falls back partway through a file.
 
 The hint (`RWF_DONTCACHE`) needs Linux 6.14 or later and filesystem support on the selected side. It
-allows reuse of data already cached. An unsupported hint costs one failed request per open file on
-that side before normal I/O resumes. Writes can start writeback sooner. This option provides no
+allows reuse of data already cached. Writes can start writeback sooner. This option provides no
 durability guarantee.
+
+If a filesystem rejects a read hint, the rest of that source tree uses normal reads. Write hints
+fall back independently on the destination. Concurrent requests may already be in flight. In a tree
+that spans mounts, one unsupported mount can disable hints on that side even for files on other
+mounts. Each explicit source operand starts fresh.
 
 ### Sparse files (`--sparse`)
 

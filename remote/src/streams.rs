@@ -806,7 +806,7 @@ impl BufferedFile<'_> {
         self,
         parent: &common::safedir::Dir,
         name: &std::ffi::OsStr,
-        no_cache: common::copy_data::NoCache,
+        write_hint: common::copy_data::CacheHint,
         admission: &throttle::OpenFileGuard,
     ) -> anyhow::Result<std::io::Result<std::fs::File>> {
         use std::io::Write as _;
@@ -814,7 +814,7 @@ impl BufferedFile<'_> {
         let payload = self.buffer.split_to(self.len);
         let create = parent.create_file_and_then(name, move |created| match created {
             Ok(file) => {
-                let mut writer = no_cache.writer(file);
+                let mut writer = write_hint.attach(file);
                 Ok(writer.write_all(&payload).map(|()| writer.into_inner()))
             }
             Err(error) => Err((error, payload)),

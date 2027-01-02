@@ -64,7 +64,7 @@
 //! sets times after this returns).
 mod cache;
 
-pub use cache::{NoCache, PayloadFile};
+pub use cache::{CacheHint, CacheHints, NoCache, PayloadFile};
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;

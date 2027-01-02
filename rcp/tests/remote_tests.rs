@@ -10444,7 +10444,7 @@ fn strace_binary() -> String {
 /// both spawns at a wrapper that execs the real rcpd under strace. One trace file per pid
 /// (`rcpd.$$`) keeps the two rcpds, and the separate `--protocol-version` probe, from clobbering
 /// each other's output.
-fn trace_rcpd_syscalls(args: &[&str], syscalls: &str) -> Vec<String> {
+fn trace_rcpd_syscalls(args: &[&str], strace_args: &'static str) -> Vec<String> {
     let strace = strace_binary();
     let scratch = tempfile::tempdir().unwrap();
     let traces = scratch.path().join("traces");
@@ -10455,7 +10455,7 @@ fn trace_rcpd_syscalls(args: &[&str], syscalls: &str) -> Vec<String> {
         &wrapper,
         format!(
             "#!/bin/sh\nexec {} -f -y -o \"{}/rcpd.$$\" \
-             -e trace={syscalls} {} \"$@\"\n",
+             {strace_args} {} \"$@\"\n",
             strace,
             traces.display(),
             rcpd.display(),
@@ -10478,7 +10478,7 @@ fn trace_rcpd_syscalls(args: &[&str], syscalls: &str) -> Vec<String> {
 fn count_rcpd_xattr_syscalls(args: &[&str]) -> Vec<String> {
     trace_rcpd_syscalls(
         args,
-        "getxattr,fgetxattr,lgetxattr,listxattr,flistxattr,llistxattr",
+        "-e trace=getxattr,fgetxattr,lgetxattr,listxattr,flistxattr,llistxattr",
     )
     .into_iter()
     .filter(|line| line.contains("getxattr(") || line.contains("listxattr("))
@@ -10489,16 +10489,51 @@ fn count_rcpd_xattr_syscalls(args: &[&str]) -> Vec<String> {
 fn remote_no_cache_hints_cover_raw_and_sparse_payloads() {
     require_local_ssh();
     let (src_dir, dst_dir) = setup_test_env();
+    // separate copies exercise each path even when the host rejects the first hint
+    for (name, size, sparse) in [
+        ("tiny", 1000, "never"),
+        ("large", 256 * 1024 + 17, "never"),
+        ("sparse", 256 * 1024 + 17, "always"),
+    ] {
+        let src = src_dir.path().join(name);
+        let dst = dst_dir.path().join(name);
+        create_test_file(&src, &"x".repeat(size), 0o644);
+        let lines = trace_rcpd_syscalls(
+            &[
+                "--no-cache=both",
+                &format!("--sparse={sparse}"),
+                "--remote-copy-buffer-size=64KiB",
+                &format!("localhost:{}", src.display()),
+                &format!("localhost:{}", dst.display()),
+            ],
+            "-e trace=preadv2,pwritev2",
+        );
+        for syscall in ["preadv2(", "pwritev2("] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(syscall) && line.contains(&format!("/{name}>"))),
+                "{name} {syscall}: {lines:?}"
+            );
+        }
+        assert_eq!(std::fs::read(dst).unwrap(), std::fs::read(src).unwrap());
+    }
+}
+
+#[test]
+fn remote_no_cache_stops_retrying_each_unsupported_side_across_files() {
+    require_local_ssh();
+    let (src_dir, dst_dir) = setup_test_env();
     let src = src_dir.path().join("tree");
     std::fs::create_dir(&src).unwrap();
     for (name, size) in [("tiny", 1000), ("large", 256 * 1024 + 17)] {
         create_test_file(&src.join(name), &"x".repeat(size), 0o644);
     }
-    for (mode, sparse, read, write) in [
-        ("read", "never", true, false),
-        ("write", "never", false, true),
-        ("both", "always", true, true),
-        ("none", "always", false, false),
+    for (mode, sparse, reads, writes) in [
+        ("read", "never", 1, 0),
+        ("write", "never", 0, 1),
+        ("both", "always", 1, 1),
+        ("none", "always", 0, 0),
     ] {
         let dst = dst_dir.path().join(mode);
         let lines = trace_rcpd_syscalls(
@@ -10506,19 +10541,20 @@ fn remote_no_cache_hints_cover_raw_and_sparse_payloads() {
                 &format!("--no-cache={mode}"),
                 &format!("--sparse={sparse}"),
                 "--remote-copy-buffer-size=64KiB",
+                "--max-files-in-flight=1",
                 &format!("localhost:{}", src.display()),
                 &format!("localhost:{}", dst.display()),
             ],
-            "preadv2,pwritev2",
+            "-e trace=preadv2,pwritev2 --inject=preadv2,pwritev2:error=EOPNOTSUPP",
         );
+        for (syscall, count) in [("preadv2(", reads), ("pwritev2(", writes)] {
+            assert_eq!(
+                lines.iter().filter(|line| line.contains(syscall)).count(),
+                count,
+                "{mode} {syscall}: {lines:?}"
+            );
+        }
         for name in ["tiny", "large"] {
-            let suffix = format!("/{name}>");
-            for (syscall, enabled) in [("preadv2(", read), ("pwritev2(", write)] {
-                let seen = lines
-                    .iter()
-                    .any(|line| line.contains(syscall) && line.contains(&suffix));
-                assert_eq!(seen, enabled, "{mode} {name} {syscall}: {lines:?}");
-            }
             assert_eq!(
                 std::fs::read(dst.join(name)).unwrap(),
                 std::fs::read(src.join(name)).unwrap()

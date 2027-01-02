@@ -3,14 +3,19 @@
 //! [`PayloadFile`] adds `RWF_DONTCACHE` to the I/O itself, without a probe, a second
 //! descriptor or a separate eviction request. Linux can still use existing cached data.
 //! Only newly cached pages are candidates for eviction, after writeback for writes.
-//! Support varies between filesystems in the same walk, so a rejected hint disables
-//! further attempts for this open file alone. As with `copy_file_range`, only an
-//! initial `EPERM` can indicate a blocked syscall. The file travels with its blocking job.
+//!
+//! Clones of [`CacheHints`] share one flag per requested side of a tree. A rejected
+//! hint disables that side even across mount points. This avoids probing every file
+//! on unsupported filesystems. The flags only ever turn off and publish no other
+//! data, so relaxed ordering suffices. Concurrent calls can race to reject the hint.
+//! Only an initial `EPERM` on the open file can indicate a blocked syscall.
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Select which side of a copy asks Linux to drop newly cached file data.
 #[derive(
@@ -48,29 +53,64 @@ impl std::fmt::Display for NoCache {
 }
 
 impl NoCache {
-    /// Apply the source policy to a borrowed local file or an owned remote file.
-    pub fn reader<F>(self, file: F) -> PayloadFile<F> {
-        PayloadFile::new(file, matches!(self, Self::Read | Self::Both))
-    }
-
-    /// Apply the destination policy to a borrowed local file or an owned remote file.
-    pub fn writer<F>(self, file: F) -> PayloadFile<F> {
-        PayloadFile::new(file, matches!(self, Self::Write | Self::Both))
+    /// Start independent read and write hints for one tree.
+    #[must_use]
+    pub fn hints(self) -> CacheHints {
+        CacheHints {
+            read: CacheHint::new(matches!(self, Self::Read | Self::Both)),
+            write: CacheHint::new(matches!(self, Self::Write | Self::Both)),
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hint {
-    Off,
-    Requested,
-    Accepted,
+/// Page cache hints shared by all workers copying one tree.
+#[derive(Clone, Debug, Default)]
+pub struct CacheHints {
+    /// Source reads.
+    pub read: CacheHint,
+    /// Destination writes.
+    pub write: CacheHint,
+}
+
+impl CacheHints {
+    /// Give a separate source operand its own support decisions.
+    pub(crate) fn for_new_tree(&self) -> Self {
+        Self {
+            read: CacheHint::new(self.read.enabled.is_some()),
+            write: CacheHint::new(self.write.enabled.is_some()),
+        }
+    }
+}
+
+/// A hint for one side of a tree. Unrequested hints need no shared allocation.
+#[derive(Clone, Debug, Default)]
+pub struct CacheHint {
+    enabled: Option<Arc<AtomicBool>>,
+}
+
+impl CacheHint {
+    fn new(requested: bool) -> Self {
+        Self {
+            enabled: requested.then(|| Arc::new(AtomicBool::new(true))),
+        }
+    }
+
+    /// Attach this side's hint to a borrowed local file or an owned remote file.
+    pub fn attach<F>(self, file: F) -> PayloadFile<F> {
+        PayloadFile {
+            file,
+            enabled: self.enabled,
+            accepted: std::cell::Cell::new(false),
+        }
+    }
 }
 
 /// A file and its remaining cache hint, reused across chunks and sparse extents.
 #[derive(Debug)]
 pub struct PayloadFile<F = File> {
     file: F,
-    hint: std::cell::Cell<Hint>,
+    enabled: Option<Arc<AtomicBool>>,
+    accepted: std::cell::Cell<bool>,
 }
 
 // rustix accepts kernel flags it does not yet name.
@@ -84,18 +124,6 @@ impl<F: AsFd> AsFd for PayloadFile<F> {
 }
 
 impl<F> PayloadFile<F> {
-    fn new(file: F, requested: bool) -> Self {
-        let hint = if requested {
-            Hint::Requested
-        } else {
-            Hint::Off
-        };
-        Self {
-            file,
-            hint: std::cell::Cell::new(hint),
-        }
-    }
-
     /// Return the same descriptor for metadata and checked close.
     pub fn into_inner(self) -> F {
         self.file
@@ -106,20 +134,20 @@ impl<F> PayloadFile<F> {
         op: impl FnOnce() -> rustix::io::Result<usize>,
     ) -> Option<std::io::Result<usize>> {
         use rustix::io::Errno;
-        let hint = self.hint.get();
-        if hint == Hint::Off {
+        let enabled = self.enabled.as_ref()?;
+        if !enabled.load(Ordering::Relaxed) {
             return None;
         }
         match op() {
             Ok(n) => {
-                self.hint.set(Hint::Accepted);
+                self.accepted.set(true);
                 return Some(Ok(n));
             }
             Err(Errno::OPNOTSUPP | Errno::NOSYS) => {}
-            Err(Errno::PERM) if hint == Hint::Requested => {}
+            Err(Errno::PERM) if !self.accepted.get() => {}
             Err(error) => return Some(Err(error.into())),
         }
-        self.hint.set(Hint::Off);
+        enabled.store(false, Ordering::Relaxed);
         None
     }
 }
@@ -190,8 +218,48 @@ impl Write for PayloadFile {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_rejected_hint_only_disables_that_side_of_this_tree() {
+        let hints = super::NoCache::Both.hints();
+        let other_worker = hints.clone();
+        let reader = other_worker.read.clone().attach(());
+        let writer = other_worker.write.clone().attach(());
+        let rejected = hints
+            .read
+            .attach(())
+            .attempt(|| Err(rustix::io::Errno::OPNOTSUPP));
+        assert!(rejected.is_none());
+        assert!(reader.attempt(|| Ok(1)).is_none());
+        assert_eq!(writer.attempt(|| Ok(2)).unwrap().unwrap(), 2);
+        let rejected = hints
+            .write
+            .attach(())
+            .attempt(|| Err(rustix::io::Errno::NOSYS));
+        assert!(rejected.is_none());
+        assert!(writer.attempt(|| Ok(1)).is_none());
+        let fresh = other_worker.for_new_tree();
+        assert_eq!(fresh.read.attach(()).attempt(|| Ok(3)).unwrap().unwrap(), 3);
+        assert_eq!(
+            fresh.write.attach(()).attempt(|| Ok(4)).unwrap().unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_real_io_error_leaves_hints_enabled_for_other_files() {
+        let hints = super::NoCache::Both.hints();
+        let writer = hints.write.clone().attach(());
+        let error = writer
+            .attempt(|| Err(rustix::io::Errno::NOSPC))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        let next = hints.write.attach(());
+        assert_eq!(next.attempt(|| Ok(1)).unwrap().unwrap(), 1);
+    }
+
+    #[test]
     fn permission_error_after_a_successful_hint_is_fatal() {
-        let file = super::NoCache::Read.reader(());
+        let file = super::NoCache::Read.hints().read.attach(());
         assert_eq!(file.attempt(|| Ok(1)).unwrap().unwrap(), 1);
         let error = file
             .attempt(|| Err(rustix::io::Errno::PERM))

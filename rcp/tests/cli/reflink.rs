@@ -140,9 +140,13 @@ async fn no_cache_selects_only_the_requested_payload_syscalls() {
 
 #[cfg_attr(rcp_nix_sandbox, ignore = "Nix sandbox cannot provide strace")]
 #[tokio::test]
-async fn no_cache_retries_unsupported_hints_once_per_file_and_preserves_io_errors() {
+async fn no_cache_retries_unsupported_hints_once_per_side_of_a_tree_and_preserves_io_errors() {
     let tmp = tempfile::tempdir().unwrap();
-    let src = source_file(tmp.path()).await;
+    let tree = tmp.path().join("tree");
+    let nested = tree.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let src = source_file(&tree).await;
+    let child = source_file(&nested).await;
     let expected = std::fs::read(&src).unwrap().repeat(17);
     std::fs::write(&src, &expected).unwrap();
     for (name, read, write, success) in [
@@ -157,8 +161,13 @@ async fn no_cache_retries_unsupported_hints_once_per_file_and_preserves_io_error
             .arg(format!("--inject=preadv2:error={read}"))
             .arg(format!("--inject=pwritev2:error={write}"))
             .arg(assert_cmd::cargo::cargo_bin("rcp"))
-            .args(["--reflink=never", "--no-cache=both"])
-            .arg(&src)
+            // serialize the files so there are no concurrent first attempts
+            .args([
+                "--reflink=never",
+                "--no-cache=both",
+                "--max-files-in-flight=1",
+            ])
+            .arg(if success { &tree } else { &src })
             .arg(&dst)
             .output()
             .unwrap();
@@ -171,7 +180,11 @@ async fn no_cache_retries_unsupported_hints_once_per_file_and_preserves_io_error
             "{trace}"
         );
         if success {
-            assert_eq!(std::fs::read(dst).unwrap(), expected);
+            assert_eq!(std::fs::read(dst.join("source")).unwrap(), expected);
+            assert_eq!(
+                std::fs::read(dst.join("nested/source")).unwrap(),
+                std::fs::read(&child).unwrap()
+            );
         }
     }
 }

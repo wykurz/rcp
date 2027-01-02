@@ -431,7 +431,7 @@ impl Args {
                 .sparse
                 .resolve(self.sparse_min_size, self.sparse_zero_block_size),
             local_copy_handoff: common::copy::LocalCopyHandoff::default(),
-            no_cache: self.no_cache,
+            cache_hints: self.no_cache.hints(),
             local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
             dereference: self.dereference,
             fail_early: self.fail_early,
@@ -1036,13 +1036,7 @@ mod tests {
         argv.extend(config.to_args());
         let parsed = Args::try_parse_from(&argv).expect("rcpd must parse RcpdConfig::to_args()");
         assert_eq!(parsed.common.dial9_config(), Some(dial9));
-        let compare = common::parse_metadata_cmp_settings(&parsed.overwrite_compare).unwrap();
-        assert_eq!(
-            parsed
-                .to_copy_settings_base(compare, &parsed.to_tcp_config())
-                .no_cache,
-            common::copy_data::NoCache::Write
-        );
+        assert_eq!(parsed.no_cache, common::copy_data::NoCache::Write);
         assert_eq!(parsed.profile_level, "info");
         assert_eq!(
             parsed.to_tcp_config().bandwidth_limit,

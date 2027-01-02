@@ -78,7 +78,12 @@ async fn a_buffered_file_can_retry_creation_without_reading_into_the_next_frame(
     let create_error = recv
         .buffered_file(size, 4)
         .unwrap()
-        .create_at(&parent, name, common::copy_data::NoCache::Both, &admission)
+        .create_at(
+            &parent,
+            name,
+            common::copy_data::NoCache::Both.hints().write,
+            &admission,
+        )
         .await?
         .unwrap_err();
     assert_eq!(create_error.kind(), ErrorKind::AlreadyExists);
@@ -88,7 +93,12 @@ async fn a_buffered_file_can_retry_creation_without_reading_into_the_next_frame(
     let file = recv
         .buffered_file(size, 4)
         .unwrap()
-        .create_at(&parent, name, common::copy_data::NoCache::Both, &admission)
+        .create_at(
+            &parent,
+            name,
+            common::copy_data::NoCache::Both.hints().write,
+            &admission,
+        )
         .await??;
     assert_eq!(file.metadata()?.len(), size);
     assert_eq!(std::fs::read(&path)?, b"data");
