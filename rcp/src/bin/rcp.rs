@@ -81,7 +81,7 @@ struct Args {
     #[arg(
         long,
         value_enum,
-        default_value_t,
+        default_value_t = common::copy_data::NoCache::Both,
         value_name = "SIDE",
         help_heading = "Copy options"
     )]
