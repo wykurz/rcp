@@ -59,7 +59,7 @@ fn default_copy_settings() -> copy::Settings {
         reflink: copy_data::ReflinkMode::Auto,
         sparse: copy_data::SparsePolicy::default(),
         local_copy_handoff: copy::LocalCopyHandoff::default(),
-        no_cache: copy_data::NoCache::default(),
+        cache_hints: copy_data::CacheHints::default(),
         local_copy_buffer_retention_limit: copy_data::BufferRetentionLimit::default(),
         dereference: false,
         fail_early: false,

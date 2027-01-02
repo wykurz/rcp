@@ -908,7 +908,7 @@ fn build_daemon_session_config(
         reflink: common::copy_data::ReflinkMode::default(),
         sparse: config.sparse,
         local_copy_handoff: common::copy::LocalCopyHandoff::default(),
-        no_cache: config.no_cache,
+        cache_hints: config.no_cache.hints(),
         local_copy_buffer_retention_limit: common::copy_data::BufferRetentionLimit::default(),
         dereference: config.dereference,
         fail_early: config.fail_early,

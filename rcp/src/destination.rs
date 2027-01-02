@@ -444,7 +444,12 @@ async fn create_destination_file(
         && let Some(payload) = file_recv_stream.buffered_file(file_header.size, buffer_size)
     {
         match common::timing_scope!(trace, "destination.file.create_and_write_buffered")
-            .measure(payload.create_at(dst_parent, dst_name, settings.no_cache, admission))
+            .measure(payload.create_at(
+                dst_parent,
+                dst_name,
+                settings.cache_hints.write.clone(),
+                admission,
+            ))
             .await
             .map_err(ProcessFileError::payload)?
         {
@@ -584,7 +589,7 @@ async fn process_single_file(
         DestinationCreateOutcome::Created(std_file) => {
             receive_file_payload(
                 file_recv_stream,
-                settings.no_cache.writer(std_file),
+                settings.cache_hints.write.clone().attach(std_file),
                 file_header,
                 buffer_size,
                 admission,
